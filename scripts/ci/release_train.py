@@ -255,6 +255,7 @@ def run_release_train(
                 require_review_evidence
                 and (os.environ.get("AIMBA_DEFER_PHASE0_CI") or "").strip().lower() in ("1", "true", "yes")
             )
+            partial_convergence_refs: List[str] = []
             if today_branch_exists:
                 integration_base_sha, integrated_prs = audit_and_replay_integration_branch(
                     gh, repo, tmpdir, main_sha, today_branch, staging_branch, active_required,
@@ -277,7 +278,7 @@ def run_release_train(
                     max_commits=effective_max_commits, batch_state=batch_state,
                     integrated_commit_shas_out=integrated_commit_shas, isolate_unverified=isolate_unverified,
                     defer_ci_to_promotion=defer_ci_to_promotion, has_candidate_prs=bool(eligible),
-                    lock_file=lock_path,
+                    lock_file=lock_path, convergence_ref_out=partial_convergence_refs,
                 )
             partial_batch = bool(batch_state.get("partial_batch"))
             prefix_truncated = bool(
@@ -310,6 +311,7 @@ def run_release_train(
                 phase2_meta: Dict[str, Any] = {}
                 if require_review_evidence:
                     preverified_sha = integration_base_sha if (integrated_prs and not defer_ci_to_promotion) else ""
+                    aligned_conv_ref = partial_convergence_refs[0] if (partial_convergence_refs and partial_batch and not surviving_prs) else None
                     (
                         last_good_sha, accepted, approval_decision, approval_diagnostics,
                         impacted_module_owners, chief_owner, release_tag, promoted,
@@ -323,7 +325,7 @@ def run_release_train(
                         skipped=skipped, partial_batch=partial_batch,
                         integrated_commit_shas=integrated_commit_shas,
                         preverified_ci_shas=(preverified_sha,) if preverified_sha else (),
-                        phase2_meta_out=phase2_meta,
+                        convergence_ref_override=aligned_conv_ref, phase2_meta_out=phase2_meta,
                         wait_for_checks_fn=wait_for_required_checks, verify_review_evidence_fn=verify_review_evidence,
                         session_verifier=sess_verifier, verify_owner_session_fn=verify_owner_session_in_sqlite,
                         run_owner_approval_gate_fn=run_owner_approval_gate, on_promotion_started=_mark_promotion_started,

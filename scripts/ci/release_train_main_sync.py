@@ -43,6 +43,7 @@ RELEASE_BRANCH_RE = re.compile(r"^release/(\d{4}-\d{2}-\d{2})$")
 SYNC_BRANCH_PREFIX = "sync/main-to-release-"
 SYNC_LABEL = "sync-main-to-release"
 SYNCED_TRAILER_RE = re.compile(r"(?im)^Synced-Main-SHA:\s*([0-9a-f]{40})\s*$")
+CHERRY_PICK_FOOTER_RE = re.compile(r"(?m)^\(cherry picked from commit ([0-9a-f]{40})\)$")
 CONFLICT_MARKER_RE = re.compile(r"^(<{7}\s|={7}\s*$|>{7}\s)", re.MULTILINE)
 FAILED_CHECK_CONCLUSIONS = frozenset({"failure", "cancelled", "timed_out", "action_required", "startup_failure", "stale"})
 REGULAR_FILE_MODES = frozenset({"100644", "100755"})
@@ -180,6 +181,58 @@ def is_main_already_synced(
     return has_synced_main_trailer(
         str(repo_dir), release_sha, main_sha, verify_commit_trusted_fn=verifier,
     )
+
+
+def _commit_verbatim_patch_id(repo_dir: Path, commit_sha: str) -> str:
+    """Compute verbatim (whitespace-sensitive) git patch-id; return '' on failure (Fail-Closed)."""
+    show = subprocess.run(
+        ["git", "show", "--format=", commit_sha], cwd=str(repo_dir),
+        capture_output=True, timeout=60, check=False,
+    )
+    if show.returncode != 0 or not show.stdout:
+        return ""
+    pid = subprocess.run(
+        ["git", "patch-id", "--verbatim"], input=show.stdout, cwd=str(repo_dir),
+        capture_output=True, timeout=60, check=False,
+    )
+    if pid.returncode != 0:
+        return ""
+    tokens = pid.stdout.decode("utf-8", "replace").strip().split()
+    return tokens[0].lower() if tokens and _HEX40_RE.fullmatch(tokens[0].lower()) else ""
+
+
+def _is_mid_relay_cherry_pick_only(repo_dir: Path, *, main_sha: str, release_sha: str) -> bool:
+    """Return True iff every commit in base..main is a verbatim cherry-pick from base..release (Fail-Closed)."""
+    mb = _run_git(["merge-base", main_sha, release_sha], cwd=repo_dir)
+    if mb.returncode != 0:
+        return False
+    base_sha = mb.stdout.strip().lower()
+    if not _HEX40_RE.fullmatch(base_sha):
+        return False
+    rev = _run_git(["rev-list", f"{base_sha}..{main_sha}"], cwd=repo_dir)
+    if rev.returncode != 0:
+        return False
+    ahead = [s.strip().lower() for s in rev.stdout.splitlines() if s.strip()]
+    if not ahead:
+        return False
+    for sha in ahead:
+        msg = _run_git(["show", "-s", "--format=%B", sha], cwd=repo_dir)
+        if msg.returncode != 0:
+            return False
+        footers = CHERRY_PICK_FOOTER_RE.findall(msg.stdout or "")
+        if not footers:
+            return False
+        orig_sha = footers[-1].lower()
+        if (
+            _is_git_ancestor(str(repo_dir), orig_sha, release_sha) is not True
+            or _is_git_ancestor(str(repo_dir), orig_sha, base_sha) is not False
+        ):
+            return False
+        pid_main = _commit_verbatim_patch_id(repo_dir, sha)
+        pid_orig = _commit_verbatim_patch_id(repo_dir, orig_sha)
+        if not pid_main or pid_main != pid_orig:
+            return False
+    return True
 
 
 def _evaluate_sync_pr_checks(pr: Mapping[str, Any], *, required_checks: Sequence[str]) -> str:
@@ -506,6 +559,15 @@ def sync_main_to_active_release(
 
             if is_main_already_synced(repo_path, main_sha=main_sha, release_sha=release_sha, repo=repo, trusted_authors=trusted, verify_commit_trusted_fn=verify_commit_trusted_fn):
                 return MainSyncResult(action="already_synced", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha)
+            if _is_mid_relay_cherry_pick_only(repo_path, main_sha=main_sha, release_sha=release_sha):
+                return MainSyncResult(
+                    action="skipped_mid_relay_cherry_pick",
+                    active_release_branch=active_release_branch,
+                    sync_branch=sync_branch,
+                    main_sha=main_sha,
+                    release_sha=release_sha,
+                    detail="all main commits ahead of release are verbatim cherry-picks from this release branch",
+                )
 
             req_checks = list(required_checks) if required_checks is not None else list(load_required_checks(repo_path))
             open_pr = (

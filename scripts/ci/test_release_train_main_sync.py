@@ -409,6 +409,59 @@ class TestMainSyncLogic(unittest.TestCase):
         proc = subprocess.run([sys.executable, "-c", code], cwd=_REPO_ROOT, env=env, capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}")
 
+    def test_mid_relay_cherry_pick_only_skips_and_fails_closed(self) -> None:
+        self.assertIn("skipped_mid_relay_cherry_pick", turbo_helpers.MAIN_SYNC_PASS_ACTIONS)
+        _git(self.work, "checkout", "main")
+        (self.work / "hist.txt").write_text("h0\n", encoding="utf-8")
+        _git(self.work, "add", "hist.txt")
+        _git(self.work, "commit", "-m", "feat: hist")
+        h0 = _git(self.work, "rev-parse", "HEAD")
+        _git(self.work, "revert", "--no-edit", h0)
+        _git(self.work, "checkout", "release/2026-12-13")
+        _git(self.work, "merge", "--ff-only", "main")
+        (self.work / "app.txt").write_text("v1\n", encoding="utf-8")
+        _git(self.work, "commit", "-am", "feat: v1")
+        c1 = _git(self.work, "rev-parse", "HEAD")
+        (self.work / "app.txt").write_text("v2\n", encoding="utf-8")
+        _git(self.work, "commit", "-am", "feat: v2")
+        _git(self.work, "push", "origin", "release/2026-12-13")
+        _git(self.work, "checkout", "main")
+        _git(self.work, "cherry-pick", "-x", c1)
+        cp1 = _git(self.work, "rev-parse", "HEAD")
+        _git(self.work, "push", "origin", "main")
+        created: list[int] = []
+        _sync = lambda **kw: msync.sync_main_to_active_release(
+            "oahcom/AiMemoryBrainArchitecture", self.work, active_release_branch="release/2026-12-13",
+            required_checks=REQUIRED_CHECKS, find_open_sync_pr_fn=lambda *_a: None,
+            ai_conflict_resolver=lambda _c: {"app.txt": "resolved\n"},
+            push_sync_branch_fn=lambda *_a, **_k: None, **kw,
+        )
+        r0 = _sync(create_or_update_pr_fn=lambda *_a, **_k: (created.append(1), 777)[1])
+        self.assertEqual((r0.action, created), ("skipped_mid_relay_cherry_pick", []))
+        # Fail-Closed: tampered patch-id with forged cherry-pick footer.
+        (self.work / "app.txt").write_text("tampered\n", encoding="utf-8")
+        _git(self.work, "commit", "-am", f"fake\n\n(cherry picked from commit {c1})")
+        _git(self.work, "push", "origin", "main")
+        self.assertEqual(_sync(create_or_update_pr_fn=lambda *_a, **_k: 888).action, "pr_created")
+        # Fail-Closed: whitespace/indentation change with forged footer must not match (--verbatim).
+        _git(self.work, "reset", "--hard", f"{cp1}~1")
+        (self.work / "app.txt").write_text("  v1\n", encoding="utf-8")
+        _git(self.work, "commit", "-am", f"ws-fake\n\n(cherry picked from commit {c1})")
+        _git(self.work, "push", "--force", "origin", "main")
+        self.assertEqual(_sync(create_or_update_pr_fn=lambda *_a, **_k: 887).action, "pr_created")
+        # Fail-Closed: external hotfix on top of clean cherry-pick.
+        _git(self.work, "reset", "--hard", cp1)
+        (self.work / "hotfix.txt").write_text("hf\n", encoding="utf-8")
+        _git(self.work, "add", "hotfix.txt")
+        _git(self.work, "commit", "-m", "fix: external hotfix")
+        _git(self.work, "push", "--force", "origin", "main")
+        self.assertEqual(_sync(create_or_update_pr_fn=lambda *_a, **_k: 889).action, "pr_created")
+        # Fail-Closed: historical commit at/before merge-base re-cherry-picked onto main.
+        _git(self.work, "reset", "--hard", f"{cp1}~1")
+        _git(self.work, "cherry-pick", "-x", h0)
+        _git(self.work, "push", "--force", "origin", "main")
+        self.assertEqual(_sync(create_or_update_pr_fn=lambda *_a, **_k: 890).action, "pr_created")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -457,6 +457,7 @@ def audit_and_replay_integration_branch(
     integrated_commit_shas_out: Optional[Dict[int, str]] = None,
     isolate_unverified: bool = False, defer_ci_to_promotion: bool = False,
     has_candidate_prs: bool = False, lock_file: Any = None,
+    convergence_ref_out: Optional[List[str]] = None,
 ) -> Tuple[str, List[CandidatePR]]:
     """Audit pre-integrated commits on today_branch and replay verified ones onto staging_branch."""
     integration_ref = f"refs/remotes/origin/{today_branch}"
@@ -580,6 +581,7 @@ def audit_and_replay_integration_branch(
         initialize_staging_branch_fn=initialize_staging_branch_fn, eject_replay_failures_fn=eject_replay_failures_fn,
         lock_file=lock_file, remaining_isolated_out=remaining_isolated, is_bridge=is_bridge,
         repo_name=repo, get_pr_meta=get_pr_meta, resolve_pr_num=resolve_tail_pr_num,
+        convergence_ref_out=convergence_ref_out,
     )
     _eject_isolated_unverified_prs(gh, remaining_isolated, today_branch)
     integrated_prs = _finalize_replayed_batch(

@@ -605,6 +605,59 @@ class PrefixBatchPromotionIntegrationTest(unittest.TestCase):
         self.assertFalse(any(any("--force" in arg for arg in p) for p in self.gh.pushes))
         self.assertNotIn((self.today, True), self.gh.unlocks)
 
+    def test_partial_batch_cut_convergence_aligns_and_fails_closed(self) -> None:
+        self.git.run("checkout", "-B", self.today, self.base)
+        c1 = self.git.commit("iso.txt", "v1\n", "feat: iso v1 (#101)")
+        c2 = self.git.commit("iso.txt", "v2\n", "feat: iso v2 (#102)")
+        c3 = self.git.commit("shared.txt", "v1\n", "feat: shared v1 (#103)")
+        c4 = self.git.commit("shared.txt", "v2\n", "feat: shared v2 (#104)")
+        for pr, sha in ((101, c1), (102, c2), (103, c3), (104, c4)):
+            self.pr_meta[pr]["headRefOid"] = sha
+            self.pr_meta[pr]["mergeCommit"] = {"oid": sha}
+        self.git.run("push", "--force", "origin", self.today)
+        self.git.run("checkout", "main")
+        hf = self.git.commit("hotfix_conv.txt", "hf\n", "fix: hotfix")
+        self.git.run("push", "origin", "main")
+        staging = self.today.replace("release/", "release-staging/", 1)
+
+        def _run(max_c: int, unverified: set[int] | None = None, isolate: bool = False):
+            st: Dict[str, Any] = {}
+            ej: List[Dict[str, Any]] = []
+            conv: List[str] = []
+            rej: List[Dict[str, Any]] = []
+            uv = unverified or set()
+            with mock.patch(
+                "release_train_evidence.verify_rebased_review_evidence",
+                side_effect=lambda *_a, **kw: (False, "missing", "none") if kw.get("pr_number") in uv else (True, "ok", "exact"),
+            ):
+                sha, prs = audit_and_replay_integration_branch(
+                    self.gh, "oahcom/AiMemoryBrainArchitecture", str(self.work), hf, self.today, staging,
+                    ("rust-workspace-test",), timeout_per_pr=60, integration_sess_verifier=None, ejected=ej,
+                    push_staging_fn=lambda: None, fetch_release_branch_fn=fetch_release_branch,
+                    audit_integrated_commits_fn=audit_integrated_commits,
+                    invoke_audit_fn=rt._invoke_audit_integrated_commits,
+                    emit_diagnostics_fn=lambda *_a, **_kw: {},
+                    initialize_staging_branch_fn=initialize_staging_branch,
+                    eject_replay_failures_fn=lambda _g, items, *_a, **_k: rej.extend(items),
+                    resolve_pr_number_by_commit_sha_fn=lambda *_a, **_kw: None,
+                    wait_for_checks_fn=lambda *_a, **_kw: (True, []),
+                    max_commits=max_c, batch_state=st, isolate_unverified=isolate, convergence_ref_out=conv,
+                )
+            return sha, prs, st, ej, rej, conv
+
+        # Contiguous partial batch: aligns convergence_ref to cut_sha (c1), 0 conflicts.
+        _sha, prs, st, ej, rej, conv = _run(max_c=3)
+        self.assertEqual(([p.number for p in prs], ej, rej, st["partial_batch"], conv), ([101, 102, 103], [], [], True, [c3]))
+        # Final batch (partial_batch=False): falls back to full integration_ref, conv_out empty.
+        _sha2, prs2, st2, ej2, rej2, conv2 = _run(max_c=0)
+        self.assertEqual(([p.number for p in prs2], ej2, rej2, st2["partial_batch"], conv2), ([101, 102, 103, 104], [], [], False, []))
+        # HOL isolation: real conflict between c1 and skipped c2 (<= cut_sha) is STILL caught.
+        _sha3, prs3, _st3, _ej3, rej3, conv3 = _run(max_c=2, unverified={102}, isolate=True)
+        self.assertTrue(any(e.get("number") == 101 and "merge_back_conflict_with_release_branch" in str(e.get("reason", "")) for e in rej3))
+        # Non-conflicting HOL isolation (c1+c2 isolated, c3 verified): aligns to cut_sha=c3, avoids false conflict with c4.
+        _sha4, prs4, _st4, _ej4, rej4, conv4 = _run(max_c=1, unverified={101, 102}, isolate=True)
+        self.assertEqual(([p.number for p in prs4], rej4, conv4), ([103], [], [c3]))
+
 
 if __name__ == "__main__":
     unittest.main()
