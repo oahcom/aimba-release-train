@@ -40,6 +40,18 @@ MIN_UNKNOWN_BACKOFF_SECONDS = 0.5
 DEFAULT_UNKNOWN_BACKOFF_SECONDS = 1.5
 MAX_UNKNOWN_BACKOFF_SECONDS = 10.0
 
+AUTO_MERGE_LOCKED_UNKNOWN_RETRIES_ENV = "AIMBA_AUTO_MERGE_LOCKED_UNKNOWN_RETRIES"
+MIN_LOCKED_UNKNOWN_RETRIES = 0
+DEFAULT_LOCKED_UNKNOWN_RETRIES = 3
+MAX_LOCKED_UNKNOWN_RETRIES = 4
+
+AUTO_MERGE_LOCKED_UNKNOWN_BACKOFF_SECONDS_ENV = "AIMBA_AUTO_MERGE_LOCKED_UNKNOWN_BACKOFF_SECONDS"
+MIN_LOCKED_UNKNOWN_BACKOFF_SECONDS = 0.25
+DEFAULT_LOCKED_UNKNOWN_BACKOFF_SECONDS = 1.5
+MAX_LOCKED_UNKNOWN_BACKOFF_SECONDS = 3.0
+
+LOCKED_UNKNOWN_MAX_WAIT_SECONDS = 8.0
+
 
 def _resolve_bounded_int(
     explicit: int | None,
@@ -238,6 +250,36 @@ def resolve_unknown_backoff_seconds(
     )
 
 
+def resolve_locked_unknown_retries(
+    retries: int | None = None,
+    *,
+    env: Mapping[str, Any] | None = None,
+) -> int:
+    return _resolve_bounded_int(
+        retries,
+        env_var=AUTO_MERGE_LOCKED_UNKNOWN_RETRIES_ENV,
+        default=DEFAULT_LOCKED_UNKNOWN_RETRIES,
+        min_value=MIN_LOCKED_UNKNOWN_RETRIES,
+        max_value=MAX_LOCKED_UNKNOWN_RETRIES,
+        env=env,
+    )
+
+
+def resolve_locked_unknown_backoff_seconds(
+    backoff: float | None = None,
+    *,
+    env: Mapping[str, Any] | None = None,
+) -> float:
+    return _resolve_bounded_float(
+        backoff,
+        env_var=AUTO_MERGE_LOCKED_UNKNOWN_BACKOFF_SECONDS_ENV,
+        default=DEFAULT_LOCKED_UNKNOWN_BACKOFF_SECONDS,
+        min_value=MIN_LOCKED_UNKNOWN_BACKOFF_SECONDS,
+        max_value=MAX_LOCKED_UNKNOWN_BACKOFF_SECONDS,
+        env=env,
+    )
+
+
 def _is_aborted(
     stop_requested_fn: Callable[[], bool] | None,
     abort_event: threading.Event | None,
@@ -365,3 +407,76 @@ def _sleep_for_unknown_retry(
     if cycle_deadline is not None and clock_fn() >= cycle_deadline:
         return "cycle_deadline exhausted during mergeable=UNKNOWN retry backoff"
     return None
+
+
+def _fetch_pr_with_locked_unknown_retry(
+    get_pr_fn: Callable[..., Any],
+    repo: str,
+    pr_number: int,
+    *,
+    expected_head_sha: str,
+    locked_timeout: float,
+    env: Mapping[str, Any] | None = None,
+    stop_requested_fn: Callable[[], bool] | None = None,
+    abort_event: threading.Event | None = None,
+    cycle_deadline: float | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    max_total_wait_seconds: float = LOCKED_UNKNOWN_MAX_WAIT_SECONDS,
+) -> tuple[Any, str | None]:
+    """Probe live PR under write lock with bounded short retries only for mergeable=UNKNOWN/None."""
+    retries = resolve_locked_unknown_retries(env=env)
+    backoff = resolve_locked_unknown_backoff_seconds(env=env)
+    start_ts = clock_fn()
+    retry_deadline = start_ts + min(float(locked_timeout), float(max_total_wait_seconds))
+    if cycle_deadline is not None:
+        retry_deadline = min(retry_deadline, float(cycle_deadline))
+
+    fetched: Any = None
+    for attempt in range(retries + 1):
+        if attempt == 0:
+            probe_timeout = float(locked_timeout)
+            if cycle_deadline is not None:
+                rem_cycle = float(cycle_deadline) - clock_fn()
+                if rem_cycle <= 0.0:
+                    return None, "cycle_deadline exhausted during pre-merge locked PR refresh"
+                probe_timeout = min(probe_timeout, rem_cycle)
+        else:
+            rem = retry_deadline - clock_fn()
+            if rem <= 0.0:
+                break
+            probe_timeout = min(float(locked_timeout), rem)
+
+        fetched = _invoke_locked_probe(get_pr_fn, repo, pr_number, timeout=probe_timeout)
+        if not isinstance(fetched, Mapping):
+            return fetched, None
+        if not _should_retry_unknown_mergeable(fetched, expected_head_sha=expected_head_sha):
+            return fetched, None
+        if attempt >= retries:
+            return fetched, None
+
+        rem_before_sleep = retry_deadline - clock_fn()
+        if rem_before_sleep <= 0.0:
+            return fetched, None
+        delay = min(MAX_LOCKED_UNKNOWN_BACKOFF_SECONDS, backoff * (attempt + 1), rem_before_sleep)
+        print(
+            f"[owner-gate] INFO: PR #{pr_number} pre-merge locked recheck "
+            f"mergeable={fetched.get('mergeable')!r}; "
+            f"retrying ({attempt + 1}/{retries}) after {delay:.2f}s backoff",
+            file=sys.stderr,
+        )
+        abort_reason = _sleep_for_unknown_retry(
+            delay,
+            stop_requested_fn=stop_requested_fn,
+            abort_event=abort_event,
+            cycle_deadline=retry_deadline,
+            clock_fn=clock_fn,
+            sleep_fn=sleep_fn,
+        )
+        if abort_reason is not None:
+            if _is_aborted(stop_requested_fn, abort_event):
+                return None, abort_reason
+            if cycle_deadline is not None and clock_fn() >= float(cycle_deadline):
+                return None, abort_reason
+            return fetched, None
+    return fetched, None
