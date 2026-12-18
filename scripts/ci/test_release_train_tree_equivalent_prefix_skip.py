@@ -268,6 +268,135 @@ class TreeEquivalentSquashPrefixSkipRealGitTests(unittest.TestCase):
         self.assertEqual(already, {c1})
         self.assertIn("event=replay_tree_equivalent_prefix_fallback", stderr_buf.getvalue())
 
+    def test_crisscross_multiple_merge_bases_fails_closed(self) -> None:
+        # Construct a real Git criss-cross merge DAG with two best common ancestors (a1, b1):
+        #   base -> a1 (main)
+        #   base -> b1 (rel)
+        #   main merges b1 -> m_cross (parents: a1, b1)
+        #   rel  merges a1 -> r_cross (parents: b1, a1)
+        # Both m_cross and r_cross share the exact same merged tree, and git merge-base --all
+        # between main_head and r_cross returns BOTH a1 and b1. Must fail-closed with set().
+        a1 = self.repo.commit("from_main.txt", "main-v1\n", "feat: main side (#601)")
+
+        self.repo.git("checkout", "-q", "-b", REL_BRANCH, self.repo.base)
+        b1 = self.repo.commit("from_rel.txt", "rel-v1\n", "feat: rel side (#602)")
+
+        self.repo.git("checkout", "-q", "main")
+        self.repo.git("merge", "--no-ff", "-q", "-m", "merge: rel into main (#603)", b1)
+        m_cross = self.repo.git("rev-parse", "HEAD")
+
+        self.repo.git("checkout", "-q", REL_BRANCH)
+        self.repo.git("merge", "--no-ff", "-q", "-m", "merge: main into rel (#604)", a1)
+        r_cross = self.repo.git("rev-parse", "HEAD")
+        r_tail = self.repo.commit("rel_only.txt", "unpromoted\n", "feat: unpromoted tail (#605)")
+
+        self.repo.git("checkout", "-q", "main")
+        main_head = self.repo.commit("main_after.txt", "after\n", "chore: main advance (#606)")
+
+        # Confirm genuine criss-cross DAG: two distinct merge-bases and identical cross trees.
+        mbs = self.repo.git("merge-base", "--all", main_head, r_cross).splitlines()
+        self.assertEqual(set(mbs), {a1, b1})
+        self.assertEqual(
+            self.repo.git("rev-parse", f"{r_cross}^{{tree}}"),
+            self.repo.git("rev-parse", f"{m_cross}^{{tree}}"),
+        )
+
+        stderr_buf = io.StringIO()
+        with redirect_stderr(stderr_buf):
+            skipped = _find_tree_equivalent_squash_prefix_shas(
+                str(self.repo.work), main_head, [r_cross, r_tail],
+            )
+            already = _find_already_replayed_shas(
+                self.gh, str(self.repo.work), main_head, r_cross,
+                candidate_shas={r_cross, r_tail}, raw_commit_shas=[r_cross, r_tail],
+            )
+
+        self.assertEqual(skipped, set())
+        self.assertEqual(already, set())
+        log_output = stderr_buf.getvalue()
+        self.assertIn("event=replay_tree_equivalent_prefix_fallback", log_output)
+        self.assertIn("reason=multiple_merge_bases", log_output)
+        self.assertNotIn("event=replay_skipped_tree_equivalent_prefix", log_output)
+
+    def test_merge_base_not_on_main_first_parent_fails_closed(self) -> None:
+        # Unique merge-base s1 lies on a side branch merged as second parent into main,
+        # NOT on main's --first-parent chain. Even if a release commit matches main's tree,
+        # prefix skip must fail closed.
+        self.repo.git("checkout", "-q", "-b", "side-branch")
+        s1 = self.repo.commit("side.txt", "side-v1\n", "feat: side (#611)")
+
+        self.repo.git("checkout", "-q", "main")
+        self.repo.commit("main_only.txt", "main-v1\n", "feat: main (#612)")
+        self.repo.git("merge", "--no-ff", "-q", "-m", "merge: side into main (#613)", s1)
+        main_head = self.repo.git("rev-parse", "HEAD")
+
+        self.repo.git("checkout", "-q", "-b", REL_BRANCH, s1)
+        r1 = self.repo.commit("main_only.txt", "main-v1\n", "feat: matches main tree (#614)")
+
+        # Single merge-base is s1, and trees match, yet s1 is not on main's first-parent chain.
+        self.assertEqual(self.repo.git("merge-base", "--all", main_head, r1).splitlines(), [s1])
+        self.assertEqual(
+            self.repo.git("rev-parse", f"{r1}^{{tree}}"),
+            self.repo.git("rev-parse", f"{main_head}^{{tree}}"),
+        )
+
+        stderr_buf = io.StringIO()
+        with redirect_stderr(stderr_buf):
+            skipped = _find_tree_equivalent_squash_prefix_shas(
+                str(self.repo.work), main_head, [r1],
+            )
+        self.assertEqual(skipped, set())
+        self.assertIn("reason=merge_base_not_on_first_parent", stderr_buf.getvalue())
+
+    def test_empty_commit_and_full_revert_on_main_degenerate_tree_never_skips(self) -> None:
+        # Subcase A: main advances only with an empty commit (tree == merge_base^{tree}),
+        # and release also has an empty commit with the same tree. Must NOT skip.
+        self.repo.git("checkout", "-q", "-b", REL_BRANCH)
+        self.repo.git("commit", "--allow-empty", "-q", "-m", "chore: empty on release (#621)")
+        rel_empty = self.repo.git("rev-parse", "HEAD")
+
+        self.repo.git("checkout", "-q", "main")
+        self.repo.git("commit", "--allow-empty", "-q", "-m", "chore: empty on main (#622)")
+        main_empty = self.repo.git("rev-parse", "HEAD")
+
+        self.assertEqual(
+            self.repo.git("rev-parse", f"{rel_empty}^{{tree}}"),
+            self.repo.git("rev-parse", f"{main_empty}^{{tree}}"),
+        )
+        self.assertEqual(
+            self.repo.git("rev-parse", f"{main_empty}^{{tree}}"),
+            self.repo.git("rev-parse", f"{self.repo.base}^{{tree}}"),
+        )
+        self.assertEqual(
+            _find_tree_equivalent_squash_prefix_shas(str(self.repo.work), main_empty, [rel_empty]),
+            set(),
+        )
+
+        # Subcase B: main commits a change then fully reverts back to merge_base^{tree},
+        # while release commits a different change and reverts back to merge_base^{tree}.
+        self.repo.commit("temp_main.txt", "temp\n", "feat: temp on main (#623)")
+        self.repo.git("revert", "--no-edit", "HEAD")
+        main_reverted = self.repo.git("rev-parse", "HEAD")
+        self.assertEqual(
+            self.repo.git("rev-parse", f"{main_reverted}^{{tree}}"),
+            self.repo.git("rev-parse", f"{self.repo.base}^{{tree}}"),
+        )
+
+        self.repo.git("checkout", "-q", REL_BRANCH)
+        r1 = self.repo.commit("temp_rel.txt", "rel-temp\n", "feat: temp on rel (#624)")
+        self.repo.git("revert", "--no-edit", "HEAD")
+        r2 = self.repo.git("rev-parse", "HEAD")
+        self.assertEqual(
+            self.repo.git("rev-parse", f"{r2}^{{tree}}"),
+            self.repo.git("rev-parse", f"{main_reverted}^{{tree}}"),
+        )
+        self.assertEqual(
+            _find_tree_equivalent_squash_prefix_shas(
+                str(self.repo.work), main_reverted, [rel_empty, r1, r2],
+            ),
+            set(),
+        )
+
 
 class TreeEquivalentSquashPrefixSkipFailClosedUnitTests(unittest.TestCase):
     def test_empty_queue_and_empty_main_return_empty_set(self) -> None:
@@ -319,14 +448,19 @@ class TreeEquivalentSquashPrefixSkipFailClosedUnitTests(unittest.TestCase):
         )
 
         # Case 4: final merge-base --is-ancestor fails with exit code 2 -> must NOT skip
+        mb_tree_sha = "6" * 40
+        main_tree_sha = "7" * 40
+
         def _fail_on_ancestry(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
             cmd = list(args)
             if cmd[:3] == ["rev-parse", "--verify", "--quiet"] and cmd[3] == f"{main_sha}^{{commit}}":
                 return _cp(0, stdout=main_sha + "\n")
-            if cmd[:2] == ["merge-base", main_sha]:
+            if cmd[:3] == ["merge-base", "--all", main_sha]:
                 return _cp(0, stdout=mb_sha + "\n")
+            if cmd[:3] == ["rev-parse", "--verify", "--quiet"] and cmd[3] == f"{mb_sha}^{{tree}}":
+                return _cp(0, stdout=mb_tree_sha + "\n")
             if cmd[:1] == ["log"]:
-                return _cp(0, stdout=f"{m_sha} {tree_sha}\n")
+                return _cp(0, stdout=f"{main_sha} {main_tree_sha} {m_sha}\n{m_sha} {tree_sha} {mb_sha}\n")
             if cmd[:1] == ["show"]:
                 return _cp(0, stdout=f"{x_sha} {tree_sha}\n")
             if cmd[:3] == ["rev-parse", "--verify", "--quiet"] and cmd[3].endswith("^{tree}"):

@@ -47,11 +47,11 @@ except ImportError:  # pragma: no cover
 try:
     from scripts.ci._release_train_integrated_conflict_guard import invoke_eject_replay_failures
     from scripts.ci._release_train_integration_sync import _resolve_partial_batch_convergence_ref, bind_staging_init_kwargs, merge_replay_cap_deferred
-    from scripts.ci._release_train_tree_prefix_skip import _find_tree_equivalent_squash_prefix_shas
+    from scripts.ci._release_train_tree_prefix_skip import _compute_verbatim_patch_id, _find_tree_equivalent_squash_prefix_shas
 except ImportError:  # pragma: no cover
     from _release_train_integrated_conflict_guard import invoke_eject_replay_failures  # type: ignore[no-redef]
     from _release_train_integration_sync import _resolve_partial_batch_convergence_ref, bind_staging_init_kwargs, merge_replay_cap_deferred  # type: ignore[no-redef]
-    from _release_train_tree_prefix_skip import _find_tree_equivalent_squash_prefix_shas  # type: ignore[no-redef]
+    from _release_train_tree_prefix_skip import _compute_verbatim_patch_id, _find_tree_equivalent_squash_prefix_shas  # type: ignore[no-redef]
 try:
     from scripts.ci._release_train_issue_bundle import check_top_up_atomic_units, collect_expected_atomic_units, normalize_prior_ejection_nodes
 except ImportError:  # pragma: no cover
@@ -200,29 +200,6 @@ def _collect_raw_integration_commits(
         if sha:
             _expand(sha)
     return raw_commit_shas, bridge_expanded
-
-
-def _compute_verbatim_patch_id(gh: Any, tmpdir: str, sha: str, patch_ids: Dict[str, str]) -> str:
-    """Compute and memoize git verbatim patch-id for a commit (Fail-Closed on git error)."""
-    if sha in patch_ids:
-        return patch_ids[sha]
-    patch = gh._run(
-        ["git", "show", "--first-parent", "--format=", "--unified=0", "--no-color", "--binary", sha],
-        cwd=tmpdir,
-    )
-    result = subprocess.run(
-        ["git", "patch-id", "--verbatim"],
-        cwd=tmpdir,
-        input=patch,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    if result.returncode:
-        raise RuntimeError(f"Could not compute verbatim patch-id for {sha}: {result.stderr.strip()}")
-    tokens = result.stdout.split()
-    patch_ids[sha] = tokens[0] if tokens else ""
-    return patch_ids[sha]
 
 
 def _find_already_replayed_shas(

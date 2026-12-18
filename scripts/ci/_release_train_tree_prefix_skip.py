@@ -59,30 +59,47 @@ def _collect_main_ancestor_trees(
     merge_base: str,
     main_commit: str,
     *,
+    merge_base_tree: str,
     tmpdir: str,
     run_git: Optional[Callable[[Sequence[str]], Any]],
-) -> Optional[Dict[str, str]]:
-    """Map tree SHA -> newest commit SHA on first-parent history merge_base..main_commit."""
+) -> tuple[Optional[Dict[str, str]], Optional[str]]:
+    """Map tree SHA -> newest commit SHA on first-parent history merge_base..main_commit.
+
+    Verifies ``merge_base`` lies strictly on ``main_commit``'s ``--first-parent`` chain
+    and excludes commits whose tree equals ``merge_base_tree`` (degenerate empty/revert).
+    """
     proc = _run_git_cmd(
-        ["log", "--first-parent", "--format=%H %T", f"{merge_base}..{main_commit}"],
+        ["log", "--first-parent", "--format=%H %T %P", f"{merge_base}..{main_commit}"],
         tmpdir=tmpdir,
         run_git=run_git,
     )
     if getattr(proc, "returncode", 1) != 0:
-        return None
+        return None, "main_tree_scan_failed"
     tree_to_main: Dict[str, str] = {}
+    expected_commit = main_commit
+    saw_commit = False
     for raw_line in str(getattr(proc, "stdout", "") or "").splitlines():
         line = raw_line.strip()
         if not line:
             continue
         parts = line.split()
-        if len(parts) != 2:
-            return None
+        if len(parts) < 2:
+            return None, "main_tree_scan_failed"
         commit_sha, tree_sha = parts[0].lower(), parts[1].lower()
-        if not (is_hex40(commit_sha) and is_hex40(tree_sha)):
-            return None
-        tree_to_main.setdefault(tree_sha, commit_sha)
-    return tree_to_main
+        parents = [p.lower() for p in parts[2:]]
+        if not (is_hex40(commit_sha) and is_hex40(tree_sha)) or any(not is_hex40(p) for p in parents):
+            return None, "main_tree_scan_failed"
+        if commit_sha != expected_commit:
+            return None, "merge_base_not_on_first_parent"
+        saw_commit = True
+        if tree_sha != merge_base_tree:
+            tree_to_main.setdefault(tree_sha, commit_sha)
+        if not parents:
+            return None, "merge_base_not_on_first_parent"
+        expected_commit = parents[0]
+    if not saw_commit or expected_commit != merge_base:
+        return None, "merge_base_not_on_first_parent"
+    return tree_to_main, None
 
 
 def _collect_queue_trees(
@@ -160,25 +177,43 @@ def _find_tree_equivalent_squash_prefix_shas(
             return set()
 
         mb_proc = _run_git_cmd(
-            ["merge-base", main_commit, normalized_shas[0]],
+            ["merge-base", "--all", main_commit, normalized_shas[0]],
             tmpdir=tmpdir,
             run_git=run_git,
         )
         if getattr(mb_proc, "returncode", 1) != 0:
             _log_fallback("merge_base_failed", main_commit, len(ordered_shas))
             return set()
-        merge_base = str(getattr(mb_proc, "stdout", "") or "").strip().lower()
-        if not is_hex40(merge_base):
+        raw_merge_bases = [
+            line.strip().lower()
+            for line in str(getattr(mb_proc, "stdout", "") or "").splitlines()
+            if line.strip()
+        ]
+        if not raw_merge_bases or any(not is_hex40(sha) for sha in raw_merge_bases):
             _log_fallback("invalid_merge_base_sha", main_commit, len(ordered_shas))
             return set()
+        unique_merge_bases = list(dict.fromkeys(raw_merge_bases))
+        if len(unique_merge_bases) != 1:
+            _log_fallback("multiple_merge_bases", main_commit, len(ordered_shas))
+            return set()
+        merge_base = unique_merge_bases[0]
         if merge_base == main_commit:
             return set()
 
-        main_trees = _collect_main_ancestor_trees(
-            merge_base, main_commit, tmpdir=tmpdir, run_git=run_git,
+        merge_base_tree = _resolve_tree_sha(merge_base, tmpdir=tmpdir, run_git=run_git)
+        if not merge_base_tree:
+            _log_fallback("merge_base_tree_resolve_failed", main_commit, len(ordered_shas))
+            return set()
+
+        main_trees, main_scan_error = _collect_main_ancestor_trees(
+            merge_base,
+            main_commit,
+            merge_base_tree=merge_base_tree,
+            tmpdir=tmpdir,
+            run_git=run_git,
         )
         if main_trees is None:
-            _log_fallback("main_tree_scan_failed", main_commit, len(ordered_shas))
+            _log_fallback(main_scan_error or "main_tree_scan_failed", main_commit, len(ordered_shas))
             return set()
         if not main_trees:
             return set()
@@ -205,6 +240,9 @@ def _find_tree_equivalent_squash_prefix_shas(
         m_tree = _resolve_tree_sha(matched_main_sha, tmpdir=tmpdir, run_git=run_git)
         if not x_tree or not m_tree or x_tree != m_tree:
             _log_fallback("tree_verification_mismatch", main_commit, len(ordered_shas))
+            return set()
+        if m_tree == merge_base_tree:
+            _log_fallback("degenerate_merge_base_tree_match", main_commit, len(ordered_shas))
             return set()
 
         if matched_main_sha != main_commit:
@@ -248,3 +286,26 @@ def _find_tree_equivalent_squash_prefix_shas(
     except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as exc:
         _log_fallback(f"git_exception:{type(exc).__name__}", main_ref, len(ordered_shas))
         return set()
+
+
+def _compute_verbatim_patch_id(gh: Any, tmpdir: str, sha: str, patch_ids: Dict[str, str]) -> str:
+    """Compute and memoize git verbatim patch-id for a commit (Fail-Closed on git error)."""
+    if sha in patch_ids:
+        return patch_ids[sha]
+    patch = gh._run(
+        ["git", "show", "--first-parent", "--format=", "--unified=0", "--no-color", "--binary", sha],
+        cwd=tmpdir,
+    )
+    result = subprocess.run(
+        ["git", "patch-id", "--verbatim"],
+        cwd=tmpdir,
+        input=patch,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if result.returncode:
+        raise RuntimeError(f"Could not compute verbatim patch-id for {sha}: {result.stderr.strip()}")
+    tokens = result.stdout.split()
+    patch_ids[sha] = tokens[0] if tokens else ""
+    return patch_ids[sha]
