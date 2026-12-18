@@ -202,14 +202,7 @@ def _commit_verbatim_patch_id(repo_dir: Path, commit_sha: str) -> str:
 
 
 def _is_mid_relay_cherry_pick_only(repo_dir: Path, *, main_sha: str, release_sha: str) -> bool:
-    """Return True iff every commit on main ahead of release_sha is a verbatim cherry-pick from release_sha.
-
-    During multi-batch contiguous prefix promotion, intermediate batches push cherry-picked commits
-    to main while later commits remain on release/*. Running main->release sync mid-relay would
-    collide with those later commits even though the final batch converges cleanly.
-    Fail-Closed: any non-cherry-pick commit (e.g. external main hotfix), non-ancestor origin,
-    patch-id mismatch, or git failure returns False so normal main->release sync runs.
-    """
+    """Return True iff every commit in base..main is a verbatim cherry-pick from base..release (Fail-Closed)."""
     mb = _run_git(["merge-base", main_sha, release_sha], cwd=repo_dir)
     if mb.returncode != 0:
         return False
@@ -230,7 +223,10 @@ def _is_mid_relay_cherry_pick_only(repo_dir: Path, *, main_sha: str, release_sha
         if not footers:
             return False
         orig_sha = footers[-1].lower()
-        if _is_git_ancestor(str(repo_dir), orig_sha, release_sha) is not True:
+        if (
+            _is_git_ancestor(str(repo_dir), orig_sha, release_sha) is not True
+            or _is_git_ancestor(str(repo_dir), orig_sha, base_sha) is not False
+        ):
             return False
         pid_main = _commit_verbatim_patch_id(repo_dir, sha)
         pid_orig = _commit_verbatim_patch_id(repo_dir, orig_sha)
