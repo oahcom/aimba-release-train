@@ -12,11 +12,9 @@ _CI_DIR = Path(__file__).resolve().parent
 if str(_CI_DIR) not in sys.path:
     sys.path.insert(0, str(_CI_DIR))
 
-import release_train_boarding_eval as boarding_eval
 import pr_owner_gate as owner_gate
 import release_train_promotion_isolation as promo_iso
 import release_train_promotion_split as promo_split
-import release_train_status as train_status
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -49,7 +47,6 @@ class TestProductionLineBudgetsAndExports(unittest.TestCase):
             "release_train_promotion_split.py": 800,
             "release_train_promotion_isolation.py": 800,
             "release_train_status.py": 820,
-            "release_train_boarding_eval.py": 600,
         }
         for filename, limit in budgets.items():
             count = len((_CI_DIR / filename).read_text(encoding="utf-8").splitlines())
@@ -63,7 +60,6 @@ class TestProductionLineBudgetsAndExports(unittest.TestCase):
         self.assertIs(promo_split.SubsetProbeCache, promo_iso.SubsetProbeCache)
         self.assertIs(promo_split.run_bisect_probe, promo_iso.run_bisect_probe)
         self.assertIs(owner_gate.run_bisect_probe, promo_iso.run_bisect_probe)
-        self.assertIs(train_status.evaluate_pr_boarding, boarding_eval.evaluate_pr_boarding)
 
 
 class TestSharedSubsetProbeCacheAndBisect(unittest.TestCase):
@@ -167,54 +163,6 @@ class TestBareGitIsolationBoundaries(unittest.TestCase):
                 promo_iso._validate_and_snapshot_staging_state(
                     str(work), base_sha, "release-staging/exists"
                 )
-
-
-class TestBoardingEvalDecomposition(unittest.TestCase):
-    """Verify deterministic action priority in decomposed release_train_boarding_eval."""
-
-    def test_deterministic_action_priority(self) -> None:
-        base_kwargs = dict(
-            train="OPEN_FOR_INTEGRATION",
-            train_state={"today_branch": "release/2026-12-10"},
-            number=42,
-            state="open",
-            draft=False,
-            expected="release/2026-12-10",
-            base="main",
-            allowed_bases={"main", "release/2026-12-10"},
-            blocked=[],
-            checks_status="SUCCESS",
-            evidence_ok=True,
-            verdict_checks=[],
-            require_ready_label=False,
-            ready_label="ready-for-release-train",
-            labels=[],
-            reasons=[],
-            repo="oahcom/AiMemoryBrainArchitecture",
-        )
-        # Eligible on main recommends optional daytime base switch
-        action_main = boarding_eval._select_deterministic_boarding_action(**base_kwargs)
-        self.assertIn("22:00 CST release train", action_main)
-        self.assertIn("base=release/2026-12-10", action_main)
-
-        # Eligible on today_branch
-        action_today = boarding_eval._select_deterministic_boarding_action(
-            **{**base_kwargs, "base": "release/2026-12-10"}
-        )
-        self.assertEqual(action_today, "PR is ready to board the release train.")
-
-        # PROTECTION_MISSING includes today_branch name
-        action_prot = boarding_eval._select_deterministic_boarding_action(
-            **{**base_kwargs, "train": "PROTECTION_MISSING"}
-        )
-        self.assertIn("release/2026-12-10", action_prot)
-
-        # Draft takes precedence over CI failure
-        action_draft = boarding_eval._select_deterministic_boarding_action(
-            **{**base_kwargs, "draft": True, "checks_status": "FAILURE"}
-        )
-        self.assertEqual(action_draft, "Mark PR #42 ready for review, then rerun preflight.")
-
 
 
 class TestOpsProductionComplexityAndLineBudgets(unittest.TestCase):

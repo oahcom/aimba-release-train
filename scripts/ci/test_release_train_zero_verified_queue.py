@@ -319,7 +319,6 @@ class ZeroVerifiedContinueQueueBareGitE2ETests(unittest.TestCase):
             mock.patch.dict(os.environ, env_patch, clear=False),
             mock.patch.object(rt, "GitHubCLI", return_value=gh),
             mock.patch.object(rt, "load_required_checks", return_value=["pytest"]),
-            mock.patch.object(rt, "run_startup_drift_gate", return_value=None),
             mock.patch.object(
                 rt, "resolve_target_release_branch",
                 return_value=rtp2.BranchSelection(
@@ -440,7 +439,6 @@ class ZeroVerifiedContinueQueueBareGitE2ETests(unittest.TestCase):
                 mock.patch.dict(os.environ, env_patch, clear=False),
                 mock.patch.object(rt, "GitHubCLI", return_value=gh),
                 mock.patch.object(rt, "load_required_checks", return_value=["pytest"]),
-                mock.patch.object(rt, "run_startup_drift_gate", return_value=None),
                 mock.patch.object(
                     rt, "resolve_target_release_branch",
                     return_value=rtp2.BranchSelection(

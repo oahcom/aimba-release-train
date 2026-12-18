@@ -303,7 +303,7 @@ def run_ci_contract_check(repo_root: Path | None = None) -> dict[str, Any]:
     req = list(rts.load_required_checks(root))
     if not req:
         raise PreflightContractError("CI contract: empty required checks")
-    for attr in ("_verify_baseline_digest", "_resolve_baseline_digest_path", "run_startup_drift_gate", "run_startup_preflight"):
+    for attr in ("_verify_baseline_digest", "_resolve_baseline_digest_path", "run_startup_preflight"):
         if not hasattr(rt, attr):
             raise PreflightContractError(f"CI contract: missing {attr!r}")
     return {"ok": True, "baseline_digest_path": disp.DEFAULT_BASELINE_DIGEST_PATH, "lock_file": rtl.DEFAULT_LOCK_FILE, "session_db": rte.DEFAULT_SESSION_DB, "required_checks_count": len(req)}

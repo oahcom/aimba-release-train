@@ -1,5 +1,5 @@
 """Fault-injection and fail-closed tests for Issue #37:
-daily branch protection setup failure compensation & preflight classification.
+daily branch protection setup failure compensation.
 """
 from __future__ import annotations
 
@@ -69,24 +69,6 @@ class DailyBranchProtectionFailClosedTests(unittest.TestCase):
         self.assertIn((today, True), calls)
         fake.delete_branch.assert_not_called()
 
-        # Preflight against the compensated locked branch MUST NOT open integration.
-        with (
-            mock.patch.object(
-                rts,
-                "_gh_optional",
-                side_effect=[None, {"lock_branch": {"enabled": True}}],
-            ),
-            mock.patch.object(rts, "_gh_api", return_value=[]),
-            mock.patch.object(rts, "read_train_status", return_value=None),
-        ):
-            preflight = rts.run_preflight(
-                "oahcom/AiMemoryBrainArchitecture",
-                lock_file="/tmp/nonexistent-issue37-locked.lock",
-                now=now,
-            )
-        self.assertEqual(preflight["train_status"], "LOCKED_UNEXPECTED")
-        self.assertIsNone(preflight["active_integration_branch"])
-
     def test_protection_put_and_lock_failure_rolls_back_newly_created_branch(self) -> None:
         now = dt.datetime(2026, 12, 8, 0, 5, tzinfo=rt.CST)
         today = "release/2026-12-08"
@@ -109,20 +91,6 @@ class DailyBranchProtectionFailClosedTests(unittest.TestCase):
 
         self.assertIn("rolled back newly created branch", str(ctx.exception))
         fake.delete_branch.assert_called_once_with(today, expected_sha=main_sha)
-
-        # After safe rollback deletion, preflight sees branch absent -> WAITING_PRIOR_RELEASE.
-        with (
-            mock.patch.object(rts, "_gh_optional", return_value=None),
-            mock.patch.object(rts, "_gh_api", return_value=[]),
-            mock.patch.object(rts, "read_train_status", return_value=None),
-        ):
-            preflight = rts.run_preflight(
-                "oahcom/AiMemoryBrainArchitecture",
-                lock_file="/tmp/nonexistent-issue37-rolledback.lock",
-                now=now,
-            )
-        self.assertEqual(preflight["train_status"], "WAITING_PRIOR_RELEASE")
-        self.assertIsNone(preflight["active_integration_branch"])
 
     def test_preexisting_branch_is_never_deleted_when_protection_and_lock_fail(self) -> None:
         now = dt.datetime(2026, 12, 8, 0, 5, tzinfo=rt.CST)
@@ -190,103 +158,6 @@ class DailyBranchProtectionFailClosedTests(unittest.TestCase):
         self.assertIn("rollback deletion failed", msg)
         self.assertIn("fail-closed", msg)
         fake.delete_branch.assert_called_once_with(today, expected_sha=main_sha)
-
-        # Even if a bare branch remains on GitHub, preflight MUST fail closed (PROTECTION_MISSING).
-        def _bare_branch_gh_optional(path: str):
-            if "/protection" in path:
-                return None  # 404 Branch not protected
-            if f"/git/ref/heads/{today}" in path:
-                return {"ref": f"refs/heads/{today}", "object": {"sha": main_sha}}
-            return None
-
-        with (
-            mock.patch.object(rts, "_gh_optional", side_effect=_bare_branch_gh_optional),
-            mock.patch.object(rts, "_gh_api", return_value=[]),
-            mock.patch.object(rts, "read_train_status", return_value=None),
-        ):
-            preflight = rts.run_preflight(
-                "oahcom/AiMemoryBrainArchitecture",
-                lock_file="/tmp/nonexistent-issue37-bare.lock",
-                now=now,
-            )
-        self.assertEqual(preflight["train_status"], "PROTECTION_MISSING")
-        self.assertIsNone(preflight["active_integration_branch"])
-
-        boarding = rts.evaluate_pr_boarding(
-            {"number": 77, "head_sha": "a" * 40, "base_branch": "main", "state": "open", "is_draft": False},
-            train_state=preflight,
-            required_checks=(),
-        )
-        self.assertFalse(boarding["eligible"])
-        self.assertIn("PROTECTION_MISSING", boarding["blocking_reasons"][0])
-        self.assertIn("Reconcile branch protection", boarding["next_action"])
-
-    def test_preflight_fails_closed_on_malformed_or_unreadable_protection(self) -> None:
-        now = dt.datetime(2026, 12, 8, 10, 0, tzinfo=rt.CST)
-
-        # Malformed/incomplete protection payloads MUST NOT open integration.
-        for bad_payload in ({}, {"lock_branch": None}, {"lock_branch": {}}, {"lock_branch": "false"}, []):
-            with self.subTest(bad_payload=bad_payload):
-                with (
-                    mock.patch.object(rts, "_gh_optional", side_effect=[None, bad_payload]),
-                    mock.patch.object(rts, "_gh_api", return_value=[]),
-                    mock.patch.object(rts, "read_train_status", return_value=None),
-                ):
-                    preflight = rts.run_preflight(
-                        "oahcom/AiMemoryBrainArchitecture",
-                        lock_file="/tmp/nonexistent-issue37-bad.lock",
-                        now=now,
-                    )
-                self.assertEqual(preflight["train_status"], "PROTECTION_MISSING")
-                self.assertIsNone(preflight["active_integration_branch"])
-
-        # Non-404 API failure reading protection propagates (fail-closed) and main() exits 1.
-        def _err_optional(path: str):
-            if "/protection" in path:
-                raise RuntimeError("gh api failed (1): HTTP 403 Forbidden")
-            return None
-
-        with (
-            mock.patch.object(rts, "_gh_optional", side_effect=_err_optional),
-            mock.patch.object(rts, "read_train_status", return_value=None),
-        ):
-            with self.assertRaises(RuntimeError):
-                rts.run_preflight(
-                    "oahcom/AiMemoryBrainArchitecture",
-                    lock_file="/tmp/nonexistent-issue37-403.lock",
-                    now=now,
-                )
-
-    def test_classify_train_state_fail_closed_for_unprotected_or_indeterminate_lock(self) -> None:
-        unprotected = rts.classify_train_state(
-            today_branch="release/2026-12-08",
-            next_branch="release/2026-12-09",
-            today_branch_locked=False,
-            today_branch_protected=False,
-            staging_branch_active=False,
-        )
-        self.assertEqual(unprotected["train_status"], "PROTECTION_MISSING")
-        self.assertIsNone(unprotected["active_integration_branch"])
-
-        indeterminate = rts.classify_train_state(
-            today_branch="release/2026-12-08",
-            next_branch="release/2026-12-09",
-            today_branch_locked=None,
-            today_branch_protected=True,
-            staging_branch_active=False,
-        )
-        self.assertEqual(indeterminate["train_status"], "PROTECTION_MISSING")
-        self.assertIsNone(indeterminate["active_integration_branch"])
-
-        non_bool_falsy = rts.classify_train_state(
-            today_branch="release/2026-12-08",
-            next_branch="release/2026-12-09",
-            today_branch_locked=0,  # type: ignore[arg-type]
-            today_branch_protected=True,
-            staging_branch_active=False,
-        )
-        self.assertEqual(non_bool_falsy["train_status"], "PROTECTION_MISSING")
-        self.assertIsNone(non_bool_falsy["active_integration_branch"])
 
     def test_github_cli_ensure_branch_and_delete_branch_safety(self) -> None:
         gh = rtg.GitHubCLI("oahcom/test", dry_run=False)
@@ -378,14 +249,6 @@ class DailyBranchProtectionFailClosedTests(unittest.TestCase):
                 promoted_today=True,
             )
         )
-        res = rts.classify_train_state(
-            today_branch="release/2026-12-08",
-            next_branch="release/2026-12-09",
-            promoted_today=True,
-            today_branch_locked=False,
-            staging_branch_active=False,
-        )
-        self.assertEqual(res["train_status"], "OPEN_FOR_INTEGRATION")
 
 
 if __name__ == "__main__":

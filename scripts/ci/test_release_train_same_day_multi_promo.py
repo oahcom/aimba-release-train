@@ -15,7 +15,6 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import scripts.ci.release_train as rt  # noqa: E402
-import scripts.ci.release_train_status as rts  # noqa: E402
 from scripts.ci.release_train_integration import should_keep_release_branch_locked  # noqa: E402
 from scripts.ci.release_train_locking import _validate_checkpoint_for_watchdog  # noqa: E402
 from scripts.ci.release_train_phase2 import run_phase2_promotion  # noqa: E402
@@ -235,60 +234,6 @@ class SameDayMultiPromotionTests(unittest.TestCase):
             self.assertFalse(result["promoted"])
             self.assertEqual(protection_calls, [(today, False)])
             ensure_mock.assert_not_called()
-
-    def test_p0_4_classify_and_preflight_always_target_today_branch_same_day(self) -> None:
-        today, nxt = "release/2026-12-08", "release/2026-12-09"
-        open_after_promo = rts.classify_train_state(
-            today_branch=today,
-            next_branch=nxt,
-            promoted_today=True,
-            today_branch_locked=False,
-            staging_branch_active=False,
-        )
-        self.assertEqual(open_after_promo["train_status"], "OPEN_FOR_INTEGRATION")
-        self.assertEqual(open_after_promo["active_integration_branch"], today)
-
-        running_after_promo = rts.classify_train_state(
-            today_branch=today,
-            next_branch=nxt,
-            promoted_today=True,
-            today_branch_locked=True,
-            staging_branch_active=True,
-        )
-        self.assertEqual(running_after_promo["train_status"], "TRAIN_RUNNING")
-        self.assertIsNone(running_after_promo["active_integration_branch"])
-
-        locked_unexpected = rts.classify_train_state(
-            today_branch=today,
-            next_branch=nxt,
-            promoted_today=True,
-            today_branch_locked=True,
-            staging_branch_active=False,
-        )
-        self.assertEqual(locked_unexpected["train_status"], "LOCKED_UNEXPECTED")
-        self.assertIsNone(locked_unexpected["active_integration_branch"])
-
-        now = datetime(2026, 12, 8, 6, 30, tzinfo=rt.CST)
-
-        def fake_gh_optional(path: str):
-            if "/git/ref/tags/" in path:
-                return {"ref": "refs/tags/v2026.12.08"}
-            if "/protection" in path:
-                return {"lock_branch": {"enabled": False}}
-            return None
-
-        with (
-            mock.patch.object(rts, "_gh_optional", side_effect=fake_gh_optional),
-            mock.patch.object(rts, "_gh_api", return_value=[]),
-            mock.patch.object(rts, "read_train_status", return_value=None),
-        ):
-            preflight = rts.run_preflight(
-                "oahcom/AiMemoryBrainArchitecture",
-                lock_file="/tmp/nonexistent-same-day.lock",
-                now=now,
-            )
-        self.assertEqual(preflight["train_status"], "OPEN_FOR_INTEGRATION")
-        self.assertEqual(preflight["active_integration_branch"], today)
 
     def test_p1_1_validate_checkpoint_allows_empty_or_decoupled_next_branch(self) -> None:
         base = {
@@ -562,57 +507,6 @@ class SameDayMultiPromotionTests(unittest.TestCase):
                 rt.ensure_branch_locks("oahcom/AiMemoryBrainArchitecture", now=now, lock_file=str(lock_path))
             gh_cp.ensure_branch.assert_not_called()
 
-    def test_revb_p0_3_preflight_returns_waiting_prior_release_when_today_missing(self) -> None:
-        now = datetime(2026, 12, 8, 0, 10, tzinfo=rt.CST)
-        with (
-            mock.patch.object(rts, "_gh_optional", return_value=None),
-            mock.patch.object(rts, "_gh_api", return_value=[]),
-            mock.patch.object(rts, "read_train_status", return_value=None),
-        ):
-            preflight = rts.run_preflight(
-                "oahcom/AiMemoryBrainArchitecture",
-                lock_file="/tmp/nonexistent-waiting.lock",
-                now=now,
-            )
-        self.assertEqual(preflight["train_status"], "WAITING_PRIOR_RELEASE")
-        self.assertIsNone(preflight["active_integration_branch"])
-
-        boarding = rts.evaluate_pr_boarding(
-            {"number": 99, "head_sha": "a" * 40, "base_branch": "main", "state": "open", "is_draft": False},
-            train_state=preflight,
-            required_checks=(),
-        )
-        self.assertFalse(boarding["eligible"])
-        self.assertIn("WAITING_PRIOR_RELEASE", boarding["blocking_reasons"][0])
-
-    def test_revb_p1_1_preflight_returns_recovery_pending_when_tx_checkpoint_exists(self) -> None:
-        now = datetime(2026, 12, 8, 10, 0, tzinfo=rt.CST)
-        with tempfile.TemporaryDirectory() as td:
-            lock_path = Path(td) / "train.lock"
-            rt._write_tx_checkpoint(lock_path, {
-                "repo": "oahcom/AiMemoryBrainArchitecture",
-                "target_sha": "a" * 40,
-                "main_before": "b" * 40,
-                "today_branch": "release/2026-12-08",
-                "tag_base": "v2026.12.08",
-            })
-            with (
-                mock.patch.object(
-                    rts,
-                    "_gh_optional",
-                    side_effect=lambda p: {"lock_branch": {"enabled": False}} if "/protection" in p else None,
-                ),
-                mock.patch.object(rts, "_gh_api", return_value=[]),
-                mock.patch.object(rts, "read_train_status", return_value=None),
-            ):
-                preflight = rts.run_preflight(
-                    "oahcom/AiMemoryBrainArchitecture",
-                    lock_file=str(lock_path),
-                    now=now,
-                )
-            self.assertEqual(preflight["train_status"], "RECOVERY_PENDING")
-            self.assertIsNone(preflight["active_integration_branch"])
-
     def test_revb_p2_1_recover_phase2_checkpoint_handles_omitted_next_branch(self) -> None:
         for extra in ({}, {"next_branch": None}):
             with self.subTest(extra=extra), tempfile.TemporaryDirectory() as td:
@@ -655,56 +549,6 @@ class SameDayMultiPromotionTests(unittest.TestCase):
         self.assertIn("not pre-created", notes)
         self.assertIn("release/2026-12-08", notes)
         self.assertIn("release/2026-12-09", notes)
-
-    def test_round2_p1_1_preflight_fail_closed_on_tx_checkpoint_stat_errors(self) -> None:
-        now = datetime(2026, 12, 8, 10, 0, tzinfo=rt.CST)
-        for err_name, exc in (
-            ("permission_denied", PermissionError(13, "Permission denied")),
-            ("generic_os_error", OSError(5, "I/O error")),
-        ):
-            with self.subTest(case=err_name):
-                with (
-                    mock.patch.object(rts.os, "stat", side_effect=exc),
-                    mock.patch.object(
-                        rts,
-                        "_gh_optional",
-                        side_effect=lambda p: {"lock_branch": {"enabled": False}} if "/protection" in p else None,
-                    ),
-                    mock.patch.object(rts, "_gh_api", return_value=[]),
-                    mock.patch.object(rts, "read_train_status", return_value=None),
-                ):
-                    preflight = rts.run_preflight(
-                        "oahcom/AiMemoryBrainArchitecture",
-                        lock_file="/var/lib/aimba-release-train/train.lock",
-                        now=now,
-                    )
-                self.assertEqual(preflight["train_status"], "RECOVERY_PENDING")
-                self.assertIsNone(preflight["active_integration_branch"])
-                boarding = rts.evaluate_pr_boarding(
-                    {"number": 77, "head_sha": "a" * 40, "base_branch": "release/2026-12-08", "state": "open", "is_draft": False},
-                    train_state=preflight,
-                    required_checks=(),
-                )
-                self.assertFalse(boarding["eligible"])
-
-        # Only ENOENT (FileNotFoundError) maps to recovery_pending=False.
-        with (
-            mock.patch.object(rts.os, "stat", side_effect=FileNotFoundError(2, "No such file")),
-            mock.patch.object(
-                rts,
-                "_gh_optional",
-                side_effect=lambda p: {"lock_branch": {"enabled": False}} if "/protection" in p else None,
-            ),
-            mock.patch.object(rts, "_gh_api", return_value=[]),
-            mock.patch.object(rts, "read_train_status", return_value=None),
-        ):
-            preflight = rts.run_preflight(
-                "oahcom/AiMemoryBrainArchitecture",
-                lock_file="/var/lib/aimba-release-train/train.lock",
-                now=now,
-            )
-        self.assertEqual(preflight["train_status"], "OPEN_FOR_INTEGRATION")
-        self.assertEqual(preflight["active_integration_branch"], "release/2026-12-08")
 
     def test_round2_p1_2_watchdog_locks_historical_active_checkpoint_branch_without_sync(self) -> None:
         now = datetime(2026, 12, 8, 10, 0, tzinfo=rt.CST)

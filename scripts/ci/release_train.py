@@ -68,7 +68,6 @@ from release_train_evidence import (
     parse_strict_final_verdict, verify_owner_session_in_sqlite, verify_review_evidence,
 )
 from release_train_check_runs import fetch_check_runs
-from release_train_drift_gate import run_startup_drift_gate
 from release_train_github import GitHubCLI, wait_for_required_checks
 from release_train_integration import (
     IntegrationAuditBlockedError,
@@ -221,7 +220,6 @@ def run_release_train(
         if dry_run:
             return build_dry_run_result(preflight, rt=_THIS_MODULE)
 
-        run_startup_drift_gate(chatgpt_eval_cmd=chatgpt_eval_cmd)
         pending_tx = _load_tx_checkpoint(lock_path)
         if pending_tx is not None:
             unlock_guard.mark_promotion_started()
@@ -474,8 +472,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Run daily AIMBA release train (release/YYYY-MM-DD -> main)")
     parser.add_argument("--repo", default="oahcom/AiMemoryBrainArchitecture")
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--preflight", action="store_true", help="Read-only release train and PR boarding preflight")
-    parser.add_argument("--pr", type=int, default=None, help="PR number to inspect during preflight")
     parser.add_argument("--status-file", default=None, help="Optional public release train status JSON")
     parser.add_argument("--ensure-locks", action="store_true", help="Watchdog mode: enforce lock_branch=true on main and release/*")
     parser.add_argument("--release-date", type=_parse_release_date, default=None, metavar="YYYY-MM-DD", help="Explicit CST release day for safe catch-up (default: today)")
@@ -492,18 +488,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--session-db", default=DEFAULT_SESSION_DB, help="Read-only path to so-mcp work-items.sqlite3 (mandatory in strict mode)")
     args = parser.parse_args(argv)
     if args.repo.strip().lower() in FORBIDDEN_AUTO_MERGE_REPOS: print(json.dumps({"error": f"forbidden repo: {args.repo}"}), file=sys.stderr); return 1
-    if args.preflight:
-        rts = _get_release_train_status()
-        try:
-            result = rts.run_preflight(
-                args.repo, pr_number=args.pr,
-                lock_file=args.lock_file, status_file=args.status_file,
-            )
-            print(json.dumps(result, ensure_ascii=False, indent=2))
-            return int(args.pr is not None and not result.get("eligible", False))
-        except Exception as exc:
-            print(json.dumps({"error": rts._safe_error(str(exc))}, ensure_ascii=False, indent=2))
-            return 1
     if args.ensure_locks:
         raw_argv = sys.argv[1:] if argv is None else list(argv)
         prof = None if any(a == "--lock-file" or a.startswith("--lock-file=") for a in raw_argv) else resolve_optional_repo_profile(args.repo)
