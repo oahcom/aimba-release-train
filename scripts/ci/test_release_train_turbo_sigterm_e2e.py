@@ -1558,3 +1558,105 @@ def test_health_v1_pending_tx_recovery_immediate_never_emits_cycle_ok(
         assert _parse_health_v1_states(out2) == ["fatal"], f"recovery exhaustion must emit fatal: {out2}"
     finally:
         sup.close()
+
+
+def test_bounded_env_vars_for_digest_health_git_and_poll_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """All remaining runtime parameters (digest max_age/poll, health probe, git timeouts, poll/grace) are env-bounded."""
+    import scripts.ci._release_train_turbo_helpers as helpers
+    import scripts.ci.release_train_turbo as turbo
+
+    # 1. Valid bounded env overrides are picked up by resolvers and TurboSupervisor.
+    valid_env = {
+        turbo.BASELINE_DIGEST_MAX_AGE_SECONDS_ENV: "120",
+        turbo.DIGEST_POLL_INTERVAL_SECONDS_ENV: "0.25",
+        turbo.HEALTH_PROBE_TIMEOUT_SECONDS_ENV: "1.5",
+        turbo.GIT_CMD_TIMEOUT_SECONDS_ENV: "22.0",
+        turbo.GIT_CLONE_TIMEOUT_SECONDS_ENV: "180.0",
+        turbo.POLL_INTERVAL_SECONDS_ENV: "0.05",
+        turbo.SUBPROCESS_GRACE_SECONDS_ENV: "2.5",
+    }
+    for k, v in valid_env.items():
+        monkeypatch.setenv(k, v)
+
+    sup = turbo.TurboSupervisor(
+        repo="oahcom/e2e-repo",
+        release_train_cmd=("true",),
+        lock_file=str(tmp_path / "train.lock"),
+        baseline_digest_path=tmp_path / "digest.md",
+    )
+    try:
+        assert sup.baseline_digest_max_age_seconds == 120
+        assert sup.digest_poll_interval_seconds == 0.25
+        assert sup.health_probe_timeout_seconds == 1.5
+        assert sup.git_cmd_timeout_seconds == 22.0
+        assert sup.git_clone_timeout_seconds == 180.0
+        assert sup.poll_interval_seconds == 0.05
+        assert sup.subprocess_grace_seconds == 2.5
+    finally:
+        sup.close()
+
+    # 2. check_baseline_digest respects AIMBA_TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS (120s).
+    sha = "a" * 40
+    digest_path = tmp_path / "digest.md"
+    digest_path.write_text(f"head_sha: {sha}\n", encoding="utf-8")
+    mtime = digest_path.stat().st_mtime
+    assert helpers.check_baseline_digest(digest_path, expected_main_sha=sha, now_epoch=mtime + 119).ready is True
+    assert helpers.check_baseline_digest(digest_path, expected_main_sha=sha, now_epoch=mtime + 121).reason == "digest_stale"
+
+    # 3. ensure_managed_target_repo forwards bounded git cmd/clone timeouts from env.
+    seen_timeouts: list[tuple[str, float]] = []
+    target_repo = tmp_path / "managed_repo"
+    (target_repo / ".git").mkdir(parents=True)
+
+    def _fake_git_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_timeouts.append((cmd[1], float(kwargs["timeout"])))
+        if cmd[1] == "rev-parse":
+            return subprocess.CompletedProcess(cmd, 0, "false\n", "")
+        if cmd[1] == "remote" and cmd[2] == "get-url":
+            return subprocess.CompletedProcess(cmd, 0, "https://github.com/oahcom/e2e-repo.git\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    helpers.ensure_managed_target_repo(
+        "oahcom/e2e-repo",
+        target_dir=target_repo,
+        env=dict(os.environ),
+        run_fn=_fake_git_run,
+    )
+    assert ("rev-parse", 22.0) in seen_timeouts
+    assert ("remote", 22.0) in seen_timeouts
+
+    # 4. Out-of-bounds or non-finite env values fail closed with ValueError.
+    bad_cases = (
+        (turbo.BASELINE_DIGEST_MAX_AGE_SECONDS_ENV, "10"),
+        (turbo.BASELINE_DIGEST_MAX_AGE_SECONDS_ENV, "999999"),
+        (turbo.DIGEST_POLL_INTERVAL_SECONDS_ENV, "0"),
+        (turbo.DIGEST_POLL_INTERVAL_SECONDS_ENV, "9999"),
+        (turbo.HEALTH_PROBE_TIMEOUT_SECONDS_ENV, "0.1"),
+        (turbo.HEALTH_PROBE_TIMEOUT_SECONDS_ENV, "inf"),
+        (turbo.GIT_CMD_TIMEOUT_SECONDS_ENV, "0.5"),
+        (turbo.GIT_CMD_TIMEOUT_SECONDS_ENV, "999"),
+        (turbo.GIT_CLONE_TIMEOUT_SECONDS_ENV, "5"),
+        (turbo.GIT_CLONE_TIMEOUT_SECONDS_ENV, "99999"),
+        (turbo.POLL_INTERVAL_SECONDS_ENV, "0.001"),
+        (turbo.POLL_INTERVAL_SECONDS_ENV, "60"),
+        (turbo.SUBPROCESS_GRACE_SECONDS_ENV, "0.01"),
+        (turbo.SUBPROCESS_GRACE_SECONDS_ENV, "999"),
+    )
+    for env_key, bad_val in bad_cases:
+        with monkeypatch.context() as mp:
+            mp.setenv(env_key, bad_val)
+            with pytest.raises(ValueError, match=env_key):
+                turbo.TurboSupervisor(
+                    repo="oahcom/e2e-repo",
+                    release_train_cmd=("true",),
+                    lock_file=str(tmp_path / "train.lock"),
+                    baseline_digest_path=digest_path,
+                )
+
+    # 5. exit_code == 124 (cycle timeout) must never emit cycle_ok even if blocker_kind is generic.
+    assert helpers._classify_health_v1_cycle_end(
+        {"action": "wait_blocked:ejected_prs", "retry_class": "blocked_permanent", "blocker_kind": "ejected_prs", "exit_code": 124}
+    ) is None

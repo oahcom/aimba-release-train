@@ -62,17 +62,18 @@ def check_baseline_digest(
     digest_path: Path,
     *,
     expected_main_sha: str,
-    max_age_seconds: int = BASELINE_DIGEST_MAX_AGE_SECONDS,
+    max_age_seconds: Optional[int] = None,
     now_epoch: Optional[float] = None,
 ) -> DigestCheckResult:
-    """Verify atomic baseline_digest.md matches expected_main_sha and is fresh (<3600s)."""
+    """Verify atomic baseline_digest.md matches expected_main_sha and is fresh (<max_age_seconds)."""
+    eff_max_age = resolve_baseline_digest_max_age_seconds(max_age_seconds)
     if not digest_path.is_file():
         return DigestCheckResult(ready=False, reason="digest_missing")
     try:
         st = digest_path.stat()
         now = time.time() if now_epoch is None else now_epoch
         age = max(0.0, now - st.st_mtime)
-        if age >= max_age_seconds:
+        if age >= eff_max_age:
             return DigestCheckResult(ready=False, reason="digest_stale", age_seconds=age)
         text = digest_path.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
@@ -90,30 +91,45 @@ def wait_for_baseline_digest(
     digest_path: Path,
     *,
     expected_main_sha: str,
-    timeout_seconds: int = 180,
-    poll_interval_seconds: float = 5.0,
+    timeout_seconds: Optional[int] = None,
+    poll_interval_seconds: Optional[float] = None,
+    max_age_seconds: Optional[int] = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     clock_fn: Callable[[], float] = time.monotonic,
     now_epoch_fn: Callable[[], float] = time.time,
     stop_requested_fn: Callable[[], bool] = lambda: False,
 ) -> DigestCheckResult:
     """Bounded wait for baseline_digest.md synchronization without holding release-train.lock."""
-    deadline = clock_fn() + max(0, timeout_seconds)
-    last = check_baseline_digest(digest_path, expected_main_sha=expected_main_sha, now_epoch=now_epoch_fn())
+    eff_timeout = resolve_digest_wait_timeout_seconds(timeout_seconds)
+    eff_poll = resolve_digest_poll_interval_seconds(poll_interval_seconds)
+    eff_max_age = resolve_baseline_digest_max_age_seconds(max_age_seconds)
+    deadline = clock_fn() + eff_timeout
+    last = check_baseline_digest(
+        digest_path,
+        expected_main_sha=expected_main_sha,
+        max_age_seconds=eff_max_age,
+        now_epoch=now_epoch_fn(),
+    )
     while not last.ready and not stop_requested_fn():
         remaining = deadline - clock_fn()
         if remaining <= 0:
             break
-        sleep_fn(min(poll_interval_seconds, remaining))
-        last = check_baseline_digest(digest_path, expected_main_sha=expected_main_sha, now_epoch=now_epoch_fn())
+        sleep_fn(min(eff_poll, remaining))
+        last = check_baseline_digest(
+            digest_path,
+            expected_main_sha=expected_main_sha,
+            max_age_seconds=eff_max_age,
+            now_epoch=now_epoch_fn(),
+        )
     return last
 
 
-def probe_endpoint_health(url: str, *, timeout_seconds: float = 3.0) -> bool:
+def probe_endpoint_health(url: str, *, timeout_seconds: Optional[float] = None) -> bool:
     """Lightweight HTTP reachability probe (no account enumeration or cooldown duplication)."""
+    eff_timeout = resolve_health_probe_timeout_seconds(timeout_seconds)
     try:
         req = urllib.request.Request(url, method="GET")
-        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+        with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
             return 200 <= int(getattr(resp, "status", 200)) < 500
     except urllib.error.HTTPError as exc:
         return 200 <= int(exc.code) < 500
@@ -190,7 +206,7 @@ def _classify_health_v1_cycle_end(fields: Mapping[str, Any]) -> Optional[str]:
         return None
     if exit_code == "none":
         return None
-    if isinstance(exit_code, int) and not isinstance(exit_code, bool) and (exit_code < 0 or exit_code >= 128):
+    if isinstance(exit_code, int) and not isinstance(exit_code, bool) and (exit_code < 0 or exit_code == 124 or exit_code >= 128):
         return None
     if blocker_kind in _NON_CYCLE_OK_BLOCKERS:
         return None
@@ -337,16 +353,32 @@ def compute_transient_backoff(streak: int, base_seconds: float, max_seconds: flo
 
 try:
     from scripts.ci._release_train_turbo_runtime import (
+        DEFAULT_TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS,
         DEFAULT_TURBO_BG_JOIN_TIMEOUT_SECONDS,
         DEFAULT_TURBO_CYCLE_TIMEOUT_SECONDS,
+        DEFAULT_TURBO_DIGEST_POLL_INTERVAL_SECONDS,
+        DEFAULT_TURBO_DIGEST_WAIT_TIMEOUT_SECONDS,
+        DEFAULT_TURBO_GIT_CLONE_TIMEOUT_SECONDS,
+        DEFAULT_TURBO_GIT_CMD_TIMEOUT_SECONDS,
+        DEFAULT_TURBO_HEALTH_PROBE_TIMEOUT_SECONDS,
         DEFAULT_TURBO_MAX_CAPTURED_STDOUT_BYTES,
+        DEFAULT_TURBO_POLL_INTERVAL_SECONDS,
         DEFAULT_TURBO_SIGKILL_REAP_TIMEOUT_SECONDS,
         DEFAULT_TURBO_STOP_GRACE_SECONDS,
+        DEFAULT_TURBO_SUBPROCESS_GRACE_SECONDS,
+        TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS_ENV,
         TURBO_BG_JOIN_TIMEOUT_SECONDS_ENV,
         TURBO_CYCLE_TIMEOUT_SECONDS_ENV,
+        TURBO_DIGEST_POLL_INTERVAL_SECONDS_ENV,
+        TURBO_DIGEST_WAIT_TIMEOUT_SECONDS_ENV,
+        TURBO_GIT_CLONE_TIMEOUT_SECONDS_ENV,
+        TURBO_GIT_CMD_TIMEOUT_SECONDS_ENV,
+        TURBO_HEALTH_PROBE_TIMEOUT_SECONDS_ENV,
         TURBO_MAX_CAPTURED_STDOUT_BYTES_ENV,
+        TURBO_POLL_INTERVAL_SECONDS_ENV,
         TURBO_SIGKILL_REAP_TIMEOUT_SECONDS_ENV,
         TURBO_STOP_GRACE_SECONDS_ENV,
+        TURBO_SUBPROCESS_GRACE_SECONDS_ENV,
         RunCancelledError,
         UnreapedChildProcessError,
         _signal_resolve_scripts_sha,
@@ -355,11 +387,19 @@ try:
         drain_wakeup_pipe,
         parse_bounded_float_env,
         parse_bounded_int_env,
+        resolve_baseline_digest_max_age_seconds,
         resolve_bg_join_timeout_seconds,
         resolve_cycle_timeout_seconds,
+        resolve_digest_poll_interval_seconds,
+        resolve_digest_wait_timeout_seconds,
+        resolve_git_clone_timeout_seconds,
+        resolve_git_cmd_timeout_seconds,
+        resolve_health_probe_timeout_seconds,
         resolve_max_captured_stdout_bytes,
+        resolve_poll_interval_seconds,
         resolve_sigkill_reap_timeout_seconds,
         resolve_stop_grace_seconds,
+        resolve_subprocess_grace_seconds,
         run_cycle_streaming,
         run_interruptible_subprocess,
         signal_process_graceful,
@@ -367,16 +407,32 @@ try:
     )
 except ImportError:  # pragma: no cover
     from _release_train_turbo_runtime import (  # type: ignore[no-redef]
+        DEFAULT_TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS,
         DEFAULT_TURBO_BG_JOIN_TIMEOUT_SECONDS,
         DEFAULT_TURBO_CYCLE_TIMEOUT_SECONDS,
+        DEFAULT_TURBO_DIGEST_POLL_INTERVAL_SECONDS,
+        DEFAULT_TURBO_DIGEST_WAIT_TIMEOUT_SECONDS,
+        DEFAULT_TURBO_GIT_CLONE_TIMEOUT_SECONDS,
+        DEFAULT_TURBO_GIT_CMD_TIMEOUT_SECONDS,
+        DEFAULT_TURBO_HEALTH_PROBE_TIMEOUT_SECONDS,
         DEFAULT_TURBO_MAX_CAPTURED_STDOUT_BYTES,
+        DEFAULT_TURBO_POLL_INTERVAL_SECONDS,
         DEFAULT_TURBO_SIGKILL_REAP_TIMEOUT_SECONDS,
         DEFAULT_TURBO_STOP_GRACE_SECONDS,
+        DEFAULT_TURBO_SUBPROCESS_GRACE_SECONDS,
+        TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS_ENV,
         TURBO_BG_JOIN_TIMEOUT_SECONDS_ENV,
         TURBO_CYCLE_TIMEOUT_SECONDS_ENV,
+        TURBO_DIGEST_POLL_INTERVAL_SECONDS_ENV,
+        TURBO_DIGEST_WAIT_TIMEOUT_SECONDS_ENV,
+        TURBO_GIT_CLONE_TIMEOUT_SECONDS_ENV,
+        TURBO_GIT_CMD_TIMEOUT_SECONDS_ENV,
+        TURBO_HEALTH_PROBE_TIMEOUT_SECONDS_ENV,
         TURBO_MAX_CAPTURED_STDOUT_BYTES_ENV,
+        TURBO_POLL_INTERVAL_SECONDS_ENV,
         TURBO_SIGKILL_REAP_TIMEOUT_SECONDS_ENV,
         TURBO_STOP_GRACE_SECONDS_ENV,
+        TURBO_SUBPROCESS_GRACE_SECONDS_ENV,
         RunCancelledError,
         UnreapedChildProcessError,
         _signal_resolve_scripts_sha,
@@ -385,11 +441,19 @@ except ImportError:  # pragma: no cover
         drain_wakeup_pipe,
         parse_bounded_float_env,
         parse_bounded_int_env,
+        resolve_baseline_digest_max_age_seconds,
         resolve_bg_join_timeout_seconds,
         resolve_cycle_timeout_seconds,
+        resolve_digest_poll_interval_seconds,
+        resolve_digest_wait_timeout_seconds,
+        resolve_git_clone_timeout_seconds,
+        resolve_git_cmd_timeout_seconds,
+        resolve_health_probe_timeout_seconds,
         resolve_max_captured_stdout_bytes,
+        resolve_poll_interval_seconds,
         resolve_sigkill_reap_timeout_seconds,
         resolve_stop_grace_seconds,
+        resolve_subprocess_grace_seconds,
         run_cycle_streaming,
         run_interruptible_subprocess,
         signal_process_graceful,
@@ -412,6 +476,8 @@ def ensure_managed_target_repo(
     from scripts.ci.release_train_github import build_github_git_env
 
     em = os.environ if env is None else env
+    git_cmd_timeout = resolve_git_cmd_timeout_seconds(env=em)
+    git_clone_timeout = resolve_git_clone_timeout_seconds(env=em)
     git_env = build_github_git_env(dict(em))
     if target_dir is not None and str(target_dir).strip():
         dest = Path(target_dir)
@@ -429,7 +495,7 @@ def ensure_managed_target_repo(
             shutil.rmtree(dest)
             need_clone = True
         else:
-            chk = run_fn(["git", "rev-parse", "--is-bare-repository"], cwd=str(dest), capture_output=True, text=True, timeout=15, check=False, env=git_env)
+            chk = run_fn(["git", "rev-parse", "--is-bare-repository"], cwd=str(dest), capture_output=True, text=True, timeout=git_cmd_timeout, check=False, env=git_env)
             bare_out = (chk.stdout or "").strip().lower()
             if chk.returncode == 0 and bare_out == "false":
                 need_clone = False
@@ -449,15 +515,15 @@ def ensure_managed_target_repo(
             subargs.extend([url, str(dest)])
 
             def _do_clone(args: Sequence[str] = subargs) -> str:
-                p = run_fn(["git", *args], capture_output=True, text=True, timeout=300, check=False, env=git_env)
+                p = run_fn(["git", *args], capture_output=True, text=True, timeout=git_clone_timeout, check=False, env=git_env)
                 if p.returncode != 0:
                     raise RuntimeError(f"git clone {repo_slug} failed (rc={p.returncode}): {(p.stderr or '').strip()[:300]}")
                 return p.stdout or ""
 
             run_git_clone_with_retry(subargs, _do_clone)
-        cur = run_fn(["git", "remote", "get-url", "origin"], cwd=str(dest), capture_output=True, text=True, timeout=15, check=False, env=git_env)
+        cur = run_fn(["git", "remote", "get-url", "origin"], cwd=str(dest), capture_output=True, text=True, timeout=git_cmd_timeout, check=False, env=git_env)
         if cur.returncode != 0 or (cur.stdout or "").strip() != url:
-            p = run_fn(["git", "remote", "set-url", "origin", url], cwd=str(dest), capture_output=True, text=True, timeout=15, check=False, env=git_env)
+            p = run_fn(["git", "remote", "set-url", "origin", url], cwd=str(dest), capture_output=True, text=True, timeout=git_cmd_timeout, check=False, env=git_env)
             if p.returncode != 0:
                 raise RuntimeError(f"git remote set-url origin failed: {(p.stderr or '').strip()[:200]}")
     return dest

@@ -45,6 +45,22 @@ DEFAULT_TURBO_BG_JOIN_TIMEOUT_SECONDS = 10.0
 TURBO_BG_JOIN_TIMEOUT_SECONDS_ENV = "AIMBA_TURBO_BG_JOIN_TIMEOUT_SECONDS"
 DEFAULT_TURBO_SIGKILL_REAP_TIMEOUT_SECONDS = 5.0
 TURBO_SIGKILL_REAP_TIMEOUT_SECONDS_ENV = "AIMBA_TURBO_SIGKILL_REAP_TIMEOUT_SECONDS"
+DEFAULT_TURBO_POLL_INTERVAL_SECONDS = 0.1
+TURBO_POLL_INTERVAL_SECONDS_ENV = "AIMBA_TURBO_POLL_INTERVAL_SECONDS"
+DEFAULT_TURBO_SUBPROCESS_GRACE_SECONDS = 1.0
+TURBO_SUBPROCESS_GRACE_SECONDS_ENV = "AIMBA_TURBO_SUBPROCESS_GRACE_SECONDS"
+DEFAULT_TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS = 3600
+TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS_ENV = "AIMBA_TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS"
+DEFAULT_TURBO_DIGEST_WAIT_TIMEOUT_SECONDS = 180
+TURBO_DIGEST_WAIT_TIMEOUT_SECONDS_ENV = "AIMBA_TURBO_DIGEST_WAIT_TIMEOUT_SECONDS"
+DEFAULT_TURBO_DIGEST_POLL_INTERVAL_SECONDS = 5.0
+TURBO_DIGEST_POLL_INTERVAL_SECONDS_ENV = "AIMBA_TURBO_DIGEST_POLL_INTERVAL_SECONDS"
+DEFAULT_TURBO_HEALTH_PROBE_TIMEOUT_SECONDS = 3.0
+TURBO_HEALTH_PROBE_TIMEOUT_SECONDS_ENV = "AIMBA_TURBO_HEALTH_PROBE_TIMEOUT_SECONDS"
+DEFAULT_TURBO_GIT_CMD_TIMEOUT_SECONDS = 15.0
+TURBO_GIT_CMD_TIMEOUT_SECONDS_ENV = "AIMBA_TURBO_GIT_CMD_TIMEOUT_SECONDS"
+DEFAULT_TURBO_GIT_CLONE_TIMEOUT_SECONDS = 300.0
+TURBO_GIT_CLONE_TIMEOUT_SECONDS_ENV = "AIMBA_TURBO_GIT_CLONE_TIMEOUT_SECONDS"
 
 
 class UnreapedChildProcessError(RuntimeError):
@@ -219,6 +235,124 @@ def resolve_sigkill_reap_timeout_seconds(explicit: Optional[float] = None) -> fl
     )
 
 
+def resolve_poll_interval_seconds(explicit: Optional[float] = None) -> float:
+    """Resolve selector/wait poll interval: env enforces [0.01, 5.0]; explicit allows (0.0, 5.0]."""
+    return parse_bounded_float_env(
+        TURBO_POLL_INTERVAL_SECONDS_ENV,
+        DEFAULT_TURBO_POLL_INTERVAL_SECONDS,
+        min_value=0.0 if explicit is not None else 0.01,
+        max_value=5.0,
+        strict_min=(explicit is not None),
+        explicit=explicit,
+    )
+
+
+def resolve_subprocess_grace_seconds(explicit: Optional[float] = None) -> float:
+    """Resolve interruptible subprocess SIGTERM grace: env enforces [0.05, 120.0]; explicit allows (0.0, 120.0]."""
+    return parse_bounded_float_env(
+        TURBO_SUBPROCESS_GRACE_SECONDS_ENV,
+        DEFAULT_TURBO_SUBPROCESS_GRACE_SECONDS,
+        min_value=0.0 if explicit is not None else 0.05,
+        max_value=120.0,
+        strict_min=(explicit is not None),
+        explicit=explicit,
+    )
+
+
+def resolve_baseline_digest_max_age_seconds(
+    explicit: Optional[int] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> int:
+    """Resolve baseline digest max age: env enforces [60, 86400]; explicit allows [1, 86400]."""
+    return parse_bounded_int_env(
+        TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS_ENV,
+        DEFAULT_TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS,
+        min_value=1 if explicit is not None else 60,
+        max_value=86400,
+        explicit=explicit,
+        env=env,
+    )
+
+
+def resolve_digest_wait_timeout_seconds(
+    explicit: Optional[int] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> int:
+    """Resolve digest wait timeout: env enforces [1, 3600]; explicit allows [0, 3600]."""
+    return parse_bounded_int_env(
+        TURBO_DIGEST_WAIT_TIMEOUT_SECONDS_ENV,
+        DEFAULT_TURBO_DIGEST_WAIT_TIMEOUT_SECONDS,
+        min_value=0 if explicit is not None else 1,
+        max_value=3600,
+        explicit=explicit,
+        env=env,
+    )
+
+
+def resolve_digest_poll_interval_seconds(
+    explicit: Optional[float] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> float:
+    """Resolve digest wait poll interval: env enforces [0.05, 300.0]; explicit allows (0.0, 300.0]."""
+    return parse_bounded_float_env(
+        TURBO_DIGEST_POLL_INTERVAL_SECONDS_ENV,
+        DEFAULT_TURBO_DIGEST_POLL_INTERVAL_SECONDS,
+        min_value=0.0 if explicit is not None else 0.05,
+        max_value=300.0,
+        strict_min=(explicit is not None),
+        explicit=explicit,
+        env=env,
+    )
+
+
+def resolve_health_probe_timeout_seconds(
+    explicit: Optional[float] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> float:
+    """Resolve HTTP health probe timeout: env enforces [0.5, 60.0]; explicit allows (0.0, 60.0]."""
+    return parse_bounded_float_env(
+        TURBO_HEALTH_PROBE_TIMEOUT_SECONDS_ENV,
+        DEFAULT_TURBO_HEALTH_PROBE_TIMEOUT_SECONDS,
+        min_value=0.0 if explicit is not None else 0.5,
+        max_value=60.0,
+        strict_min=(explicit is not None),
+        explicit=explicit,
+        env=env,
+    )
+
+
+def resolve_git_cmd_timeout_seconds(
+    explicit: Optional[float] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> float:
+    """Resolve short git metadata command timeout: env enforces [1.0, 300.0]; explicit allows (0.0, 300.0]."""
+    return parse_bounded_float_env(
+        TURBO_GIT_CMD_TIMEOUT_SECONDS_ENV,
+        DEFAULT_TURBO_GIT_CMD_TIMEOUT_SECONDS,
+        min_value=0.0 if explicit is not None else 1.0,
+        max_value=300.0,
+        strict_min=(explicit is not None),
+        explicit=explicit,
+        env=env,
+    )
+
+
+def resolve_git_clone_timeout_seconds(
+    explicit: Optional[float] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> float:
+    """Resolve git clone timeout: env enforces [10.0, 3600.0]; explicit allows (0.0, 3600.0]."""
+    return parse_bounded_float_env(
+        TURBO_GIT_CLONE_TIMEOUT_SECONDS_ENV,
+        DEFAULT_TURBO_GIT_CLONE_TIMEOUT_SECONDS,
+        min_value=0.0 if explicit is not None else 10.0,
+        max_value=3600.0,
+        strict_min=(explicit is not None),
+        explicit=explicit,
+        env=env,
+    )
+
+
 def drain_wakeup_pipe(rfd: int) -> None:
     """Drain all pending wakeup bytes from a non-blocking self-pipe read end."""
     while True:
@@ -268,7 +402,7 @@ def run_cycle_streaming(
     set_active_proc: Callable[[Optional[subprocess.Popen[Any]]], None],
     is_stop_requested: Callable[[], bool],
     stop_grace_seconds: Optional[float] = None,
-    poll_interval_seconds: float = 0.1,
+    poll_interval_seconds: Optional[float] = None,
     wakeup_rfd: Optional[int] = None,
     get_stop_signum: Optional[Callable[[], int]] = None,
     cycle_timeout_seconds: Optional[float] = None,
@@ -277,6 +411,7 @@ def run_cycle_streaming(
 ) -> tuple[int, str, str]:
     """Run a single cycle in its own session, inheriting stderr and tee-streaming stdout."""
     eff_grace = resolve_stop_grace_seconds(stop_grace_seconds)
+    eff_poll_interval = resolve_poll_interval_seconds(poll_interval_seconds)
     eff_cycle_timeout = resolve_cycle_timeout_seconds(cycle_timeout_seconds)
     eff_max_stdout_bytes = resolve_max_captured_stdout_bytes(max_captured_stdout_bytes)
     eff_reap_timeout = resolve_sigkill_reap_timeout_seconds(sigkill_reap_timeout_seconds)
@@ -362,9 +497,9 @@ def run_cycle_streaming(
                     remaining = stop_deadline - now
                     if remaining <= 0:
                         break
-                    wait_t = min(poll_interval_seconds, remaining)
+                    wait_t = min(eff_poll_interval, remaining)
                 else:
-                    wait_t = min(poll_interval_seconds, max(0.0, cycle_deadline - now))
+                    wait_t = min(eff_poll_interval, max(0.0, cycle_deadline - now))
                 try:
                     events = sel.select(timeout=wait_t)
                 except InterruptedError:
@@ -410,9 +545,9 @@ def run_cycle_streaming(
                         raise UnreapedChildProcessError(proc.pid, eff_reap_timeout) from exc
                     reaped = True
                     break
-                wait_t = min(poll_interval_seconds, remaining)
+                wait_t = min(eff_poll_interval, remaining)
             else:
-                wait_t = min(poll_interval_seconds, max(0.0, cycle_deadline - now))
+                wait_t = min(eff_poll_interval, max(0.0, cycle_deadline - now))
             try:
                 returncode = proc.wait(timeout=wait_t)
                 reaped = True
@@ -466,19 +601,22 @@ def run_interruptible_subprocess(
     argv: Sequence[str],
     *,
     input_text: str = "",
-    timeout_seconds: float = 7200.0,
+    timeout_seconds: Optional[float] = None,
     cwd: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
     stop_requested_fn: Optional[Callable[[], bool]] = None,
-    poll_interval: float = 0.25,
-    grace_seconds: float = 2.0,
+    poll_interval: Optional[float] = None,
+    grace_seconds: Optional[float] = None,
     shutdown_deadline_fn: Optional[Callable[[], Optional[float]]] = None,
     sigkill_reap_timeout_seconds: Optional[float] = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run argv in its own process group, aborting promptly via SIGTERM->SIGKILL on stop_requested_fn."""
+    eff_limit = resolve_cycle_timeout_seconds(timeout_seconds)
+    eff_poll = resolve_poll_interval_seconds(poll_interval)
+    eff_grace = resolve_subprocess_grace_seconds(grace_seconds)
+    eff_reap_timeout = resolve_sigkill_reap_timeout_seconds(sigkill_reap_timeout_seconds)
     if stop_requested_fn is not None and stop_requested_fn():
         raise InterruptedError("stop requested before subprocess launch")
-    eff_reap_timeout = resolve_sigkill_reap_timeout_seconds(sigkill_reap_timeout_seconds)
     proc = subprocess.Popen(
         list(argv),
         stdin=subprocess.PIPE,
@@ -489,7 +627,6 @@ def run_interruptible_subprocess(
         env=None if env is None else dict(env),
         start_new_session=True,
     )
-    eff_limit = float(timeout_seconds) if (timeout_seconds is not None and float(timeout_seconds) > 0) else 7200.0
     deadline = time.monotonic() + eff_limit
     first = True
     try:
@@ -502,7 +639,7 @@ def run_interruptible_subprocess(
             try:
                 out, err = proc.communicate(
                     input=input_text if first else None,
-                    timeout=min(poll_interval, remaining),
+                    timeout=min(eff_poll, remaining),
                 )
                 return subprocess.CompletedProcess(list(argv), proc.returncode, out, err)
             except subprocess.TimeoutExpired:
@@ -510,7 +647,7 @@ def run_interruptible_subprocess(
     except BaseException:
         reap_error: Optional[UnreapedChildProcessError] = None
         signal_process_group(proc, signal.SIGTERM)
-        wait_grace = max(0.05, float(grace_seconds))
+        wait_grace = max(0.05, eff_grace)
         if shutdown_deadline_fn is not None:
             shared_deadline = shutdown_deadline_fn()
             if shared_deadline is not None:

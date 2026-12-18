@@ -104,6 +104,13 @@ CYCLE_TIMEOUT_SECONDS_ENV = _turbo_helpers.TURBO_CYCLE_TIMEOUT_SECONDS_ENV
 MAX_CAPTURED_STDOUT_BYTES_ENV = _turbo_helpers.TURBO_MAX_CAPTURED_STDOUT_BYTES_ENV
 BG_JOIN_TIMEOUT_SECONDS_ENV = _turbo_helpers.TURBO_BG_JOIN_TIMEOUT_SECONDS_ENV
 SIGKILL_REAP_TIMEOUT_SECONDS_ENV = _turbo_helpers.TURBO_SIGKILL_REAP_TIMEOUT_SECONDS_ENV
+POLL_INTERVAL_SECONDS_ENV = _turbo_helpers.TURBO_POLL_INTERVAL_SECONDS_ENV
+SUBPROCESS_GRACE_SECONDS_ENV = _turbo_helpers.TURBO_SUBPROCESS_GRACE_SECONDS_ENV
+BASELINE_DIGEST_MAX_AGE_SECONDS_ENV = _turbo_helpers.TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS_ENV
+DIGEST_POLL_INTERVAL_SECONDS_ENV = _turbo_helpers.TURBO_DIGEST_POLL_INTERVAL_SECONDS_ENV
+HEALTH_PROBE_TIMEOUT_SECONDS_ENV = _turbo_helpers.TURBO_HEALTH_PROBE_TIMEOUT_SECONDS_ENV
+GIT_CMD_TIMEOUT_SECONDS_ENV = _turbo_helpers.TURBO_GIT_CMD_TIMEOUT_SECONDS_ENV
+GIT_CLONE_TIMEOUT_SECONDS_ENV = _turbo_helpers.TURBO_GIT_CLONE_TIMEOUT_SECONDS_ENV
 BASELINE_DIGEST_MAX_AGE_SECONDS = _turbo_helpers.BASELINE_DIGEST_MAX_AGE_SECONDS
 DigestCheckResult = _turbo_helpers.DigestCheckResult
 HealthCheckResult = _turbo_helpers.HealthCheckResult
@@ -288,18 +295,31 @@ class TurboSupervisor:
         self.sigkill_reap_timeout_seconds = _turbo_helpers.resolve_sigkill_reap_timeout_seconds(
             sigkill_reap_timeout_seconds
         )
+        self.poll_interval_seconds = _turbo_helpers.resolve_poll_interval_seconds()
+        self.subprocess_grace_seconds = _turbo_helpers.resolve_subprocess_grace_seconds()
+        self.baseline_digest_max_age_seconds = _turbo_helpers.resolve_baseline_digest_max_age_seconds()
+        self.digest_poll_interval_seconds = _turbo_helpers.resolve_digest_poll_interval_seconds()
+        self.health_probe_timeout_seconds = _turbo_helpers.resolve_health_probe_timeout_seconds()
+        self.git_cmd_timeout_seconds = _turbo_helpers.resolve_git_cmd_timeout_seconds()
+        self.git_clone_timeout_seconds = _turbo_helpers.resolve_git_clone_timeout_seconds()
         self.bridge_urls = tuple(bridge_urls)
         self.so_mcp_url = so_mcp_url
         self._run_cycle_fn = run_cycle_fn or self._default_run_cycle
         self._fetch_work_identity_fn = fetch_work_identity_fn or self._default_fetch_work_identity
         self._health_check_fn = health_check_fn or (
-            lambda: check_eval_backends_health(bridge_urls=self.bridge_urls, so_mcp_url=self.so_mcp_url)
+            lambda: check_eval_backends_health(
+                bridge_urls=self.bridge_urls,
+                so_mcp_url=self.so_mcp_url,
+                probe_fn=lambda url: probe_endpoint_health(url, timeout_seconds=self.health_probe_timeout_seconds),
+            )
         )
         self._digest_wait_fn = digest_wait_fn or (
             lambda expected_sha: wait_for_baseline_digest(
                 self.baseline_digest_path,
                 expected_main_sha=expected_sha,
                 timeout_seconds=self.digest_wait_timeout_seconds,
+                poll_interval_seconds=self.digest_poll_interval_seconds,
+                max_age_seconds=self.baseline_digest_max_age_seconds,
                 sleep_fn=self._sleep_interruptible,
                 stop_requested_fn=lambda: self._stop_requested,
             )
@@ -416,6 +436,7 @@ class TurboSupervisor:
             list(cmd),
             set_active_proc=_set_proc,
             is_stop_requested=lambda: self._stop_requested,
+            poll_interval_seconds=self.poll_interval_seconds,
             wakeup_rfd=self._wakeup_rfd,
             get_stop_signum=lambda: self._stop_signum,
             cycle_timeout_seconds=self.cycle_timeout_seconds,
@@ -433,14 +454,18 @@ class TurboSupervisor:
         timeout_seconds: Optional[float] = None,
         allow_during_cleanup: bool = False,
     ) -> subprocess.CompletedProcess[str]:
-        if timeout_seconds is None:
-            eff_timeout = self.gh_query_timeout_seconds
-        else:
-            if isinstance(timeout_seconds, bool):
-                raise ValueError(f"invalid gh timeout={timeout_seconds!r}: must be a positive finite number")
-            eff_timeout = float(timeout_seconds)
-            if not math.isfinite(eff_timeout) or eff_timeout <= 0.0:
-                raise ValueError(f"invalid gh timeout={timeout_seconds!r}: must be a positive finite number")
+        eff_timeout = (
+            self.gh_query_timeout_seconds
+            if timeout_seconds is None
+            else _turbo_helpers.parse_bounded_float_env(
+                GH_QUERY_TIMEOUT_SECONDS_ENV,
+                self.gh_query_timeout_seconds,
+                min_value=0.0,
+                max_value=300.0,
+                strict_min=True,
+                explicit=timeout_seconds,
+            )
+        )
         return _turbo_helpers.run_interruptible_subprocess(
             argv,
             input_text=input_text,
@@ -448,8 +473,8 @@ class TurboSupervisor:
             cwd=cwd,
             env=env,
             stop_requested_fn=None if allow_during_cleanup else (lambda: self._stop_requested),
-            poll_interval=0.05,
-            grace_seconds=1.0,
+            poll_interval=self.poll_interval_seconds,
+            grace_seconds=self.subprocess_grace_seconds,
             sigkill_reap_timeout_seconds=self.sigkill_reap_timeout_seconds,
         )
 
@@ -806,6 +831,13 @@ class TurboSupervisor:
                     break
                 if sleep_seconds > 0 and not self._stop_requested:
                     self._sleep_interruptible(sleep_seconds)
+        except _turbo_helpers.UnreapedChildProcessError:
+            _turbo_helpers.emit_aimba_health_v1(
+                "fatal",
+                invocation_id=_turbo_helpers.current_invocation_id(),
+                scripts_sha=_turbo_helpers.resolve_scripts_sha(),
+            )
+            raise
         finally:
             self._stop_requested = True
             if self._owner_gate_thread is not None and self._owner_gate_thread.is_alive():
