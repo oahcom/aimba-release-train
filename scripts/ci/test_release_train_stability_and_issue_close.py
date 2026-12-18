@@ -716,7 +716,6 @@ class TestPhase2RecoveryAndExecutePropagation(unittest.TestCase):
             gh._run.return_value = main_sha
             with (
                 mock.patch.object(rt, "GitHubCLI", return_value=gh),
-                mock.patch.object(rt, "run_startup_drift_gate", return_value=None),
                 mock.patch.object(rt, "make_sqlite_session_verifier", return_value=lambda *_a, **_k: (True, "ok")),
                 mock.patch.object(rt, "load_required_checks", return_value=["pytest"]),
                 mock.patch.object(
@@ -858,7 +857,6 @@ class TestPhase2RecoveryAndExecutePropagation(unittest.TestCase):
                 gh._run.return_value = "1" * 40
                 with (
                     mock.patch.object(rt, "GitHubCLI", return_value=gh),
-                    mock.patch.object(rt, "run_startup_drift_gate", return_value=None),
                     mock.patch.object(rt, "make_sqlite_session_verifier", return_value=lambda *_a, **_k: (True, "ok")),
                     mock.patch.object(rt, "load_required_checks", return_value=["pytest"]),
                     mock.patch.object(
@@ -912,7 +910,6 @@ class TestPhase2RecoveryAndExecutePropagation(unittest.TestCase):
             gh._run.return_value = main_sha
             with (
                 mock.patch.object(rt, "GitHubCLI", return_value=gh),
-                mock.patch.object(rt, "run_startup_drift_gate", return_value=None),
                 mock.patch.object(rt, "load_required_checks", return_value=["pytest"]),
                 mock.patch.object(
                     rt, "resolve_target_release_branch",

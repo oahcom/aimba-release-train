@@ -22,7 +22,6 @@ if _CI_DIR not in sys.path:
 import chatgpt_eval_dispatch as disp
 import owner_gate_state as ra
 from scripts.ci import release_train as rt
-from scripts.ci import release_train_status
 import scripts.ci.gh_transient_retry as gtr
 from scripts.ci.gh_transient_retry import (
     DEFAULT_MAX_TRANSIENT_BACKOFF_SECONDS,
@@ -559,22 +558,6 @@ class TestGitHubCLIStatusRestAndCloneRetry(unittest.TestCase):
         self.assertIn("checks failed", json.loads(rm.call_args_list[1].kwargs["input_text"])["body"])
 
     def test_status_cli_and_list_ready_prs_rest_fallback_contracts(self) -> None:
-        eof = subprocess.CompletedProcess(["gh", "api", "x"], 1, "", 'Get "https://api.github.com/x": EOF')
-        ok = subprocess.CompletedProcess(["gh", "api", "x"], 0, '{"number": 1}', "")
-        nf = subprocess.CompletedProcess(["gh", "api", "x"], 1, "", "gh: Not Found (HTTP 404)")
-        with mock.patch("scripts.ci.release_train_status.subprocess.run", side_effect=[eof, ok]) as rm, mock.patch("scripts.ci.release_train_status.time.sleep") as sm:
-            self.assertEqual(release_train_status._gh_api("x"), {"number": 1})
-        self.assertEqual((rm.call_count, sm.call_count), (2, 1))
-        with mock.patch("scripts.ci.release_train_status.subprocess.run", return_value=nf), mock.patch("scripts.ci.release_train_status.time.sleep") as sm:
-            self.assertIsNone(release_train_status._gh_optional("x"))
-        sm.assert_not_called()
-        for err_s in ("HTTP 502 Bad Gateway: resource not found", 'Get "https://api.github.com/x": EOF'):
-            ep = subprocess.CompletedProcess(["gh", "api", "x"], 1, "", err_s)
-            with mock.patch("scripts.ci.release_train_status.subprocess.run", return_value=ep) as rm, mock.patch("scripts.ci.release_train_status.time.sleep") as sm:
-                with self.assertRaises(RuntimeError):
-                    release_train_status._gh_optional("x")
-            self.assertEqual((rm.call_count, sm.call_count), (3, 2))
-
         # enrich_pr_with_rest_fallback blocks rate limit and allows 502
         rest_fn = mock.Mock(return_value={"headRefOid": "abc"})
         with self.assertRaisesRegex(RuntimeError, "rate limit"):

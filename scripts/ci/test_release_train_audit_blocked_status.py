@@ -92,7 +92,6 @@ class ReleaseTrainAuditBlockedStatusTests(unittest.TestCase):
             buf = io.StringIO()
             with (
                 mock.patch.object(rt, "check_github_rate_limit_budget", return_value=None),
-                mock.patch.object(rt, "run_startup_drift_gate", return_value=None),
                 mock.patch.object(rt, "daily_release_branches", return_value=(today, nxt)),
                 mock.patch.object(rt, "daily_release_tag", return_value="v2026.12.09"),
                 mock.patch.object(rt, "make_sqlite_session_verifier", return_value=lambda *_a, **_k: (True, "ok")),
@@ -161,7 +160,6 @@ class ReleaseTrainAuditBlockedStatusTests(unittest.TestCase):
             buf = io.StringIO()
             with (
                 mock.patch.object(rt, "check_github_rate_limit_budget", return_value=None),
-                mock.patch.object(rt, "run_startup_drift_gate", return_value=None),
                 mock.patch.object(rt, "daily_release_branches", return_value=(today, nxt)),
                 mock.patch.object(rt, "daily_release_tag", return_value="v2026.12.09"),
                 mock.patch.object(rt, "make_sqlite_session_verifier", return_value=lambda *_a, **_k: (True, "ok")),
@@ -213,7 +211,6 @@ class ReleaseTrainAuditBlockedStatusTests(unittest.TestCase):
             buf = io.StringIO()
             with (
                 mock.patch.object(rt, "check_github_rate_limit_budget", return_value=None),
-                mock.patch.object(rt, "run_startup_drift_gate", return_value=None),
                 mock.patch.object(rt, "daily_release_branches", return_value=(today, nxt)),
                 mock.patch.object(rt, "daily_release_tag", return_value="v2026.12.09"),
                 mock.patch.object(rt, "make_sqlite_session_verifier", return_value=lambda *_a, **_k: (True, "ok")),
@@ -262,7 +259,6 @@ class ReleaseTrainAuditBlockedStatusTests(unittest.TestCase):
 
             with (
                 mock.patch.object(rt, "check_github_rate_limit_budget", return_value=None),
-                mock.patch.object(rt, "run_startup_drift_gate", return_value=None),
                 mock.patch.object(rt, "daily_release_branches", return_value=(today, nxt)),
                 mock.patch.object(rt, "daily_release_tag", return_value="v2026.12.09"),
                 mock.patch.object(rt, "make_sqlite_session_verifier", return_value=lambda *_a, **_k: (True, "ok")),
@@ -308,7 +304,6 @@ class ReleaseTrainAuditBlockedStatusTests(unittest.TestCase):
             buf = io.StringIO()
             with (
                 mock.patch.object(rt, "check_github_rate_limit_budget", return_value=None),
-                mock.patch.object(rt, "run_startup_drift_gate", return_value=None),
                 mock.patch.object(rt, "daily_release_branches", return_value=(today, nxt)),
                 mock.patch.object(rt, "daily_release_tag", return_value="v2026.12.09"),
                 mock.patch.object(rt, "make_sqlite_session_verifier", return_value=lambda *_a, **_k: (True, "ok")),
@@ -363,7 +358,6 @@ class ReleaseTrainAuditBlockedStatusTests(unittest.TestCase):
             buf_idle = io.StringIO()
             with (
                 mock.patch.object(rt, "check_github_rate_limit_budget", return_value=None),
-                mock.patch.object(rt, "run_startup_drift_gate", return_value=None),
                 mock.patch.object(rt, "daily_release_branches", return_value=(today, nxt)),
                 mock.patch.object(rt, "daily_release_tag", return_value="v2026.12.09"),
                 mock.patch.object(rt, "make_sqlite_session_verifier", return_value=lambda *_a, **_k: (True, "ok")),
@@ -402,7 +396,6 @@ class ReleaseTrainAuditBlockedStatusTests(unittest.TestCase):
             buf_ok = io.StringIO()
             with (
                 mock.patch.object(rt, "check_github_rate_limit_budget", return_value=None),
-                mock.patch.object(rt, "run_startup_drift_gate", return_value=None),
                 mock.patch.object(rt, "daily_release_branches", return_value=(today, nxt)),
                 mock.patch.object(rt, "daily_release_tag", return_value="v2026.12.09"),
                 mock.patch.object(rt, "make_sqlite_session_verifier", return_value=lambda *_a, **_k: (True, "ok")),

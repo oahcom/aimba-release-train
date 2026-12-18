@@ -283,7 +283,6 @@ class TestHolEmptyPrefixFallback(unittest.TestCase):
         with (
             mock.patch.object(rt, "GitHubCLI", return_value=gh),
             mock.patch.object(rt, "load_required_checks", return_value=("GOV-DOC-001 structural checks",)),
-            mock.patch.object(rt, "run_startup_drift_gate", return_value=None),
             mock.patch.object(rt, "make_sqlite_session_verifier", return_value=lambda *_a, **_kw: (True, "ok")),
             mock.patch.object(rt, "verify_review_evidence", return_value=(True, "ok")),
             mock.patch("release_train_selection.verify_review_evidence", return_value=(True, "ok")),
