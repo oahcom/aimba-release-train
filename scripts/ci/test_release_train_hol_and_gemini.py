@@ -197,7 +197,7 @@ class ReleaseTrainHolAndGeminiTests(unittest.TestCase):
             fb_direct = _FakeFallbackClient()
             with mock.patch.object(
                 ced, "dispatch_gemini_bridge_with_receipt",
-                side_effect=RuntimeError("DEPENDENCY_UNAVAILABLE: direct bridge down"),
+                side_effect=ced.GeminiBridgeUnavailableError("DEPENDENCY_UNAVAILABLE: direct bridge down"),
             ):
                 cid2, acct2, reply2 = ced._dispatch_with_retry(
                     fb_direct, "audit prompt",

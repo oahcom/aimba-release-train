@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import io
 import os
+import socket
 import sqlite3
+import ssl
 import tempfile
 import unittest
 import urllib.error
@@ -361,7 +363,11 @@ class ChatGPTEvalDispatchSoMCPTests(unittest.TestCase):
             "AIMBA_EVAL_PROVIDER": "gemini_with_chatgpt_fallback",
             "AIMBA_GEMINI_TRANSPORT": "direct",
         }
-        with mock.patch.object(ced, "dispatch_gemini_bridge_with_receipt", side_effect=RuntimeError("bridge down")):
+        with mock.patch.object(
+            ced,
+            "dispatch_gemini_bridge_with_receipt",
+            side_effect=ced.GeminiBridgeUnavailableError("HTTP 503 Service Unavailable: No healthy Gemini bridge node available"),
+        ):
             res = ced._try_gemini_primary(
                 client, "review prompt", fixed_cid="", send_timeout=60, env=env, sleep_fn=lambda _s: None
             )
@@ -462,8 +468,22 @@ class ChatGPTEvalDispatchSoMCPTests(unittest.TestCase):
             sqlite3.OperationalError("database is locked"),
             RuntimeError("HMAC receipt persist failed"),
             RuntimeError("unexpected internal logic error in dispatcher"),
+            RuntimeError("internal connection pool state corrupted"),
+            RuntimeError("parser timeout calculation overflow"),
+            RuntimeError("internal logic error code 503"),
+            RuntimeError("HTTP 503 service unavailable"),
+            RuntimeError("DEPENDENCY_UNAVAILABLE: spoofed plain RuntimeError"),
+            RuntimeError("upstream rate limit exceeded (429)"),
+            urllib.error.URLError(ssl.SSLCertVerificationError(1, "certificate verify failed")),
+            ssl.SSLCertVerificationError(1, "certificate verify failed"),
+            urllib.error.URLError(ConnectionResetError("connection reset by peer")),
+            ConnectionResetError("connection reset by peer"),
+            urllib.error.URLError(TimeoutError("gemini bridge timed out")),
+            TimeoutError("gemini bridge timed out"),
+            ConnectionAbortedError("connection aborted mid-response"),
         ):
             with self.subTest(no_fallback=f"{type(exc).__name__}:{exc}"):
+                self.assertFalse(ced._is_fallback_eligible_gemini_error(exc))
                 with mock.patch.object(ced, "_dispatch_gemini_single_turn", side_effect=exc):
                     with self.assertRaises(type(exc)):
                         ced._try_gemini_primary(
@@ -481,12 +501,17 @@ class ChatGPTEvalDispatchSoMCPTests(unittest.TestCase):
                     )
                     self.assertIsNone(res)
         for transient in (
-            TimeoutError("gemini bridge timed out"),
-            RuntimeError("DEPENDENCY_UNAVAILABLE: no healthy gemini-bridge"),
-            RuntimeError("HTTP 503 service unavailable"),
-            RuntimeError("upstream rate limit exceeded (429)"),
+            ced.GeminiBridgeUnavailableError("HTTP 503 Service Unavailable: No healthy Gemini bridge node available"),
+            ced.GeminiBridgeUnavailableError(
+                "Gemini bridge transient failure across all healthy nodes (HTTP 503 Service Unavailable): http://127.0.0.1:3394: ConnectionRefusedError"
+            ),
+            urllib.error.URLError(ConnectionRefusedError("connection refused")),
+            ConnectionRefusedError("connection refused"),
+            urllib.error.URLError(socket.gaierror(-2, "Name or service not known")),
+            socket.gaierror(-2, "Name or service not known"),
         ):
             with self.subTest(fallback=f"{type(transient).__name__}:{transient}"):
+                self.assertTrue(ced._is_fallback_eligible_gemini_error(transient))
                 with mock.patch.object(ced, "_dispatch_gemini_single_turn", side_effect=transient):
                     res = ced._try_gemini_primary(
                         object(), "prompt", fixed_cid="", send_timeout=60, env=env

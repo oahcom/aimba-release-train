@@ -19,8 +19,6 @@ import math
 import os
 import pwd
 import re
-import socket
-import sqlite3
 import stat
 import sys
 import time
@@ -37,6 +35,17 @@ from release_train_common import VALID_EVAL_PROVIDERS, make_outcome_unknown_retr
 from release_train_receipt_ledger import dispatch_gemini_bridge_with_receipt
 
 try:
+    from _release_train_http_deadline import (
+        GeminiBridgeUnavailableError,
+        _is_safe_failover_exception,
+    )
+except ImportError:
+    from scripts.ci._release_train_http_deadline import (  # type: ignore[no-redef]
+        GeminiBridgeUnavailableError,
+        _is_safe_failover_exception,
+    )
+
+try:
     from release_train_prompt_budget import MAX_PROMPT_UTF8_BYTES, PROMPT_HARD_BYTE_LIMIT
 except ImportError:
     from scripts.ci.release_train_prompt_budget import MAX_PROMPT_UTF8_BYTES, PROMPT_HARD_BYTE_LIMIT  # type: ignore[no-redef]
@@ -50,23 +59,7 @@ DEFAULT_ACCOUNT = "auto"
 _FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 MAX_PAGINATION_PAGES = 64
 MAX_ARCHIVE_REPLY_BYTES = 8 * 1024 * 1024
-_NON_FALLBACK_RUNTIME_MARKERS = (
-    "hmac",
-    "sqlite",
-    "receipt",
-    "permission",
-    "persist",
-    "archive_path",
-    "archive reply",
-    "fail-closed",
-)
-_TRANSIENT_GEMINI_RUNTIME_RE = re.compile(
-    r"\b(?:dependency_unavailable|resource_exhausted|502|503|504|429|timeout|timed out|"
-    r"connection|rate[ -]?limit(?:ed)?|temporarily unavailable|service unavailable|"
-    r"bad gateway|gateway timeout|too many tasks|gemini_task_limit|"
-    r"bridge down|bridge unavailable|upstream unavailable)\b",
-    re.IGNORECASE,
-)
+_FALLBACK_ELIGIBLE_HTTP_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 DEFAULT_BASELINE_DIGEST_PATH = "/var/lib/aimba/baseline_digest.md"
 DEFAULT_OUTCOME_UNKNOWN_RETRIES = 2
 MAX_OUTCOME_UNKNOWN_RETRIES = 5
@@ -484,32 +477,14 @@ def _read_validated_archive_reply(
 
 
 def _is_fallback_eligible_gemini_error(exc: BaseException) -> bool:
-    """Allow ChatGPT fallback only for transient Gemini transport/provider unavailability."""
-    if isinstance(
-        exc,
-        (
-            PermissionError,
-            TypeError,
-            AttributeError,
-            KeyError,
-            NameError,
-            SyntaxError,
-            ImportError,
-            ValueError,
-            UnicodeError,
-            sqlite3.Error,
-        ),
-    ):
-        return False
-    if isinstance(exc, urllib.error.HTTPError):
-        return exc.code in {408, 429, 500, 502, 503, 504}
-    if isinstance(exc, (TimeoutError, ConnectionError, urllib.error.URLError, socket.timeout)):
+    """Allow ChatGPT fallback only for controlled Gemini bridge unavailability,
+    provably pre-connect transport failures, or allowlisted HTTP status codes."""
+    if isinstance(exc, GeminiBridgeUnavailableError):
         return True
-    if isinstance(exc, RuntimeError):
-        low = str(exc).lower()
-        if any(marker in low for marker in _NON_FALLBACK_RUNTIME_MARKERS):
-            return False
-        return bool(_TRANSIENT_GEMINI_RUNTIME_RE.search(low))
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in _FALLBACK_ELIGIBLE_HTTP_STATUS_CODES
+    if isinstance(exc, (urllib.error.URLError, OSError)):
+        return _is_safe_failover_exception(exc)
     return False
 
 
