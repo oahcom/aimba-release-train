@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import random
-import re
 import subprocess
 import sys
 import threading
@@ -11,13 +10,15 @@ import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
-    from gh_transient_retry import is_transient_error
+    from gh_transient_retry import is_transient_error, run_with_transient_retry
     from release_train_signal_guard import RunCancelledError
 except ImportError:
-    from scripts.ci.gh_transient_retry import is_transient_error  # type: ignore[no-redef]
+    from scripts.ci.gh_transient_retry import is_transient_error, run_with_transient_retry  # type: ignore[no-redef]
     from scripts.ci.release_train_signal_guard import RunCancelledError  # type: ignore[no-redef]
 
-_RETRY_AFTER_RE = re.compile(r"retry[- ]after[^0-9]{0,8}(\d+(?:\.\d+)?)", re.IGNORECASE)
+
+class _CheckPollDeadlineError(Exception):
+    """Internal sentinel raised when the check-polling deadline expires during transient retry."""
 
 
 def check_run_recency_key(run: Mapping[str, Any], idx: int) -> Tuple[int, str, int]:
@@ -32,17 +33,6 @@ def check_run_recency_key(run: Mapping[str, Any], idx: int) -> Tuple[int, str, i
             run_id = 0
     ts = str(run.get("created_at") or run.get("started_at") or run.get("completed_at") or "")
     return (run_id, ts, -idx)
-
-
-def _extract_retry_after_seconds(exc: BaseException) -> Optional[float]:
-    m = _RETRY_AFTER_RE.search(str(exc or ""))
-    if not m:
-        return None
-    try:
-        val = float(m.group(1))
-        return max(1.0, min(val, 300.0))
-    except ValueError:
-        return None
 
 
 def _interruptible_sleep(
@@ -160,7 +150,6 @@ def wait_for_required_checks_loop(
 ) -> Tuple[bool, List[str]]:
     deadline = clock_fn() + timeout_seconds
     last_details: List[str] = []
-    consecutive_transient = 0
     if stagger_seconds > 0:
         _interruptible_sleep(stagger_seconds, cancel_event=cancel_event, sleep_fn=sleep_fn)
 
@@ -172,52 +161,51 @@ def wait_for_required_checks_loop(
             return max(1.0, base * float(jfn(0.85, 1.15)))
         return base
 
+    transient_attempt = [0]
+
+    def _retry_sleep(delay: float) -> None:
+        transient_attempt[0] += 1
+        print(
+            f"WARNING: check polling {sha[:12]}: transient timeout ({transient_attempt[0]}/{max_transient_timeouts}), retrying in {min(float(delay), 120.0):.1f}s",
+            file=sys.stderr,
+        )
+        if clock_fn() >= deadline:
+            raise _CheckPollDeadlineError()
+        _interruptible_sleep(min(float(delay), 120.0), cancel_event=cancel_event, sleep_fn=sleep_fn)
+
+    def _fetch_once() -> List[Dict[str, Any]]:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RunCancelledError(f"check-runs polling cancelled for {sha[:12]}")
+        return fetch_runs(sha)
+
     while True:
         if cancel_event is not None and cancel_event.is_set():
             raise RunCancelledError(f"check-runs polling cancelled for {sha[:12]}")
+        transient_attempt[0] = 0
         try:
-            runs = fetch_runs(sha)
-            consecutive_transient = 0
-        except (TimeoutError, subprocess.TimeoutExpired) as exc:
-            consecutive_transient += 1
-            if consecutive_transient > max_transient_timeouts:
-                raise RuntimeError(
-                    f"transient timeout limit exceeded ({max_transient_timeouts}) for {sha[:12]}"
-                ) from exc
-            print(
-                f"WARNING: transient timeout ({consecutive_transient}/{max_transient_timeouts}) "
-                f"polling required checks for {sha[:12]}: {type(exc).__name__}",
-                file=sys.stderr,
+            runs = run_with_transient_retry(
+                _fetch_once,
+                attempts=max(1, min(100, int(max_transient_timeouts) + 1)),
+                backoff_seconds=max(0.0, float(poll_interval_seconds)),
+                jitter_ratio=0.0,
+                sleep_fn=_retry_sleep,
+                clock_fn=clock_fn,
+                log_fn=lambda msg: print(f"WARNING: check polling {sha[:12]}: {msg}", file=sys.stderr),
             )
-            if clock_fn() >= deadline:
-                raise RuntimeError(
-                    f"timeout after {timeout_seconds}s during check polling for {sha[:12]}"
-                ) from exc
-            _interruptible_sleep(_next_poll_delay(), cancel_event=cancel_event, sleep_fn=sleep_fn)
-            continue
+        except _CheckPollDeadlineError as exc:
+            raise RuntimeError(
+                f"timeout after {timeout_seconds}s during check polling for {sha[:12]}"
+            ) from exc
+        except (TimeoutError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError(
+                f"transient timeout limit exceeded ({max_transient_timeouts}) for {sha[:12]}"
+            ) from exc
         except RuntimeError as exc:
-            if not is_transient_error(exc):
-                raise
-            consecutive_transient += 1
-            if consecutive_transient > max_transient_timeouts:
+            if is_transient_error(exc):
                 raise RuntimeError(
                     f"transient timeout limit exceeded ({max_transient_timeouts}) for {sha[:12]}: {exc}"
                 ) from exc
-            retry_after = _extract_retry_after_seconds(exc)
-            backoff = retry_after if retry_after is not None else min(
-                float(poll_interval_seconds) * (2 ** (consecutive_transient - 1)), 120.0
-            )
-            print(
-                f"WARNING: transient timeout ({consecutive_transient}/{max_transient_timeouts}) "
-                f"polling required checks for {sha[:12]}: {exc}; backing off {backoff:.1f}s",
-                file=sys.stderr,
-            )
-            if clock_fn() >= deadline:
-                raise RuntimeError(
-                    f"timeout after {timeout_seconds}s during check polling for {sha[:12]}: {exc}"
-                ) from exc
-            _interruptible_sleep(backoff, cancel_event=cancel_event, sleep_fn=sleep_fn)
-            continue
+            raise
         except ValueError as exc:
             # Abort: a payload we cannot read says nothing about the PRs, and False feeds eject.
             raise RuntimeError(f"unreadable check-runs for {sha[:12]}: {exc}") from exc

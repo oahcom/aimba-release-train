@@ -427,10 +427,10 @@ def _build_cb_payload(
     repo: str, pr: _Cand, merge_sha: str, service: Optional[str], error: str,
     *,
     reason: Optional[str] = None,
-    merge_exc: Optional[Exception] = None,
-    fallback_exc: Optional[Exception] = None,
-    relock_exc: Optional[Exception] = None,
-    deploy_exc: Optional[Exception] = None,
+    merge_exc: Optional[BaseException] = None,
+    fallback_exc: Optional[BaseException] = None,
+    relock_exc: Optional[BaseException] = None,
+    deploy_exc: Optional[BaseException] = None,
     returncode: Optional[int] = None,
 ) -> Dict[str, Any]:
     payload: Dict[str, Any] = {}
@@ -592,7 +592,7 @@ def _unlock_merge_and_relock(
                     f"merged={m_obj.get('merged') if isinstance(m_obj, Mapping) else None!r}, sha={cand_sha!r}"
                 )
             merged_sha = cand_sha
-        except Exception as exc:
+        except (Exception, RunCancelledError) as exc:
             try:
                 raw_det = _run_transient_cleanup(gh, ["gh", "api", f"repos/{repo}/pulls/{sel.number}"])
                 det = json.loads(raw_det or "{}")
@@ -614,7 +614,7 @@ def _unlock_merge_and_relock(
                     merged_sha = ms
                 else:
                     merge_exc = exc
-            except Exception as fb_exc:
+            except (Exception, RunCancelledError) as fb_exc:
                 merge_exc = exc
                 merge_fallback_exc = fb_exc
                 if cb:
@@ -623,7 +623,7 @@ def _unlock_merge_and_relock(
                         f"{type(exc).__name__}: {exc}; fallback={type(fb_exc).__name__}: {fb_exc}",
                         reason="merge_outcome_unknown", merge_exc=exc, fallback_exc=fb_exc,
                     ))
-    except Exception as exc:
+    except (Exception, RunCancelledError) as exc:
         merge_exc = exc
     finally:
         if unlock_attempted or merged_sha:
@@ -633,7 +633,7 @@ def _unlock_merge_and_relock(
                     dataclasses.replace(prof, branch_protection=dataclasses.replace(bp, lock_main=True)),
                     allow_during_cleanup=True,
                 )
-            except Exception as exc:
+            except (Exception, RunCancelledError) as exc:
                 relock_exc = exc
     return merged_sha, merge_exc, merge_fallback_exc, relock_exc
 
@@ -641,8 +641,8 @@ def _unlock_merge_and_relock(
 def _finalize_merge_and_deploy(
     repo: str, sel: _Cand, prof: Any, cb: Optional[str | Path],
     *,
-    merged_sha: str, merge_exc: Optional[Exception], merge_fallback_exc: Optional[Exception],
-    relock_exc: Optional[Exception], is_hf: bool, sk_out: list[Dict[str, Any]],
+    merged_sha: str, merge_exc: Optional[BaseException], merge_fallback_exc: Optional[BaseException],
+    relock_exc: Optional[BaseException], is_hf: bool, sk_out: list[Dict[str, Any]],
     deploy_runner_fn: Optional[Callable[..., Any]],
 ) -> Dict[str, Any]:
     svc = prof.post_merge_deploy.deploy_service

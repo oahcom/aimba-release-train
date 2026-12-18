@@ -99,8 +99,10 @@ def assert_pid_dead(pid: int, *, timeout: float = 5.0) -> None:
     while time.monotonic() < deadline:
         try:
             os.kill(pid, 0)
-        except (ProcessLookupError, PermissionError):
+        except ProcessLookupError:
             return
+        except PermissionError:
+            pass  # EPERM means the process still exists (owned by another UID/protected)
         time.sleep(0.03)
     raise AssertionError(f"leaked live process detected: pid={pid}")
 
@@ -110,8 +112,10 @@ def assert_pgid_dead(pgid: int, *, timeout: float = 5.0) -> None:
     while time.monotonic() < deadline:
         try:
             os.killpg(pgid, 0)
-        except (ProcessLookupError, PermissionError):
+        except ProcessLookupError:
             return
+        except PermissionError:
+            pass  # EPERM means the process group still exists (owned by another UID/protected)
         time.sleep(0.03)
     raise AssertionError(f"leaked live process group detected: pgid={pgid}")
 

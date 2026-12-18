@@ -59,11 +59,8 @@ class HealthCheckResult:
 
 
 def check_baseline_digest(
-    digest_path: Path,
-    *,
-    expected_main_sha: str,
-    max_age_seconds: int = BASELINE_DIGEST_MAX_AGE_SECONDS,
-    now_epoch: Optional[float] = None,
+    digest_path: Path, *, expected_main_sha: str,
+    max_age_seconds: int = BASELINE_DIGEST_MAX_AGE_SECONDS, now_epoch: Optional[float] = None,
 ) -> DigestCheckResult:
     """Verify atomic baseline_digest.md matches expected_main_sha and is fresh (<3600s)."""
     if not digest_path.is_file():
@@ -87,14 +84,9 @@ def check_baseline_digest(
 
 
 def wait_for_baseline_digest(
-    digest_path: Path,
-    *,
-    expected_main_sha: str,
-    timeout_seconds: int = 180,
-    poll_interval_seconds: float = 5.0,
-    sleep_fn: Callable[[float], None] = time.sleep,
-    clock_fn: Callable[[], float] = time.monotonic,
-    now_epoch_fn: Callable[[], float] = time.time,
+    digest_path: Path, *, expected_main_sha: str, timeout_seconds: int = 180,
+    poll_interval_seconds: float = 5.0, sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.monotonic, now_epoch_fn: Callable[[], float] = time.time,
     stop_requested_fn: Callable[[], bool] = lambda: False,
 ) -> DigestCheckResult:
     """Bounded wait for baseline_digest.md synchronization without holding release-train.lock."""
@@ -122,9 +114,7 @@ def probe_endpoint_health(url: str, *, timeout_seconds: float = 3.0) -> bool:
 
 
 def check_eval_backends_health(
-    *,
-    bridge_urls: Sequence[str] = (),
-    so_mcp_url: str = "",
+    *, bridge_urls: Sequence[str] = (), so_mcp_url: str = "",
     probe_fn: Callable[[str], bool] = probe_endpoint_health,
 ) -> HealthCheckResult:
     """Lightweight liveness check: at least one Gemini bridge OR so-mcp endpoint is reachable."""
@@ -173,11 +163,7 @@ def _is_lock_contention_signal(reason_l: str, *, error_type: str = "", ejected: 
     return any(pattern.search(reason_l) for pattern in _LOCK_CONTENTION_PATTERNS)
 
 
-def _classify_blocked_outcome(
-    reason_l: str,
-    ejected: Sequence[Any],
-    partial_batch: bool,
-) -> tuple[str, int, str]:
+def _classify_blocked_outcome(reason_l: str, ejected: Sequence[Any], partial_batch: bool) -> tuple[str, int, str]:
     if "owner" in reason_l or "reject" in reason_l or "approval" in reason_l:
         return "blocked_permanent", 300, "owner_rejected"
     if ejected:
@@ -190,17 +176,9 @@ def _classify_blocked_outcome(
 
 
 def classify_retry_outcome_impl(
-    *,
-    status: str,
-    promoted: bool,
-    main_before: str = "",
-    main_after: str = "",
-    partial_batch: bool = False,
-    ejected: Sequence[Any] = (),
-    blocking_reason: str = "",
-    error_type: str = "",
-    wait_seconds: Optional[int] = None,
-    has_tx_checkpoint: bool = False,
+    *, status: str, promoted: bool, main_before: str = "", main_after: str = "",
+    partial_batch: bool = False, ejected: Sequence[Any] = (), blocking_reason: str = "",
+    error_type: str = "", wait_seconds: Optional[int] = None, has_tx_checkpoint: bool = False,
 ) -> tuple[str, int, str]:
     if has_tx_checkpoint:
         return "recovery_required", 0, "phase2_recovery"
@@ -245,10 +223,7 @@ def parse_cycle_summary_json(stdout: str) -> tuple[dict[str, Any], bool]:
 
 
 def resolve_parsed_retry_fields(
-    exit_code: int,
-    summary: Mapping[str, Any],
-    *,
-    has_tx: bool,
+    exit_code: int, summary: Mapping[str, Any], *, has_tx: bool,
     valid_retry_classes: frozenset[str] | set[str],
     classify_fn: Callable[..., tuple[str, int, str]],
 ) -> tuple[str, int, str]:
@@ -279,9 +254,7 @@ def compute_transient_backoff(streak: int, base_seconds: float, max_seconds: flo
     base = float(base_seconds)
     cap = float(max_seconds)
     if not (math.isfinite(base) and math.isfinite(cap)) or base <= 0 or cap <= 0 or base > cap:
-        raise ValueError(
-            f"invalid backoff bounds: base_seconds={base_seconds!r}, max_seconds={max_seconds!r}"
-        )
+        raise ValueError(f"invalid backoff bounds: base_seconds={base_seconds!r}, max_seconds={max_seconds!r}")
     if streak <= 1:
         return min(base, cap)
     if base >= cap:
@@ -297,13 +270,8 @@ def compute_transient_backoff(streak: int, base_seconds: float, max_seconds: flo
 
 
 def parse_bounded_float_env(
-    env_name: str,
-    default: float,
-    *,
-    min_value: float = 0.0,
-    max_value: float,
-    strict_min: bool = True,
-    explicit: Optional[float] = None,
+    env_name: str, default: float, *, min_value: float = 0.0, max_value: float,
+    strict_min: bool = True, explicit: Optional[float] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> float:
     """Resolve a finite bounded float from explicit value or env (fail-closed)."""
@@ -335,11 +303,7 @@ def parse_bounded_float_env(
 
 
 def parse_bounded_int_env(
-    env_name: str,
-    default: int,
-    *,
-    min_value: int = 1,
-    max_value: int,
+    env_name: str, default: int, *, min_value: int = 1, max_value: int,
     explicit: Optional[int] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> int:
@@ -364,73 +328,41 @@ def parse_bounded_int_env(
 
 
 try:
-    from scripts.ci.release_train_signal_guard import RunCancelledError, current_invocation_id, resolve_scripts_sha as _signal_resolve_scripts_sha, signal_process_graceful
+    from scripts.ci.release_train_signal_guard import (
+        RunCancelledError, _close_stream_quietly, _communicate_cancellable,
+        current_invocation_id, resolve_scripts_sha as _signal_resolve_scripts_sha,
+        signal_process_graceful, signal_process_group,
+        terminate_process_group, terminate_remaining_process_group,
+    )
 except ImportError:  # pragma: no cover
-    from release_train_signal_guard import RunCancelledError, current_invocation_id, resolve_scripts_sha as _signal_resolve_scripts_sha, signal_process_graceful  # type: ignore[no-redef]
+    from release_train_signal_guard import (  # type: ignore[no-redef]
+        RunCancelledError, _close_stream_quietly, _communicate_cancellable,
+        current_invocation_id, resolve_scripts_sha as _signal_resolve_scripts_sha,
+        signal_process_graceful, signal_process_group,
+        terminate_process_group, terminate_remaining_process_group,
+    )
 
 DEFAULT_TURBO_STOP_GRACE_SECONDS = 30.0
 TURBO_STOP_GRACE_SECONDS_ENV = "AIMBA_TURBO_STOP_GRACE_SECONDS"
+_terminate_remaining_process_group = terminate_remaining_process_group
 
 
 def resolve_stop_grace_seconds(explicit: Optional[float] = None) -> float:
     """Resolve turbo stop grace seconds: env enforces [5.0, 120.0]; explicit allows >= 0.0 for unit tests."""
     return parse_bounded_float_env(
-        TURBO_STOP_GRACE_SECONDS_ENV,
-        DEFAULT_TURBO_STOP_GRACE_SECONDS,
-        min_value=0.0 if explicit is not None else 5.0,
-        max_value=120.0,
-        strict_min=False,
-        explicit=explicit,
+        TURBO_STOP_GRACE_SECONDS_ENV, DEFAULT_TURBO_STOP_GRACE_SECONDS,
+        min_value=0.0 if explicit is not None else 5.0, max_value=120.0, strict_min=False, explicit=explicit,
     )
-
-
-def signal_process_group(proc: Optional[subprocess.Popen[Any]], signum: int) -> None:
-    """Best-effort propagate a signal to an active child process group (valid until reaped)."""
-    if proc is not None and proc.pid > 0:
-        try:
-            os.killpg(proc.pid, signum)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
-
-
-def _terminate_remaining_process_group(pgid: int, *, grace_seconds: float) -> None:
-    """Ensure no descendant remains alive in pgid (SIGTERM -> bounded wait -> SIGKILL)."""
-    if pgid <= 0:
-        return
-    try:
-        os.killpg(pgid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError, OSError):
-        return
-    deadline = time.monotonic() + max(0.0, grace_seconds)
-    while time.monotonic() < deadline:
-        try:
-            os.killpg(pgid, 0)
-        except (ProcessLookupError, PermissionError, OSError):
-            return
-        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
 
 
 def run_cycle_streaming(
-    full_cmd: Sequence[str],
-    *,
-    set_active_proc: Callable[[Optional[subprocess.Popen[Any]]], None],
-    is_stop_requested: Callable[[], bool],
-    stop_grace_seconds: Optional[float] = None,
-    poll_interval_seconds: float = 0.1,
+    full_cmd: Sequence[str], *, set_active_proc: Callable[[Optional[subprocess.Popen[Any]]], None],
+    is_stop_requested: Callable[[], bool], stop_grace_seconds: Optional[float] = None,
+    poll_interval_seconds: float = 0.1, wakeup_rfd: Optional[int] = None,
 ) -> tuple[int, str, str]:
     """Run a single cycle in its own session, inheriting stderr and tee-streaming stdout."""
     eff_grace = resolve_stop_grace_seconds(stop_grace_seconds)
-    proc = subprocess.Popen(
-        list(full_cmd),
-        stdout=subprocess.PIPE,
-        stderr=None,
-        bufsize=0,
-        start_new_session=True,
-    )
+    proc = subprocess.Popen(list(full_cmd), stdout=subprocess.PIPE, stderr=None, bufsize=0, start_new_session=True)
     pgid = proc.pid
     set_active_proc(proc)
     stop_deadline: Optional[float] = None
@@ -441,6 +373,14 @@ def run_cycle_streaming(
     stdout_chunks: list[str] = []
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     sel = selectors.DefaultSelector()
+
+    def _drain_fd(fd_num: int) -> None:
+        while True:
+            try:
+                if not os.read(fd_num, 1024):
+                    break
+            except (BlockingIOError, InterruptedError, OSError):
+                break
 
     def _next_wait() -> Optional[float]:
         nonlocal stop_deadline
@@ -455,26 +395,43 @@ def run_cycle_streaming(
     try:
         if proc.stdout is not None:
             fd = proc.stdout.fileno()
-            sel.register(fd, selectors.EVENT_READ)
+            sel.register(fd, selectors.EVENT_READ, "stdout")
+            if wakeup_rfd is not None:
+                try:
+                    sel.register(wakeup_rfd, selectors.EVENT_READ, "wakeup")
+                except (OSError, ValueError):
+                    pass
             while True:
                 wait_t = _next_wait()
                 if wait_t is None:
                     break
-                if not sel.select(timeout=wait_t):
+                events = sel.select(timeout=wait_t)
+                if not events:
                     continue
-                chunk = os.read(fd, 4096)
-                if not chunk:
-                    tail = decoder.decode(b"", final=True)
-                    if tail:
-                        sys.stdout.write(tail)
+                eof = False
+                for key, _mask in events:
+                    if key.data == "wakeup":
+                        _drain_fd(int(key.fileobj))
+                        if stop_deadline is None and is_stop_requested():
+                            stop_deadline = time.monotonic() + max(0.0, eff_grace)
+                            signal_process_graceful(proc, signal.SIGTERM)
+                        continue
+                    chunk = os.read(fd, 4096)
+                    if not chunk:
+                        tail = decoder.decode(b"", final=True)
+                        if tail:
+                            sys.stdout.write(tail)
+                            sys.stdout.flush()
+                            stdout_chunks.append(tail)
+                        eof = True
+                        break
+                    text = decoder.decode(chunk)
+                    if text:
+                        sys.stdout.write(text)
                         sys.stdout.flush()
-                        stdout_chunks.append(tail)
+                        stdout_chunks.append(text)
+                if eof:
                     break
-                text = decoder.decode(chunk)
-                if text:
-                    sys.stdout.write(text)
-                    sys.stdout.flush()
-                    stdout_chunks.append(text)
         while True:
             wait_t = _next_wait()
             if wait_t is None:
@@ -506,19 +463,14 @@ def run_cycle_streaming(
             if stop_deadline is not None
             else max(0.0, eff_grace)
         )
-        _terminate_remaining_process_group(pgid, grace_seconds=remaining_grace)
+        terminate_remaining_process_group(pgid, grace_seconds=remaining_grace)
     return returncode, "".join(stdout_chunks), ""
 
 
 def run_interruptible_subprocess(
-    argv: Sequence[str],
-    *,
-    input_text: str = "",
-    timeout_seconds: float = 7200.0,
-    env: Optional[Mapping[str, str]] = None,
-    stop_requested_fn: Optional[Callable[[], bool]] = None,
-    poll_interval: float = 0.25,
-    grace_seconds: float = 2.0,
+    argv: Sequence[str], *, input_text: str = "", timeout_seconds: float = 7200.0,
+    env: Optional[Mapping[str, str]] = None, stop_requested_fn: Optional[Callable[[], bool]] = None,
+    poll_interval: float = 0.25, grace_seconds: float = 2.0,
     shutdown_deadline_fn: Optional[Callable[[], Optional[float]]] = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run argv in its own process group, aborting promptly via SIGTERM->SIGKILL on stop_requested_fn."""
@@ -526,46 +478,39 @@ def run_interruptible_subprocess(
         raise InterruptedError("stop requested before subprocess launch")
     proc = subprocess.Popen(
         list(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, env=None if env is None else dict(env), start_new_session=True,
+        text=False, env=None if env is None else dict(env), start_new_session=True,
     )
     eff_limit = float(timeout_seconds) if (timeout_seconds is not None and float(timeout_seconds) > 0) else 7200.0
-    deadline = time.monotonic() + eff_limit
-    first = True
+    input_bytes = input_text.encode("utf-8") if input_text else b""
+    stop_ev = _StopCallbackEvent(stop_requested_fn) if stop_requested_fn is not None else None
     try:
-        while True:
-            if stop_requested_fn is not None and stop_requested_fn():
-                raise InterruptedError("stop requested during subprocess execution")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired(list(argv), eff_limit)
-            try:
-                out, err = proc.communicate(input=input_text if first else None, timeout=min(poll_interval, remaining))
-                return subprocess.CompletedProcess(list(argv), proc.returncode, out, err)
-            except subprocess.TimeoutExpired:
-                first = False
-    except BaseException:
-        signal_process_group(proc, signal.SIGTERM)
+        out, err = _communicate_cancellable(
+            proc, argv, input_bytes=input_bytes, timeout_val=eff_limit, active_guard=None,
+            cancel_event=stop_ev, poll_interval=poll_interval, allow_during_cleanup=False,  # type: ignore[arg-type]
+        )
+        return subprocess.CompletedProcess(list(argv), proc.returncode, out, err)
+    except BaseException as exc:
         wait_grace = max(0.05, float(grace_seconds))
         if shutdown_deadline_fn is not None:
             shared_deadline = shutdown_deadline_fn()
             if shared_deadline is not None:
                 wait_grace = max(0.01, min(wait_grace, shared_deadline - time.monotonic()))
-        try:
-            proc.wait(timeout=wait_grace)
-        except subprocess.TimeoutExpired:
-            signal_process_group(proc, signal.SIGKILL)
-            try:
-                proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                pass
-        _terminate_remaining_process_group(proc.pid, grace_seconds=0.2)
+        terminate_process_group(proc, pgid=proc.pid, grace_seconds=wait_grace)
         for stream in (proc.stdin, proc.stdout, proc.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
+            _close_stream_quietly(stream)
+        if isinstance(exc, RunCancelledError):
+            raise InterruptedError("stop requested during subprocess execution") from exc
         raise
+
+
+class _StopCallbackEvent:
+    """Minimal Event-compatible adapter backed by a stop_requested_fn callback."""
+
+    def __init__(self, fn: Callable[[], bool]) -> None:
+        self._fn = fn
+
+    def is_set(self) -> bool:
+        return bool(self._fn())
 
 
 def ensure_managed_target_repo(
@@ -693,11 +638,7 @@ def _handle_release_protection_error(active_release_branch: str, exc: BaseExcept
 
 
 def _reconcile_active_release_protection(
-    repo: str,
-    active_release_branch: str,
-    repo_dir: Path | None,
-    *,
-    dry_run: bool = False,
+    repo: str, active_release_branch: str, repo_dir: Path | None, *, dry_run: bool = False,
 ) -> dict[str, Any]:
     """Reconcile release/* branch protection (strict=False, unlocked) before owner_gate/auto_merge."""
     if dry_run:
@@ -757,9 +698,231 @@ def _retarget_rollover_prs_if_needed(
     except Exception as exc:
         safe_err = _sanitize_error(exc)
         log_turbo_event("rollover_retarget_error", branch=active_release_branch, error=type(exc).__name__)
-        msg = "gh_unauthenticated" if any(m in safe_err for m in ("GH_TOKEN", "gh auth login", "not logged into")) else safe_err
-        print(f"[turbo] WARNING: rollover PR retarget failed for {active_release_branch}: {msg}", file=sys.stderr)
+        print(f"[turbo] WARNING: rollover PR retarget failed for {active_release_branch}: {safe_err}", file=sys.stderr)
         return {"new_base": active_release_branch, "status": "error", "error": safe_err, "retargeted": [], "failed": []}
+
+
+def _resolve_hook_release_branch(
+    repo: str, cst_date: str, *, active_release_branch: Optional[str] = None,
+    resolve_branch_fn: Optional[Callable[[str, str], str]] = None, has_custom_hooks: bool = False,
+) -> tuple[str, Optional[dict[str, Any]]]:
+    fallback = f"release/{cst_date}"
+    try:
+        if active_release_branch is not None:
+            resolved = str(active_release_branch).strip()
+            if not resolved:
+                raise ValueError("active_release_branch must be a non-empty string")
+            return resolved, None
+        if resolve_branch_fn is not None:
+            resolved = str(resolve_branch_fn(repo, cst_date) or "").strip()
+            if not resolved:
+                raise ValueError("resolve_branch_fn returned empty active_release_branch")
+            return resolved, None
+        if not has_custom_hooks:
+            resolved = str(resolve_active_release_branch_for_cst_date(repo, cst_date) or "").strip()
+            if not resolved:
+                raise ValueError("carryover branch resolution returned empty active_release_branch")
+            return resolved, None
+        return fallback, None
+    except Exception as exc:
+        safe_err = _sanitize_error(exc)
+        log_turbo_event("branch_resolve_error", branch=fallback, error=type(exc).__name__)
+        print(f"[turbo] WARNING: carryover branch resolution failed: {safe_err}", file=sys.stderr)
+        return fallback, {
+            "active_release_branch": fallback,
+            "main_sync": {"action": "branch_resolve_failed", "error": safe_err},
+            "owner_gate": None, "main_sync_blocked": True, "main_sync_wait_mode": "permanent",
+        }
+
+
+def _resolve_hook_repo_dir(
+    repo: str, branch: str, repo_dir: Path | str | None, *,
+    ensure_repo_fn: Optional[Callable[..., Path]], need_default_repo: bool, summary: dict[str, Any],
+) -> Optional[Path]:
+    sync_dir: Optional[Path] = Path(repo_dir) if (repo_dir is not None and str(repo_dir).strip()) else None
+    if sync_dir is not None or (ensure_repo_fn is None and not need_default_repo):
+        return sync_dir
+    try:
+        return (ensure_repo_fn or ensure_managed_target_repo)(repo)
+    except Exception as exc:
+        safe_err = _sanitize_error(exc)
+        summary["main_sync"] = {"action": "repo_init_failed", "error": safe_err}
+        summary["main_sync_blocked"] = True
+        summary["main_sync_wait_mode"] = "permanent"
+        log_turbo_event("main_sync_error", branch=branch, error=type(exc).__name__)
+        print(f"[turbo] WARNING: managed target repo setup failed: {safe_err}", file=sys.stderr)
+        return None
+
+
+def _run_main_sync_step(
+    repo: str, branch: str, sync_repo_dir: Optional[Path], resolved_eval_cmd: str,
+    main_sync_fn: Optional[Callable[..., Any]], summary: dict[str, Any],
+) -> None:
+    try:
+        fn = main_sync_fn
+        if fn is None:
+            from scripts.ci.release_train_main_sync import sync_main_to_active_release
+            fn = sync_main_to_active_release
+        sync_res = fn(repo=repo, repo_dir=sync_repo_dir, active_release_branch=branch, eval_cmd=resolved_eval_cmd)
+        action = getattr(sync_res, "action", str(sync_res))
+        pr_num = getattr(sync_res, "pr_number", None)
+        blocked = action not in MAIN_SYNC_PASS_ACTIONS
+        wait_mode = "waiting" if action in MAIN_SYNC_WAIT_ACTIONS else ("permanent" if blocked else "none")
+        summary.update({"main_sync": {"action": action, "pr_number": pr_num}, "main_sync_blocked": blocked, "main_sync_wait_mode": wait_mode})
+        log_turbo_event("main_sync", branch=branch, action=action, pr_number=pr_num, blocked=blocked, wait_mode=wait_mode)
+    except Exception as exc:
+        safe_err = _sanitize_error(exc)
+        summary.update({"main_sync": {"action": "error", "error": safe_err}, "main_sync_blocked": True, "main_sync_wait_mode": "permanent"})
+        log_turbo_event("main_sync_error", branch=branch, error=type(exc).__name__)
+        print(f"[turbo] WARNING: main_sync hook failed: {safe_err}", file=sys.stderr)
+
+
+def _run_release_protection_step(
+    repo: str, branch: str, sync_repo_dir: Optional[Path], *,
+    reconcile_protection_fn: Optional[Callable[[str, str, Optional[Path]], Any]], dry_run: bool,
+) -> dict[str, Any]:
+    if reconcile_protection_fn is None:
+        return _reconcile_active_release_protection(repo, branch, sync_repo_dir, dry_run=dry_run)
+    try:
+        return reconcile_protection_fn(repo, branch, sync_repo_dir)
+    except Exception as exc:
+        return _handle_release_protection_error(branch, exc)
+
+
+def _run_rollover_retarget_step(
+    repo: str, branch: str, *, dry_run: bool,
+    retarget_rollover_fn: Optional[Callable[[str, str], Any]], summary: dict[str, Any],
+) -> bool:
+    """Run rollover retarget and fail-closed on partial_failure, refused_not_ancestor, or error (including auth errors)."""
+    rr_res = _retarget_rollover_prs_if_needed(repo, branch, dry_run=dry_run, retarget_rollover_fn=retarget_rollover_fn)
+    summary["rollover_retarget"] = rr_res
+    if isinstance(rr_res, dict) and rr_res.get("status") in {"partial_failure", "refused_not_ancestor", "error"}:
+        summary["main_sync_blocked"] = True
+        summary["main_sync_wait_mode"] = "blocked"
+        summary["owner_gate"] = {"action": "owner_gate_skipped_rollover_retarget_failed"}
+        return False
+    return True
+
+
+def _build_owner_gate_call(
+    *, repo: str, branch: str, resolved_eval_cmd: str, sync_repo_dir: Path,
+    owner_gate_fn: Optional[Callable[..., Any]], max_prs_per_cycle: int | None,
+    time_budget_seconds: float | int | None, auto_squash_merge: Optional[bool],
+    session_db: Path | str | None, session_verifier: Optional[Callable[[dict[str, str], str], tuple[bool, str]]],
+    stop_requested_fn: Optional[Callable[[], bool]], dry_run: bool,
+) -> tuple[Callable[..., Any], dict[str, Any]]:
+    gate_kwargs: dict[str, Any] = {
+        "repo": repo, "active_release_branch": branch,
+        "eval_cmd": resolved_eval_cmd, "repo_root": sync_repo_dir,
+    }
+    if max_prs_per_cycle is not None:
+        gate_kwargs["max_prs_per_cycle"] = max_prs_per_cycle
+    if time_budget_seconds is not None:
+        gate_kwargs["time_budget_seconds"] = time_budget_seconds
+    if owner_gate_fn is None:
+        from scripts.ci._release_train_auto_merge import is_auto_squash_merge_enabled, resolve_default_session_verifier
+        from scripts.ci.owner_gate_state import default_attempt_state_path
+        from scripts.ci.pr_owner_gate import scan_release_prs_for_owner_gate
+        owner_gate_fn = scan_release_prs_for_owner_gate
+        gate_kwargs.update({
+            "attempt_state_path": default_attempt_state_path(), "max_prs_per_cycle": max_prs_per_cycle,
+            "time_budget_seconds": time_budget_seconds, "session_db": session_db,
+            "auto_squash_merge": bool(auto_squash_merge) if auto_squash_merge is not None else is_auto_squash_merge_enabled(default=True),
+            "session_verifier": session_verifier if session_verifier is not None else resolve_default_session_verifier(repo, session_db=session_db),
+        })
+        if dry_run:
+            gate_kwargs["dry_run"] = True
+    else:
+        params = inspect.signature(owner_gate_fn).parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if "auto_squash_merge" in params:
+            from scripts.ci._release_train_auto_merge import is_auto_squash_merge_enabled
+            gate_kwargs["auto_squash_merge"] = bool(auto_squash_merge) if auto_squash_merge is not None else is_auto_squash_merge_enabled(default=True)
+        if "session_verifier" in params or has_varkw:
+            from scripts.ci._release_train_auto_merge import resolve_default_session_verifier
+            gate_kwargs["session_verifier"] = session_verifier if session_verifier is not None else resolve_default_session_verifier(repo, session_db=session_db)
+        if "session_db" in params or (session_db is not None and has_varkw):
+            gate_kwargs["session_db"] = session_db
+        if dry_run and "dry_run" in params:
+            gate_kwargs["dry_run"] = True
+    if stop_requested_fn is not None:
+        params = inspect.signature(owner_gate_fn).parameters
+        if "stop_requested_fn" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            gate_kwargs["stop_requested_fn"] = stop_requested_fn
+    return owner_gate_fn, gate_kwargs
+
+
+def _format_owner_gate_actions(branch: str, gate_actions: Sequence[Any]) -> list[dict[str, Any]]:
+    from scripts.ci.owner_gate_state import VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK
+    formatted: list[dict[str, Any]] = []
+    counts = {"bug": 0, "tr": 0, "merged": 0, "refused": 0, "recorded": 0}
+    for a in gate_actions:
+        entry: dict[str, Any] = {"pr": getattr(a, "pr_number", None), "action": getattr(a, "action", str(a))}
+        vc = getattr(a, "verdict_classification", "")
+        if getattr(a, "is_bug", False):
+            counts["bug"] += 1
+            entry.update({"verdict": getattr(a, "verdict", ""), "verdict_classification": vc, "is_bug": True, "bug_code": getattr(a, "bug_code", "")})
+        elif vc == VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK:
+            counts["tr"] += 1
+            entry.update({"verdict_classification": vc, "is_bug": False})
+        act = entry["action"]
+        if act == "auto_merged":
+            counts["merged"] += 1
+        elif act in ("auto_merge_refused", "auto_merge_attestation_abort"):
+            counts["refused"] += 1
+        elif act == "attempt_already_recorded":
+            counts["recorded"] += 1
+        formatted.append(entry)
+    log_turbo_event(
+        "owner_gate", branch=branch, scanned=len(gate_actions),
+        protocol_bugs=counts["bug"], transient_rollbacks=counts["tr"],
+        auto_merged=counts["merged"], auto_merge_refused=counts["refused"],
+        attempt_already_recorded=counts["recorded"],
+    )
+    if counts["bug"]:
+        print(f"[turbo] ERROR [PROTOCOL_BUG]: owner_gate detected {counts['bug']} PR(s) with verdict=UNKNOWN (classification=bug)", file=sys.stderr)
+    return formatted
+
+
+def run_owner_gate_hook(
+    *, repo: str, cst_date: str, active_release_branch: Optional[str] = None,
+    eval_cmd: str | None = None, repo_dir: Path | str | None = None,
+    max_prs_per_cycle: int | None = None, time_budget_seconds: float | int | None = None,
+    owner_gate_fn: Optional[Callable[..., Any]] = None, ensure_repo_fn: Optional[Callable[..., Path]] = None,
+    stop_requested_fn: Optional[Callable[[], bool]] = None, auto_squash_merge: Optional[bool] = None,
+    session_db: Path | str | None = None,
+    session_verifier: Optional[Callable[[dict[str, str], str], tuple[bool, str]]] = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Run Module A (Owner gate) directly for background execution without duplicating pre-cycle hooks."""
+    branch = (active_release_branch or "").strip() or f"release/{cst_date}"
+    summary: dict[str, Any] = {"active_release_branch": branch, "owner_gate": None}
+    if stop_requested_fn is not None and bool(stop_requested_fn()):
+        log_turbo_event("pre_cycle_stopped", branch=branch, stage="before_owner_gate")
+        return summary
+    sync_repo_dir = _resolve_hook_repo_dir(
+        repo, branch, repo_dir, ensure_repo_fn=ensure_repo_fn,
+        need_default_repo=(owner_gate_fn is None), summary=summary,
+    )
+    if sync_repo_dir is None:
+        summary["owner_gate"] = {"action": "owner_gate_skipped_no_repo_dir"}
+        log_turbo_event("owner_gate_skipped", branch=branch, reason="no_repo_dir")
+        return summary
+    try:
+        fn, gate_kwargs = _build_owner_gate_call(
+            repo=repo, branch=branch, resolved_eval_cmd=(eval_cmd or "").strip(),
+            sync_repo_dir=sync_repo_dir, owner_gate_fn=owner_gate_fn,
+            max_prs_per_cycle=max_prs_per_cycle, time_budget_seconds=time_budget_seconds,
+            auto_squash_merge=auto_squash_merge, session_db=session_db,
+            session_verifier=session_verifier, stop_requested_fn=stop_requested_fn, dry_run=dry_run,
+        )
+        summary["owner_gate"] = _format_owner_gate_actions(branch, list(fn(**gate_kwargs)))
+    except Exception as exc:
+        safe_err = _sanitize_error(exc)
+        summary["owner_gate"] = {"action": "error", "error": safe_err}
+        log_turbo_event("owner_gate_error", branch=branch, error=type(exc).__name__)
+        print(f"[turbo] WARNING: owner_gate hook failed: {safe_err}", file=sys.stderr)
+    return summary
 
 
 def run_pre_cycle_governance_hooks(
@@ -769,228 +932,65 @@ def run_pre_cycle_governance_hooks(
     owner_gate_fn: Optional[Callable[..., Any]] = None, ensure_repo_fn: Optional[Callable[..., Path]] = None,
     stop_requested_fn: Optional[Callable[[], bool]] = None, run_main_sync: bool = True, run_owner_gate: bool = True,
     run_release_protection: Optional[bool] = None,
-    active_release_branch: Optional[str] = None,
-    resolve_branch_fn: Optional[Callable[[str, str], str]] = None,
+    active_release_branch: Optional[str] = None, resolve_branch_fn: Optional[Callable[[str, str], str]] = None,
     reconcile_protection_fn: Optional[Callable[[str, str, Optional[Path]], Any]] = None,
-    retarget_rollover_fn: Optional[Callable[[str, str], Any]] = None,
-    allow_rollover_retarget: bool = True,
-    auto_squash_merge: Optional[bool] = None,
-    session_db: Path | str | None = None,
-    session_verifier: Optional[Callable[[dict[str, str], str], tuple[bool, str]]] = None,
-    dry_run: bool = False,
+    retarget_rollover_fn: Optional[Callable[[str, str], Any]] = None, allow_rollover_retarget: bool = True,
+    auto_squash_merge: Optional[bool] = None, session_db: Path | str | None = None,
+    session_verifier: Optional[Callable[[dict[str, str], str], tuple[bool, str]]] = None, dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Run Module B (main->release sync) then Module A (initial-PR Owner gate) with fault isolation."""
+    """Run Module B (main->release sync), branch protection, rollover retarget, and optionally Module A (Owner gate)."""
     _stopped = lambda: stop_requested_fn is not None and bool(stop_requested_fn())
-    resolved_eval_cmd = (eval_cmd or "").strip()
     fallback_branch = f"release/{cst_date}"
-    try:
-        if active_release_branch is not None:
-            resolved_branch = str(active_release_branch).strip()
-            if not resolved_branch:
-                raise ValueError("active_release_branch must be a non-empty string")
-        elif resolve_branch_fn is not None:
-            resolved_branch = str(resolve_branch_fn(repo, cst_date) or "").strip()
-            if not resolved_branch:
-                raise ValueError("resolve_branch_fn returned empty active_release_branch")
-        elif ensure_repo_fn is None and main_sync_fn is None and owner_gate_fn is None:
-            resolved_branch = str(resolve_active_release_branch_for_cst_date(repo, cst_date) or "").strip()
-            if not resolved_branch:
-                raise ValueError("carryover branch resolution returned empty active_release_branch")
-        else:
-            resolved_branch = fallback_branch
-    except Exception as exc:
-        safe_err = _sanitize_error(exc)
-        log_turbo_event("branch_resolve_error", branch=fallback_branch, error=type(exc).__name__)
-        print(f"[turbo] WARNING: carryover branch resolution failed: {safe_err}", file=sys.stderr)
-        return {
-            "active_release_branch": fallback_branch,
-            "main_sync": {"action": "branch_resolve_failed", "error": safe_err},
-            "owner_gate": None,
-            "main_sync_blocked": True,
-            "main_sync_wait_mode": "permanent",
-        }
-    active_release_branch = resolved_branch
-    sync_repo_dir: Optional[Path] = Path(repo_dir) if (repo_dir is not None and str(repo_dir).strip()) else None
+    branch, err_summary = _resolve_hook_release_branch(
+        repo, cst_date, active_release_branch=active_release_branch,
+        resolve_branch_fn=resolve_branch_fn,
+        has_custom_hooks=any(fn is not None for fn in (ensure_repo_fn, main_sync_fn, owner_gate_fn)),
+    )
+    if err_summary is not None:
+        return err_summary
     summary: dict[str, Any] = {
-        "active_release_branch": active_release_branch, "main_sync": None, "owner_gate": None,
-        "release_protection": None, "rollover_retarget": None,
-        "main_sync_blocked": False, "main_sync_wait_mode": "none",
+        "active_release_branch": branch, "main_sync": None, "owner_gate": None, "release_protection": None,
+        "rollover_retarget": None, "main_sync_blocked": False, "main_sync_wait_mode": "none",
     }
-
     if _stopped():
-        log_turbo_event("pre_cycle_stopped", branch=active_release_branch, stage="before_repo_init")
+        log_turbo_event("pre_cycle_stopped", branch=branch, stage="before_repo_init")
         return summary
-
-    if sync_repo_dir is None and (ensure_repo_fn is not None or (run_main_sync and main_sync_fn is None) or (run_owner_gate and owner_gate_fn is None)):
-        try:
-            if ensure_repo_fn is None:
-                ensure_repo_fn = ensure_managed_target_repo
-            sync_repo_dir = ensure_repo_fn(repo)
-        except Exception as exc:
-            safe_err = _sanitize_error(exc)
-            summary["main_sync"] = {"action": "repo_init_failed", "error": safe_err}
-            summary["main_sync_blocked"] = True
-            summary["main_sync_wait_mode"] = "permanent"
-            log_turbo_event("main_sync_error", branch=active_release_branch, error=type(exc).__name__)
-            print(f"[turbo] WARNING: managed target repo setup failed: {safe_err}", file=sys.stderr)
-
+    need_default_repo = (run_main_sync and main_sync_fn is None) or (run_owner_gate and owner_gate_fn is None)
+    sync_repo_dir = _resolve_hook_repo_dir(
+        repo, branch, repo_dir, ensure_repo_fn=ensure_repo_fn, need_default_repo=need_default_repo, summary=summary,
+    )
+    if sync_repo_dir is not None:
+        summary["repo_dir"] = str(sync_repo_dir)
     if _stopped():
-        log_turbo_event("pre_cycle_stopped", branch=active_release_branch, stage="before_main_sync")
+        log_turbo_event("pre_cycle_stopped", branch=branch, stage="before_main_sync")
         return summary
-
     if run_main_sync and not summary["main_sync_blocked"]:
-        try:
-            eff_main_sync_fn = main_sync_fn
-            if eff_main_sync_fn is None:
-                from scripts.ci.release_train_main_sync import sync_main_to_active_release
-                eff_main_sync_fn = sync_main_to_active_release
-            sync_res = eff_main_sync_fn(
-                repo=repo, repo_dir=sync_repo_dir,
-                active_release_branch=active_release_branch, eval_cmd=resolved_eval_cmd,
-            )
-            action = getattr(sync_res, "action", str(sync_res))
-            pr_num = getattr(sync_res, "pr_number", None)
-            summary["main_sync"] = {"action": action, "pr_number": pr_num}
-            blocked = action not in MAIN_SYNC_PASS_ACTIONS
-            summary["main_sync_blocked"] = blocked
-            summary["main_sync_wait_mode"] = "waiting" if action in MAIN_SYNC_WAIT_ACTIONS else ("permanent" if blocked else "none")
-            log_turbo_event("main_sync", branch=active_release_branch, action=action, pr_number=pr_num, blocked=blocked, wait_mode=summary["main_sync_wait_mode"])
-        except Exception as exc:
-            safe_err = _sanitize_error(exc)
-            summary["main_sync"] = {"action": "error", "error": safe_err}
-            summary["main_sync_blocked"] = True
-            summary["main_sync_wait_mode"] = "permanent"
-            log_turbo_event("main_sync_error", branch=active_release_branch, error=type(exc).__name__)
-            print(f"[turbo] WARNING: main_sync hook failed: {safe_err}", file=sys.stderr)
-
+        _run_main_sync_step(repo, branch, sync_repo_dir, (eval_cmd or "").strip(), main_sync_fn, summary)
     if _stopped():
-        log_turbo_event("pre_cycle_stopped", branch=active_release_branch, stage="before_owner_gate")
+        log_turbo_event("pre_cycle_stopped", branch=branch, stage="before_owner_gate")
         return summary
     should_reconcile_protection = (
-        bool(run_release_protection)
-        if run_release_protection is not None
-        else (
-            reconcile_protection_fn is not None
-            or (run_main_sync and sync_repo_dir is not None and (main_sync_fn is None or owner_gate_fn is None))
+        bool(run_release_protection) if run_release_protection is not None else (
+            reconcile_protection_fn is not None or (run_main_sync and sync_repo_dir is not None and (main_sync_fn is None or owner_gate_fn is None))
         )
     )
     if not summary["main_sync_blocked"] and should_reconcile_protection:
-        if reconcile_protection_fn is not None:
-            try:
-                summary["release_protection"] = reconcile_protection_fn(repo, active_release_branch, sync_repo_dir)
-            except Exception as exc:
-                summary["release_protection"] = _handle_release_protection_error(active_release_branch, exc)
-        else:
-            summary["release_protection"] = _reconcile_active_release_protection(
-                repo, active_release_branch, sync_repo_dir, dry_run=dry_run,
-            )
-    if allow_rollover_retarget and not summary["main_sync_blocked"] and active_release_branch == fallback_branch and (
+        summary["release_protection"] = _run_release_protection_step(
+            repo, branch, sync_repo_dir, reconcile_protection_fn=reconcile_protection_fn, dry_run=dry_run,
+        )
+    if allow_rollover_retarget and not summary["main_sync_blocked"] and branch == fallback_branch and (
         retarget_rollover_fn is not None
         or (run_main_sync and sync_repo_dir is not None and (main_sync_fn is None or owner_gate_fn is None))
     ):
-        rr_res = _retarget_rollover_prs_if_needed(
-            repo, active_release_branch, dry_run=dry_run, retarget_rollover_fn=retarget_rollover_fn,
-        )
-        summary["rollover_retarget"] = rr_res
-        if isinstance(rr_res, dict) and (rr_res.get("status") in {"partial_failure", "refused_not_ancestor"} or (rr_res.get("status") == "error" and (retarget_rollover_fn is not None or not any(m in str(rr_res.get("error") or "") for m in ("GH_TOKEN", "gh auth login", "not logged into"))))):
-            summary["main_sync_blocked"] = True
-            summary["main_sync_wait_mode"] = "blocked"
-            summary["owner_gate"] = {"action": "owner_gate_skipped_rollover_retarget_failed"}
+        if not _run_rollover_retarget_step(repo, branch, dry_run=dry_run, retarget_rollover_fn=retarget_rollover_fn, summary=summary):
             return summary
     if not run_owner_gate:
         return summary
-    if sync_repo_dir is None:
-        summary["owner_gate"] = {"action": "owner_gate_skipped_no_repo_dir"}
-        log_turbo_event("owner_gate_skipped", branch=active_release_branch, reason="no_repo_dir")
-    else:
-        try:
-            gate_kwargs: dict[str, Any] = {
-                "repo": repo, "active_release_branch": active_release_branch,
-                "eval_cmd": resolved_eval_cmd, "repo_root": sync_repo_dir,
-            }
-            if max_prs_per_cycle is not None:
-                gate_kwargs["max_prs_per_cycle"] = max_prs_per_cycle
-            if time_budget_seconds is not None:
-                gate_kwargs["time_budget_seconds"] = time_budget_seconds
-
-            def _resolve_auto_squash() -> bool:
-                if auto_squash_merge is not None:
-                    return bool(auto_squash_merge)
-                from scripts.ci._release_train_auto_merge import is_auto_squash_merge_enabled
-                return is_auto_squash_merge_enabled(default=True)
-
-            def _resolve_verifier() -> Any:
-                if session_verifier is not None:
-                    return session_verifier
-                from scripts.ci._release_train_auto_merge import resolve_default_session_verifier
-                return resolve_default_session_verifier(repo, session_db=session_db)
-
-            if owner_gate_fn is None:
-                from scripts.ci.owner_gate_state import default_attempt_state_path
-                from scripts.ci.pr_owner_gate import scan_release_prs_for_owner_gate
-                owner_gate_fn = scan_release_prs_for_owner_gate
-                gate_kwargs.update(
-                    attempt_state_path=default_attempt_state_path(),
-                    max_prs_per_cycle=max_prs_per_cycle,
-                    time_budget_seconds=time_budget_seconds,
-                    session_db=session_db,
-                    auto_squash_merge=_resolve_auto_squash(),
-                    session_verifier=_resolve_verifier(),
-                )
-                if dry_run:
-                    gate_kwargs["dry_run"] = True
-                sig = inspect.signature(owner_gate_fn)
-                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-            else:
-                sig = inspect.signature(owner_gate_fn)
-                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-                if "auto_squash_merge" in sig.parameters:
-                    gate_kwargs["auto_squash_merge"] = _resolve_auto_squash()
-                if "session_verifier" in sig.parameters or has_var_kw:
-                    gate_kwargs["session_verifier"] = _resolve_verifier()
-                if "session_db" in sig.parameters or (session_db is not None and has_var_kw):
-                    gate_kwargs["session_db"] = session_db
-                if dry_run and "dry_run" in sig.parameters:
-                    gate_kwargs["dry_run"] = True
-            if stop_requested_fn is not None and ("stop_requested_fn" in sig.parameters or has_var_kw):
-                gate_kwargs["stop_requested_fn"] = stop_requested_fn
-            from scripts.ci.owner_gate_state import VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK
-            gate_actions = list(owner_gate_fn(**gate_kwargs))
-            gate_items: list[dict[str, Any]] = []
-            bug_count = transient_rollback_count = auto_merged_count = auto_merge_refused_count = attempt_recorded_count = 0
-            for a in gate_actions:
-                act = getattr(a, "action", str(a))
-                vcls = getattr(a, "verdict_classification", "")
-                item: dict[str, Any] = {"pr": getattr(a, "pr_number", None), "action": act}
-                if getattr(a, "is_bug", False):
-                    bug_count += 1
-                    item.update(verdict=getattr(a, "verdict", ""), verdict_classification=vcls, is_bug=True, bug_code=getattr(a, "bug_code", ""))
-                elif vcls == VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK:
-                    transient_rollback_count += 1
-                    item.update(verdict_classification=vcls, is_bug=False)
-                if act == "auto_merged":
-                    auto_merged_count += 1
-                elif act in ("auto_merge_refused", "auto_merge_attestation_abort"):
-                    auto_merge_refused_count += 1
-                elif act == "attempt_already_recorded":
-                    attempt_recorded_count += 1
-                gate_items.append(item)
-            summary["owner_gate"] = gate_items
-            log_turbo_event(
-                "owner_gate", branch=active_release_branch, scanned=len(gate_actions),
-                protocol_bugs=bug_count, transient_rollbacks=transient_rollback_count,
-                auto_merged=auto_merged_count, auto_merge_refused=auto_merge_refused_count,
-                attempt_already_recorded=attempt_recorded_count,
-            )
-            if bug_count:
-                print(
-                    f"[turbo] ERROR [PROTOCOL_BUG]: owner_gate detected {bug_count} PR(s) with verdict=UNKNOWN (classification=bug)",
-                    file=sys.stderr,
-                )
-        except Exception as exc:
-            safe_err = _sanitize_error(exc)
-            summary["owner_gate"] = {"action": "error", "error": safe_err}
-            log_turbo_event("owner_gate_error", branch=active_release_branch, error=type(exc).__name__)
-            print(f"[turbo] WARNING: owner_gate hook failed: {safe_err}", file=sys.stderr)
-
+    og = run_owner_gate_hook(
+        repo=repo, cst_date=cst_date, active_release_branch=branch, eval_cmd=eval_cmd, repo_dir=sync_repo_dir,
+        max_prs_per_cycle=max_prs_per_cycle, time_budget_seconds=time_budget_seconds, owner_gate_fn=owner_gate_fn,
+        ensure_repo_fn=None, stop_requested_fn=stop_requested_fn, auto_squash_merge=auto_squash_merge,
+        session_db=session_db, session_verifier=session_verifier, dry_run=dry_run,
+    )
+    summary["owner_gate"] = og["owner_gate"]
     return summary

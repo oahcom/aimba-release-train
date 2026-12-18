@@ -1,7 +1,7 @@
 """Unit tests for release_train_promotion_entry helpers and invariants."""
 from __future__ import annotations
 
-import io, sys, unittest
+import io, os, sys, tempfile, unittest
 from contextlib import redirect_stderr
 from datetime import datetime, timezone
 from pathlib import Path
@@ -45,6 +45,21 @@ class _GH:
 
 
 class ReleaseTrainPromotionEntryUnitTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._state_tmp = tempfile.TemporaryDirectory(prefix="aimba-staging-wal-unit-")
+        self._old_state_dir = os.environ.get("AIMBA_STATE_DIR")
+        self._old_wal_path = os.environ.pop("AIMBA_STAGING_REF_WAL_PATH", None)
+        os.environ["AIMBA_STATE_DIR"] = self._state_tmp.name
+
+    def tearDown(self) -> None:
+        if self._old_state_dir is None:
+            os.environ.pop("AIMBA_STATE_DIR", None)
+        else:
+            os.environ["AIMBA_STATE_DIR"] = self._old_state_dir
+        if self._old_wal_path is not None:
+            os.environ["AIMBA_STAGING_REF_WAL_PATH"] = self._old_wal_path
+        self._state_tmp.cleanup()
+
     def _mgr(self, g: Any, br: str, **kw: Any) -> Any:
         return pkg_entry._StagingRefManager(g, **{**dict(repo_dir="/t", staging_prefix=br, required_checks=("p",), timeout_per_pr=30, wait_for_checks=_CI, preverified_ci_shas=None), **kw})
 

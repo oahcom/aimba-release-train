@@ -16,7 +16,9 @@ import subprocess
 import sys
 import threading
 import time
+import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -26,9 +28,13 @@ if _CI_DIR not in sys.path:
 
 import _release_train_promotion_split_helpers as split_helpers
 import _release_train_turbo_helpers as turbo_helpers
+import _sigterm_subprocess_test_helpers as sig_helpers
+import release_train_turbo as turbo
 from release_train_signal_guard import (
+    ChildProcessRegistry,
     RunCancelledError,
     ShutdownSignalGuard,
+    format_cancelled_run_payload,
     run_cancellable_subprocess,
 )
 from _release_train_promotion_split_helpers import (
@@ -443,6 +449,344 @@ time.sleep(30)
         self.assertEqual(outcome.blocker_kind, "cancelled")
         self.assertNotEqual(outcome.blocker_kind, "invalid_cycle_output")
         self.assertEqual(outcome.retry_after_seconds, 0)
+
+
+@unittest.skipUnless(os.name == "posix", "POSIX process-group/SIGTERM integration tests require Linux/POSIX")
+class TestRealSignalAndSubprocessHardening(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory(prefix="aimba-signal-real-")
+        self.root = Path(self._td.name)
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def test_three_layer_sigterm_zero_leak(self) -> None:
+        """turbo -> child (ShutdownSignalGuard) -> 3 workers + grandchildren -> SIGTERM leaves 0 orphans."""
+        work_dir = self.root / "work"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        lock_file = self.root / "train.lock"
+        state_file = self.root / "pids_ready.json"
+
+        child_script = self.root / "child_runner.py"
+        child_script.write_text(
+            f"""
+import concurrent.futures, fcntl, json, os, sys, threading, time
+from pathlib import Path
+sys.path.insert(0, {_CI_DIR!r})
+from release_train_signal_guard import ShutdownSignalGuard, run_cancellable_subprocess, RunCancelledError
+
+def _start_ticks(pid: int):
+    try:
+        raw = Path(f"/proc/{{pid}}/stat").read_text(encoding="utf-8")
+        rparen = raw.rfind(")")
+        return int(raw[rparen + 2:].split()[19])
+    except Exception:
+        return None
+
+work_dir = Path({str(work_dir)!r})
+lock_file = Path({str(lock_file)!r})
+state_file = Path({str(state_file)!r})
+
+lf = open(lock_file, "a+", encoding="utf-8")
+fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+ready_barrier = threading.Barrier(3)
+
+with ShutdownSignalGuard(cleanup_budget_seconds=15.0, child_terminate_grace_seconds=2.0) as guard:
+    def _lane_worker(idx: int) -> None:
+        marker = work_dir / f"gc-{{idx}}.pid"
+        marker_tmp = work_dir / f"gc-{{idx}}.pid.tmp"
+        sh_cmd = f"sleep 60 & gc=$!; printf '%s:%s\\\\n' $$ $gc > {{marker_tmp}} && mv {{marker_tmp}} {{marker}}; wait"
+        ready_barrier.wait(timeout=15.0)
+        try:
+            run_cancellable_subprocess(["sh", "-c", sh_cmd], cwd=str(work_dir), guard=guard, timeout=60.0)
+        except RunCancelledError:
+            pass
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+            futs = [ex.submit(_lane_worker, i) for i in range(3)]
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                if all((work_dir / f"gc-{{i}}.pid").is_file() for i in range(3)):
+                    break
+                time.sleep(0.05)
+            entries = []
+            for i in range(3):
+                raw = (work_dir / f"gc-{{i}}.pid").read_text(encoding="utf-8").strip()
+                sh_pid, sleep_pid = (int(x) for x in raw.split(":"))
+                for p in (sh_pid, sleep_pid):
+                    entries.append({{"pid": p, "start": _start_ticks(p)}})
+            state_file.write_text(
+                json.dumps({{"child_pid": os.getpid(), "child_start": _start_ticks(os.getpid()), "descendants": entries}}),
+                encoding="utf-8",
+            )
+            print("READY_FOR_SIGTERM", flush=True)
+            for f in futs:
+                f.result()
+    finally:
+        guard.registry.terminate_all(grace_seconds=2.0)
+        fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+        lf.close()
+
+sys.exit(143 if guard.signal_received == 15 else 0)
+""",
+            encoding="utf-8",
+        )
+
+        stop_flag = [False]
+        active_box: List[object] = [None]
+        rfd, wfd = os.pipe()
+        os.set_blocking(rfd, False)
+        os.set_blocking(wfd, False)
+
+        def _send_stop_when_ready() -> None:
+            deadline = time.monotonic() + 20.0
+            while not state_file.is_file() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            stop_flag[0] = True
+            try:
+                os.write(wfd, b"\x01")
+            except OSError:
+                pass
+
+        stopper = threading.Thread(target=_send_stop_when_ready, daemon=True)
+        stopper.start()
+        try:
+            t0 = time.monotonic()
+            rc, out, _err = turbo_helpers.run_cycle_streaming(
+                [sys.executable, str(child_script)],
+                set_active_proc=lambda p: active_box.__setitem__(0, p),
+                is_stop_requested=lambda: stop_flag[0],
+                stop_grace_seconds=20.0,
+                poll_interval_seconds=0.05,
+                wakeup_rfd=rfd,
+            )
+            elapsed = time.monotonic() - t0
+        finally:
+            stopper.join(timeout=10.0)
+            os.close(rfd)
+            os.close(wfd)
+
+        self.assertIn("READY_FOR_SIGTERM", out)
+        self.assertEqual(rc, 143, f"expected graceful exit 143, got rc={rc}")
+        self.assertLess(elapsed, 15.0, "shutdown exceeded grace window")
+
+        recorded = json.loads(state_file.read_text(encoding="utf-8"))
+        time.sleep(0.25)
+        self.assertFalse(
+            is_process_instance_alive(recorded["child_pid"], recorded["child_start"]),
+            "child leader still alive",
+        )
+        for item in recorded["descendants"]:
+            self.assertFalse(
+                is_process_instance_alive(item["pid"], item["start"]),
+                f"descendant PID {item['pid']} leaked as orphan/zombie",
+            )
+
+        with open(lock_file, "a+", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+    def test_large_stdin_over_64kb_no_data_loss(self) -> None:
+        """Large stdin (>64KB pipe buffer) must transfer intact across short poll slices."""
+        payload = "".join(f"line-{i:06d}-{'x' * 50}\n" for i in range(4000))
+        self.assertGreater(len(payload.encode("utf-8")), 200_000)
+
+        echo_cmd = [
+            sys.executable,
+            "-c",
+            "import hashlib, sys, time; data = sys.stdin.read(); time.sleep(0.05); "
+            "print(f'{len(data)}:{hashlib.sha256(data.encode()).hexdigest()}')",
+        ]
+        import hashlib
+
+        expected = f"{len(payload)}:{hashlib.sha256(payload.encode()).hexdigest()}"
+
+        res_guard = run_cancellable_subprocess(
+            echo_cmd,
+            input_text=payload,
+            timeout=15.0,
+            poll_interval=0.01,
+        )
+        self.assertEqual(res_guard.returncode, 0, res_guard.stderr)
+        self.assertEqual(res_guard.stdout.strip(), expected)
+
+        res_turbo = turbo_helpers.run_interruptible_subprocess(
+            echo_cmd,
+            timeout_seconds=15.0,
+            input_text=payload,
+            poll_interval=0.01,
+        )
+        self.assertEqual(res_turbo.returncode, 0, res_turbo.stderr)
+        self.assertEqual(res_turbo.stdout.strip(), expected)
+
+    def test_run_cancelled_error_inherits_base_exception_and_pierces_except_exception(self) -> None:
+        """RunCancelledError must inherit BaseException (not Exception) so except Exception cannot swallow SIGTERM."""
+        self.assertTrue(issubclass(RunCancelledError, BaseException))
+        self.assertFalse(issubclass(RunCancelledError, Exception))
+
+        swallowed = False
+        escaped = False
+        try:
+            try:
+                raise RunCancelledError("SIGTERM received")
+            except Exception:
+                swallowed = True
+        except RunCancelledError:
+            escaped = True
+
+        self.assertFalse(swallowed, "except Exception must NOT swallow RunCancelledError")
+        self.assertTrue(escaped, "RunCancelledError must propagate past except Exception")
+
+    def test_terminate_all_parallel_deadline_not_serial_2n(self) -> None:
+        """terminate_all() must signal all process groups in parallel under a single shared deadline."""
+        registry = ChildProcessRegistry()
+        procs: List[subprocess.Popen[str]] = []
+        ignore_sigterm_cmd = [
+            sys.executable,
+            "-c",
+            "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)",
+        ]
+        try:
+            for _ in range(4):
+                p = registry.spawn_and_register(
+                    ignore_sigterm_cmd,
+                    {
+                        "stdin": subprocess.DEVNULL,
+                        "stdout": subprocess.DEVNULL,
+                        "stderr": subprocess.DEVNULL,
+                        "text": True,
+                        "start_new_session": True,
+                    },
+                )
+                procs.append(p)
+            time.sleep(0.15)
+            t0 = time.monotonic()
+            terminated = registry.terminate_all(grace_seconds=0.6)
+            elapsed = time.monotonic() - t0
+        finally:
+            for p in procs:
+                if p.poll() is None:
+                    try:
+                        os.killpg(p.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    try:
+                        p.wait(timeout=2.0)
+                    except Exception:
+                        pass
+
+        self.assertEqual(terminated, 4)
+        # Serial 4 * 0.6s would take >= 2.4s; parallel shared deadline should finish well under 2.0s.
+        self.assertLess(elapsed, 2.0, f"terminate_all appears serial: elapsed={elapsed:.2f}s")
+        for p in procs:
+            self.assertIsNotNone(p.poll(), f"child pid={p.pid} still running after terminate_all")
+
+    def test_subprocess_timeout_validation_fail_closed(self) -> None:
+        res = run_cancellable_subprocess(
+            [sys.executable, "-c", "import sys; print(sys.stdin.read().strip())"],
+            input_text="hello\n",
+            timeout=10.0,
+        )
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(res.stdout.strip(), "hello")
+        for bad_to in (0, -1, float("nan"), float("inf"), True):
+            with self.assertRaises(ValueError):
+                run_cancellable_subprocess([sys.executable, "-c", "pass"], timeout=bad_to)  # type: ignore[arg-type]
+
+    def test_cancelled_payload_retry_class_parses_cleanly_in_turbo(self) -> None:
+        payload = format_cancelled_run_payload(
+            "oahcom/AiMemoryBrainArchitecture",
+            dry_run=False,
+            reason="cancelled before launching subprocess: git",
+        )
+        self.assertEqual(payload["status"], "cancelled")
+        self.assertEqual(payload["retry_class"], "blocked_transient")
+        self.assertIn(payload["retry_class"], turbo.VALID_RETRY_CLASSES)
+        self.assertEqual(payload["blocker_kind"], "cancelled")
+        self.assertEqual(payload["retry_after_seconds"], 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            lock_file = str(Path(td) / "release-train.lock")
+            outcome = turbo.parse_cycle_outcome(0, json.dumps(payload, indent=2), lock_file=lock_file)
+        self.assertEqual(outcome.exit_code, 0)
+        self.assertEqual(outcome.retry_class, "blocked_transient")
+        self.assertEqual(outcome.blocker_kind, "cancelled")
+        self.assertNotEqual(outcome.blocker_kind, "invalid_cycle_output")
+        self.assertEqual(outcome.retry_after_seconds, 0)
+
+
+class TestSignalSafetyAndGovernanceHardening(unittest.TestCase):
+    def test_assert_pid_and_pgid_dead_do_not_treat_eperm_as_dead(self) -> None:
+        with mock.patch.object(sig_helpers.os, "kill", side_effect=PermissionError(1, "Operation not permitted")):
+            with self.assertRaises(AssertionError):
+                sig_helpers.assert_pid_dead(12345, timeout=0.05)
+        with mock.patch.object(sig_helpers.os, "killpg", side_effect=PermissionError(1, "Operation not permitted")):
+            with self.assertRaises(AssertionError):
+                sig_helpers.assert_pgid_dead(12345, timeout=0.05)
+
+    def test_rollover_retarget_auth_failure_fails_closed(self) -> None:
+        for stderr_msg in (
+            "GH_TOKEN environment variable is invalid",
+            "Please run gh auth login",
+            "You are not logged into any GitHub hosts",
+        ):
+            with self.subTest(stderr_msg=stderr_msg):
+                def _fail_auth(_repo: str, _branch: str, _msg: str = stderr_msg) -> object:
+                    raise RuntimeError(_msg)
+
+                with mock.patch.object(turbo_helpers, "run_owner_gate_hook") as mock_owner_gate:
+                    result = turbo_helpers.run_pre_cycle_governance_hooks(
+                        repo="oahcom/AiMemoryBrainArchitecture",
+                        cst_date="2026-12-15",
+                        active_release_branch="release/2026-12-15",
+                        repo_dir="/tmp/repo",
+                        dry_run=False,
+                        run_owner_gate=True,
+                        run_main_sync=False,
+                        allow_rollover_retarget=True,
+                        reconcile_protection_fn=lambda *_a, **_k: {"action": "reconciled"},
+                        retarget_rollover_fn=_fail_auth,
+                    )
+                self.assertTrue(result["main_sync_blocked"])
+                self.assertEqual(result["rollover_retarget"]["status"], "error")
+                self.assertEqual(result["owner_gate"]["action"], "owner_gate_skipped_rollover_retarget_failed")
+                mock_owner_gate.assert_not_called()
+
+    def test_turbo_request_stop_is_strictly_signal_safe(self) -> None:
+        """request_stop() must never call proc.poll() or signal_process_graceful() in signal context."""
+        sup = turbo.TurboSupervisor(repo="oahcom/AiMemoryBrainArchitecture", release_train_cmd=["echo", "ok"])
+        fake_proc = mock.MagicMock()
+        sup._active_proc = fake_proc
+        try:
+            with mock.patch.object(turbo_helpers, "signal_process_graceful") as mock_sig:
+                sup.request_stop()
+            self.assertTrue(sup._stop_requested)
+            fake_proc.poll.assert_not_called()
+            mock_sig.assert_not_called()
+        finally:
+            sup.close()
+
+    def test_run_owner_gate_hook_does_not_reconcile_release_protection(self) -> None:
+        with (
+            mock.patch.object(turbo_helpers, "_reconcile_active_release_protection") as mock_reconcile,
+        ):
+            res = turbo_helpers.run_owner_gate_hook(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                cst_date="2026-12-15",
+                dry_run=True,
+                repo_dir="/tmp/repo",
+                active_release_branch="release/2026-12-15",
+                owner_gate_fn=lambda **_k: [],
+            )
+        self.assertEqual(res["owner_gate"], [])
+        mock_reconcile.assert_not_called()
+
+    def test_legacy_track_b_env_vars_ignored_without_crash(self) -> None:
+        with mock.patch.dict(os.environ, {"AIMBA_SPECULATIVE_MODE": "yolo", "AIMBA_MAX_PARALLEL_SPLITS": "8"}):
+            with mock.patch("sys.stderr") as fake_err:
+                split_helpers.warn_legacy_track_b_env_vars()
+            self.assertTrue(fake_err.write.called)
 
 
 if __name__ == "__main__":

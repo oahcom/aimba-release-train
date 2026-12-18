@@ -322,14 +322,28 @@ class TurboSupervisor:
         self._last_idle_identity: Optional[WorkIdentity] = None
 
     def close(self) -> None:
-        """Close the non-blocking self-pipe file descriptors (idempotent)."""
-        rfd, wfd = self._wakeup_rfd, self._wakeup_wfd
-        self._wakeup_rfd = None
-        self._wakeup_wfd = None
-        for fd in (rfd, wfd):
-            if fd is not None:
+        """Close the non-blocking self-pipe FDs atomically (blocks SIGTERM/SIGINT on POSIX to prevent FD reuse race)."""
+        old_mask = None
+        sigset = {signal.SIGTERM, signal.SIGINT}
+        if os.name == "posix" and hasattr(signal, "pthread_sigmask"):
+            try:
+                old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, sigset)
+            except OSError:
+                old_mask = None
+        try:
+            rfd, wfd = self._wakeup_rfd, self._wakeup_wfd
+            self._wakeup_rfd = None
+            self._wakeup_wfd = None
+            for fd in (rfd, wfd):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+        finally:
+            if old_mask is not None:
                 try:
-                    os.close(fd)
+                    signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
                 except OSError:
                     pass
 
@@ -340,7 +354,8 @@ class TurboSupervisor:
             pass
 
     def request_stop(self, signum: int = signal.SIGTERM) -> None:
-        # Lock-free signal-safe stop: scalar flag + non-blocking self-pipe write (zero Python locks).
+        # Strictly async-signal-safe: scalar flag + single non-blocking os.write(wfd, b"\x01").
+        # Never call proc.poll(), signal_process_graceful(), or /proc I/O inside signal context.
         self._stop_requested = True
         wfd = self._wakeup_wfd
         if wfd is not None:
@@ -348,11 +363,6 @@ class TurboSupervisor:
                 os.write(wfd, b"\x01")
             except (BlockingIOError, OSError):
                 pass
-        proc = self._active_proc
-        if signum in (signal.SIGTERM, signal.SIGINT):
-            _turbo_helpers.signal_process_graceful(proc, signum)
-        else:
-            _turbo_helpers.signal_process_group(proc, signum)
 
     @staticmethod
     def _drain_wakeup_pipe(rfd: int) -> None:
@@ -399,6 +409,7 @@ class TurboSupervisor:
             list(cmd),
             set_active_proc=_set_proc,
             is_stop_requested=lambda: self._stop_requested,
+            wakeup_rfd=self._wakeup_rfd,
         )
 
     def _default_fetch_work_identity(self, cst_date: str) -> WorkIdentity:
@@ -586,10 +597,14 @@ class TurboSupervisor:
         cst_date = current_cst_date(self._now_utc_fn())
         has_tx = has_pending_tx_checkpoint(self.lock_file)
         resolved_hook_branch: Optional[str] = None
+        resolved_hook_repo_dir: Optional[str] = None
         if not has_tx and self._pre_cycle_hooks_fn is not None:
             hook_res = self._pre_cycle_hooks_fn(cst_date)
-            if isinstance(hook_res, Mapping) and hook_res.get("active_release_branch"):
-                resolved_hook_branch = str(hook_res["active_release_branch"]).strip() or None
+            if isinstance(hook_res, Mapping):
+                if hook_res.get("active_release_branch"):
+                    resolved_hook_branch = str(hook_res["active_release_branch"]).strip() or None
+                if hook_res.get("repo_dir"):
+                    resolved_hook_repo_dir = str(hook_res["repo_dir"]).strip() or None
             if self._stop_requested:
                 _turbo_helpers.log_turbo_event("cycle_end", cst_date=cst_date, action="stop_requested", retry_class="none", blocker_kind="none", sleep_seconds=0.0, exit_code="none")
                 return "stop_requested", 0.0
@@ -600,7 +615,9 @@ class TurboSupervisor:
                 _turbo_helpers.log_turbo_event("cycle_end", cst_date=cst_date, action=act, retry_class="blocked_transient" if is_wait else "blocked_permanent", blocker_kind="main_sync_pending" if is_wait else "main_sync_blocked", sleep_seconds=delay, exit_code="none")
                 return act, delay
         if not has_tx:
-            self._maybe_start_owner_gate_bg(cst_date, active_branch=resolved_hook_branch)
+            self._maybe_start_owner_gate_bg(
+                cst_date, active_branch=resolved_hook_branch, repo_dir=resolved_hook_repo_dir,
+            )
         identity, pre_result = self._prepare_cycle_identity(cst_date, has_tx)
         if pre_result is not None or identity is None:
             action, sleep_seconds = pre_result or ("work_identity_error", self._next_transient_delay())
@@ -637,25 +654,38 @@ class TurboSupervisor:
         )
         return action, sleep_seconds
 
-    def _maybe_start_owner_gate_bg(self, cst_date: str, *, active_branch: Optional[str] = None) -> None:
+    def _maybe_start_owner_gate_bg(
+        self, cst_date: str, *, active_branch: Optional[str] = None, repo_dir: Optional[str] = None,
+    ) -> None:
         if self._owner_gate_bg_fn is None or self._stop_requested:
             return
         if self._owner_gate_thread is not None and self._owner_gate_thread.is_alive():
             return
+        bg_fn = self._owner_gate_bg_fn
+
         def _worker() -> None:
             try:
-                sig = inspect.signature(self._owner_gate_bg_fn)
-                if "active_branch" in sig.parameters or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                ):
-                    self._owner_gate_bg_fn(cst_date, active_branch=active_branch)
-                else:
-                    self._owner_gate_bg_fn(cst_date)
+                sig = inspect.signature(bg_fn)
+                has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                kwargs: dict[str, Any] = {}
+                if "active_branch" in sig.parameters or has_varkw:
+                    kwargs["active_branch"] = active_branch
+                if "repo_dir" in sig.parameters or has_varkw:
+                    kwargs["repo_dir"] = repo_dir
+                bg_fn(cst_date, **kwargs)
+            except _turbo_helpers.RunCancelledError:
+                return
             except Exception as exc:
                 _turbo_helpers.log_turbo_event("owner_gate_bg_error", cst_date=cst_date, error=type(exc).__name__)
                 print(f"[turbo] WARNING: background owner_gate failed: {exc}", file=sys.stderr)
+
         self._owner_gate_thread = threading.Thread(target=_worker, name="owner-gate-bg", daemon=True)
         self._owner_gate_thread.start()
+
+    def _join_owner_gate_bg(self, *, timeout: float = 10.0) -> None:
+        t = self._owner_gate_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=timeout)
 
     def run_forever(self, *, max_cycles: Optional[int] = None) -> int:
         cycles = 0
@@ -681,8 +711,7 @@ class TurboSupervisor:
             return 0
         finally:
             self._stop_requested = True
-            if self._owner_gate_thread is not None and self._owner_gate_thread.is_alive():
-                self._owner_gate_thread.join(timeout=10.0)
+            self._join_owner_gate_bg(timeout=10.0)
             self.close()
 
 
@@ -739,14 +768,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             run_owner_gate=False,
             stop_requested_fn=lambda: sup._stop_requested,
         ),
-        owner_gate_bg_fn=lambda d, active_branch=None: _turbo_helpers.run_pre_cycle_governance_hooks(
+        owner_gate_bg_fn=lambda d, active_branch=None, repo_dir=None: _turbo_helpers.run_owner_gate_hook(
             repo=args.repo,
             cst_date=d,
             eval_cmd=args.chatgpt_eval_cmd,
             session_db=args.session_db,
-            run_main_sync=False,
-            allow_rollover_retarget=False,
             active_release_branch=active_branch,
+            repo_dir=repo_dir,
             stop_requested_fn=lambda: sup._stop_requested,
         ),
     )
@@ -754,11 +782,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     def _handle_signal(signum: int, _frame: Any) -> None:
         sup.request_stop(signum)
 
-    signal.signal(signal.SIGTERM, _handle_signal)
-    signal.signal(signal.SIGINT, _handle_signal)
+    prev_term = signal.signal(signal.SIGTERM, _handle_signal)
+    prev_int = signal.signal(signal.SIGINT, _handle_signal)
     try:
         return sup.run_forever(max_cycles=args.max_cycles)
     finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
         sup.close()
 
 

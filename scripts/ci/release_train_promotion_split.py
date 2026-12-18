@@ -314,7 +314,7 @@ def isolate_and_build_promotion_head(
             )
             ejected.extend(chunk_ejected)
             accepted.extend(chunk_accepted)
-    except Exception:
+    except BaseException:
         _rollback_staging_on_error(repo_dir, staging_branch, branch_ref, clean_base)
         raise
     finally:

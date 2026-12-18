@@ -50,6 +50,21 @@ except ImportError:  # pragma: no cover
     )
 
 
+def _parse_bounded_int_env(env_name: str, default: int, *, min_value: int, max_value: int) -> int:
+    raw = (os.environ.get(env_name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw, 10)
+    except ValueError:
+        print(f"WARNING: invalid {env_name}={raw!r}; using default {default}", file=sys.stderr)
+        return default
+    if val < min_value or val > max_value:
+        print(f"WARNING: out-of-range {env_name}={val}; clamping to [{min_value}, {max_value}]", file=sys.stderr)
+        return max(min_value, min(max_value, val))
+    return val
+
+
 def promote_approved_candidates(
     gh: Any,
     *,
@@ -325,8 +340,8 @@ class _StagingRefManager:
         self, gh: Any, *, repo_dir: str, staging_prefix: str, required_checks: Sequence[str],
         timeout_per_pr: int, wait_for_checks: Callable[..., Tuple[bool, List[str]]],
         preverified_ci_shas: Optional[Sequence[str]],
-        max_ci_probes_per_cycle: int = DEFAULT_MAX_CI_PROBES_PER_CYCLE,
-        min_core_rate_remaining: int = DEFAULT_MIN_CORE_RATE_REMAINING,
+        max_ci_probes_per_cycle: Optional[int] = None,
+        min_core_rate_remaining: Optional[int] = None,
         wal: Optional[CleanupWAL] = None,
     ) -> None:
         self.gh = gh
@@ -336,8 +351,16 @@ class _StagingRefManager:
         self.timeout_per_pr = timeout_per_pr
         self.wait_for_checks = wait_for_checks
         self.preverified_set = {str(s).strip().lower() for s in (preverified_ci_shas or ()) if s and str(s).strip()}
-        self.max_ci_probes_per_cycle = max(1, int(max_ci_probes_per_cycle))
-        self.min_core_rate_remaining = max(0, int(min_core_rate_remaining))
+        self.max_ci_probes_per_cycle = (
+            max(1, int(max_ci_probes_per_cycle))
+            if max_ci_probes_per_cycle is not None
+            else _parse_bounded_int_env("AIMBA_SPLIT_MAX_CI_PROBES_PER_CYCLE", DEFAULT_MAX_CI_PROBES_PER_CYCLE, min_value=4, max_value=120)
+        )
+        self.min_core_rate_remaining = (
+            max(0, int(min_core_rate_remaining))
+            if min_core_rate_remaining is not None
+            else _parse_bounded_int_env("AIMBA_SPLIT_MIN_CORE_RATE_REMAINING", DEFAULT_MIN_CORE_RATE_REMAINING, min_value=100, max_value=4000)
+        )
         self.wal = wal
         self._lock = threading.RLock()
         self.active_remote_branch: Optional[str] = None
