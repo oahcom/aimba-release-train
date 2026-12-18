@@ -93,21 +93,29 @@ def select_conflict_reconciliation_strategy(
     mt_conflict, mt_files = merge_tree_conflicts_fn(convergence_ref, "HEAD", run_git)
     if mt_conflict is None:
         return None
-    if unmerged_files & set(mt_files):
-        return None
+    cut_still_conflicts = bool(unmerged_files & set(mt_files))
+    if cut_still_conflicts:
+        full_ref = getattr(external_later_items_fn, "full_convergence_ref", None)
+        if external_later_items_fn is None or not full_ref or full_ref == convergence_ref:
+            return None
+        full_mt_conflict, full_mt_files = merge_tree_conflicts_fn(full_ref, "HEAD", run_git)
+        if full_mt_conflict is None or (unmerged_files & set(full_mt_files)):
+            return None
     norm_sha = str(sha or "").strip().lower()
     known_shas = [
         s for s in (sha, convergence_ref or "", *(_item_commit_sha(later) or "" for later in later_items)) if s
     ]
-    matching_later = next((
-        later for later in later_items
-        if matches_commit_sha_fn(
-            sha,
-            extract_superseded_refs_fn(later, run_git=run_git),
-            run_git=run_git,
-            known_shas=known_shas,
-        )
-    ), None)
+    matching_later = None
+    if not cut_still_conflicts:
+        matching_later = next((
+            later for later in later_items
+            if matches_commit_sha_fn(
+                sha,
+                extract_superseded_refs_fn(later, run_git=run_git),
+                run_git=run_git,
+                known_shas=known_shas,
+            )
+        ), None)
     matched_external = False
     if matching_later is None and external_later_items_fn is not None:
         external_candidates = [
@@ -138,11 +146,46 @@ def select_conflict_reconciliation_strategy(
     supersedes_sha = _item_commit_sha(matching_later)
     if not supersedes_sha:
         return None
+    if cut_still_conflicts:
+        ext_mt_conflict, ext_mt_files = merge_tree_conflicts_fn(supersedes_sha, "HEAD", run_git)
+        if ext_mt_conflict is None or (unmerged_files & set(ext_mt_files)):
+            return None
     if supersedes_credit_out is not None:
         supersedes_credit_out[sha] = supersedes_sha
     if matched_external and pulled_superseder_out is not None:
         pulled_superseder_out.append(matching_later)
     return "ours"
+
+
+def append_pulled_superseders_ordered(
+    items_to_replay: List[Mapping[str, Any]],
+    idx: int,
+    raw_sha: str,
+    pulled_superseders: Sequence[Mapping[str, Any]],
+    queued_shas: set[str],
+    order_map: Optional[Mapping[str, int]],
+) -> None:
+    """Enqueue pulled external superseders and preserve raw_commit_shas topological order."""
+    pulled_added = False
+    for sup_item in pulled_superseders:
+        sup_sha = _item_commit_sha(sup_item)
+        sup_sha_l = sup_sha.lower()
+        if sup_sha_l and sup_sha_l not in queued_shas:
+            items_to_replay.append(sup_item)
+            queued_shas.add(sup_sha_l)
+            pulled_added = True
+            emit_conflict_reconciliation_audit(
+                "conflict_reconciliation_supersedes_pulled_tail",
+                commit_sha=raw_sha,
+                supersedes_commit=sup_sha,
+                supersedes_pr=sup_item.get("pr_number"),
+            )
+    if pulled_added and order_map:
+        fallback_pos = len(order_map)
+        items_to_replay[idx + 1 :] = sorted(
+            items_to_replay[idx + 1 :],
+            key=lambda it: order_map.get(_item_commit_sha(it).lower(), fallback_pos),
+        )
 
 
 def apply_conflict_reconciliation(

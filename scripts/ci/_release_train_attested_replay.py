@@ -513,11 +513,28 @@ def truncate_prepared_batch(
     items = list(prepared)
     if effective_max <= 0 or len(items) <= effective_max:
         return items, []
+    units = _atomic_batch_units(items)
+    idx_to_unit = {idx: unit for unit in units for idx in unit}
     kept_indices: set[int] = set()
-    for unit in _atomic_batch_units(items):
-        if len(kept_indices) + len(unit) > effective_max:
+    for unit in units:
+        if all(idx in kept_indices for idx in unit):
+            continue
+        group: set[int] = set(unit)
+        # Keep Tier-1 issue-bundle spans prefix-closed (no jumping over interleaved commits),
+        # while allowing tail-pulled retroactive attested (A, B) pairs to pack within effective_max.
+        if not any(is_positive_int(items[idx].get("attested_by_pr")) for idx in unit):
+            lo, hi = min(group), max(group)
+            cursor = lo
+            while cursor <= hi:
+                if cursor not in group:
+                    peer_unit = idx_to_unit[cursor]
+                    group.update(peer_unit)
+                    hi = max(hi, max(peer_unit))
+                cursor += 1
+        new_indices = group - kept_indices
+        if len(kept_indices) + len(new_indices) > effective_max:
             break
-        kept_indices.update(unit)
+        kept_indices.update(new_indices)
     kept = [items[idx] for idx in range(len(items)) if idx in kept_indices]
     deferred = [
         _commit_sha_of(items[idx])
@@ -538,6 +555,7 @@ def build_tail_supersedes_provider(
     isolated_unverified: Sequence[Any] = (),
     blocked_attestor_ledger: Sequence[Any] = (),
     structural_skip_shas: Sequence[str] = (),
+    full_convergence_ref: Optional[str] = None,
 ) -> Callable[[str], List[Dict[str, Any]]]:
     """Return a lazy, cached provider of strictly-later verified tail commits for supersedes lookup.
 
@@ -592,6 +610,8 @@ def build_tail_supersedes_provider(
             if sha_order.get(_commit_sha_of(item), -1) > target_pos
         ]
 
+    if full_convergence_ref:
+        setattr(_provider, "full_convergence_ref", full_convergence_ref)
     return _provider
 
 
@@ -601,6 +621,33 @@ def _reset_staging_to_main(
     reset = run_git(["checkout", "-B", staging_branch, main_sha])
     if getattr(reset, "returncode", 0) != 0:
         raise RuntimeError(f"Fail-Closed: could not reset {staging_branch} to {main_sha[:12]} after {context}")
+
+
+def _sync_cap_deferred_out(
+    cap_deferred_out: Any,
+    preserved: Sequence[str],
+    replayed: Sequence[Mapping[str, Any]],
+    ejections: Sequence[Mapping[str, Any]],
+) -> None:
+    """Update cap_deferred_out with surviving un-replayed, un-ejected deferred SHAs."""
+    if not isinstance(cap_deferred_out, list):
+        return
+    if not replayed:
+        cap_deferred_out.clear()
+        return
+    excluded = {
+        _commit_sha_of(item) for item in replayed if _commit_sha_of(item)
+    } | {
+        _normalize_sha(entry.get("commit")) for entry in ejections if entry.get("commit")
+    }
+    filtered: List[str] = []
+    seen: set[str] = set()
+    for sha in preserved:
+        norm = _normalize_sha(sha)
+        if norm and norm not in excluded and norm not in seen:
+            filtered.append(sha)
+            seen.add(norm)
+    cap_deferred_out[:] = filtered
 
 
 def rollback_unpaired_replayed_commits(
@@ -618,6 +665,8 @@ def rollback_unpaired_replayed_commits(
     original_verified: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Fixed-point rollback enforcing bidirectional (A, B) and unified atomic_unit_id atomicity."""
+    cap_deferred_out = init_kwargs.get("cap_deferred_out")
+    preserved_cap_deferred: List[str] = list(cap_deferred_out) if isinstance(cap_deferred_out, list) else []
     cur_base = integration_base_sha
     cur_replayed = list(replayed_integrated)
     cur_new_ejections = list(replay_ejections)
@@ -660,6 +709,7 @@ def rollback_unpaired_replayed_commits(
             if isinstance(landed_shas, set) and cur_landed is not None:
                 landed_shas.clear()
                 landed_shas.update(cur_landed)
+            _sync_cap_deferred_out(cap_deferred_out, preserved_cap_deferred, cur_replayed, replay_ejections)
             return cur_base, cur_replayed, replay_ejections
         _extend_ejections_dedup(extra_ejections)
         if original_verified is not None:
@@ -668,23 +718,33 @@ def rollback_unpaired_replayed_commits(
                 for e in replay_ejections
                 if isinstance(e, Mapping) and str(e.get("commit") or "").strip()
             }
-            safe_input = [it for it in original_verified if _commit_sha_of(it) not in ejected_shas]
+            deferred_shas = {_normalize_sha(s) for s in preserved_cap_deferred if _normalize_sha(s)}
+            safe_input = [
+                it for it in original_verified
+                if _commit_sha_of(it) not in ejected_shas and _commit_sha_of(it) not in deferred_shas
+            ]
         else:
             safe_input = safe_replayed
         if not safe_input:
             _reset_staging_to_main(staging_branch, main_sha, run_git, context="atomic rollback")
             if isinstance(landed_shas, set):
                 landed_shas.clear()
+            _sync_cap_deferred_out(cap_deferred_out, preserved_cap_deferred, (), replay_ejections)
             return main_sha, [], replay_ejections
-        replay_kwargs = {**init_kwargs, "integration_ref": None, "has_unverified": True}
+        replay_kwargs: Dict[str, Any] = {**init_kwargs, "integration_ref": None, "has_unverified": True}
         if supports_landed_out and cur_landed is not None:
             cur_landed.clear()
             replay_kwargs["landed_shas_out"] = cur_landed
         else:
             replay_kwargs.pop("landed_shas_out", None)
+        pass_cap_deferred: Optional[List[str]] = [] if "cap_deferred_out" in replay_kwargs else None
+        if pass_cap_deferred is not None:
+            replay_kwargs["cap_deferred_out"] = pass_cap_deferred
         cur_base, cur_replayed, cur_new_ejections = initialize_staging_branch_fn(
             staging_branch, main_sha, safe_input, run_git, **replay_kwargs,
         )
+        if pass_cap_deferred:
+            preserved_cap_deferred.extend(pass_cap_deferred)
         _extend_ejections_dedup(cur_new_ejections)
         if cur_landed is not None and not supports_landed_out:
             cur_landed = {_commit_sha_of(it) for it in cur_replayed if _commit_sha_of(it)}
@@ -692,6 +752,7 @@ def rollback_unpaired_replayed_commits(
     _reset_staging_to_main(staging_branch, main_sha, run_git, context="bounded rollback")
     if isinstance(landed_shas, set):
         landed_shas.clear()
+    _sync_cap_deferred_out(cap_deferred_out, preserved_cap_deferred, (), replay_ejections)
     return main_sha, [], replay_ejections
 
 

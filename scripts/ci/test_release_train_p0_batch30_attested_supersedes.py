@@ -12,6 +12,7 @@ from typing import Any, Dict, List
 from scripts.ci import release_train_integration as rti
 from scripts.ci._release_train_attested_replay import (
     build_tail_supersedes_provider,
+    rollback_unpaired_replayed_commits,
     truncate_prepared_batch,
 )
 from scripts.ci._release_train_conflict_reconciliation import (
@@ -583,6 +584,235 @@ class TestP0CrossBatchSupersedes(unittest.TestCase):
                 self.assertIn(kept_file, files)
             for deferred_file in ("c2.txt", "c3.txt"):
                 self.assertNotIn(deferred_file, files)
+
+    def test_interleaved_external_superseders_preserve_raw_commit_topological_order(self) -> None:
+        """P1-1: Multiple external superseders pulled out of order must replay in raw_commit_shas order."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base = _commit(
+                repo,
+                {"a.txt": "base\n", "b.txt": "base\n", "seq.txt": "v0\n"},
+                "base",
+            )
+            _ok(repo, "checkout", "-b", "release/2026-12-18", base)
+            bare0 = _commit(repo, {"bare0.txt": "bare0\n"}, "chore: bare pos 0")
+            c1 = _commit(repo, {"a.txt": "c1-old\n", "c1_keep.txt": "1\n"}, "feat: c1 (#8001)")
+            c2 = _commit(repo, {"b.txt": "c2-old\n", "c2_keep.txt": "2\n"}, "feat: c2 (#8002)")
+            c3 = _commit(repo, {"c3.txt": "3\n"}, "feat: c3 (#8003)")
+            # c4 (pos 4) supersedes c2 (pos 2) and writes seq.txt=v1; c5 (pos 5) supersedes c1 (pos 1)
+            # and depends on seq.txt=v1 -> v2; attest_last (pos 6) depends on seq.txt=v2 -> v3.
+            # Replaying [c5, c4] or placing c4/c5 after attest_last would both invert order and conflict.
+            c4 = _commit(
+                repo,
+                {"b.txt": "main-b\n", "seq.txt": "v1-from-c4\n"},
+                "fix: supersede c2 (#8004)",
+            )
+            c5 = _commit(
+                repo,
+                {"a.txt": "main-a\n", "seq.txt": "v2-from-c5\n"},
+                "fix: supersede c1 (#8005)",
+            )
+            attest_body = _attestation_block([bare0], reason="audit bare0")
+            attest_last = _commit(
+                repo,
+                {"seq.txt": "v3-from-attest\n", "attest8006.txt": "ok\n"},
+                f"chore: attest bare0 (#8006)\n\n{attest_body}",
+            )
+            _ok(repo, "checkout", "main")
+            main_sha = _commit(repo, {"a.txt": "main-a\n", "b.txt": "main-b\n"}, "hotfix on main")
+
+            bare_isolated = {
+                "commit": {"sha": bare0},
+                "pr_number": None,
+                "pr_meta": None,
+                "confirmed_bare_commit": True,
+                "reason": "bare_commit_no_pr",
+            }
+            c4_item = _verified_pr_item(c4, 8004, supersedes=[c2])
+            c5_item = _verified_pr_item(c5, 8005, supersedes=[c1])
+            attest_item = _verified_pr_item(attest_last, 8006, body=attest_body)
+
+            def _run_audit(shas):
+                out = []
+                for sha, item in ((c4, c4_item), (c5, c5_item), (attest_last, attest_item)):
+                    if sha in shas:
+                        out.append(item)
+                return out, []
+
+            batch_state: Dict[str, Any] = {}
+            base_sha, replayed, replay_ej = _initialize_and_top_up_staging_branch(
+                object(), str(repo), main_sha, "release/2026-12-18", "staging/p1-topo",
+                "refs/heads/release/2026-12-18",
+                cut_sha=c3, partial_batch=True,
+                raw_commit_shas=[bare0, c1, c2, c3, c4, c5, attest_last],
+                already_replayed_shas=set(),
+                commit_shas=[bare0, c1, c2, c3],
+                commit_shas_count=4,
+                verified_integrated=[
+                    _verified_pr_item(c1, 8001),
+                    _verified_pr_item(c2, 8002),
+                    _verified_pr_item(c3, 8003),
+                ],
+                unverified_integrated=[bare_isolated],
+                isolated_unverified=[bare_isolated],
+                effective_max=6,
+                isolate_unverified=True,
+                ejected=[],
+                batch_state=batch_state,
+                run_audit_fn=_run_audit,
+                initialize_staging_branch_fn=rti.initialize_staging_branch,
+                eject_replay_failures_fn=lambda *_a, **_kw: None,
+            )
+
+            self.assertEqual(replay_ej, [])
+            self.assertEqual(
+                [item["commit"]["sha"] for item in replayed],
+                [bare0, c1, c2, c4, c5, attest_last],
+            )
+            self.assertEqual(batch_state.get("cap_deferred_commits"), [c3])
+            self.assertEqual(_ok(repo, "show", f"{base_sha}:seq.txt"), "v3-from-attest")
+            self.assertNotIn("c3.txt", _tree_files(repo, base_sha))
+
+    def test_rollback_with_surviving_commits_preserves_cap_deferred_and_blocks_top_up(self) -> None:
+        """P1-2(a): Partial rollback replay must not wipe replay_cap_deferred or trigger _top_up_replayed_slots."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base = _commit(repo, {"shared.txt": "base\n", "att_conflict.txt": "base\n"}, "base")
+            _ok(repo, "checkout", "-b", "release/2026-12-18", base)
+            bare0 = _commit(repo, {"bare0.txt": "bare0\n"}, "chore: bare pos 0")
+            c1 = _commit(repo, {"shared.txt": "c1-old\n", "c1_keep.txt": "1\n"}, "feat: c1 (#8101)")
+            c2 = _commit(repo, {"c2.txt": "2\n"}, "feat: c2 (#8102)")
+            attest_body = _attestation_block([bare0], reason="audit bare0")
+            attest_bad = _commit(
+                repo,
+                {"att_conflict.txt": "release-conflict\n"},
+                f"chore: conflicting attestor (#8103)\n\n{attest_body}",
+            )
+            sup_c4 = _commit(
+                repo,
+                {"shared.txt": "main-shared\n", "sup.txt": "4\n"},
+                "fix: supersede c1 (#8104)",
+            )
+            c5_later = _commit(repo, {"c5.txt": "5\n"}, "feat: later tail commit (#8105)")
+            _ok(repo, "checkout", "main")
+            main_sha = _commit(
+                repo,
+                {"shared.txt": "main-shared\n", "att_conflict.txt": "main-conflict\n"},
+                "hotfix on main",
+            )
+
+            bare_isolated = {
+                "commit": {"sha": bare0},
+                "pr_number": None,
+                "pr_meta": None,
+                "confirmed_bare_commit": True,
+                "reason": "bare_commit_no_pr",
+            }
+            attest_item = _verified_pr_item(attest_bad, 8103, body=attest_body)
+            sup_item = _verified_pr_item(sup_c4, 8104, supersedes=[c1])
+            c5_item = _verified_pr_item(c5_later, 8105)
+
+            def _run_audit(shas):
+                out = []
+                for sha, item in ((attest_bad, attest_item), (sup_c4, sup_item), (c5_later, c5_item)):
+                    if sha in shas:
+                        out.append(item)
+                return out, []
+
+            batch_state: Dict[str, Any] = {}
+            base_sha, replayed, replay_ej = _initialize_and_top_up_staging_branch(
+                object(), str(repo), main_sha, "release/2026-12-18", "staging/p1-2a",
+                "refs/heads/release/2026-12-18",
+                cut_sha=attest_bad, partial_batch=True,
+                raw_commit_shas=[bare0, c1, c2, attest_bad, sup_c4, c5_later],
+                already_replayed_shas=set(),
+                commit_shas=[bare0, c1, c2, attest_bad],
+                commit_shas_count=4,
+                verified_integrated=[
+                    _verified_pr_item(c1, 8101),
+                    _verified_pr_item(c2, 8102),
+                    attest_item,
+                ],
+                unverified_integrated=[bare_isolated],
+                isolated_unverified=[bare_isolated],
+                effective_max=4,
+                isolate_unverified=True,
+                ejected=[],
+                batch_state=batch_state,
+                run_audit_fn=_run_audit,
+                initialize_staging_branch_fn=rti.initialize_staging_branch,
+                eject_replay_failures_fn=lambda *_a, **_kw: None,
+            )
+
+            # bare0 + attest_bad rolled back atomically; c1 + sup_c4 survive; c2 remains cap-deferred;
+            # c5_later MUST NOT be pulled in by _top_up_replayed_slots() past deferred c2.
+            self.assertEqual([item["commit"]["sha"] for item in replayed], [c1, sup_c4])
+            ej_shas = {e.get("commit") for e in replay_ej}
+            self.assertIn(attest_bad, ej_shas)
+            self.assertIn(bare0, ej_shas)
+            self.assertEqual(batch_state.get("cap_deferred_commits"), [c2])
+            self.assertTrue(batch_state.get("partial_batch"))
+            self.assertTrue(batch_state.get("prefix_truncated"))
+            files = _tree_files(repo, base_sha)
+            self.assertIn("c1_keep.txt", files)
+            self.assertIn("sup.txt", files)
+            self.assertNotIn("bare0.txt", files)
+            self.assertNotIn("c2.txt", files)
+            self.assertNotIn("c5.txt", files)
+
+    def test_full_atomic_rollback_clears_stale_replay_cap_deferred(self) -> None:
+        """P1-2(b): Full rollback to main_sha with empty replayed must clear stale replay_cap_deferred."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base = _commit(repo, {"att_conflict.txt": "base\n"}, "base")
+            _ok(repo, "checkout", "-b", "release/2026-12-18", base)
+            bare0 = _commit(repo, {"bare0.txt": "bare0\n"}, "chore: bare pos 0")
+            c1 = _commit(repo, {"c1.txt": "1\n"}, "feat: c1 (#8201)")
+            attest_body = _attestation_block([bare0], reason="audit bare0")
+            attest_bad = _commit(
+                repo,
+                {"att_conflict.txt": "release-conflict\n"},
+                f"chore: conflicting attestor (#8202)\n\n{attest_body}",
+            )
+            _ok(repo, "checkout", "main")
+            main_sha = _commit(repo, {"att_conflict.txt": "main-conflict\n"}, "hotfix on main")
+
+            run_git = lambda args: _git(repo, *args)
+            bare_item = {
+                "commit": {"sha": bare0},
+                "pr_number": None,
+                "attested_by_pr": 8202,
+            }
+            c1_item = _verified_pr_item(c1, 8201)
+            attest_item = _verified_pr_item(attest_bad, 8202, body=attest_body)
+
+            replay_cap_deferred: List[str] = []
+            init_kwargs: Dict[str, Any] = {
+                "has_unverified": True,
+                "convergence_ref": "refs/heads/release/2026-12-18",
+                "max_replayed": 2,
+                "cap_deferred_out": replay_cap_deferred,
+            }
+            base_sha, replayed, replay_ej = rti.initialize_staging_branch(
+                "staging/p1-2b", main_sha, [bare_item, c1_item, attest_item], run_git, **init_kwargs,
+            )
+            # Pass 1 deferred c1 because bare0 + required attest_bad hit max_replayed=2.
+            self.assertEqual(replay_cap_deferred, [c1])
+            self.assertEqual([it["commit"]["sha"] for it in replayed], [bare0])
+
+            rolled_base, rolled_replayed, rolled_ej = rollback_unpaired_replayed_commits(
+                "staging/p1-2b", main_sha, base_sha, replayed, replay_ej,
+                rti.initialize_staging_branch, run_git, init_kwargs,
+            )
+            self.assertEqual(rolled_base, main_sha)
+            self.assertEqual(rolled_replayed, [])
+            self.assertEqual(replay_cap_deferred, [])
+            ej_shas = {e.get("commit") for e in rolled_ej}
+            self.assertIn(bare0, ej_shas)
+            self.assertIn(attest_bad, ej_shas)
 
 
 if __name__ == "__main__":

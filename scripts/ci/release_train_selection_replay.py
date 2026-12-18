@@ -1,7 +1,6 @@
 """Cohesive integration-branch replay helpers for release_train_selection.py."""
 from __future__ import annotations
 
-import inspect
 import re
 import subprocess
 import sys
@@ -47,8 +46,10 @@ except ImportError:  # pragma: no cover
 
 try:
     from scripts.ci._release_train_integrated_conflict_guard import invoke_eject_replay_failures
+    from scripts.ci._release_train_integration_sync import _resolve_partial_batch_convergence_ref, bind_staging_init_kwargs, merge_replay_cap_deferred
 except ImportError:  # pragma: no cover
     from _release_train_integrated_conflict_guard import invoke_eject_replay_failures  # type: ignore[no-redef]
+    from _release_train_integration_sync import _resolve_partial_batch_convergence_ref, bind_staging_init_kwargs, merge_replay_cap_deferred  # type: ignore[no-redef]
 try:
     from scripts.ci._release_train_issue_bundle import check_top_up_atomic_units, collect_expected_atomic_units, normalize_prior_ejection_nodes
 except ImportError:  # pragma: no cover
@@ -69,15 +70,6 @@ from release_train_integration import (
 )
 
 _CHERRY_PICK_FOOTER_RE = re.compile(r"(?m)^\(cherry picked from commit ([0-9a-f]{40})\)$")
-_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
-
-
-def _resolve_partial_batch_convergence_ref(run_git: Callable[[Sequence[str]], Any], integration_ref: str, *, partial_batch: bool, cut_sha: Optional[str]) -> Tuple[str, Optional[str]]:
-    """Align partial-batch convergence_ref to cut_sha (Fail-Closed on non-partial/invalid/non-ancestor)."""
-    norm_cut = str(cut_sha or "").strip().lower()
-    if not partial_batch or not _HEX40_RE.fullmatch(norm_cut) or getattr(run_git(["merge-base", "--is-ancestor", norm_cut, integration_ref]), "returncode", 1) != 0:
-        return integration_ref, None
-    return norm_cut, norm_cut
 
 
 class _ReleaseBaseResolver:
@@ -890,19 +882,12 @@ def _initialize_and_top_up_staging_branch(
     # before any replay so a deferred unit can never be replayed out of order.
     verified_integrated, cap_deferred = truncate_prepared_batch(prepared_before_truncation, effective_max)
     cap_deferred_sha_set = {sha.strip().lower() for sha in cap_deferred if sha}
-    cap_deferred_items = [
-        item for item in prepared_before_truncation
-        if str(((item.get("commit") or {}).get("sha")) or "").strip().lower() in cap_deferred_sha_set
-    ]
+    cap_deferred_items = [it for it in prepared_before_truncation if str(((it.get("commit") or {}).get("sha")) or "").strip().lower() in cap_deferred_sha_set]
     if cap_deferred:
         partial_batch = True
         cut_sha = None
         if batch_state is not None:
-            batch_state["partial_batch"] = True
-            batch_state["prefix_truncated"] = True
-            batch_state["full_branch_fast_forward"] = False
-            batch_state["selected_commits"] = len(verified_integrated)
-            batch_state["cap_deferred_commits"] = list(cap_deferred)
+            batch_state.update(partial_batch=True, prefix_truncated=True, full_branch_fast_forward=False, selected_commits=len(verified_integrated), cap_deferred_commits=list(cap_deferred))
             if not verified_integrated:
                 batch_state["cap_starved"] = True
     run_git = lambda args: subprocess.run(["git", *args], cwd=tmpdir, capture_output=True, text=True, timeout=120)
@@ -960,23 +945,14 @@ def _initialize_and_top_up_staging_branch(
         cap_deferred_items=cap_deferred_items, tail_scan_state=tail_scan_state,
         isolated_unverified=remaining_isolated,
         blocked_attestor_ledger=(batch_state or {}).get("blocked_attestor_ledger") or (),
-        structural_skip_shas=structural_skip_shas,
+        structural_skip_shas=structural_skip_shas, full_convergence_ref=integration_ref,
     )
     replay_cap_deferred: List[str] = []
-    try:
-        init_params = inspect.signature(initialize_staging_branch_fn).parameters
-        if "convergence_ref" in init_params:
-            init_kwargs["convergence_ref"] = effective_convergence_ref
-        if "landed_shas_out" in init_params:
-            init_kwargs["landed_shas_out"] = landed_shas
-        if "max_replayed" in init_params and effective_max > 0:
-            init_kwargs["max_replayed"] = effective_max
-        if "external_later_items_fn" in init_params:
-            init_kwargs["external_later_items_fn"] = tail_supersedes_provider
-        if "cap_deferred_out" in init_params:
-            init_kwargs["cap_deferred_out"] = replay_cap_deferred
-    except (TypeError, ValueError):
-        pass
+    bind_staging_init_kwargs(
+        initialize_staging_branch_fn, init_kwargs, effective_convergence_ref=effective_convergence_ref,
+        landed_shas=landed_shas, effective_max=effective_max, tail_supersedes_provider=tail_supersedes_provider,
+        replay_cap_deferred=replay_cap_deferred, raw_commit_shas=raw_commit_shas,
+    )
     integration_base_sha, replayed_integrated, replay_ejections = initialize_staging_branch_fn(
         staging_branch, main_sha, verified_integrated, run_git, **init_kwargs,
     )
@@ -987,18 +963,8 @@ def _initialize_and_top_up_staging_branch(
         original_verified=verified_integrated,
     )
     topped_up = False
-    if replay_cap_deferred:
-        seen_deferred = {sha.strip().lower() for sha in cap_deferred if sha}
-        for sha in replay_cap_deferred:
-            norm = sha.strip().lower()
-            if norm and norm not in seen_deferred:
-                cap_deferred.append(sha)
-                seen_deferred.add(norm)
-        partial_batch = True
-        aligned_cut_ref = None
-        if batch_state is not None:
-            batch_state.update(partial_batch=True, prefix_truncated=True, full_branch_fast_forward=False,
-                               selected_commits=len(replayed_integrated), cap_deferred_commits=list(cap_deferred))
+    if merge_replay_cap_deferred(cap_deferred, replay_cap_deferred, replayed_integrated, batch_state):
+        partial_batch, aligned_cut_ref = True, None
     if effective_max > 0 and replay_ejections and len(replayed_integrated) < effective_max and not cap_deferred:
         if "convergence_ref" in init_kwargs:
             init_kwargs["convergence_ref"] = integration_ref

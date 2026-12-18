@@ -48,6 +48,7 @@ try:
         _matches_commit_sha,
         _path_exists_in_ref,
         _restore_paths_from_ref,
+        append_pulled_superseders_ordered,
         apply_conflict_reconciliation,
         clear_replay_transient_state,
         eject_unbacked_supersedes_replays,
@@ -65,6 +66,7 @@ except ImportError:  # pragma: no cover
         _matches_commit_sha,
         _path_exists_in_ref,
         _restore_paths_from_ref,
+        append_pulled_superseders_ordered,
         apply_conflict_reconciliation,
         clear_replay_transient_state,
         eject_unbacked_supersedes_replays,
@@ -764,10 +766,16 @@ def replay_verified_commits(
     landed_shas_out: Optional[set[str]] = None,
     external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
     cap_deferred_out: Optional[List[str]] = None,
+    commit_order: Optional[Mapping[str, int]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Cherry-pick audited commits in order; isolate conflicts and keep later commits eligible."""
     replayed: List[Dict[str, Any]] = []
     ejected: List[Dict[str, Any]] = []
+    order_map = (
+        {str(k).strip().lower(): int(v) for k, v in commit_order.items() if str(k).strip()}
+        if commit_order
+        else None
+    )
     check_convergence, base_had_conflict, base_conflict_set, base_head = _init_convergence_baseline(
         convergence_ref, run_git
     )
@@ -828,6 +836,8 @@ def replay_verified_commits(
                 and csha not in queued_shas
                 and csha not in excluded
             ]
+        if external_later_items_fn is not None and getattr(external_later_items_fn, "full_convergence_ref", None):
+            setattr(_filtered_external_later, "full_convergence_ref", getattr(external_later_items_fn, "full_convergence_ref"))
 
         idx = 0
         while idx < len(items_to_replay):
@@ -871,18 +881,9 @@ def replay_verified_commits(
             credited_sup = supersedes_credit.get(raw_sha)
             if credited_sup:
                 required_superseder_shas.add(str(credited_sup).strip().lower())
-            for sup_item in pulled_superseders:
-                sup_sha = _item_commit_sha(sup_item)
-                sup_sha_l = sup_sha.lower()
-                if sup_sha_l and sup_sha_l not in queued_shas:
-                    items_to_replay.append(sup_item)
-                    queued_shas.add(sup_sha_l)
-                    emit_conflict_reconciliation_audit(
-                        "conflict_reconciliation_supersedes_pulled_tail",
-                        commit_sha=raw_sha,
-                        supersedes_commit=sup_sha,
-                        supersedes_pr=sup_item.get("pr_number"),
-                    )
+            append_pulled_superseders_ordered(
+                items_to_replay, idx, raw_sha, pulled_superseders, queued_shas, order_map,
+            )
             idx += 1
         if check_convergence and convergence_ref and replayed:
             isolated = _isolate_convergence_conflicts(
