@@ -47,9 +47,11 @@ except ImportError:  # pragma: no cover
 try:
     from scripts.ci._release_train_integrated_conflict_guard import invoke_eject_replay_failures
     from scripts.ci._release_train_integration_sync import _resolve_partial_batch_convergence_ref, bind_staging_init_kwargs, merge_replay_cap_deferred
+    from scripts.ci._release_train_tree_prefix_skip import _find_tree_equivalent_squash_prefix_shas
 except ImportError:  # pragma: no cover
     from _release_train_integrated_conflict_guard import invoke_eject_replay_failures  # type: ignore[no-redef]
     from _release_train_integration_sync import _resolve_partial_batch_convergence_ref, bind_staging_init_kwargs, merge_replay_cap_deferred  # type: ignore[no-redef]
+    from _release_train_tree_prefix_skip import _find_tree_equivalent_squash_prefix_shas  # type: ignore[no-redef]
 try:
     from scripts.ci._release_train_issue_bundle import check_top_up_atomic_units, collect_expected_atomic_units, normalize_prior_ejection_nodes
 except ImportError:  # pragma: no cover
@@ -230,9 +232,18 @@ def _find_already_replayed_shas(
     mb_target: str,
     *,
     candidate_shas: Optional[set[str]] = None,
+    raw_commit_shas: Optional[Sequence[str]] = None,
 ) -> set[str]:
-    """Identify original commit SHAs already cherry-picked verbatim onto main_sha."""
+    """Identify original commit SHAs already replayed verbatim or squash-covered onto main_sha."""
     already_replayed_shas: set[str] = set()
+    if raw_commit_shas:
+        tree_prefix_shas = _find_tree_equivalent_squash_prefix_shas(
+            tmpdir, main_sha, raw_commit_shas,
+        )
+        if candidate_shas is not None:
+            already_replayed_shas.update(sha for sha in tree_prefix_shas if sha in candidate_shas)
+        else:
+            already_replayed_shas.update(tree_prefix_shas)
     merge_base = gh._run(["git", "merge-base", main_sha, mb_target], cwd=tmpdir).strip()
     if merge_base == main_sha:
         return already_replayed_shas
@@ -245,6 +256,8 @@ def _find_already_replayed_shas(
         message = gh._run(["git", "show", "-s", "--format=%B", replayed_sha], cwd=tmpdir)
         for original_sha in _CHERRY_PICK_FOOTER_RE.findall(message):
             if candidate_shas is not None and original_sha not in candidate_shas:
+                continue
+            if original_sha in already_replayed_shas:
                 continue
             replayed_patch = _compute_verbatim_patch_id(gh, tmpdir, replayed_sha, patch_ids)
             if replayed_patch and replayed_patch == _compute_verbatim_patch_id(gh, tmpdir, original_sha, patch_ids):

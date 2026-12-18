@@ -466,7 +466,11 @@ def audit_and_replay_integration_branch(
     lookup_cache = IntegrationLookupCache()
     raw_commit_shas, bridge_expanded = _collect_raw_integration_commits(gh, tmpdir, main_sha, today_branch, integration_ref, lookup_cache, base_resolver)
     mb_target = raw_commit_shas[0] if raw_commit_shas else integration_ref
-    already_replayed_shas = _find_already_replayed_shas(gh, tmpdir, main_sha, mb_target, candidate_shas=set(raw_commit_shas))
+    already_replayed_shas = _find_already_replayed_shas(
+        gh, tmpdir, main_sha, mb_target,
+        candidate_shas=set(raw_commit_shas),
+        raw_commit_shas=raw_commit_shas,
+    )
     for sha in raw_commit_shas:
         if sha not in already_replayed_shas and _is_clean_main_convergence_merge(
             sha, repo_dir=tmpdir, main_sha=main_sha,
