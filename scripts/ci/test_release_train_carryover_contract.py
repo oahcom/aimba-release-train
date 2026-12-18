@@ -19,13 +19,11 @@ from scripts.ci.release_train_phase2 import (
     run_phase2_promotion,
 )
 from scripts.ci.release_train_selection import CST
+from scripts.ci._test_git_gh_helpers import run_git
 
 
 def _git(cwd: Path, *args: str) -> str:
-    proc = subprocess.run(["git", *args], cwd=cwd, text=True, capture_output=True)
-    if proc.returncode != 0:
-        raise AssertionError(f"git {' '.join(args)} failed: {proc.stderr}")
-    return proc.stdout.strip()
+    return run_git(cwd, *args, check=True).stdout.strip()
 
 
 class TestBaselineDigestAndCarryoverContract(unittest.TestCase):

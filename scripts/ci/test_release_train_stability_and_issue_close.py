@@ -15,6 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 from unittest import mock
+from scripts.ci._test_git_gh_helpers import run_git
 
 _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
@@ -48,20 +49,11 @@ from release_train_selection_replay import _top_up_replayed_slots
 
 
 def _git(cwd: Path, *args: str, env: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=str(cwd),
-        text=True,
-        capture_output=True,
-        env=env,
-    )
+    return run_git(cwd, *args, env=env)
 
 
 def _git_ok(cwd: Path, *args: str, env: Optional[Dict[str, str]] = None) -> str:
-    proc = _git(cwd, *args, env=env)
-    if proc.returncode != 0:
-        raise AssertionError(f"git {' '.join(args)} failed: {proc.stderr or proc.stdout}")
-    return proc.stdout.strip()
+    return run_git(cwd, *args, check=True, env=env).stdout.strip()
 
 
 class TestMainExit2StormGuard(unittest.TestCase):

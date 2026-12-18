@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
 from unittest import mock
+from scripts.ci._test_git_gh_helpers import run_git
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -49,12 +50,8 @@ def _freeze_cst_clock(frozen_now: datetime):
         yield
 
 
-
 def _git(cwd: Path, *args: str) -> str:
-    proc = subprocess.run(["git", *args], cwd=cwd, text=True, capture_output=True)
-    if proc.returncode != 0:
-        raise AssertionError(f"git {' '.join(args)} failed: {proc.stderr}")
-    return proc.stdout.strip()
+    return run_git(cwd, *args, check=True).stdout.strip()
 
 
 def _init_local_repo(root: Path, *, create_today: Optional[str] = None) -> tuple[Path, Path, str]:

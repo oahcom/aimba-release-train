@@ -32,44 +32,25 @@ from scripts.ci.release_train_selection_replay import (
     _initialize_and_top_up_staging_branch,
     _top_up_replayed_slots,
 )
+from scripts.ci._test_git_gh_helpers import commit_files, init_git_repo, make_attestation_block, run_git
 
 
 def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=str(cwd),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    return run_git(cwd, *args)
 
 
 def _ok(cwd: Path, *args: str) -> str:
-    res = _git(cwd, *args)
-    if res.returncode != 0:
-        raise AssertionError(f"git {args} failed: {res.stderr or res.stdout}")
-    return res.stdout.strip()
+    return run_git(cwd, *args, check=True).stdout.strip()
 
 
 def _init_repo(cwd: Path) -> None:
-    _ok(cwd, "init", "-b", "main")
-    _ok(cwd, "config", "user.name", "Test")
-    _ok(cwd, "config", "user.email", "test@local")
+    init_git_repo(cwd, name="Test", email="test@local")
 
 
-def _commit(cwd: Path, files: dict[str, str], msg: str) -> str:
-    for rel, content in files.items():
-        p = cwd / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content, encoding="utf-8")
-    _ok(cwd, "add", "-A")
-    _ok(cwd, "commit", "-m", msg)
-    return _ok(cwd, "rev-parse", "HEAD")
+_commit = commit_files
 
 
-def _attestation_block(shas: list[str]) -> str:
-    payload = {"version": 1, "attested_commits": shas, "reason": "audited"}
-    return f"<!-- aimba-retroactive-attestation: {json.dumps(payload)} -->"
+_attestation_block = make_attestation_block
 
 
 def _issue_meta(pr_num: int, issues: list[int], **extra) -> dict:
@@ -472,7 +453,6 @@ class TestPR371BlindReviewFixes(unittest.TestCase):
             self.assertTrue(batch_state.get("partial_batch"))
             self.assertFalse((repo / "a.txt").exists())
             self.assertFalse((repo / "b.txt").exists())
-
 
 
     def test_r2_5_cap_starved_preserves_truncation_flags_and_blocks_run_release_train(self) -> None:

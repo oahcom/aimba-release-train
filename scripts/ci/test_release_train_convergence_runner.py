@@ -29,11 +29,11 @@ from scripts.ci.release_train_convergence import enforce_replayed_pair_atomicity
 from scripts.ci.release_train_turbo import CycleOutcome, TurboSupervisor, WorkIdentity
 from scripts.ci._release_train_turbo_helpers import classify_retry_outcome_impl
 from scripts.ci._release_train_integration_helpers import _has_hard_non_convergeable_label
+from scripts.ci._test_git_gh_helpers import run_git
 
 
 def _git(cwd: Path, *args: str) -> str:
-    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True)
-    return proc.stdout.strip()
+    return run_git(cwd, *args, check=True).stdout.strip()
 
 
 class _TestRepo:

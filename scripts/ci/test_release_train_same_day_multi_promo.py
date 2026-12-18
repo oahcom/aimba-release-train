@@ -9,6 +9,7 @@ import unittest
 from datetime import date, datetime, timezone
 from pathlib import Path
 from unittest import mock
+from scripts.ci._test_git_gh_helpers import run_git
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -22,10 +23,7 @@ from scripts.ci.release_train_phase2 import run_phase2_promotion  # noqa: E402
 
 
 def _git(cwd: Path, *args: str) -> str:
-    proc = subprocess.run(["git", *args], cwd=cwd, text=True, capture_output=True)
-    if proc.returncode != 0:
-        raise AssertionError(f"git {' '.join(args)} failed: {proc.stderr}")
-    return proc.stdout.strip()
+    return run_git(cwd, *args, check=True).stdout.strip()
 
 
 class _FakePhase2GH:

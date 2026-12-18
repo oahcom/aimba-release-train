@@ -12,52 +12,26 @@ from typing import Any, Dict, List, Sequence, Tuple
 from scripts.ci import release_train_git_utils as rtgu
 from scripts.ci._release_train_attestation_helpers import apply_retroactive_pr_attestations
 from scripts.ci.release_train_integration import audit_integrated_commits
+from scripts.ci._test_git_gh_helpers import commit_files, init_git_repo, make_attestation_block, run_git
 
 
 def _run_git(repo: Path, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=str(repo),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    return run_git(repo, *args)
 
 
 def _ok(repo: Path, *args: str) -> str:
-    proc = _run_git(repo, args)
-    if proc.returncode != 0:
-        raise AssertionError(f"git {' '.join(args)} failed: {proc.stderr or proc.stdout}")
-    return proc.stdout.strip()
+    return run_git(repo, *args, check=True).stdout.strip()
 
 
-def _init_repo(tmp: Path) -> Tuple[Path, str]:
-    repo = tmp / "repo"
-    repo.mkdir()
-    _ok(repo, "init", "-b", "main")
-    _ok(repo, "config", "user.name", "Tester")
-    _ok(repo, "config", "user.email", "tester@example.invalid")
-    (repo / "base.txt").write_text("base\n", encoding="utf-8")
-    _ok(repo, "add", ".")
-    _ok(repo, "commit", "-m", "base on main")
+def _init_repo(tmp: Path) -> tuple[Path, str]:
+    repo = init_git_repo(tmp / "repo", name="test", email="test@local", initial_files={"base.txt": "base\n"})
     return repo, _ok(repo, "rev-parse", "HEAD")
 
 
-def _attestation_block(shas: List[str], *, reason: str = "audited") -> str:
-    payload = {"version": 1, "attested_commits": shas, "reason": reason}
-    return f"<!-- aimba-retroactive-attestation: {json.dumps(payload)} -->"
+_attestation_block = make_attestation_block
 
 
-def _commit(repo: Path, files: Dict[str, str], message: str) -> str:
-    for rel, content in files.items():
-        (repo / rel).write_text(content, encoding="utf-8")
-    _ok(repo, "add", "-A")
-    _ok(repo, "-c", "user.name=Tester", "-c", "user.email=tester@example.invalid", "commit", "-m", message)
-    return _ok(repo, "rev-parse", "HEAD")
-
-
-
-
+_commit = commit_files
 
 
 class Tier3SupersedesAndAttestationTests(unittest.TestCase):
@@ -365,7 +339,6 @@ class Tier3SupersedesAndAttestationTests(unittest.TestCase):
         )
 
 
-
 class EndToEndP0RegressionTests(unittest.TestCase):
     def _p0_1_fixture(self, tmp: str) -> Dict[str, Any]:
         repo, main_sha = _init_repo(Path(tmp))
@@ -644,7 +617,6 @@ class EndToEndP0RegressionTests(unittest.TestCase):
             self.assertIn("a.txt", staged_files)
             self.assertIn("b.txt", staged_files)
             self.assertNotIn("u.txt", staged_files)
-
 
 
 if __name__ == "__main__":

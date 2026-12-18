@@ -23,6 +23,7 @@ from scripts.ci.release_train_selection_replay import (
     _find_already_replayed_shas,
     _resolve_unverified_isolation,
 )
+from scripts.ci._test_git_gh_helpers import commit_files, init_git_repo, make_attestation_block, run_git
 
 REL_BRANCH = "release/2026-12-17"
 REL_REF = f"refs/heads/{REL_BRANCH}"
@@ -30,8 +31,7 @@ ATTESTOR_PR = 4187
 
 
 def _attestation_block(shas: List[str]) -> str:
-    payload = {"version": 1, "attested_commits": list(shas)}
-    return f"<!-- aimba-retroactive-attestation: {json.dumps(payload)} -->"
+    return make_attestation_block(shas, reason=None)
 
 
 def _sha_of(item: Dict[str, Any]) -> str:
@@ -41,11 +41,7 @@ def _sha_of(item: Dict[str, Any]) -> str:
 
 class _RealGitRepo:
     def __init__(self, root: Path) -> None:
-        self.work = root / "work"
-        subprocess.run(["git", "init", "-q", "-b", "main", str(self.work)], check=True, capture_output=True)
-        self.git("config", "user.name", "ART DAG Bridge Test")
-        self.git("config", "user.email", "art-dag-bridge@example.invalid")
-        self.git("config", "commit.gpgsign", "false")
+        self.work = init_git_repo(root / "work", name="ART DAG Bridge Test", email="art-dag-bridge@example.invalid")
         self.base = self.commit("base.txt", "base\n", "chore: base")
         self.git("checkout", "-q", "-b", REL_BRANCH)
         self.release_a = self.commit("release_a.txt", "a\n", "feat: release side change (#4100)")
@@ -62,19 +58,13 @@ class _RealGitRepo:
         self.release_tip = self.git("rev-parse", "HEAD")
 
     def git(self, *args: str) -> str:
-        proc = subprocess.run(["git", *args], cwd=self.work, text=True, capture_output=True)
-        if proc.returncode != 0:
-            raise AssertionError(f"git {' '.join(args)} failed: {proc.stderr or proc.stdout}")
-        return proc.stdout.strip()
+        return run_git(self.work, *args, check=True).stdout.strip()
 
     def run_git(self, args: Any) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(["git", *args], cwd=self.work, text=True, capture_output=True, timeout=120)
+        return run_git(self.work, *args)
 
     def commit(self, filename: str, content: str, message: str) -> str:
-        (self.work / filename).write_text(content, encoding="utf-8")
-        self.git("add", filename)
-        self.git("commit", "-q", "-m", message)
-        return self.git("rev-parse", "HEAD")
+        return commit_files(self.work, {filename: content}, message)
 
 
 class _GhLocal:

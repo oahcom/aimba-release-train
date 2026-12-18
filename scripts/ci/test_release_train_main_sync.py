@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 from unittest import mock
+from scripts.ci._test_git_gh_helpers import run_git
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
@@ -29,8 +30,7 @@ REQUIRED_CHECKS = (
 
 
 def _git(cwd: Path, *args: str) -> str:
-    proc = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=True)
-    return proc.stdout.strip()
+    return run_git(cwd, *args, check=True).stdout.strip()
 
 
 def _init_test_repos() -> tuple[Path, Path, Path]:

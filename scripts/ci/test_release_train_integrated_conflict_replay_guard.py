@@ -6,6 +6,7 @@ import sys
 from types import SimpleNamespace
 from pathlib import Path
 import pytest
+from scripts.ci._test_git_gh_helpers import run_git
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
@@ -203,9 +204,8 @@ def test_conflict_escalation_threshold_env_bounded_and_fail_closed(monkeypatch, 
             icg._resolve_integrated_conflict_escalation_threshold()
 
 
-def _git(repo: Path, *args: str) -> str:
-    proc = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=True)
-    return proc.stdout.strip()
+def _git(cwd: Path, *args: str) -> str:
+    return run_git(cwd, *args, check=True).stdout.strip()
 
 
 def test_phase0_real_git_repo_e2e_eject_replay_failures_escalates_needs_owner_triage(monkeypatch, tmp_path: Path):

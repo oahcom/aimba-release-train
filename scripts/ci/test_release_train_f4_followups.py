@@ -14,29 +14,18 @@ from scripts.ci._release_train_conflict_reconciliation import _item_commit_sha
 from scripts.ci.release_train_git_utils import _replay_commit_into, replay_verified_commits
 from scripts.ci.release_train_integration import audit_integrated_commits
 from scripts.ci.release_train_selection_replay import _initialize_and_top_up_staging_branch
+from scripts.ci._test_git_gh_helpers import commit_files, make_attestation_block, run_git
 
 
 def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args], cwd=str(cwd), capture_output=True, text=True, check=False,
-    )
+    return run_git(cwd, *args)
 
 
 def _ok(cwd: Path, *args: str) -> str:
-    proc = _git(cwd, *args)
-    if proc.returncode != 0:
-        raise AssertionError(f"git {' '.join(args)} failed: {proc.stderr or proc.stdout}")
-    return proc.stdout.strip()
+    return run_git(cwd, *args, check=True).stdout.strip()
 
 
-def _commit(cwd: Path, files: dict[str, str], message: str) -> str:
-    for rel, content in files.items():
-        path = cwd / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
-    _ok(cwd, "add", "-A")
-    _ok(cwd, "-c", "user.name=test", "-c", "user.email=test@local", "commit", "-m", message)
-    return _ok(cwd, "rev-parse", "HEAD")
+_commit = commit_files
 
 
 def _init(cwd: Path) -> None:
@@ -58,13 +47,10 @@ def _superseding_item(sha: str, pr_number: int, supersedes: list[str]) -> dict:
     }
 
 
-def _attestation_block(shas: list[str]) -> str:
-    payload = {"version": 1, "attested_commits": shas, "reason": "audited"}
-    return f"<!-- aimba-retroactive-attestation: {json.dumps(payload)} -->"
+_attestation_block = make_attestation_block
 
 
 class F4FollowupTests(unittest.TestCase):
-
 
 
     def test_convergence_isolation_reset_clears_supersedes_credit(self) -> None:
@@ -256,9 +242,6 @@ class F5ClosureTests(unittest.TestCase):
             self.assertIn(second_victim.lower(), ejected_shas, f"ejected={ejected}")
             self.assertEqual(_ok(repo, "rev-parse", "HEAD"), hotfix)
             self.assertEqual(_ok(repo, "status", "--porcelain"), "")
-
-
-
 
 
 if __name__ == "__main__":

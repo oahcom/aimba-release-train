@@ -28,6 +28,7 @@ from scripts.ci.release_train_integration import (
 from scripts.ci.release_train_evidence import verify_rebased_review_evidence
 from scripts.ci.release_train_promotion_split import PromotionCandidate, isolate_and_build_promotion_head
 from scripts.ci.release_train_selection import audit_and_replay_integration_branch
+from scripts.ci._test_git_gh_helpers import commit_files
 
 
 def _git(cwd: Path, *args: str, input_text: str | None = None) -> str:
@@ -39,10 +40,7 @@ def _git(cwd: Path, *args: str, input_text: str | None = None) -> str:
 
 
 def _commit_file(repo: Path, name: str, content: str, msg: str) -> str:
-    (repo / name).write_text(content, encoding="utf-8")
-    _git(repo, "add", name)
-    _git(repo, "commit", "-qm", msg)
-    return _git(repo, "rev-parse", "HEAD")
+    return commit_files(repo, {name: content}, msg)
 
 
 def _build_so_mcp_db(
@@ -519,7 +517,6 @@ class Fix3MergeHeadAndPointerEvidenceTests(unittest.TestCase):
         )
         self.assertTrue(ok, reason)
         self.assertEqual(via, "rebase_tree_equivalence")
-
 
 
 class Fix4BridgeMergeTests(unittest.TestCase):
