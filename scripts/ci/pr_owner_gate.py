@@ -1222,19 +1222,14 @@ def _default_run_owner_review(
             last_prep_truncated = False
             diff_summary = ""
             if changed_files:
-                try:
-                    diff_summary = pr_preflight_cli._git_diff_stat(
-                        repo_root,
-                        base_sha,
-                        head_sha,
-                        resolved=True,
-                        deadline_monotonic=cycle_deadline,
-                        clock_fn=clock_fn,
-                    )
-                except (PreDispatchBudgetExhaustedError, TimeoutError, subprocess.TimeoutExpired):
-                    raise
-                except (ValueError, subprocess.CalledProcessError):
-                    diff_summary = ""
+                diff_summary = pr_preflight_cli._git_diff_stat(
+                    repo_root,
+                    base_sha,
+                    head_sha,
+                    resolved=True,
+                    deadline_monotonic=cycle_deadline,
+                    clock_fn=clock_fn,
+                )
             plan_kw: dict[str, Any] = {
                 "repo": repo, "repo_root": repo_root, "pr_number": pr_number, "base_sha": base_sha, "head_sha": head_sha,
                 "changed_files": changed_files, "pr_title": str(pr.get("title") or ""),
