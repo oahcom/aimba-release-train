@@ -240,6 +240,104 @@ class TestPrOwnerGateAndWave1BArchitecture(unittest.TestCase):
                 self.assertEqual(len(removed), want_rm)
                 self.assertEqual(len(reissued), want_re)
 
+    def test_verify_issue_owner_comments_fenced_conflict_trailing_and_malformed_diagnostics(self) -> None:
+        sha = "d" * 40
+        sid = "55555555-5555-4555-8555-555555555555"
+        approve_block = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: B\n"
+            f"release_sha: {sha}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: verified diff and tests cleanly across module\n"
+        )
+        reject_block = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: B\n"
+            f"release_sha: {sha}\n"
+            f"session_id: {sid}\n"
+            "verdict: REJECT\n"
+            "rejected_prs: #4230\n"
+            "summary: found regression in scripts/ci/owner_verdict.py\n"
+        )
+
+        # 1. Unfenced APPROVE + fenced REJECT must Fail-Closed before verify_owner_session_fn is called
+        verify_calls: list[str] = []
+        diags_conflict: list[dict] = []
+        conflict_res = pog.verify_issue_owner_comments(
+            [{"body": f"{approve_block}\n\n```text\n{reject_block}```\n"}],
+            owner_id="B",
+            stage="module",
+            round_num=1,
+            last_good_sha=sha,
+            session_db="/tmp/unused.sqlite3",
+            expected_prompt_sha="0" * 64,
+            verify_owner_session_fn=lambda *a, **kw: (verify_calls.append(a[1]) or (True, "ok")),
+            approval_diagnostics=diags_conflict,
+        )
+        self.assertEqual(verify_calls, [])
+        self.assertEqual(len(conflict_res), 1)
+        self.assertEqual(conflict_res[0].verdict, ov.VERDICT_UNKNOWN)
+        self.assertEqual(conflict_res[0].bug_code, ov.BUG_CODE_CONFLICTING_VERDICT)
+        self.assertEqual(len(diags_conflict), 1)
+        self.assertEqual(diags_conflict[0]["bug_code"], ov.BUG_CODE_CONFLICTING_VERDICT)
+
+        # 2. Valid trailing fenced APPROVE and REJECT extract session_id and invoke verify_owner_session_fn
+        for verdict_label, block, want_verdict in (
+            ("trailing_fenced_approve", approve_block, ov.VERDICT_APPROVE),
+            ("trailing_fenced_reject", reject_block, ov.VERDICT_REJECT),
+        ):
+            with self.subTest(trailing_case=verdict_label):
+                seen_sids: list[str] = []
+                diags_ok: list[dict] = []
+                res = pog.verify_issue_owner_comments(
+                    [{"body": f"Review summary.\n\n```yaml\n{block}```\n"}],
+                    owner_id="B",
+                    stage="module",
+                    round_num=1,
+                    last_good_sha=sha,
+                    session_db="/tmp/unused.sqlite3",
+                    expected_prompt_sha="0" * 64,
+                    verify_owner_session_fn=lambda _db, s, *_a, **_kw: (seen_sids.append(s) or True, "ok"),
+                    approval_diagnostics=diags_ok,
+                )
+                self.assertEqual(seen_sids, [sid])
+                self.assertEqual(len(res), 1)
+                self.assertEqual(res[0].verdict, want_verdict)
+                self.assertEqual(res[0].session_id, sid)
+                self.assertEqual(diags_ok, [])
+
+        # 3. Malformed trailing fenced comment targeting same (owner_id, last_good_sha) must not be swallowed
+        malformed_trailing = (
+            "Review summary.\n\n```yaml\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: B\n"
+            f"release_sha: {sha}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: lgtm\n"
+            "```\n"
+        )
+        diags_malformed: list[dict] = []
+        malformed_res = pog.verify_issue_owner_comments(
+            [{"body": malformed_trailing}],
+            owner_id="B",
+            stage="module",
+            round_num=1,
+            last_good_sha=sha,
+            session_db="/tmp/unused.sqlite3",
+            expected_prompt_sha="0" * 64,
+            verify_owner_session_fn=lambda *a, **kw: (True, "ok"),
+            approval_diagnostics=diags_malformed,
+        )
+        self.assertEqual(len(malformed_res), 1)
+        self.assertEqual(malformed_res[0].verdict, ov.VERDICT_UNKNOWN)
+        self.assertEqual(malformed_res[0].bug_code, ov.BUG_CODE_MALFORMED_APPROVAL_BLOCK)
+        self.assertEqual(len(diags_malformed), 1)
+        self.assertEqual(diags_malformed[0]["bug_code"], ov.BUG_CODE_MALFORMED_APPROVAL_BLOCK)
+
 
 if __name__ == "__main__":
     unittest.main()
