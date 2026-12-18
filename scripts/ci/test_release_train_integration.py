@@ -679,7 +679,10 @@ class LocalGitReplayTests(unittest.TestCase):
             new_head = _top_up_replayed_slots(
                 None, str(repo), [c1, c2, c4, c5], set(), 2, replayed, ejected,
                 effective_max=2, convergence_ref=release_sha,
-                run_audit_fn=lambda shas: ([{"commit": {"sha": s}, "pr_number": by_sha[s]} for s in shas], []),
+                run_audit_fn=lambda shas: (
+                    [{"commit": {"sha": s}, "pr_number": by_sha[s], "pr_meta": {"number": by_sha[s]}} for s in shas],
+                    [],
+                ),
                 run_git=run_git, batch_state=batch_state,
             )
             self.assertIsNotNone(new_head)
@@ -742,7 +745,10 @@ class LocalGitReplayTests(unittest.TestCase):
             integration_branch="release/2026-12-11",
         )
         self.assertEqual(verified, [])
-        self.assertEqual(unverified, [])
+        self.assertEqual(len(unverified), 1)
+        self.assertEqual(unverified[0]["commit"]["sha"], sha)
+        self.assertEqual(unverified[0]["reason"], "blocked_attestor:release-ejected")
+        self.assertIs(unverified[0]["blocked_attestor"], True)
         self.assertEqual(verify_calls, [])
 
         # Once the label is removed, the train audits it again normally

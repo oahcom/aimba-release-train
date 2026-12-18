@@ -34,7 +34,11 @@ class PrefixTruncatedVsIsolatedTests(unittest.TestCase):
         self.assertEqual(len(commits), 2)
         self.assertFalse(pb)
         self.assertIsNone(cut)
-        self.assertEqual(state_full, {"partial_batch": False, "total_pending_commits": 2, "selected_commits": 2})
+        self.assertEqual(
+            state_full,
+            {"partial_batch": False, "total_pending_commits": 2, "selected_commits": 2,
+             "structural_skip_commits": 0, "structural_skip_shas": []},
+        )
 
         verified = [{"pr_meta": {"number": 101}, "commit": {"sha": "a" * 40}}]
         unverified = [{"pr_meta": {"number": 102}, "commit": {"sha": "b" * 40}, "reason": "bad evidence"}]

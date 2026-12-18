@@ -1,6 +1,7 @@
 """Cohesive integration-branch replay helpers for release_train_selection.py."""
 from __future__ import annotations
 
+import inspect
 import re
 import subprocess
 import sys
@@ -17,10 +18,33 @@ sys.modules.setdefault("scripts.ci.release_train_selection_replay", sys.modules[
 
 try:
     from scripts.ci.release_train_common import is_positive_int
-    from scripts.ci._release_train_attested_replay import prepare_staging_attested_batch, rollback_unpaired_replayed_commits
+    from scripts.ci._release_train_attested_replay import (
+        _can_bridge_already_replayed_commits,
+        filter_remaining_isolated,
+        prepare_staging_attested_batch,
+        resolve_staging_integration_ref,
+        rollback_unpaired_replayed_commits,
+        split_blocked_attestor_ledger,
+        split_structural_skips,
+        truncate_prepared_batch,
+    )
 except ImportError:  # pragma: no cover
     from release_train_common import is_positive_int  # type: ignore[no-redef]
-    from _release_train_attested_replay import prepare_staging_attested_batch, rollback_unpaired_replayed_commits  # type: ignore[no-redef]
+    from _release_train_attested_replay import (  # type: ignore[no-redef]
+        _can_bridge_already_replayed_commits,
+        filter_remaining_isolated,
+        prepare_staging_attested_batch,
+        resolve_staging_integration_ref,
+        rollback_unpaired_replayed_commits,
+        split_blocked_attestor_ledger,
+        split_structural_skips,
+        truncate_prepared_batch,
+    )
+
+try:
+    from scripts.ci._release_train_integrated_conflict_guard import invoke_eject_replay_failures
+except ImportError:  # pragma: no cover
+    from _release_train_integrated_conflict_guard import invoke_eject_replay_failures  # type: ignore[no-redef]
 
 
 
@@ -119,17 +143,25 @@ def _collect_raw_integration_commits(
     lookup_cache: IntegrationLookupCache,
     base_resolver: _ReleaseBaseResolver,
 ) -> Tuple[List[str], bool]:
-    """Collect first-parent commits on integration_ref since main_sha, expanding zero-diff bridges."""
+    """Collect first-parent commits on integration_ref since main_sha, expanding zero-diff bridges.
+
+    Nested zero-diff bridges are expanded recursively: a bridge carries an earlier release branch's
+    first-parent history, and that history can itself contain a bridge. Skipping only one level would
+    leave the inner bridge's carried commits out of the audited list while the inner bridge itself is
+    later classified as a structural skip, so unaudited history could ride the DAG bridge into main.
+    """
     raw_commits = gh._run(
         ["git", "rev-list", "--first-parent", "--reverse", f"{main_sha}..{integration_ref}"],
         cwd=tmpdir,
     )
     raw_commit_shas: List[str] = []
+    seen: set[str] = set()
     bridge_expanded = False
-    for line in raw_commits.splitlines():
-        sha = line.strip()
-        if not sha:
-            continue
+
+    def _expand(sha: str) -> None:
+        nonlocal bridge_expanded
+        if sha in seen:
+            return
         rel_p = _zero_diff_bridge_release_parent(
             sha,
             repo_dir=tmpdir,
@@ -139,16 +171,25 @@ def _collect_raw_integration_commits(
             verify_ancestor_release_base=base_resolver.verify_ancestor_release_base,
         )
         lookup_cache.record_zero_diff_bridge(sha, rel_p is not None)
-        if rel_p and rel_p not in raw_commit_shas:
+        if rel_p:
             carry_out = gh._run(
                 ["git", "rev-list", "--first-parent", "--reverse", f"{main_sha}..{rel_p}"],
                 cwd=tmpdir,
             )
-            carry = [s for ln in carry_out.splitlines() if (s := ln.strip()) and s not in raw_commit_shas]
-            raw_commit_shas.extend(carry)
-            if carry:
+            carry = [s for ln in carry_out.splitlines() if (s := ln.strip())]
+            new_carry = [s for s in carry if s not in seen]
+            if new_carry:
                 bridge_expanded = True
-        raw_commit_shas.append(sha)
+                for carried in new_carry:
+                    _expand(carried)
+        if sha not in seen:
+            seen.add(sha)
+            raw_commit_shas.append(sha)
+
+    for line in raw_commits.splitlines():
+        sha = line.strip()
+        if sha:
+            _expand(sha)
     return raw_commit_shas, bridge_expanded
 
 
@@ -212,22 +253,81 @@ def _verify_partial_batch_boundary(
     raw_commit_shas: Sequence[str],
     commit_shas: Sequence[str],
     already_replayed_shas: set[str],
+    is_bridge: Optional[Callable[[str], bool]] = None,
 ) -> None:
-    """Fail-Closed check that first-parent commit count up to cut_sha matches audited + replayed prefix."""
+    """Fail-Closed check that first-parent commit count up to cut_sha matches audited + replayed + structural prefix."""
     first_parent_count = gh._run(
         ["git", "rev-list", "--first-parent", "--count", f"{main_sha}..{cut_sha}"],
         cwd=tmpdir,
     ).strip()
     cut_index = raw_commit_shas.index(cut_sha)
     replayed_prefix_count = sum(sha in already_replayed_shas for sha in raw_commit_shas[:cut_index + 1])
-    expected_prefix_count = len(commit_shas) + replayed_prefix_count
+    # Zero-diff bridge parents are structural skips: they are not audited commit-by-commit, but
+    # they still occupy a first-parent slot, so the boundary arithmetic must count them.
+    structural_prefix_count = sum(
+        1 for sha in raw_commit_shas[:cut_index + 1]
+        if sha not in already_replayed_shas and (is_bridge is not None and is_bridge(sha))
+    )
+    expected_prefix_count = len(commit_shas) + replayed_prefix_count + structural_prefix_count
     if not first_parent_count.isdigit() or int(first_parent_count) != expected_prefix_count:
         raise RuntimeError(
             "Fail-Closed integration batch boundary mismatch: "
             f"first-parent count={first_parent_count!r}, audited commits={len(commit_shas)}, "
             f"already replayed prefix commits={replayed_prefix_count}, "
+            f"structural skip prefix commits={structural_prefix_count}, "
             f"cut_sha={cut_sha}"
         )
+
+
+def _git_is_ancestor(repo_dir: str, ancestor: str, descendant: str) -> bool:
+    """Fail-closed ancestry check: True/False for rc 0/1, raise on git error."""
+    proc = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", ancestor, descendant],
+        cwd=repo_dir, capture_output=True, text=True, timeout=60,
+    )
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == 1:
+        return False
+    detail = (proc.stderr or proc.stdout or "").strip()
+    raise RuntimeError(
+        f"Fail-Closed: cannot verify ancestry {ancestor[:12]}..{descendant[:12]} "
+        f"(returncode={proc.returncode}): {detail}"
+    )
+
+
+def _structural_skips_in_scope(
+    raw_commit_shas: Sequence[str],
+    already_replayed_shas: set[str],
+    is_bridge: Callable[[str], bool],
+    cut_sha: Optional[str],
+) -> List[str]:
+    """Pending structural skips that belong to this batch: up to and including the cut, or all."""
+    if cut_sha is None:
+        scope = list(raw_commit_shas)
+    else:
+        try:
+            end = list(raw_commit_shas).index(cut_sha)
+        except ValueError as exc:
+            # Fail-Closed: an out-of-scope cut would silently widen the ledger to the whole branch.
+            raise ValueError(
+                f"Fail-Closed: structural-skip scope cut {cut_sha!r} is not an audited commit"
+            ) from exc
+        scope = list(raw_commit_shas[:end + 1])
+    return [sha for sha in scope if sha not in already_replayed_shas and is_bridge(sha)]
+
+
+def _record_structural_scope(batch_state: Optional[Dict[str, Any]], structural_shas: Sequence[str]) -> None:
+    """Record this batch's structural-skip scope; an empty scope is recorded, never popped.
+
+    ``structural_skip_shas`` is the single source of truth for the DAG-safe scope decision.
+    Dropping the key on an empty scope made ``_initialize_and_top_up_staging_branch`` fall back to
+    a re-derived scope, so bridges belonging to a later batch could be admitted into this one.
+    """
+    if batch_state is None:
+        return
+    batch_state["structural_skip_commits"] = len(structural_shas)
+    batch_state["structural_skip_shas"] = list(structural_shas)
 
 
 def _slice_and_verify_batch_prefix(
@@ -244,23 +344,50 @@ def _slice_and_verify_batch_prefix(
     resolve_pr_num: Callable[[str], Optional[int]],
     is_bridge: Callable[[str], bool],
     batch_state: Optional[Dict[str, Any]],
+    integration_ref: Optional[str] = None,
 ) -> Tuple[List[str], bool, Optional[str]]:
-    """Filter out already-replayed commits, enforce max_commits prefix, and record batch_state."""
-    commit_shas = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
-    total_pending = len(commit_shas)
-    partial_batch = effective_max > 0 and total_pending > effective_max
-    if partial_batch:
-        commit_shas = commit_shas[:effective_max]
-        partial_batch = len(commit_shas) < total_pending
+    """Filter out already-replayed commits, cap the auditable prefix, and record batch_state.
+
+    Structural skips (zero-diff bridge parents) are separated *before* the max_commits cap: they
+    never consume a slot, never enter the audited denominator (verified_count == commit_shas_count)
+    and can therefore never become ``cut_sha``. Capping the raw list first would leave a cut that
+    points at a filtered bridge or mark a fully-audited branch as partial.
+    """
+    pending_shas = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
+    structural_set = {sha for sha in pending_shas if is_bridge(sha)}
+    auditable_shas = [sha for sha in pending_shas if sha not in structural_set]
+    total_pending = len(pending_shas)
+    partial_batch = effective_max > 0 and len(auditable_shas) > effective_max
+    commit_shas = list(auditable_shas[:effective_max]) if partial_batch else list(auditable_shas)
     cut_sha = commit_shas[-1] if partial_batch else None
+    if (
+        partial_batch
+        and cut_sha
+        and integration_ref
+        and not _git_is_ancestor(tmpdir, main_sha, cut_sha)
+        and _git_is_ancestor(tmpdir, main_sha, integration_ref)
+    ):
+        # A cut before the branch's merge-from-main point is not a DAG-valid promotion unit.
+        # Expanding to the whole descendant branch is impossible under the cap here: partial_batch
+        # already means len(auditable_shas) > effective_max. Fail-Closed: keep the cap-limited
+        # prefix and never bridge; the resolver's ancestry guard replays it linearly instead.
+        if batch_state is not None:
+            batch_state["full_branch_fast_forward"] = False
+    # Structural skips are recorded only inside this batch's selected scope so a partial batch never
+    # claims bridges that belong to a later batch.
+    scope_structural = _structural_skips_in_scope(
+        raw_commit_shas, already_replayed_shas, is_bridge, cut_sha,
+    )
     if cut_sha and not bridge_expanded:
         _verify_partial_batch_boundary(
             gh, tmpdir, main_sha, cut_sha, raw_commit_shas, commit_shas, already_replayed_shas,
+            is_bridge,
         )
     if batch_state is not None:
         batch_state["partial_batch"] = partial_batch
         batch_state["total_pending_commits"] = total_pending
         batch_state["selected_commits"] = len(commit_shas)
+        _record_structural_scope(batch_state, scope_structural)
     return commit_shas, partial_batch, cut_sha
 
 
@@ -394,6 +521,21 @@ def _build_replayed_candidate_prs(
     return integrated_prs
 
 
+def _invoke_run_audit_with_tail(
+    run_audit_fn: Callable[..., Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
+    commit_shas: Sequence[str],
+    tail_shas: Sequence[str],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    if tail_shas:
+        try:
+            params = inspect.signature(run_audit_fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "tail_shas" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return run_audit_fn(commit_shas, tail_shas=tail_shas)
+    return run_audit_fn(commit_shas)
+
+
 def _audit_with_isolation_slot_budget(
     gh: Any,
     tmpdir: str,
@@ -410,6 +552,7 @@ def _audit_with_isolation_slot_budget(
     is_bridge: Callable[[str], bool],
     batch_state: Optional[Dict[str, Any]],
     run_audit_fn: Callable[[Sequence[str]], Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
+    integration_ref: Optional[str] = None,
 ) -> Tuple[List[str], bool, Optional[str], List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Extend prefix scan past isolated unverified commits so head-of-line bad commits never starve max_commits."""
     commit_shas, partial_batch, cut_sha = _slice_and_verify_batch_prefix(
@@ -417,36 +560,81 @@ def _audit_with_isolation_slot_budget(
         effective_max=effective_max, bridge_expanded=bridge_expanded,
         get_subject=get_subject, get_pr_meta=get_pr_meta,
         resolve_pr_num=resolve_pr_num, is_bridge=is_bridge, batch_state=batch_state,
+        integration_ref=integration_ref,
     )
-    verified, unverified = run_audit_fn(commit_shas)
-    skipped_in_audit = len(verified) + len(unverified) < len(commit_shas)
-    if not (partial_batch and effective_max > 0 and len(verified) < effective_max and ((isolate_unverified and unverified) or skipped_in_audit)):
-        return commit_shas, partial_batch, cut_sha, verified, unverified
-
     pending = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
-    cursor = len(commit_shas)
-    max_scan = len(pending) if skipped_in_audit else min(len(pending), effective_max * 3)
-    while cursor < max_scan and len(verified) < effective_max:
-        need = effective_max - len(verified)
-        next_end = min(max_scan, cursor + need)
-        expanded = pending[:next_end]
-        if len(expanded) <= cursor:
-            break
-        commit_shas = list(expanded)
-        verified, unverified = run_audit_fn(commit_shas)
-        if len(verified) + len(unverified) < len(commit_shas):
-            max_scan = len(pending)
+    # Structural skips (zero-diff bridge parents) are excluded from the audited commit list; the
+    # tail/top-up scan must walk the same auditable sequence or the index arithmetic drifts.
+    pending_auditable = [sha for sha in pending if not is_bridge(sha)]
+    structural_pending = [sha for sha in pending if is_bridge(sha)]
+    verified, unverified = _invoke_run_audit_with_tail(
+        run_audit_fn, commit_shas, pending_auditable[len(commit_shas):] if partial_batch else (),
+    )
+    skipped_in_audit = len(verified) + len(unverified) < len(commit_shas)
+    do_scan = partial_batch and effective_max > 0 and len(verified) < effective_max and (
+        (isolate_unverified and unverified) or skipped_in_audit
+    )
+    if do_scan:
         cursor = len(commit_shas)
+        max_scan = len(pending_auditable) if skipped_in_audit else min(len(pending_auditable), effective_max * 3)
+        while cursor < max_scan and len(verified) < effective_max:
+            need = effective_max - len(verified)
+            next_end = min(max_scan, cursor + need)
+            expanded = pending_auditable[:next_end]
+            if len(expanded) <= cursor:
+                break
+            commit_shas = list(expanded)
+            verified, unverified = _invoke_run_audit_with_tail(
+                run_audit_fn, commit_shas, pending_auditable[len(commit_shas):],
+            )
+            if len(verified) + len(unverified) < len(commit_shas):
+                max_scan = len(pending_auditable)
+            cursor = len(commit_shas)
 
-    partial_batch = len(commit_shas) < len(pending)
-    cut_sha = commit_shas[-1] if partial_batch else None
-    if cut_sha and not bridge_expanded:
-        _verify_partial_batch_boundary(
-            gh, tmpdir, main_sha, cut_sha, raw_commit_shas, commit_shas, already_replayed_shas,
-        )
+        partial_batch = len(commit_shas) < len(pending_auditable)
+        cut_sha = commit_shas[-1] if partial_batch else None
+        if cut_sha and not _git_is_ancestor(tmpdir, main_sha, cut_sha):
+            # P1-F: every non-empty cut must be a main descendant before it can reach the staging
+            # bridge, regardless of bridge_expanded. Expanding to the whole auditable remainder is
+            # always over cap after this scan (the initial partial_batch already implied
+            # len(pending_auditable) > effective_max), so the only fail-closed outcome is to drop
+            # the cut: partial_batch=True => no bridge, and the audited prefix replays linearly.
+            cut_sha = None
+            partial_batch = True
+            if batch_state is not None:
+                batch_state["full_branch_fast_forward"] = False
+        if cut_sha and not bridge_expanded:
+            _verify_partial_batch_boundary(
+                gh, tmpdir, main_sha, cut_sha, raw_commit_shas, commit_shas, already_replayed_shas,
+                is_bridge,
+            )
+    if (
+        not partial_batch
+        and cut_sha is None
+        and structural_pending
+        and effective_max > 0
+        and len(pending) > effective_max >= len(commit_shas)
+    ):
+        # Structural skips brought the whole auditable branch under the batch cap: the batch is a
+        # full-branch fast-forward even though the raw pending commit count exceeds max_commits.
+        # Policy (P1-1, deliberate): the DAG bridge is tied to a positive cap that actually forced
+        # a DAG-safe full-branch batch; effective_max == 0 (whole-branch audit callers such as the
+        # Fix4 bridge and retroactive-attestation paths) keeps the linear-replay contract.
+        if batch_state is not None:
+            batch_state["full_branch_fast_forward"] = True
+    # Refresh the structural-skip ledger to this batch's final selected scope (the scan can grow it).
+    # When the DAG-safe expansion exceeded the cap and dropped the cut, the batch still ends at
+    # commit_shas[-1]; using that truncation point keeps later bridges out of this batch's ledger.
+    scope_cut = cut_sha if cut_sha is not None else (
+        commit_shas[-1] if partial_batch and commit_shas else None
+    )
+    scope_structural = _structural_skips_in_scope(
+        raw_commit_shas, already_replayed_shas, is_bridge, scope_cut,
+    )
     if batch_state is not None:
         batch_state["partial_batch"] = partial_batch
         batch_state["selected_commits"] = len(commit_shas)
+        _record_structural_scope(batch_state, scope_structural)
     return commit_shas, partial_batch, cut_sha, verified, unverified
 
 
@@ -462,6 +650,12 @@ def _build_top_up_ejection_entry(uitem: Dict[str, Any]) -> Tuple[Dict[str, Any],
         "commit": str(raw_csha),
         "reason": f"evidence: {uitem.get('reason') or 'evidence verification failed'}",
     }
+    if uitem.get("deferred") is True:
+        entry["deferred"] = True
+    if uitem.get("transient") is True:
+        entry["transient"] = True
+    if is_positive_int(uitem.get("attested_by_pr")):
+        entry["attested_by_pr"] = int(uitem["attested_by_pr"])
     return entry, valid_pr_num
 
 
@@ -472,6 +666,18 @@ def _record_top_up_unverified(
     replay_ejections: List[Dict[str, Any]],
     ejected: Optional[List[Dict[str, Any]]],
 ) -> bool:
+    # Structural skips are accounting rows, not evidence failures: ejecting them would turn a
+    # zero-diff bridge parent into a false PR ejection (or block the batch when isolation is off).
+    # Blocked-attestor rows are equally decided upstream (split_blocked_attestor_ledger contract):
+    # ejecting them would mint a bogus ``evidence: blocked_attestor:<label>`` ejection for a PR
+    # that is already blocked by its own label.
+    more_unverified = [
+        uitem for uitem in more_unverified
+        if not (
+            isinstance(uitem, dict)
+            and (uitem.get("structural_skip") or uitem.get("blocked_attestor"))
+        )
+    ]
     if not more_unverified:
         return False
     if not isolate_unverified:
@@ -521,11 +727,17 @@ def _top_up_replayed_slots(
     main_sha: Optional[str] = None,
     initialize_staging_branch_fn: Optional[Callable[..., Any]] = None,
     init_kwargs: Optional[Mapping[str, Any]] = None,
+    is_bridge: Optional[Callable[[str], bool]] = None,
 ) -> Optional[str]:
     """Keep scanning past replay/merge-tree failures so failed cherry-picks never consume max_commits slots."""
     from release_train_integration import replay_verified_commits
 
-    pending = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
+    # The cursor is an *auditable* index (commit_shas_count excludes structural skips), so the scan
+    # sequence must exclude them too or every ejection shifts the window onto the wrong commits.
+    pending = [
+        sha for sha in raw_commit_shas
+        if sha not in already_replayed_shas and not (is_bridge is not None and is_bridge(sha))
+    ]
     handled_shas = {
         str((it.get("commit") or {}).get("sha") or "")
         for it in replayed
@@ -549,7 +761,24 @@ def _top_up_replayed_slots(
         chunk = [sha for sha in raw_chunk if sha not in handled_shas]
         if not chunk:
             continue
-        more_verified, more_unverified = run_audit_fn(chunk)
+        more_verified, more_unverified = _invoke_run_audit_with_tail(
+            run_audit_fn, chunk, pending[cursor:],
+        )
+        if more_verified:
+            known_prs = {
+                int(it["pr_number"])
+                for it in (*replayed, *more_verified)
+                if isinstance(it, dict) and is_positive_int(it.get("pr_number"))
+            }
+            if any(
+                is_positive_int(it.get("attested_by_pr")) and int(it["attested_by_pr"]) not in known_prs
+                for it in more_verified
+                if isinstance(it, dict)
+            ):
+                cursor -= len(raw_chunk)
+                break
+        more_unverified, _more_blocked_attestors = split_blocked_attestor_ledger(more_unverified)
+        more_unverified, _more_structural_skips = split_structural_skips(more_unverified)
         if _record_top_up_unverified(
             more_unverified,
             isolate_unverified=isolate_unverified,
@@ -569,8 +798,7 @@ def _top_up_replayed_slots(
         if more_ejected:
             replay_ejections.extend(more_ejected)
         if (
-            replay_ejections
-            and (more_unverified or more_replayed or more_ejected)
+            replayed
             and staging_branch
             and main_sha
             and initialize_staging_branch_fn is not None
@@ -594,3 +822,122 @@ def _top_up_replayed_slots(
     if getattr(head, "returncode", 1) != 0:
         raise RuntimeError("Could not resolve staging HEAD after replay top-up")
     return str(head.stdout).strip()
+
+
+def _initialize_and_top_up_staging_branch(
+    gh: Any, tmpdir: str, main_sha: str, today_branch: str, staging_branch: str, integration_ref: str,
+    *, cut_sha: Optional[str], partial_batch: bool, raw_commit_shas: Sequence[str], already_replayed_shas: set[str],
+    commit_shas: Optional[Sequence[str]] = None, commit_shas_count: int,
+    verified_integrated: List[Dict[str, Any]], unverified_integrated: Sequence[Dict[str, Any]],
+    isolated_unverified: Sequence[Dict[str, Any]], effective_max: int, isolate_unverified: bool,
+    ejected: List[Dict[str, Any]], batch_state: Optional[Dict[str, Any]], run_audit_fn: Callable[[Sequence[str]], Any],
+    initialize_staging_branch_fn: Callable[..., Any], eject_replay_failures_fn: Callable[..., Any],
+    lock_file: Any = None, remaining_isolated_out: Optional[List[Dict[str, Any]]] = None,
+    bridge_state: Optional[Dict[str, Any]] = None,
+    is_bridge: Optional[Callable[[str], bool]] = None,
+    repo_name: str = "",
+) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Initialize staging from verified commits, top up slots on replay ejections, then eject failures."""
+    prepared_before_truncation = prepare_staging_attested_batch(
+        verified_integrated, raw_commit_shas, already_replayed_shas, run_audit_fn, ejected, batch_state,
+        isolated_unverified=isolated_unverified, repo_dir=tmpdir,
+        blocked_attestor_ledger=(batch_state or {}).get("blocked_attestor_ledger") or (),
+    )
+    remaining_isolated = filter_remaining_isolated(isolated_unverified, prepared_before_truncation)
+    remaining_unverified = filter_remaining_isolated(unverified_integrated, prepared_before_truncation)
+    # The hard cap counts every commit that reaches staging, including tail attestors pulled in by
+    # the atomic (A, B) bundle. Truncate to a prefix of atomic units
+    # before any replay so a deferred unit can never be replayed out of order.
+    verified_integrated, cap_deferred = truncate_prepared_batch(prepared_before_truncation, effective_max)
+    if cap_deferred:
+        partial_batch = True
+        cut_sha = None
+        if batch_state is not None:
+            batch_state["partial_batch"] = True
+            batch_state["prefix_truncated"] = True
+            batch_state["full_branch_fast_forward"] = False
+            batch_state["selected_commits"] = len(verified_integrated)
+            batch_state["cap_deferred_commits"] = list(cap_deferred)
+            if not verified_integrated:
+                batch_state["cap_starved"] = True
+    run_git = lambda args: subprocess.run(["git", *args], cwd=tmpdir, capture_output=True, text=True, timeout=120)
+    # Fail-Closed (#365): a partial batch without an audited cut must not bridge.
+    target_ref = cut_sha if partial_batch else integration_ref
+    if remaining_isolated_out is not None:
+        remaining_isolated_out[:] = remaining_isolated
+    bridge_state = {} if bridge_state is None else bridge_state
+    # The audited tip snapshot: the cut for a partial batch, else the last first-parent commit seen.
+    expected_target_sha = cut_sha if partial_batch else (raw_commit_shas[-1] if raw_commit_shas else None)
+    if batch_state is not None and "structural_skip_shas" in batch_state:
+        structural_skip_shas = tuple(batch_state.get("structural_skip_shas") or ())
+    elif is_bridge is not None:
+        # Callers may audit without a batch_state dict; the DAG probe is then the only record of
+        # structural skips, so derive this batch's scope with the same cut the audit used.
+        scope_cut = cut_sha if cut_sha is not None else (
+            commit_shas[-1] if partial_batch and commit_shas else None
+        )
+        structural_skip_shas = tuple(
+            _structural_skips_in_scope(raw_commit_shas, already_replayed_shas, is_bridge, scope_cut)
+        )
+    else:
+        structural_skip_shas = ()
+    full_branch_fast_forward = bool((batch_state or {}).get("full_branch_fast_forward"))
+    # Structural skips (zero-diff bridge parents) mean the release tip carries merge commits.
+    # Bridging onto it is only sound for the DAG-safe full-branch case, where the audited batch
+    # covers every carried commit; a bridge-only branch replays linearly instead.
+    structural_linear_replay = bool(
+        structural_skip_shas or (batch_state or {}).get("structural_skips")
+    ) and not full_branch_fast_forward
+    staging_integration_ref = resolve_staging_integration_ref(
+        run_git, main_sha, target_ref, prepared_verified=verified_integrated,
+        commit_shas=commit_shas, commit_shas_count=commit_shas_count, already_replayed_shas=already_replayed_shas,
+        isolated_unverified=remaining_isolated, unverified_integrated=remaining_unverified,
+        bridge_state=bridge_state, expected_target_sha=expected_target_sha,
+        structural_skip_shas=structural_skip_shas,
+        full_branch_fast_forward=full_branch_fast_forward)
+    init_kwargs: Dict[str, Any] = {
+        "integration_ref": staging_integration_ref,
+        # Structural skips are ledger-only rows, but they are still history that a staging
+        # fast-forward would copy verbatim (bridge merges). Keep has_unverified True whenever such
+        # a batch may not bridge, so staging is rebuilt by linear replay over main instead of
+        # inheriting merge commits from the release branch.
+        "has_unverified": bool(
+            remaining_unverified or remaining_isolated
+            or structural_linear_replay
+            or cap_deferred
+        ),
+    }
+    try:
+        if "convergence_ref" in inspect.signature(initialize_staging_branch_fn).parameters:
+            init_kwargs["convergence_ref"] = integration_ref
+    except (TypeError, ValueError):
+        pass
+    integration_base_sha, replayed_integrated, replay_ejections = initialize_staging_branch_fn(
+        staging_branch, main_sha, verified_integrated, run_git, **init_kwargs,
+    )
+    integration_base_sha, replayed_integrated, replay_ejections = rollback_unpaired_replayed_commits(
+        staging_branch, main_sha, integration_base_sha, replayed_integrated, replay_ejections,
+        initialize_staging_branch_fn, run_git, init_kwargs,
+    )
+    if effective_max > 0 and replay_ejections and len(replayed_integrated) < effective_max and not cap_deferred:
+        new_head = _top_up_replayed_slots(
+            gh, tmpdir, raw_commit_shas, already_replayed_shas, commit_shas_count,
+            replayed_integrated, replay_ejections,
+            effective_max=effective_max, convergence_ref=integration_ref,
+            run_audit_fn=run_audit_fn, run_git=run_git, batch_state=batch_state,
+            isolate_unverified=isolate_unverified, ejected=ejected,
+            staging_branch=staging_branch, main_sha=main_sha,
+            initialize_staging_branch_fn=initialize_staging_branch_fn, init_kwargs=init_kwargs,
+            is_bridge=is_bridge,
+        )
+        if new_head:
+            integration_base_sha = new_head
+    elif replay_ejections and batch_state is not None:
+        batch_state["partial_batch"] = True
+        batch_state["has_isolated_commits"] = True
+    invoke_eject_replay_failures(
+        eject_replay_failures_fn, gh, replay_ejections, today_branch,
+        main_sha=main_sha, lock_file=lock_file,
+    )
+    ejected.extend(replay_ejections)
+    return integration_base_sha, replayed_integrated, replay_ejections

@@ -295,9 +295,20 @@ class Phase0ReplayHotfixReconciliationTests(unittest.TestCase):
             self.assertEqual(_run_git(repo, ["merge-tree", "--write-tree", main_sha, release_sha]).returncode, 0)
 
             _ok(repo, "checkout", "-b", "release-staging/2026-12-15", main_sha)
+            # #4157 carries verified review_evidence superseding #4001; file overlap alone is not
+            # evidence and no longer reconciles anything.
             verified = [
                 {"commit": {"sha": c_old}, "pr_number": 4001},
-                {"commit": {"sha": c_reconcile}, "pr_number": 4157},
+                {
+                    "commit": {"sha": c_reconcile},
+                    "pr_number": 4157,
+                    "pr_meta": {"number": 4157, "headRefOid": c_reconcile},
+                    "review_evidence": {
+                        "verified_head_sha": c_reconcile,
+                        "verified_via": "ci_gate",
+                        "supersedes_commits": [c_old],
+                    },
+                },
                 {"commit": {"sha": c_downstream}, "pr_number": 4187},
             ]
             replayed, ejected = replay_verified_commits(
@@ -316,7 +327,7 @@ class Phase0ReplayHotfixReconciliationTests(unittest.TestCase):
             )
             self.assertEqual(_ok(repo, "status", "--porcelain"), "")
 
-    def test_explicit_supersedes_commit_marker_reconciles_when_convergence_clean(self) -> None:
+    def test_verified_supersedes_evidence_reconciles_when_convergence_clean(self) -> None:
         with tempfile.TemporaryDirectory(prefix="art-supersede-marker-") as tmp:
             repo, _ = _init_repo(Path(tmp))
             (repo / "hotfix.txt").write_text("v0\n", encoding="utf-8")
@@ -346,11 +357,19 @@ class Phase0ReplayHotfixReconciliationTests(unittest.TestCase):
             release_sha = _ok(repo, "rev-parse", "HEAD")
 
             _ok(repo, "checkout", "-b", "release-staging/2026-12-15", main_sha)
+            # The commit-message trailer carried by #5011 is forgeable and ignored; only the
+            # verified review_evidence channel below makes the supersedes claim authoritative.
             verified = [
                 {"commit": {"sha": c_old}, "pr_number": 5010},
                 {
                     "commit": {"sha": c_new},
                     "pr_number": 5011,
+                    "pr_meta": {"number": 5011, "headRefOid": c_new},
+                    "review_evidence": {
+                        "verified_head_sha": c_new,
+                        "verified_via": "ci_gate",
+                        "supersedes_commits": [c_old],
+                    },
                 },
             ]
             replayed, ejected = replay_verified_commits(
@@ -459,7 +478,16 @@ class Phase0ReplayHotfixReconciliationTests(unittest.TestCase):
             _ok(repo, "checkout", "-b", "release-staging/2026-12-15", main_sha)
             verified = [
                 {"commit": {"sha": c_old}, "pr_number": 5040},
-                {"commit": {"sha": c_new}, "pr_number": 5041},
+                {
+                    "commit": {"sha": c_new},
+                    "pr_number": 5041,
+                    "pr_meta": {"number": 5041, "headRefOid": c_new},
+                    "review_evidence": {
+                        "verified_head_sha": c_new,
+                        "verified_via": "ci_gate",
+                        "supersedes_commits": [c_old],
+                    },
+                },
             ]
             replayed, ejected = replay_verified_commits(
                 verified, lambda args: _run_git(repo, args), convergence_ref=release_sha,
@@ -710,10 +738,19 @@ class Phase0ReplayHotfixReconciliationTests(unittest.TestCase):
                     "comments": [{"body": f"<!-- AIMBA_REVIEW_EVIDENCE: {ev_new} -->"}],
                 },
             }
+            verified_markers = {
+                5060: {"head_sha": c_old, "verdict": "APPROVE_2X"},
+                5061: {"head_sha": c_new, "verdict": "APPROVE_2X", "pr_body_sha256": pr_body_sha},
+            }
+
+            def _verify_with_marker(m):
+                m["_verified_review_marker"] = verified_markers[m["number"]]
+                return True, "ok"
+
             verified, unverified = audit_integrated_commits(
                 [{"sha": c_old, "subject": "old feature (#5060)"}, {"sha": c_new, "subject": "supersede via verified review_evidence (#5061)"}],
                 lambda n: metas.get(n),
-                lambda _m: (True, "ok"),
+                _verify_with_marker,
                 integration_branch="release/2026-12-15",
                 repo_dir=str(repo),
                 main_sha=main_sha,

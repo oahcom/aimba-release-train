@@ -80,6 +80,32 @@ def find_zero_diff_release_parents(
     return rel_parents
 
 
+_NO_MERGED_PR_REASON = "no merged PR associated with commit SHA"
+
+
+def _is_confirmed_no_merged_pr_candidates(candidates: Any, commit_sha: str) -> bool:
+    """Return True iff candidates is a valid PR list proving no merged PR owns commit_sha.
+
+    Any merged PR in the list disqualifies the confirmation regardless of ``merge_commit_sha``:
+    squash, merge and rebase merges all associate the PR with the commit through other fields, and
+    a missing/oddly typed merge SHA must never turn a merged PR into a "bare commit" promotion.
+    A valid empty list is GitHub's authoritative "no PR associated with this commit" answer and
+    confirms a bare commit; malformed/error responses are non-sequences and fail closed above.
+    """
+    if not is_valid_sequence(candidates):
+        return False
+    for candidate in candidates:
+        if not isinstance(candidate, Mapping):
+            return False
+        num = candidate.get("number")
+        if not _is_strict_int(num) or num <= 0:
+            return False
+        merged_at = candidate.get("merged_at")
+        if (isinstance(merged_at, str) and merged_at.strip()) or candidate.get("merged") is True:
+            return False
+    return True
+
+
 def resolve_pr_via_authoritative_callback(
     commit_sha: str,
     integration_branch: str,
@@ -91,7 +117,7 @@ def resolve_pr_via_authoritative_callback(
 ) -> Tuple[Optional[int], Any, str]:
     resolved = resolve_pr_number(commit_sha)
     if resolved is None:
-        return None, None, "no merged PR associated with commit SHA"
+        return None, None, _NO_MERGED_PR_REASON
     if not is_strict_int_fn(resolved) or resolved <= 0:
         return None, None, f"invalid resolved PR number: {resolved!r}"
     meta = fetch_pr_meta(resolved)
@@ -125,18 +151,26 @@ def resolve_audit_pr_fallback(
     reverse_lookup_fn: Callable[..., Tuple[Optional[int], Any, str]],
     is_strict_int_fn: Callable[[Any], bool],
 ) -> Tuple[Optional[int], Any, str]:
+    record.pop("confirmed_bare_commit", None)
+    confirmed_bare = False
+    has_resolver = False
     if resolve_pr_number is not None:
+        has_resolver = True
         record["pr_number"] = None
         number, meta, lookup_reason = resolve_pr_via_authoritative_callback(
             commit_sha, integration_branch, fetch_pr_meta, resolve_pr_number,
             verify_ancestor_release_base, contract_violation_fn, is_strict_int_fn,
         )
+        confirmed_bare = number is None and lookup_reason == _NO_MERGED_PR_REASON
     elif fetch_prs_for_commit is not None:
+        has_resolver = True
+        candidates = fetch_prs_for_commit(commit_sha)
         number, meta, lookup_reason = reverse_lookup_fn(
-            fetch_prs_for_commit(commit_sha), commit_sha,
+            candidates, commit_sha,
             str(integration_branch or ""), fetch_pr_meta,
             verify_ancestor_release_base=verify_ancestor_release_base,
         )
+        confirmed_bare = number is None and _is_confirmed_no_merged_pr_candidates(candidates, commit_sha)
     else:
         number, meta, lookup_reason = None, None, "no authoritative commit-to-PR resolver is configured"
     if number is not None:
@@ -147,6 +181,10 @@ def resolve_audit_pr_fallback(
         if suffix_number is None
         else f"{violation}; reverse lookup: {lookup_reason}"
     )
+    if confirmed_bare:
+        record["confirmed_bare_commit"] = True
+    elif has_resolver:
+        record["metadata_validation_error"] = reason
     return None, None, reason
 
 

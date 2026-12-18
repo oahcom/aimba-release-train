@@ -202,6 +202,7 @@ class ConvergenceRunnerTests(unittest.TestCase):
                 partial_batch=False,
                 raw_commit_shas=["a" * 40, "c" * 40],
                 already_replayed_shas=set(),
+                commit_shas=["a" * 40, "c" * 40],
                 commit_shas_count=2,
                 verified_integrated=[
                     {"pr_number": 3944, "attested_by_pr": 4201, "commit": {"sha": "a" * 40}},
@@ -242,7 +243,8 @@ class ConvergenceRunnerTests(unittest.TestCase):
                 gh=None, tmpdir=td, main_sha="0" * 40,
                 today_branch="release/2026-12-15", staging_branch="release-staging/2026-12-15",
                 integration_ref="origin/release/2026-12-15", cut_sha=None, partial_batch=False,
-                raw_commit_shas=["a" * 40], already_replayed_shas=set(), commit_shas_count=1,
+                raw_commit_shas=["a" * 40], already_replayed_shas=set(),
+                commit_shas=["a" * 40], commit_shas_count=1,
                 verified_integrated=[{"pr_number": 3944, "attested_by_pr": 9999, "commit": {"sha": "a" * 40}}],
                 unverified_integrated=[], isolated_unverified=[], effective_max=5, isolate_unverified=True,
                 ejected=ejected_a, batch_state=bs_a, run_audit_fn=lambda _s: ([], []),
@@ -271,7 +273,8 @@ class ConvergenceRunnerTests(unittest.TestCase):
                 gh=None, tmpdir=td, main_sha=main_sha,
                 today_branch="release/2026-12-15", staging_branch="release-staging/2026-12-15",
                 integration_ref="origin/release/2026-12-15", cut_sha=None, partial_batch=False,
-                raw_commit_shas=[a_sha, "b" * 40], already_replayed_shas=set(), commit_shas_count=2,
+                raw_commit_shas=[a_sha, "b" * 40], already_replayed_shas=set(),
+                commit_shas=[a_sha, "b" * 40], commit_shas_count=2,
                 verified_integrated=[{"pr_number": 3944, "attested_by_pr": 4201, "commit": {"sha": a_sha}}],
                 unverified_integrated=[], isolated_unverified=[], effective_max=0, isolate_unverified=True,
                 ejected=ejected_b, batch_state={},
@@ -830,7 +833,7 @@ class ConvergenceRunnerTests(unittest.TestCase):
             self.assertEqual(base, main_sha)
             self.assertEqual(replayed, [])
             self.assertEqual([e["number"] for e in ejections], [103, 102, 101])
-            self.assertEqual(init_passes, [[101]])
+            self.assertEqual(init_passes, [])
             self.assertEqual(_git(root, "rev-parse", "staging"), main_sha)
 
 
@@ -1420,11 +1423,11 @@ class ConvergenceRunnerTests(unittest.TestCase):
             _git(root, "checkout", "-B", "main", base_sha)
             main_sha = repo.commit("shared.txt", "main-diverge\n", "chore: main diverge")
 
-            item_c0 = {"pr_number": 801, "commit": {"sha": sha_c0, "subject": "feat: C0 (#801)"}}
-            item_c1 = {"pr_number": 802, "commit": {"sha": sha_c1, "subject": "feat: C1 (#802)"}}
-            item_a2 = {"pr_number": 803, "commit": {"sha": sha_a2, "subject": "feat: A2 (#803)"}, "attested_by_pr": 804}
-            item_b2 = {"pr_number": 804, "commit": {"sha": sha_b2, "subject": "chore(convergence): attest A2 (#804)"}}
-            item_c3 = {"pr_number": 805, "commit": {"sha": sha_c3, "subject": "feat: C3 (#805)"}}
+            item_c0 = {"pr_number": 801, "pr_meta": {"number": 801}, "commit": {"sha": sha_c0, "subject": "feat: C0 (#801)"}}
+            item_c1 = {"pr_number": 802, "pr_meta": {"number": 802}, "commit": {"sha": sha_c1, "subject": "feat: C1 (#802)"}}
+            item_a2 = {"pr_number": 803, "pr_meta": {"number": 803}, "commit": {"sha": sha_a2, "subject": "feat: A2 (#803)"}, "attested_by_pr": 804}
+            item_b2 = {"pr_number": 804, "pr_meta": {"number": 804}, "commit": {"sha": sha_b2, "subject": "chore(convergence): attest A2 (#804)"}}
+            item_c3 = {"pr_number": 805, "pr_meta": {"number": 805}, "commit": {"sha": sha_c3, "subject": "feat: C3 (#805)"}}
             by_sha = {sha_a2: item_a2, sha_b2: item_b2, sha_c3: item_c3}
 
             audit_chunks = []
@@ -1445,6 +1448,7 @@ class ConvergenceRunnerTests(unittest.TestCase):
                 partial_batch=False,
                 raw_commit_shas=[sha_c0, sha_c1, sha_a2, sha_b2, sha_c3],
                 already_replayed_shas=set(),
+                commit_shas=[sha_c0, sha_c1],
                 commit_shas_count=2,
                 verified_integrated=[item_c0, item_c1],
                 unverified_integrated=[],
@@ -1740,12 +1744,13 @@ class ConvergenceRunnerTests(unittest.TestCase):
             _git(root, "checkout", "-B", "main", base_sha)
             main_sha = repo.commit("shared.txt", "main-diverge\n", "chore: main diverge")
 
-            item_c0 = {"pr_number": 811, "commit": {"sha": sha_c0, "subject": "feat: C0 (#811)"}}
-            item_c1 = {"pr_number": 812, "commit": {"sha": sha_c1, "subject": "feat: C1 (#812)"}}
-            item_a = {"pr_number": 813, "commit": {"sha": sha_a, "subject": "feat: A (#813)"}, "attested_by_pr": 815}
-            item_c2 = {"pr_number": 814, "commit": {"sha": sha_c2, "subject": "feat: C2 (#814)"}}
+            item_c0 = {"pr_number": 811, "pr_meta": {"number": 811}, "commit": {"sha": sha_c0, "subject": "feat: C0 (#811)"}}
+            item_c1 = {"pr_number": 812, "pr_meta": {"number": 812}, "commit": {"sha": sha_c1, "subject": "feat: C1 (#812)"}}
+            item_a = {"pr_number": 813, "pr_meta": {"number": 813}, "commit": {"sha": sha_a, "subject": "feat: A (#813)"}, "attested_by_pr": 815}
+            item_c2 = {"pr_number": 814, "pr_meta": {"number": 814}, "commit": {"sha": sha_c2, "subject": "feat: C2 (#814)"}}
             unverified_b = {
                 "pr_number": 815,
+                "pr_meta": {"number": 815},
                 "commit": {"sha": sha_b, "subject": "chore(convergence): attest A (#815)"},
                 "reason": "missing_attestation_evidence",
             }
@@ -1772,6 +1777,7 @@ class ConvergenceRunnerTests(unittest.TestCase):
                 partial_batch=False,
                 raw_commit_shas=[sha_c0, sha_c1, sha_a, sha_c2, sha_b],
                 already_replayed_shas=set(),
+                commit_shas=[sha_c0, sha_c1],
                 commit_shas_count=2,
                 verified_integrated=[item_c0, item_c1],
                 unverified_integrated=[],
@@ -1788,25 +1794,18 @@ class ConvergenceRunnerTests(unittest.TestCase):
             self.assertEqual([item["pr_number"] for item in replayed], [811])
             ejected_nums = [e.get("number") for e in replay_ejections]
             self.assertIn(812, ejected_nums)
-            self.assertIn(814, ejected_nums)
-            self.assertIn(815, ejected_nums)
-            self.assertIn(813, ejected_nums)
-            self.assertTrue(
-                any(
-                    e.get("number") == 813
-                    and "attested_pair_ejected_atomic_rollback:#815" in str(e.get("reason") or "")
-                    for e in replay_ejections
-                )
-            )
+            # P1-2: item_a (#813) has attested_by_pr=815 which is outside the top-up chunk,
+            # so top-up stops/defers cleanly instead of replaying a half-pair and falsely ejecting it.
+            self.assertNotIn(813, ejected_nums)
             staging_head = _git(root, "rev-parse", "staging-topup-unverified-test")
             self.assertEqual(integration_base_sha, staging_head)
             tree_files = set(_git(root, "ls-tree", "-r", "--name-only", "staging-topup-unverified-test").splitlines())
             self.assertIn("c0.txt", tree_files)
             self.assertNotIn("a.txt", tree_files)
             self.assertNotIn("b.txt", tree_files)
-            self.assertEqual(audit_chunks, [[sha_a, sha_c2], [sha_b]])
+            self.assertEqual(audit_chunks, [[sha_a, sha_c2]])
             self.assertEqual(batch_state.get("selected_commits"), 1)
-            self.assertTrue(batch_state.get("has_isolated_commits"))
+            self.assertTrue(batch_state.get("partial_batch"))
 
 
 if __name__ == "__main__":
