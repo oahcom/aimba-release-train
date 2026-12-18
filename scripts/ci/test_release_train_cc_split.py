@@ -33,7 +33,7 @@ class TestProductionLineBudgetsAndExports(unittest.TestCase):
 
     def test_zero_production_files_at_or_above_1000_lines(self) -> None:
         violations: List[Tuple[str, int]] = []
-        _WAVE1B_CONSOLIDATED = {"owner_verdict.py", "owner_gate_state.py", "pr_owner_gate.py"}
+        _WAVE1B_CONSOLIDATED = {"owner_gate_state.py", "pr_owner_gate.py"}
         for py in sorted(_CI_DIR.glob("*.py")):
             if py.name.startswith("test_") or py.name in _WAVE1B_CONSOLIDATED:
                 continue
