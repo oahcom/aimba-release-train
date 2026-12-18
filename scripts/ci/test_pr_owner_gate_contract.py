@@ -339,5 +339,110 @@ class TestPrOwnerGateAndWave1BArchitecture(unittest.TestCase):
         self.assertEqual(diags_malformed[0]["bug_code"], ov.BUG_CODE_MALFORMED_APPROVAL_BLOCK)
 
 
+    def test_default_run_owner_review_and_preflight_fallback_produce_nonzero_diff_bytes(self) -> None:
+        import contextlib as _contextlib
+        import io as _io
+        import json as _json
+        import shutil as _shutil
+        import subprocess as _subprocess
+        import tempfile as _tempfile
+        from unittest import mock as _mock
+        from scripts.ci import pr_preflight_cli
+
+        repo_prompts = Path(__file__).resolve().parents[2] / "14-ai-development" / "prompts"
+        with _tempfile.TemporaryDirectory(prefix="aimba-owner-diff-") as td:
+            root = Path(td)
+            bare = root / "origin.git"
+            work = root / "work"
+            _subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+            _subprocess.run(["git", "init", "-b", "main", str(work)], check=True, capture_output=True)
+            _subprocess.run(["git", "config", "user.name", "Owner Gate Test"], cwd=work, check=True)
+            _subprocess.run(["git", "config", "user.email", "owner-gate@example.invalid"], cwd=work, check=True)
+            _shutil.copytree(repo_prompts, work / "14-ai-development" / "prompts")
+            target = work / "scripts" / "ci" / "sample_gate_target.py"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("VALUE = 1\n", encoding="utf-8")
+            _subprocess.run(["git", "add", "."], cwd=work, check=True)
+            _subprocess.run(["git", "commit", "-m", "base"], cwd=work, check=True, capture_output=True)
+            base_sha = _subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=work, text=True, capture_output=True, check=True
+            ).stdout.strip()
+            _subprocess.run(["git", "remote", "add", "origin", str(bare)], cwd=work, check=True)
+            _subprocess.run(["git", "push", "origin", "main"], cwd=work, check=True, capture_output=True)
+            _subprocess.run(["git", "checkout", "-b", "pr-branch"], cwd=work, check=True, capture_output=True)
+            target.write_text("VALUE = 2\nEXTRA = 'real-change'\n", encoding="utf-8")
+            _subprocess.run(["git", "add", "."], cwd=work, check=True)
+            _subprocess.run(["git", "commit", "-m", "feat: real change"], cwd=work, check=True, capture_output=True)
+            head_sha = _subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=work, text=True, capture_output=True, check=True
+            ).stdout.strip()
+            _subprocess.run(["git", "push", "origin", f"{head_sha}:refs/pull/401/head"], cwd=work, check=True, capture_output=True)
+
+            captured_plans: list[dict] = []
+
+            def _fake_dispatch(plan: dict, **_kw) -> dict:
+                captured_plans.append(plan)
+                return {
+                    k: {"returncode": 0, "validation_ok": True, "verdict": "APPROVE", "summary": "ok"}
+                    for k in plan.get("prompts", {})
+                }
+
+            def _parse_scope_metrics(stderr_text: str) -> list[dict]:
+                prefix = "[release-train] domain prompt scope: "
+                out: list[dict] = []
+                for line in stderr_text.splitlines():
+                    if prefix in line:
+                        out.append(_json.loads(line.split(prefix, 1)[1]))
+                return out
+
+            pr = {
+                "number": 401,
+                "title": "PR #401",
+                "headRefOid": head_sha,
+                "baseRefOid": base_sha,
+                "baseRefName": "main",
+                "labels": [],
+                "isDraft": False,
+            }
+            err_gate = _io.StringIO()
+            with _mock.patch.object(pog, "_gh_api_paginate_list", return_value=[{"filename": "scripts/ci/sample_gate_target.py"}]), \
+                 _mock.patch.object(pr_preflight_cli, "dispatch_preflight_prompts", side_effect=_fake_dispatch), \
+                 _contextlib.redirect_stderr(err_gate):
+                outcome = pog._default_run_owner_review(
+                    "oahcom/AiMemoryBrainArchitecture",
+                    pr,
+                    eval_cmd="echo ok",
+                    repo_root=work,
+                    session_db=root / "nonexistent.db",
+                )
+            self.assertEqual(outcome.status, "passed")
+            self.assertEqual(len(captured_plans), 1)
+            prompts = captured_plans[0].get("prompts") or {}
+            self.assertTrue(prompts)
+            gate_metrics = _parse_scope_metrics(err_gate.getvalue())
+            self.assertEqual(len(gate_metrics), len(prompts))
+            for m in gate_metrics:
+                self.assertGreater(int(m["raw_diff_bytes"]), 0)
+                self.assertGreater(int(m["scoped_diff_bytes"]), 0)
+
+            err_direct = _io.StringIO()
+            with _contextlib.redirect_stderr(err_direct):
+                direct_plan = pr_preflight_cli.build_preflight_plan(
+                    repo="oahcom/AiMemoryBrainArchitecture",
+                    repo_root=work,
+                    pr_number=401,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    changed_files=["scripts/ci/sample_gate_target.py"],
+                    diff_summary="",
+                    layer="2",
+                )
+            self.assertTrue(direct_plan.get("prompts"))
+            direct_metrics = _parse_scope_metrics(err_direct.getvalue())
+            self.assertEqual(len(direct_metrics), len(direct_plan["prompts"]))
+            for m in direct_metrics:
+                self.assertGreater(int(m["raw_diff_bytes"]), 0)
+                self.assertGreater(int(m["scoped_diff_bytes"]), 0)
+
 if __name__ == "__main__":
     unittest.main()

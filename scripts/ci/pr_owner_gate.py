@@ -1220,10 +1220,26 @@ def _default_run_owner_review(
             changed_files = [str(f["filename"]) for f in files if f.get("filename")]
             _prep_timeout(1.0)
             last_prep_truncated = False
+            diff_summary = ""
+            if changed_files:
+                try:
+                    diff_summary = pr_preflight_cli._git_diff_stat(
+                        repo_root,
+                        base_sha,
+                        head_sha,
+                        resolved=True,
+                        deadline_monotonic=cycle_deadline,
+                        clock_fn=clock_fn,
+                    )
+                except (PreDispatchBudgetExhaustedError, TimeoutError, subprocess.TimeoutExpired):
+                    raise
+                except (ValueError, subprocess.CalledProcessError):
+                    diff_summary = ""
             plan_kw: dict[str, Any] = {
                 "repo": repo, "repo_root": repo_root, "pr_number": pr_number, "base_sha": base_sha, "head_sha": head_sha,
                 "changed_files": changed_files, "pr_title": str(pr.get("title") or ""),
                 "release_branch": str(pr.get("baseRefName") or "release/preflight"), "layer": "2",
+                "diff_summary": diff_summary,
                 "deadline_monotonic": cycle_deadline,
             }
             if clock_fn is not time.monotonic:

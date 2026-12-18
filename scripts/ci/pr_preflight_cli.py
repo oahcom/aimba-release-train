@@ -378,6 +378,38 @@ def build_preflight_plan(
         owner_ids_for_plan.append(orphan_fallback_owner)
 
     if owner_ids_for_plan:
+        effective_diff_summary = diff_summary
+        if (
+            include_layer2
+            and files
+            and not (effective_diff_summary or "").strip()
+            and _HEX40_RE.fullmatch(norm_base)
+            and _HEX40_RE.fullmatch(norm_head)
+            and norm_base != norm_head
+        ):
+            try:
+                _validate_and_resolve_commit_ref(
+                    repo_root, norm_base, label="--base",
+                    deadline_monotonic=deadline_monotonic, clock_fn=clock_fn,
+                )
+                _validate_and_resolve_commit_ref(
+                    repo_root, norm_head, label="--head",
+                    deadline_monotonic=deadline_monotonic, clock_fn=clock_fn,
+                )
+            except (ValueError, subprocess.CalledProcessError):
+                pass
+            else:
+                try:
+                    effective_diff_summary = _git_diff_stat(
+                        repo_root,
+                        norm_base,
+                        norm_head,
+                        resolved=True,
+                        deadline_monotonic=deadline_monotonic,
+                        clock_fn=clock_fn,
+                    )
+                except (ValueError, subprocess.CalledProcessError):
+                    pass
         has_non_chief = any(
             not (
                 str(oid).strip().upper() == chief_upper
@@ -423,7 +455,7 @@ def build_preflight_plan(
                 release_sha=norm_head,
                 pr_numbers=(pr_number,),
                 changed_files=files,
-                diff_summary=diff_summary,
+                diff_summary=effective_diff_summary,
                 trusted_ref=effective_trusted_ref,
                 impacted_owners=impacted_owners,
                 domain_scoped=not is_chief,
