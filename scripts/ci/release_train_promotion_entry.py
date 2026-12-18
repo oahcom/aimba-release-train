@@ -68,6 +68,7 @@ def promote_approved_candidates(
     integrated_commit_shas: Optional[Dict[int, str]] = None,
     preverified_ci_shas: Optional[Sequence[str]] = None,
     split_config: Optional[SplitExecutionConfig] = None,
+    convergence_ref_override: Optional[str] = None,
 ) -> PromotionSplitResult:
     """Prepare candidates, obtain exact-target A-I approval, then execute Phase 2."""
     candidates, pr_by_sha = _build_promotion_candidates(
@@ -131,6 +132,7 @@ def promote_approved_candidates(
             sync_staging_ref=staging_mgr.sync_ref,
             split_config=eff_split_config,
             wal=wal,
+            convergence_ref_override=convergence_ref_override,
         )
     finally:
         guard = get_active_signal_guard()
@@ -175,6 +177,7 @@ def run_decoupled_promotion_with_owner_gate(
     partial_batch: bool = False,
     integrated_commit_shas: Optional[Dict[int, str]] = None,
     preverified_ci_shas: Optional[Sequence[str]] = None,
+    convergence_ref_override: Optional[str] = None,
     phase2_meta_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, List[int], Any, List[Dict[str, Any]], List[str], str, Optional[str], bool]:
     """Bind A-I owner approval to the exact prepared split SHA and run decoupled Phase 2."""
@@ -214,6 +217,13 @@ def run_decoupled_promotion_with_owner_gate(
         last_good_sha = approved_sha
         return approved_sha, approval_decision, gate_accepted
 
+    promote_extra_kwargs: Dict[str, Any] = {}
+    if convergence_ref_override:
+        try:
+            if "convergence_ref_override" in inspect.signature(promote_fn).parameters:
+                promote_extra_kwargs["convergence_ref_override"] = convergence_ref_override
+        except (TypeError, ValueError):
+            pass
     split_result = promote_fn(
         gh, repo=repo, repo_dir=repo_dir, lock_path=lock_path,
         today_branch=today_branch, tag_base=tag_base, expected_main_sha=main_sha,
@@ -228,6 +238,7 @@ def run_decoupled_promotion_with_owner_gate(
         integrated_pr_numbers=sorted(integrated_nums),
         integrated_commit_shas=integrated_commit_shas,
         preverified_ci_shas=preverified_ci_shas,
+        **promote_extra_kwargs,
     )
     accepted = list(split_result.accepted_prs)
     rejected_integrated_prs = _process_ejected_items(

@@ -497,6 +497,7 @@ def promote_decoupled_batch(
     max_owner_reject_rounds: int = DEFAULT_MAX_OWNER_REJECT_ROUNDS,
     split_config: Optional[SplitExecutionConfig] = None,
     wal: Optional[CleanupWAL] = None,
+    convergence_ref_override: Optional[str] = None,
 ) -> PromotionSplitResult:
     """Orchestrate decoupled promotion with HOL isolation, patch-id idempotency, and Phase 2 sync.
 
@@ -562,6 +563,19 @@ def promote_decoupled_batch(
         )
 
     telemetry_path = lock_path.parent / "batch_telemetry.json" if split_config is not None else None
+    effective_convergence_ref = today_snapshot_sha
+    if (
+        partial_batch
+        and convergence_ref_override
+        and today_snapshot_sha
+        and not any(c.is_open_pr for c in candidates)
+    ):
+        norm_override = str(convergence_ref_override).strip().lower()
+        if (
+            _HEX40_RE.fullmatch(norm_override)
+            and _run_git(repo_dir, ["merge-base", "--is-ancestor", norm_override, today_snapshot_sha]).returncode == 0
+        ):
+            effective_convergence_ref = norm_override
     target_sha, accepted_candidates, bisect_failures = isolate_and_build_promotion_head(
         verified,
         base_sha=main_before,
@@ -571,7 +585,7 @@ def promote_decoupled_batch(
         batch_size=batch_size,
         exclude_refs=exclude_refs,
         promoted_patch_ids=promoted_patch_ids,
-        convergence_ref=today_snapshot_sha,
+        convergence_ref=effective_convergence_ref,
         split_config=split_config,
         wal=wal,
         telemetry_path=telemetry_path,
@@ -630,7 +644,7 @@ def promote_decoupled_batch(
         guard_main_unchanged_fn=_guard_origin_main_unchanged,
         unpromoted_result_fn=_make_unpromoted_result,
         isolated_failure_cls=IsolatedFailure,
-        convergence_ref=today_snapshot_sha,
+        convergence_ref=effective_convergence_ref,
     )
     if early_result is not None:
         return early_result

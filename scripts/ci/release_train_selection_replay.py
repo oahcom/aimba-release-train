@@ -67,6 +67,15 @@ from release_train_integration import (
 )
 
 _CHERRY_PICK_FOOTER_RE = re.compile(r"(?m)^\(cherry picked from commit ([0-9a-f]{40})\)$")
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _resolve_partial_batch_convergence_ref(run_git: Callable[[Sequence[str]], Any], integration_ref: str, *, partial_batch: bool, cut_sha: Optional[str]) -> Tuple[str, Optional[str]]:
+    """Align partial-batch convergence_ref to cut_sha (Fail-Closed on non-partial/invalid/non-ancestor)."""
+    norm_cut = str(cut_sha or "").strip().lower()
+    if not partial_batch or not _HEX40_RE.fullmatch(norm_cut) or getattr(run_git(["merge-base", "--is-ancestor", norm_cut, integration_ref]), "returncode", 1) != 0:
+        return integration_ref, None
+    return norm_cut, norm_cut
 
 
 class _ReleaseBaseResolver:
@@ -860,7 +869,7 @@ def _initialize_and_top_up_staging_branch(
     is_bridge: Optional[Callable[[str], bool]] = None,
     repo_name: str = "",
     get_pr_meta: Optional[Callable[[int], Any]] = None,
-    resolve_pr_num: Optional[Callable[[str], Optional[int]]] = None,
+    resolve_pr_num: Optional[Callable[[str], Optional[int]]] = None, convergence_ref_out: Optional[List[str]] = None,
 ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Initialize staging from verified commits, top up slots on replay ejections, then eject failures."""
     prepared_before_truncation = prepare_staging_attested_batch(
@@ -936,10 +945,11 @@ def _initialize_and_top_up_staging_branch(
     }
     expected_units = collect_expected_atomic_units(verified_integrated)
     landed_shas: set[str] = set()
+    effective_convergence_ref, aligned_cut_ref = _resolve_partial_batch_convergence_ref(run_git, integration_ref, partial_batch=partial_batch, cut_sha=None if cap_deferred else (cut_sha or (commit_shas[-1] if commit_shas else None)))
     try:
         init_params = inspect.signature(initialize_staging_branch_fn).parameters
         if "convergence_ref" in init_params:
-            init_kwargs["convergence_ref"] = integration_ref
+            init_kwargs["convergence_ref"] = effective_convergence_ref
         if "landed_shas_out" in init_params:
             init_kwargs["landed_shas_out"] = landed_shas
     except (TypeError, ValueError):
@@ -953,7 +963,10 @@ def _initialize_and_top_up_staging_branch(
         expected_units=expected_units, landed_shas=landed_shas if "landed_shas_out" in init_kwargs else None,
         original_verified=verified_integrated,
     )
+    topped_up = False
     if effective_max > 0 and replay_ejections and len(replayed_integrated) < effective_max and not cap_deferred:
+        if "convergence_ref" in init_kwargs:
+            init_kwargs["convergence_ref"] = integration_ref
         new_head = _top_up_replayed_slots(
             gh, tmpdir, raw_commit_shas, already_replayed_shas, commit_shas_count,
             replayed_integrated, replay_ejections,
@@ -968,10 +981,12 @@ def _initialize_and_top_up_staging_branch(
             original_verified=verified_integrated,
         )
         if new_head:
-            integration_base_sha = new_head
+            integration_base_sha, topped_up = new_head, True
     elif replay_ejections and batch_state is not None:
         batch_state["partial_batch"] = True
         batch_state["has_isolated_commits"] = True
+    if convergence_ref_out is not None:
+        convergence_ref_out[:] = [aligned_cut_ref] if (aligned_cut_ref and not topped_up) else []
     invoke_eject_replay_failures(
         eject_replay_failures_fn, gh, replay_ejections, today_branch,
         main_sha=main_sha, lock_file=lock_file,

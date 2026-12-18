@@ -634,7 +634,7 @@ def ensure_managed_target_repo(
     return dest
 
 
-MAIN_SYNC_PASS_ACTIONS = frozenset({"in_sync", "already_synced", "merged", "branch_missing"})
+MAIN_SYNC_PASS_ACTIONS = frozenset({"in_sync", "already_synced", "merged", "branch_missing", "skipped_mid_relay_cherry_pick"})
 MAIN_SYNC_WAIT_ACTIONS = frozenset({"pr_created", "pr_pending", "pr_updated", "lock_timeout", "snapshot_drifted"})
 
 

@@ -726,6 +726,32 @@ class ReleaseTrainPromotionSplitHardeningTests(unittest.TestCase):
         ).stdout.strip()
         self.assertEqual(remote_heads, "")
 
+    def test_partial_batch_convergence_ref_override_and_fail_closed(self) -> None:
+        self.git.run("checkout", "-B", self.today, self.base)
+        c0 = self.git.commit("bad.txt", "bad\n", "feat: bad (#750)")
+        c1 = self.git.commit("shared.txt", "v1\n", "feat: shared v1 (#751)")
+        self.git.commit("shared.txt", "v2\n", "feat: shared v2 (#752)")
+        self.git.run("push", "origin", f"{self.today}:refs/heads/{self.today}")
+        self.git.run("checkout", "main")
+        hf = self.git.commit("hotfix_386.txt", "hf\n", "fix: hotfix")
+        self.git.run("push", "origin", "main:refs/heads/main")
+        c_bad = PromotionCandidate(sha=c0, pr_number=750, head_sha=c0, comments=(), is_open_pr=False)
+        cand = PromotionCandidate(sha=c1, pr_number=751, head_sha=c1, comments=("APPROVE",), is_open_pr=False)
+        kw = dict(
+            repo="oahcom/AiMemoryBrainArchitecture", repo_dir=str(self.work), today_branch=self.today,
+            tag_base="v2026.12.09", candidates=[c_bad, cand], lock_path=self.lock_path,
+            required_checks=("rust-workspace-test",), review_verifier=_make_review_verifier({c1}),
+            verify_candidate_ci=lambda _s, _sub: (True, []), expected_main_sha=hf, now=self.now,
+        )
+        for pb, ov in ((False, c1), (True, hf)):
+            res = _promote_decoupled_batch(self.gh, partial_batch=pb, convergence_ref_override=ov, **kw)
+            self.assertFalse(res.promoted)
+            self.assertTrue(any(e.pr_number == 751 and "merge_back_conflict_with_release_branch" in e.reason for e in res.ejected))
+        # HOL isolation (750 rejected for evidence) with partial_batch=True still honors cut_sha override.
+        ok = _promote_decoupled_batch(self.gh, partial_batch=True, convergence_ref_override=c1, **kw)
+        self.assertTrue(ok.promoted)
+        self.assertEqual((ok.accepted_prs, [e.pr_number for e in ok.ejected]), ((751,), [750]))
+
 
 
 
