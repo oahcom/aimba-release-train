@@ -1394,7 +1394,7 @@ def evaluate_pr_owner_gate(
         return act
 
     assert latest is not None
-    if latest.status in ("passed", "auto_bypassed"):
+    if latest.status == "passed" or (latest.status == "auto_bypassed" and not isinstance(latest.run, bool) and latest.run == MAX_OWNER_GATE_RUNS and getattr(latest, "max_runs", None) in (None, MAX_OWNER_GATE_RUNS)):
         if (latest.head or "").strip().lower() == head_sha.strip().lower():
             if latest.created_at:
                 _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number, only_before_created_at=latest.created_at)
@@ -1549,7 +1549,11 @@ def scan_release_prs_for_owner_gate(
 
         def _maybe_auto_merge(act: PRGateAction, pr: Mapping[str, Any], comments: Sequence[Mapping[str, Any]]) -> PRGateAction:
             nonlocal auto_merge_reserved
-            if act.action != "already_passed" or not auto_merge_enabled:
+            # A same-head `already_bypassed` receipt is an Owner-gate pass (2-run cap reached), just like
+            # `already_passed`; it must enter the auto-merge path instead of dead-ending silently.
+            # All merge safety gates are re-checked inside `maybe_auto_squash_merge`; this only makes
+            # refusals/merges observable via `AUTO_MERGE_REFUSED`/`auto_merged` logs.
+            if not auto_merge_enabled or not (act.action == "already_passed" or (act.action == "already_bypassed" and act.run_number == MAX_OWNER_GATE_RUNS)):
                 return act
             if _effective_stop_requested():
                 return PRGateAction(pr_number=act.pr_number, head_sha=act.head_sha, action="auto_merge_aborted", run_number=act.run_number, status="aborted", detail="stop requested before auto-squash-merge")
@@ -1678,7 +1682,7 @@ def scan_release_prs_for_owner_gate(
             except BaseException:
                 abort_ctrl.trigger()
                 raise
-            if not cap_hit and act.action == "already_passed" and auto_merge_enabled:
+            if not cap_hit and auto_merge_enabled and (act.action == "already_passed" or (act.action == "already_bypassed" and act.run_number == MAX_OWNER_GATE_RUNS)):
                 act = _maybe_auto_merge(act, pr, comments)
             return None if cap_hit else act
 
