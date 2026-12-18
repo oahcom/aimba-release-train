@@ -55,6 +55,7 @@ from scripts.ci._release_train_integration_helpers import (
 )
 from scripts.ci.owner_gate_state import _GITHUB_WRITE_LOCK, RELEASE_BRANCH_RE, _normalize_graphql_pr
 from scripts.ci._release_train_diff_fingerprint import (
+    MAX_OWNER_GATE_RUNS,
     check_pr_receipt_inheritance,
     parse_trusted_receipts,
 )
@@ -490,6 +491,19 @@ def _fetch_and_validate_pr_snapshot(
     return fetched, raw_title, subject, merge_body, None
 
 
+def _is_valid_auto_bypass_receipt(receipt: Any) -> bool:
+    """Return True iff `receipt` is an `auto_bypassed` receipt at the exact 2-run hard cap."""
+    if getattr(receipt, "status", None) != "auto_bypassed":
+        return False
+    run = getattr(receipt, "run", None)
+    if isinstance(run, bool) or run != MAX_OWNER_GATE_RUNS:
+        return False
+    max_runs = getattr(receipt, "max_runs", None)
+    if max_runs is not None and (isinstance(max_runs, bool) or max_runs != MAX_OWNER_GATE_RUNS):
+        return False
+    return True
+
+
 def _fetch_and_verify_live_comments(
     repo: str,
     pr_number: int,
@@ -548,12 +562,23 @@ def _fetch_and_verify_live_comments(
         if inh_state == "unknown":
             return None, AutoMergeResult(pr_number=pr_number, head_sha=head_sha, status="transient_error", reason=f"{prefix}diff fingerprint verification unknown: {inh_reason}", command=command)
         receipt_matches = inh_state == "matched"
-    if latest_receipt.status != "passed" or not receipt_matches:
+    # Trusted receipt must be a gate pass for this head: `passed` (exact head, or inherited past
+    # diff fingerprint when unchanged) or exact-head `auto_bypassed` at `run == MAX_OWNER_GATE_RUNS`
+    # (2-run cap reached; never inherited across heads). Everything else fails closed.
+    receipt_allows_merge = (
+        latest_receipt.status == "passed" or _is_valid_auto_bypass_receipt(latest_receipt)
+    )
+    if not receipt_allows_merge or not receipt_matches:
+        receipt_max_runs = getattr(latest_receipt, "max_runs", None)
+        max_runs_label = MAX_OWNER_GATE_RUNS if receipt_max_runs is None else receipt_max_runs
         return None, _refuse(
             pr_number,
             head_sha,
             f"{prefix}latest trusted owner-gate receipt is status={latest_receipt.status!r} "
-            f"head={latest_receipt.head[:12]} (expected passed for {head_sha[:12]})",
+            f"run={latest_receipt.run}/{max_runs_label} "
+            f"head={latest_receipt.head[:12]} "
+            f"(expected passed for {head_sha[:12]} or exact-head auto_bypassed at "
+            f"run={MAX_OWNER_GATE_RUNS}/{MAX_OWNER_GATE_RUNS})",
         )
     if verify_evidence:
         rem = _locked_remaining_timeout(locked_deadline)
@@ -865,7 +890,7 @@ def apply_auto_squash_merge_for_action(
     cycle_deadline: float | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
 ) -> Any:
-    """Invoke auto-squash-merge for an `already_passed` PRGateAction with fault isolation."""
+    """Invoke auto-squash-merge for an `already_passed`/`already_bypassed` PRGateAction with fault isolation."""
     if _is_aborted(stop_requested_fn, abort_event):
         return action_cls(
             pr_number=act.pr_number, head_sha=act.head_sha, action="auto_merge_aborted",
