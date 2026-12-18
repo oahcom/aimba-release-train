@@ -817,13 +817,13 @@ class TestPrIssueBindingUnit(unittest.TestCase):
                     "number": 701, "title": "fix: linked", "body": "Part of #3426",
                     "state": "MERGED", "mergedAt": "2026-12-12T01:00:00Z", "baseRefName": today,
                     "headRefOid": sha_ok, "mergeCommit": {"oid": sha_ok}, "comments": [], "labels": [],
-                    "statusCheckRollup": [], "createdAt": "2026-12-12T00:30:00Z",
+                    "statusCheckRollup": [], "createdAt": "2026-12-12T00:30:00Z", "closingIssuesReferences": [],
                 },
                 702: {
                     "number": 702, "title": "fix: unlinked", "body": "no-issue-required",
                     "state": "MERGED", "mergedAt": "2026-12-12T02:00:00Z", "baseRefName": today,
                     "headRefOid": sha_bad, "mergeCommit": {"oid": sha_bad}, "comments": [], "labels": [],
-                    "statusCheckRollup": [], "createdAt": "2026-12-12T01:30:00Z",
+                    "statusCheckRollup": [], "createdAt": "2026-12-12T01:30:00Z", "closingIssuesReferences": [],
                 },
             }
 

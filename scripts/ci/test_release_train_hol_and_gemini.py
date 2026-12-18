@@ -229,15 +229,16 @@ class ReleaseTrainHolAndGeminiTests(unittest.TestCase):
                 if pr_num == 303:
                     return {
                         "number": 303,
+                        "closingIssuesReferences": [],
                         "comments": [
                             {"body": f'<!-- AIMBA_REVIEW_EVIDENCE: {{"supersedes_commits": ["{old_sha}"]}} -->'}
                         ],
                     }
-                return {"number": pr_num, "comments": []}
+                return {"number": pr_num, "comments": [], "closingIssuesReferences": []}
 
         verified = [
-            {"commit": {"sha": good_sha}, "pr_meta": {"number": 301, "title": "good", "headRefOid": good_sha, "createdAt": "2026-12-10T00:00:00Z", "labels": [], "statusCheckRollup": [], "comments": []}},
-            {"commit": {"sha": old_sha}, "pr_meta": {"number": 302, "title": "old", "headRefOid": old_sha, "createdAt": "2026-12-10T00:01:00Z", "labels": [], "statusCheckRollup": [], "comments": []}},
+            {"commit": {"sha": good_sha}, "pr_meta": {"number": 301, "title": "good", "headRefOid": good_sha, "createdAt": "2026-12-10T00:00:00Z", "labels": [], "statusCheckRollup": [], "comments": [], "closingIssuesReferences": []}},
+            {"commit": {"sha": old_sha}, "pr_meta": {"number": 302, "title": "old", "headRefOid": old_sha, "createdAt": "2026-12-10T00:01:00Z", "labels": [], "statusCheckRollup": [], "comments": [], "closingIssuesReferences": []}},
         ]
         unverified = [{"commit_sha": bad_fix_sha, "pr_number": 303, "reason": "bad verdict"}]
         ejected = []
