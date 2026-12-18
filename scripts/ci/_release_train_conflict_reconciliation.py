@@ -66,6 +66,8 @@ def select_conflict_reconciliation_strategy(
     extract_superseded_refs_fn: Callable[..., Tuple[str, ...]],
     matches_commit_sha_fn: Callable[..., bool],
     supersedes_credit_out: Optional[Dict[str, str]] = None,
+    external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
+    pulled_superseder_out: Optional[List[Mapping[str, Any]]] = None,
 ) -> Optional[str]:
     """Return ``"ours"`` only for a conflict covered by a verified supersedes claim.
 
@@ -77,6 +79,10 @@ def select_conflict_reconciliation_strategy(
 
     ``supersedes_credit_out`` receives ``{dropped_sha: superseding_sha}`` so the caller can verify
     afterwards that the superseding commit was actually replayed.
+
+    When no in-batch commit in ``later_items`` supersedes ``sha`` and ``external_later_items_fn``
+    is provided, strictly-later verified commits from the full pending queue are searched; any
+    matched external superseder is appended to ``pulled_superseder_out`` for atomic replay.
     """
     if not unmerged_files:
         return None
@@ -89,6 +95,7 @@ def select_conflict_reconciliation_strategy(
         return None
     if unmerged_files & set(mt_files):
         return None
+    norm_sha = str(sha or "").strip().lower()
     known_shas = [
         s for s in (sha, convergence_ref or "", *(_item_commit_sha(later) or "" for later in later_items)) if s
     ]
@@ -101,6 +108,31 @@ def select_conflict_reconciliation_strategy(
             known_shas=known_shas,
         )
     ), None)
+    matched_external = False
+    if matching_later is None and external_later_items_fn is not None:
+        external_candidates = [
+            cand for cand in (external_later_items_fn(sha) or ())
+            if isinstance(cand, Mapping)
+            and (csha := _item_commit_sha(cand).lower())
+            and is_hex40(csha)
+            and csha != norm_sha
+        ]
+        if external_candidates:
+            ext_known_shas = [
+                *known_shas,
+                *(_item_commit_sha(cand) for cand in external_candidates if _item_commit_sha(cand)),
+            ]
+            matching_later = next((
+                cand for cand in external_candidates
+                if matches_commit_sha_fn(
+                    sha,
+                    extract_superseded_refs_fn(cand, run_git=run_git),
+                    run_git=run_git,
+                    known_shas=ext_known_shas,
+                )
+            ), None)
+            if matching_later is not None:
+                matched_external = True
     if matching_later is None:
         return None
     supersedes_sha = _item_commit_sha(matching_later)
@@ -108,6 +140,8 @@ def select_conflict_reconciliation_strategy(
         return None
     if supersedes_credit_out is not None:
         supersedes_credit_out[sha] = supersedes_sha
+    if matched_external and pulled_superseder_out is not None:
+        pulled_superseder_out.append(matching_later)
     return "ours"
 
 

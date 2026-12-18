@@ -52,6 +52,9 @@ def initialize_staging_branch(
     has_unverified: bool = False,
     convergence_ref: Optional[str] = None,
     landed_shas_out: Optional[set[str]] = None,
+    max_replayed: int = 0,
+    external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
+    cap_deferred_out: Optional[List[str]] = None,
 ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Preserve an already-integrated clean release DAG; otherwise replay on main."""
     if integration_ref and not has_unverified:
@@ -80,7 +83,13 @@ def initialize_staging_branch(
     if getattr(checkout, "returncode", 1) != 0:
         raise RuntimeError(f"Could not initialize {staging_branch} at main {main_sha}")
     replayed, ejected = replay_verified_commits(
-        verified, run_git, convergence_ref=convergence_ref, landed_shas_out=landed_shas_out,
+        verified,
+        run_git,
+        convergence_ref=convergence_ref,
+        max_replayed=max_replayed,
+        landed_shas_out=landed_shas_out,
+        external_later_items_fn=external_later_items_fn,
+        cap_deferred_out=cap_deferred_out,
     )
     head = run_git(["rev-parse", "HEAD"])
     if getattr(head, "returncode", 1) != 0:

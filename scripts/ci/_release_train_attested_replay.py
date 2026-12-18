@@ -175,6 +175,7 @@ def _scan_tail_verified(
     run_audit_fn: Callable[[Sequence[str]], Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
     blocked_attestor_ledger: Sequence[Any] = (),
     structural_skip_shas: Sequence[str] = (),
+    tail_scan_state: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     in_batch_prs = {
         int(item["pr_number"])
@@ -200,8 +201,14 @@ def _scan_tail_verified(
     )
     tail_shas = [sha for sha in raw_commit_shas if _normalize_sha(sha) not in seen_shas]
     if not tail_shas:
+        if tail_scan_state is not None:
+            tail_scan_state["scanned"] = True
+            tail_scan_state["extra_verified"] = []
         return [], []
     extra_verified, extra_unverified = run_audit_fn(tail_shas)
+    if tail_scan_state is not None:
+        tail_scan_state["scanned"] = True
+        tail_scan_state["extra_verified"] = list(extra_verified)
     return extra_verified, extra_unverified
 
 
@@ -299,6 +306,7 @@ def prepare_staging_attested_batch(
     get_pr_meta: Optional[Callable[[int], Any]] = None,
     resolve_pr_num: Optional[Callable[[str], Optional[int]]] = None,
     remaining_unverified: Sequence[Any] = (),
+    tail_scan_state: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Bundle (A, B) attested pairs and Tier-1 Issue Bundles in a single ordered pass."""
     structural_skip_shas = (batch_state or {}).get("structural_skip_shas") or ()
@@ -306,6 +314,7 @@ def prepare_staging_attested_batch(
         verified_integrated, isolated_unverified, raw_commit_shas, already_replayed_shas, run_audit_fn,
         blocked_attestor_ledger=blocked_attestor_ledger,
         structural_skip_shas=structural_skip_shas,
+        tail_scan_state=tail_scan_state,
     )
     extra_unverified, _ = split_structural_skips(extra_unverified)
     promoted_verified = _promote_isolated_attested_ancestors(
@@ -493,32 +502,97 @@ def truncate_prepared_batch(
     """Cap a prepared batch at ``effective_max`` commits without splitting an atomic unit.
 
     ``max_commits`` is a hard cap on the commits that reach staging, so the tail attestor pulled in
-    by ``bundle_attested_convergence_pairs`` counts against it. Only a closed prefix is kept: every
-    index below the cut pulls its whole atomic unit in, so an interleaved unit is never split and a
-    deferred commit is never replayed out of order. When the closure itself exceeds
-    ``effective_max`` the whole batch is deferred (fail-closed, no unit split). Returns the kept
-    items and the deferred commit SHAs.
+    by ``bundle_attested_convergence_pairs`` counts against it. Atomic units are packed in order of
+    their earliest batch position so a tail-pulled attestor (e.g. bare commit #0 paired with a PR
+    merged >effective_max commits later) fits within ``effective_max`` by deferring trailing
+    independent commits instead of starving the batch. Kept items preserve their original
+    chronological order; we stop at the first unit that would exceed ``effective_max`` (fail-closed,
+    no unit split, no jumping over an earlier deferred unit). When the first unit itself exceeds
+    ``effective_max`` the kept list stays empty so the caller flags ``cap_starved``.
     """
     items = list(prepared)
     if effective_max <= 0 or len(items) <= effective_max:
         return items, []
-    units = {idx: unit for unit in _atomic_batch_units(items) for idx in unit}
-    kept_count = 0
-    while kept_count < len(items):
-        # Grow the true closure of the prefix: every index below the cut pulls its whole atomic
-        # unit in, otherwise an interleaved unit would be split across the cap.
-        unit_end = kept_count + 1
-        cursor = kept_count
-        while cursor < unit_end:
-            unit_end = max(unit_end, max(units[cursor]) + 1)
-            cursor += 1
-        if unit_end > effective_max:
-            # This unit's closure does not fit: end the batch here. When it is the first unit the
-            # kept prefix stays empty, so the whole batch is deferred instead of splitting a unit.
+    kept_indices: set[int] = set()
+    for unit in _atomic_batch_units(items):
+        if len(kept_indices) + len(unit) > effective_max:
             break
-        kept_count = unit_end
-    deferred = [_commit_sha_of(items[idx]) for idx in range(kept_count, len(items))]
-    return items[:kept_count], [sha for sha in deferred if sha]
+        kept_indices.update(unit)
+    kept = [items[idx] for idx in range(len(items)) if idx in kept_indices]
+    deferred = [
+        _commit_sha_of(items[idx])
+        for idx in range(len(items))
+        if idx not in kept_indices
+    ]
+    return kept, [sha for sha in deferred if sha]
+
+
+def build_tail_supersedes_provider(
+    raw_commit_shas: Sequence[str],
+    already_replayed_shas: set[str],
+    in_batch_verified: Sequence[Dict[str, Any]],
+    run_audit_fn: Callable[[Sequence[str]], Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
+    *,
+    cap_deferred_items: Sequence[Dict[str, Any]] = (),
+    tail_scan_state: Optional[Mapping[str, Any]] = None,
+    isolated_unverified: Sequence[Any] = (),
+    blocked_attestor_ledger: Sequence[Any] = (),
+    structural_skip_shas: Sequence[str] = (),
+) -> Callable[[str], List[Dict[str, Any]]]:
+    """Return a lazy, cached provider of strictly-later verified tail commits for supersedes lookup.
+
+    Fail-Closed:
+    - Runs ``run_audit_fn`` at most once and only when a cherry-pick conflict actually needs a
+      cross-batch superseder (reusing ``tail_scan_state['extra_verified']`` when already scanned).
+    - Returns ONLY audited, verified items (never unverified or already-replayed commits).
+    - Filters strictly by ``raw_commit_shas`` order: only commits strictly after ``target_sha``
+      are returned; an unknown ``target_sha`` yields an empty list.
+    """
+    sha_order = _sha_order(raw_commit_shas)
+    in_batch_shas = {_commit_sha_of(item) for item in in_batch_verified if _commit_sha_of(item)}
+    cap_deferred_shas = {_commit_sha_of(item) for item in cap_deferred_items if _commit_sha_of(item)}
+    cache: Dict[str, Any] = {"loaded": False, "candidates": []}
+
+    def _load_candidates() -> List[Dict[str, Any]]:
+        if cache["loaded"]:
+            return cache["candidates"]
+        cache["loaded"] = True
+        tail_verified: List[Dict[str, Any]] = []
+        if tail_scan_state and tail_scan_state.get("scanned"):
+            tail_verified = list(tail_scan_state.get("extra_verified") or ())
+        else:
+            seen_shas = (
+                set(in_batch_shas)
+                | set(cap_deferred_shas)
+                | {_commit_sha_of(item) for item in isolated_unverified}
+                | {_normalize_sha(sha) for sha in already_replayed_shas}
+                | {_commit_sha_of(item) for item in blocked_attestor_ledger}
+                | {_normalize_sha(sha) for sha in structural_skip_shas}
+            )
+            tail_shas = [sha for sha in raw_commit_shas if _normalize_sha(sha) not in seen_shas]
+            if tail_shas:
+                tail_verified, _ = run_audit_fn(tail_shas)
+        merged_by_sha: Dict[str, Dict[str, Any]] = {}
+        for item in (*cap_deferred_items, *tail_verified):
+            csha = _commit_sha_of(item)
+            if not csha or csha in in_batch_shas or csha not in sha_order:
+                continue
+            merged_by_sha.setdefault(csha, dict(item))
+        candidates = list(merged_by_sha.values())
+        candidates.sort(key=lambda item: sha_order.get(_commit_sha_of(item), len(sha_order)))
+        cache["candidates"] = candidates
+        return candidates
+
+    def _provider(target_sha: str) -> List[Dict[str, Any]]:
+        target_pos = sha_order.get(_normalize_sha(target_sha))
+        if target_pos is None:
+            return []
+        return [
+            item for item in _load_candidates()
+            if sha_order.get(_commit_sha_of(item), -1) > target_pos
+        ]
+
+    return _provider
 
 
 def _reset_staging_to_main(

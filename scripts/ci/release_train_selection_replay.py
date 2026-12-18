@@ -21,6 +21,7 @@ try:
     from scripts.ci._release_train_attested_replay import (
         _can_bridge_already_replayed_commits,
         _invoke_run_audit_with_tail,
+        build_tail_supersedes_provider,
         filter_remaining_isolated,
         prepare_staging_attested_batch,
         resolve_staging_integration_ref,
@@ -34,6 +35,7 @@ except ImportError:  # pragma: no cover
     from _release_train_attested_replay import (  # type: ignore[no-redef]
         _can_bridge_already_replayed_commits,
         _invoke_run_audit_with_tail,
+        build_tail_supersedes_provider,
         filter_remaining_isolated,
         prepare_staging_attested_batch,
         resolve_staging_integration_ref,
@@ -872,12 +874,14 @@ def _initialize_and_top_up_staging_branch(
     resolve_pr_num: Optional[Callable[[str], Optional[int]]] = None, convergence_ref_out: Optional[List[str]] = None,
 ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Initialize staging from verified commits, top up slots on replay ejections, then eject failures."""
+    tail_scan_state: Dict[str, Any] = {}
     prepared_before_truncation = prepare_staging_attested_batch(
         verified_integrated, raw_commit_shas, already_replayed_shas, run_audit_fn, ejected, batch_state,
         isolated_unverified=isolated_unverified, repo_dir=tmpdir,
         blocked_attestor_ledger=(batch_state or {}).get("blocked_attestor_ledger") or (),
         repo_name=repo_name, get_pr_meta=get_pr_meta, resolve_pr_num=resolve_pr_num,
         remaining_unverified=unverified_integrated,
+        tail_scan_state=tail_scan_state,
     )
     remaining_isolated = filter_remaining_isolated(isolated_unverified, prepared_before_truncation)
     remaining_unverified = filter_remaining_isolated(unverified_integrated, prepared_before_truncation)
@@ -885,6 +889,11 @@ def _initialize_and_top_up_staging_branch(
     # the atomic (A, B) bundle. Truncate to a prefix of atomic units
     # before any replay so a deferred unit can never be replayed out of order.
     verified_integrated, cap_deferred = truncate_prepared_batch(prepared_before_truncation, effective_max)
+    cap_deferred_sha_set = {sha.strip().lower() for sha in cap_deferred if sha}
+    cap_deferred_items = [
+        item for item in prepared_before_truncation
+        if str(((item.get("commit") or {}).get("sha")) or "").strip().lower() in cap_deferred_sha_set
+    ]
     if cap_deferred:
         partial_batch = True
         cut_sha = None
@@ -946,12 +955,26 @@ def _initialize_and_top_up_staging_branch(
     expected_units = collect_expected_atomic_units(verified_integrated)
     landed_shas: set[str] = set()
     effective_convergence_ref, aligned_cut_ref = _resolve_partial_batch_convergence_ref(run_git, integration_ref, partial_batch=partial_batch, cut_sha=None if cap_deferred else (cut_sha or (commit_shas[-1] if commit_shas else None)))
+    tail_supersedes_provider = build_tail_supersedes_provider(
+        raw_commit_shas, already_replayed_shas, verified_integrated, run_audit_fn,
+        cap_deferred_items=cap_deferred_items, tail_scan_state=tail_scan_state,
+        isolated_unverified=remaining_isolated,
+        blocked_attestor_ledger=(batch_state or {}).get("blocked_attestor_ledger") or (),
+        structural_skip_shas=structural_skip_shas,
+    )
+    replay_cap_deferred: List[str] = []
     try:
         init_params = inspect.signature(initialize_staging_branch_fn).parameters
         if "convergence_ref" in init_params:
             init_kwargs["convergence_ref"] = effective_convergence_ref
         if "landed_shas_out" in init_params:
             init_kwargs["landed_shas_out"] = landed_shas
+        if "max_replayed" in init_params and effective_max > 0:
+            init_kwargs["max_replayed"] = effective_max
+        if "external_later_items_fn" in init_params:
+            init_kwargs["external_later_items_fn"] = tail_supersedes_provider
+        if "cap_deferred_out" in init_params:
+            init_kwargs["cap_deferred_out"] = replay_cap_deferred
     except (TypeError, ValueError):
         pass
     integration_base_sha, replayed_integrated, replay_ejections = initialize_staging_branch_fn(
@@ -964,6 +987,18 @@ def _initialize_and_top_up_staging_branch(
         original_verified=verified_integrated,
     )
     topped_up = False
+    if replay_cap_deferred:
+        seen_deferred = {sha.strip().lower() for sha in cap_deferred if sha}
+        for sha in replay_cap_deferred:
+            norm = sha.strip().lower()
+            if norm and norm not in seen_deferred:
+                cap_deferred.append(sha)
+                seen_deferred.add(norm)
+        partial_batch = True
+        aligned_cut_ref = None
+        if batch_state is not None:
+            batch_state.update(partial_batch=True, prefix_truncated=True, full_branch_fast_forward=False,
+                               selected_commits=len(replayed_integrated), cap_deferred_commits=list(cap_deferred))
     if effective_max > 0 and replay_ejections and len(replayed_integrated) < effective_max and not cap_deferred:
         if "convergence_ref" in init_kwargs:
             init_kwargs["convergence_ref"] = integration_ref
