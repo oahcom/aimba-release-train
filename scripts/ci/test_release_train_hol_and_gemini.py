@@ -135,6 +135,7 @@ class ReleaseTrainHolAndGeminiTests(unittest.TestCase):
                 supports_gemini_routing = True
 
                 def __init__(self):
+                    self.database_path = Path(td) / "fake.sqlite3"
                     self.calls = []
 
                 def enqueue(self, **kw):

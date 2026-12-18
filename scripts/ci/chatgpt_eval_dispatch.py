@@ -19,8 +19,12 @@ import math
 import os
 import pwd
 import re
+import socket
+import sqlite3
+import stat
 import sys
 import time
+import urllib.error
 import uuid
 from pathlib import Path
 
@@ -45,6 +49,24 @@ TENANT_ID = "aimba"
 DEFAULT_ACCOUNT = "auto"
 _FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 MAX_PAGINATION_PAGES = 64
+MAX_ARCHIVE_REPLY_BYTES = 8 * 1024 * 1024
+_NON_FALLBACK_RUNTIME_MARKERS = (
+    "hmac",
+    "sqlite",
+    "receipt",
+    "permission",
+    "persist",
+    "archive_path",
+    "archive reply",
+    "fail-closed",
+)
+_TRANSIENT_GEMINI_RUNTIME_RE = re.compile(
+    r"\b(?:dependency_unavailable|resource_exhausted|502|503|504|429|timeout|timed out|"
+    r"connection|rate[ -]?limit(?:ed)?|temporarily unavailable|service unavailable|"
+    r"bad gateway|gateway timeout|too many tasks|gemini_task_limit|"
+    r"bridge down|bridge unavailable|upstream unavailable)\b",
+    re.IGNORECASE,
+)
 DEFAULT_BASELINE_DIGEST_PATH = "/var/lib/aimba/baseline_digest.md"
 DEFAULT_OUTCOME_UNKNOWN_RETRIES = 2
 MAX_OUTCOME_UNKNOWN_RETRIES = 5
@@ -388,6 +410,109 @@ def _so_mcp_supports_gemini_routing(client) -> tuple[bool, str]:
     return False, "so-mcp client does not declare gemini_routing capability"
 
 
+def _allowed_archive_roots(client, env: dict[str, str]) -> tuple[Path, ...]:
+    explicit = (env.get("AIMBA_ARCHIVE_ALLOWED_ROOT") or "").strip()
+    if explicit:
+        return (Path(explicit).resolve(),)
+    candidates = [
+        Path(getattr(client, "database_path", DB_PATH) or DB_PATH).resolve().parent,
+        DB_PATH.resolve().parent,
+        Path(env.get("CHATGPT_SESSION_OPS_RUNTIME_DIR") or "/var/lib/so-mcp/chatgpt-session-ops").resolve(),
+    ]
+    roots: list[Path] = []
+    for root in candidates:
+        if root not in roots:
+            roots.append(root)
+    return tuple(roots)
+
+
+def _read_validated_archive_reply(
+    archive_path: str,
+    *,
+    allowed_roots: tuple[Path, ...],
+    max_bytes: int = MAX_ARCHIVE_REPLY_BYTES,
+) -> str:
+    """Strictly validate archive_path confinement, file type, size cap, and UTF-8 (Fail-Closed)."""
+    if not archive_path or "\x00" in archive_path:
+        raise ValueError(f"chatgpt_eval_dispatch: Fail-Closed invalid archive_path {archive_path!r}")
+    raw_path = Path(archive_path)
+    if not raw_path.is_absolute() or ".." in raw_path.parts:
+        raise ValueError(f"chatgpt_eval_dispatch: Fail-Closed archive_path must be absolute without '..': {archive_path!r}")
+    if raw_path.is_symlink():
+        raise ValueError(f"chatgpt_eval_dispatch: Fail-Closed symlink archive_path forbidden: {archive_path!r}")
+    try:
+        resolved = raw_path.resolve(strict=True)
+    except OSError as exc:
+        raise ValueError(f"chatgpt_eval_dispatch: Fail-Closed unreadable archive_path {archive_path!r}: {exc}") from exc
+    if not any(resolved.is_relative_to(root) for root in allowed_roots):
+        raise ValueError(
+            f"chatgpt_eval_dispatch: Fail-Closed archive_path escapes allowed roots: {resolved}"
+        )
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(str(resolved), open_flags)
+    except OSError as exc:
+        raise ValueError(
+            f"chatgpt_eval_dispatch: Fail-Closed cannot open archive_path {resolved}: {exc}"
+        ) from exc
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(
+                    f"chatgpt_eval_dispatch: Fail-Closed archive_path is not a regular file: {resolved}"
+                )
+            if st.st_size > max_bytes:
+                raise ValueError(
+                    f"chatgpt_eval_dispatch: Fail-Closed archive reply exceeds {max_bytes} bytes ({st.st_size})"
+                )
+            raw_bytes = fh.read(max_bytes + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw_bytes) > max_bytes:
+        raise ValueError(
+            f"chatgpt_eval_dispatch: Fail-Closed archive reply exceeds {max_bytes} bytes ({len(raw_bytes)})"
+        )
+    try:
+        return raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(
+            f"chatgpt_eval_dispatch: Fail-Closed archive reply is not valid UTF-8 ({resolved}): {exc}"
+        ) from exc
+
+
+def _is_fallback_eligible_gemini_error(exc: BaseException) -> bool:
+    """Allow ChatGPT fallback only for transient Gemini transport/provider unavailability."""
+    if isinstance(
+        exc,
+        (
+            PermissionError,
+            TypeError,
+            AttributeError,
+            KeyError,
+            NameError,
+            SyntaxError,
+            ImportError,
+            ValueError,
+            UnicodeError,
+            sqlite3.Error,
+        ),
+    ):
+        return False
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in {408, 429, 500, 502, 503, 504}
+    if isinstance(exc, (TimeoutError, ConnectionError, urllib.error.URLError, socket.timeout)):
+        return True
+    if isinstance(exc, RuntimeError):
+        low = str(exc).lower()
+        if any(marker in low for marker in _NON_FALLBACK_RUNTIME_MARKERS):
+            return False
+        return bool(_TRANSIENT_GEMINI_RUNTIME_RE.search(low))
+    return False
+
+
 def _dispatch_gemini_single_turn(
     client,
     prompt: str,
@@ -465,8 +590,11 @@ def _dispatch_gemini_single_turn(
             file=sys.stderr,
         )
     archive_path = str(res.get("archive_path") or "").strip()
-    if archive_path and Path(archive_path).is_file():
-        reply_text = Path(archive_path).read_text(encoding="utf-8", errors="replace")
+    if archive_path:
+        reply_text = _read_validated_archive_reply(
+            archive_path,
+            allowed_roots=_allowed_archive_roots(client, eff_env),
+        )
     else:
         reply_text = _read_full_last_assistant_message(client, cid)
     resolved = str(res.get("resolved_provider") or res.get("account") or "gemini").strip() or "gemini"
@@ -512,7 +640,7 @@ def _try_gemini_primary(
         # In so_mcp transport mode, routing_policy="gemini_first" already handles
         # pre-submit ChatGPT fallback centrally; never double-fallback or retry
         # after an OUTCOME_UNKNOWN from so-mcp.
-        if provider_mode == "gemini" or transport == "so_mcp":
+        if provider_mode == "gemini" or transport == "so_mcp" or not _is_fallback_eligible_gemini_error(exc):
             raise
         print(
             f"chatgpt_eval_dispatch: Gemini provider unavailable ({type(exc).__name__}: {exc}); "
