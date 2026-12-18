@@ -183,8 +183,8 @@ def is_main_already_synced(
     )
 
 
-def _commit_stable_patch_id(repo_dir: Path, commit_sha: str) -> str:
-    """Compute stable git patch-id for a single commit; return '' on any failure (Fail-Closed)."""
+def _commit_verbatim_patch_id(repo_dir: Path, commit_sha: str) -> str:
+    """Compute verbatim (whitespace-sensitive) git patch-id; return '' on failure (Fail-Closed)."""
     show = subprocess.run(
         ["git", "show", "--format=", commit_sha], cwd=str(repo_dir),
         capture_output=True, timeout=60, check=False,
@@ -192,7 +192,7 @@ def _commit_stable_patch_id(repo_dir: Path, commit_sha: str) -> str:
     if show.returncode != 0 or not show.stdout:
         return ""
     pid = subprocess.run(
-        ["git", "patch-id", "--stable"], input=show.stdout, cwd=str(repo_dir),
+        ["git", "patch-id", "--verbatim"], input=show.stdout, cwd=str(repo_dir),
         capture_output=True, timeout=60, check=False,
     )
     if pid.returncode != 0:
@@ -232,8 +232,8 @@ def _is_mid_relay_cherry_pick_only(repo_dir: Path, *, main_sha: str, release_sha
         orig_sha = footers[-1].lower()
         if _is_git_ancestor(str(repo_dir), orig_sha, release_sha) is not True:
             return False
-        pid_main = _commit_stable_patch_id(repo_dir, sha)
-        pid_orig = _commit_stable_patch_id(repo_dir, orig_sha)
+        pid_main = _commit_verbatim_patch_id(repo_dir, sha)
+        pid_orig = _commit_verbatim_patch_id(repo_dir, orig_sha)
         if not pid_main or pid_main != pid_orig:
             return False
     return True

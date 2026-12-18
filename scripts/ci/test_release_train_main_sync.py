@@ -436,6 +436,12 @@ class TestMainSyncLogic(unittest.TestCase):
         _git(self.work, "commit", "-am", f"fake\n\n(cherry picked from commit {c1})")
         _git(self.work, "push", "origin", "main")
         self.assertEqual(_sync(create_or_update_pr_fn=lambda *_a, **_k: 888).action, "pr_created")
+        # Fail-Closed: whitespace/indentation change with forged footer must not match (--verbatim).
+        _git(self.work, "reset", "--hard", f"{cp1}~1")
+        (self.work / "app.txt").write_text("  v1\n", encoding="utf-8")
+        _git(self.work, "commit", "-am", f"ws-fake\n\n(cherry picked from commit {c1})")
+        _git(self.work, "push", "--force", "origin", "main")
+        self.assertEqual(_sync(create_or_update_pr_fn=lambda *_a, **_k: 887).action, "pr_created")
         # Fail-Closed: external hotfix on top of clean cherry-pick.
         _git(self.work, "reset", "--hard", cp1)
         (self.work / "hotfix.txt").write_text("hf\n", encoding="utf-8")
