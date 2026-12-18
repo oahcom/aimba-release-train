@@ -27,7 +27,10 @@ from release_train_issue_binding import (
 )
 
 _ATTESTATION_MARKER_RE = re.compile(r"<!--\s*aimba-retroactive-attestation\s*:[\s\S]*?-->", re.IGNORECASE)
-_ATTESTATION_OPEN_RE = re.compile(r"<!--\s*aimba-retroactive-attestation\s*:", re.IGNORECASE)
+_ATTESTATION_OPEN_RE = re.compile(
+    r"<!--\s*aimba-retroactive-attestation\b|aimba-retroactive-attestation\s*:",
+    re.IGNORECASE,
+)
 _SUPERSEDES_HTML_RE = re.compile(r"<!--\s*aimba-supersedes-commit\s*:[\s\S]*?-->", re.IGNORECASE)
 _SUPERSEDES_TRAILER_RE = re.compile(r"(?im)^(?:Aimba-)?Supersedes-Commit:\s*\S.*$")
 
@@ -129,8 +132,10 @@ def find_tail_same_issue_shas(
     for item in verified_items:
         keys, _err = extract_pr_issue_bundle_keys(item, None, target_repo)
         seed_issues.update(keys)
-    if not seed_issues or resolve_pr_num is None or get_pr_meta is None:
+    if not seed_issues:
         return [], set()
+    if resolve_pr_num is None or get_pr_meta is None:
+        return [], set(seed_issues)
     tail_entries: List[Tuple[str, frozenset[int]]] = []
     blocked_issues: set[int] = set()
     for sha in tail_shas:
@@ -226,14 +231,12 @@ def build_unified_atomic_units(
                 meta = get_pr_meta(int(pr_num))
             except Exception:
                 node_poisoned[idx] = True
-                if idx >= n_active:
-                    has_indeterminate_blocker = True
+                has_indeterminate_blocker = True
                 continue
         keys, err = extract_pr_issue_bundle_keys(node, meta, target_repo)
         if err is not None:
             node_poisoned[idx] = True
-            if idx >= n_active:
-                has_indeterminate_blocker = True
+            has_indeterminate_blocker = True
             continue
         node_issues[idx] = keys
         if any(k in blocked_issue_set for k in keys):
@@ -307,6 +310,44 @@ def collect_expected_atomic_units(items: Sequence[Mapping[str, Any]]) -> Dict[st
         if uid and sha:
             grouped.setdefault(uid, set()).add(sha)
     return {uid: frozenset(shas) for uid, shas in grouped.items() if len(shas) > 1}
+
+
+def normalize_prior_ejection_nodes(
+    entries: Sequence[Any],
+    resolve_pr_num: Optional[Callable[[str], Optional[int]]] = None,
+    *,
+    exclude_shas: Collection[str] = (),
+) -> List[Dict[str, Any]]:
+    """Normalize prior ejection entries for blocker pooling without misclassifying bare commits."""
+    excluded = {_norm_sha(s) for s in exclude_shas if str(s or "").strip()}
+    nodes: List[Dict[str, Any]] = []
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        sha = _norm_sha(entry.get("commit"))
+        if sha and sha in excluded:
+            continue
+        node: Dict[str, Any] = {"commit": {"sha": sha}}
+        if is_positive_int(entry.get("attested_by_pr")):
+            node["attested_by_pr"] = int(entry["attested_by_pr"])
+        num = entry.get("number")
+        if is_positive_int(num):
+            node["pr_number"] = int(num)
+        else:
+            node["pr_number"] = None
+            if entry.get("confirmed_bare_commit") is True:
+                node["confirmed_bare_commit"] = True
+            elif sha and resolve_pr_num is not None:
+                try:
+                    resolved = resolve_pr_num(sha)
+                except Exception:
+                    resolved = "error"
+                if resolved is None:
+                    node["confirmed_bare_commit"] = True
+                elif is_positive_int(resolved):
+                    node["pr_number"] = int(resolved)
+        nodes.append(node)
+    return nodes
 
 
 def check_top_up_atomic_units(

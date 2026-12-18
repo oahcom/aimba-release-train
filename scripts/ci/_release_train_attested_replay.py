@@ -296,57 +296,69 @@ def prepare_staging_attested_batch(
     promoted_verified = _promote_isolated_attested_ancestors(
         verified_integrated, extra_verified, isolated_unverified, raw_commit_shas, ejected, repo_dir,
     )
-    bundled, deferred = bundle_attested_convergence_pairs(promoted_verified, extra_verified=extra_verified)
+    bundled: List[Dict[str, Any]] = list(promoted_verified)
+    deferred: List[Dict[str, Any]] = []
     blocked_tail_issues: set[int] = set()
-    if str(repo_name or "").strip() and bundled:
-        bundled_shas = {_commit_sha_of(item) for item in bundled}
-        active_issues: set[int] = set()
-        for item in bundled:
-            ks, _ = extract_pr_issue_bundle_keys(item, None, repo_name)
-            active_issues.update(ks)
-        if active_issues and extra_verified:
-            while True:
-                pulled_any = False
+    target_repo = str(repo_name or "").strip()
+    max_iters = len(raw_commit_shas) + len(extra_verified) + len(bundled) + 4
+    for _ in range(max_iters):
+        changed = False
+        prev_shas = {_commit_sha_of(it) for it in bundled}
+        prev_len = len(bundled)
+        bundled, step_deferred = bundle_attested_convergence_pairs(bundled, extra_verified=extra_verified)
+        if step_deferred:
+            deferred.extend(step_deferred)
+            changed = True
+        bundled_shas = {_commit_sha_of(it) for it in bundled}
+        if len(bundled) != prev_len or bundled_shas != prev_shas:
+            changed = True
+        if target_repo and bundled:
+            active_issues: set[int] = set()
+            for item in bundled:
+                ks, _ = extract_pr_issue_bundle_keys(item, None, target_repo)
+                active_issues.update(ks)
+            if active_issues and extra_verified:
                 for cand in extra_verified:
                     csha = _commit_sha_of(cand)
                     if not csha or csha in bundled_shas:
                         continue
-                    ks, _ = extract_pr_issue_bundle_keys(cand, None, repo_name)
+                    ks, _ = extract_pr_issue_bundle_keys(cand, None, target_repo)
                     if set(ks) & active_issues:
                         bundled.append(dict(cand))
                         bundled_shas.add(csha)
                         active_issues.update(ks)
-                        pulled_any = True
-                if not pulled_any:
-                    break
-        seen_shas = (
-            {_commit_sha_of(it) for it in bundled}
-            | {_commit_sha_of(it) for it in deferred}
-            | {_commit_sha_of(it) for it in isolated_unverified}
-            | {_commit_sha_of(it) for it in remaining_unverified}
-            | {_commit_sha_of(it) for it in extra_verified}
-            | {_commit_sha_of(it) for it in extra_unverified}
-            | {_normalize_sha(s) for s in already_replayed_shas}
-            | {_commit_sha_of(it) for it in blocked_attestor_ledger}
-            | {_normalize_sha(s) for s in structural_skip_shas}
-        )
-        unseen_tail = [s for s in raw_commit_shas if _normalize_sha(s) not in seen_shas]
-        tail_hits, blocked_tail_issues = find_tail_same_issue_shas(
-            bundled, unseen_tail, resolve_pr_num, get_pr_meta, repo_name,
-        )
-        if tail_hits:
-            tail_v, tail_u = run_audit_fn(tail_hits)
-            tail_u, _ = split_structural_skips(tail_u)
-            extra_unverified = [*extra_unverified, *tail_u]
-            if tail_v:
-                extra_verified = [*extra_verified, *tail_v]
-                for tv in tail_v:
-                    tsha = _commit_sha_of(tv)
-                    if tsha and tsha not in bundled_shas:
-                        bundled.append(dict(tv))
-                        bundled_shas.add(tsha)
-                bundled, extra_deferred = bundle_attested_convergence_pairs(bundled, extra_verified=extra_verified)
-                deferred = [*deferred, *extra_deferred]
+                        changed = True
+            seen_shas = (
+                bundled_shas
+                | {_commit_sha_of(it) for it in deferred}
+                | {_commit_sha_of(it) for it in isolated_unverified}
+                | {_commit_sha_of(it) for it in remaining_unverified}
+                | {_commit_sha_of(it) for it in extra_verified}
+                | {_commit_sha_of(it) for it in extra_unverified}
+                | {_normalize_sha(s) for s in already_replayed_shas}
+                | {_commit_sha_of(it) for it in blocked_attestor_ledger}
+                | {_normalize_sha(s) for s in structural_skip_shas}
+            )
+            unseen_tail = [s for s in raw_commit_shas if _normalize_sha(s) not in seen_shas]
+            if unseen_tail:
+                tail_hits, step_blocked = find_tail_same_issue_shas(
+                    bundled, unseen_tail, resolve_pr_num, get_pr_meta, target_repo,
+                )
+                blocked_tail_issues.update(step_blocked)
+                if tail_hits:
+                    tail_v, tail_u = run_audit_fn(tail_hits)
+                    tail_u, _ = split_structural_skips(tail_u)
+                    extra_unverified = [*extra_unverified, *tail_u]
+                    if tail_v:
+                        extra_verified = [*extra_verified, *tail_v]
+                        for tv in tail_v:
+                            tsha = _commit_sha_of(tv)
+                            if tsha and tsha not in bundled_shas:
+                                bundled.append(dict(tv))
+                                bundled_shas.add(tsha)
+                                changed = True
+        if not changed:
+            break
     rem_isolated = filter_remaining_isolated(isolated_unverified, bundled)
     rem_unverified = filter_remaining_isolated(remaining_unverified, bundled)
     blocking_pool = [*rem_unverified, *rem_isolated, *extra_unverified, *blocked_attestor_ledger, *deferred]
@@ -461,6 +473,25 @@ def _reset_staging_to_main(
         raise RuntimeError(f"Fail-Closed: could not reset {staging_branch} to {main_sha[:12]} after {context}")
 
 
+def _tainted_unit_shas(
+    expected_units: Optional[Mapping[str, Collection[str]]],
+    ejections: Sequence[Mapping[str, Any]],
+) -> set[str]:
+    ejected_shas = {
+        _normalize_sha(e.get("commit"))
+        for e in ejections
+        if isinstance(e, Mapping) and str(e.get("commit") or "").strip()
+    }
+    if not (expected_units and ejected_shas):
+        return ejected_shas
+    tainted = set(ejected_shas)
+    for members in expected_units.values():
+        norm_members = {_normalize_sha(m) for m in members if str(m).strip()}
+        if norm_members & ejected_shas:
+            tainted.update(norm_members)
+    return tainted
+
+
 def rollback_unpaired_replayed_commits(
     staging_branch: str,
     main_sha: str,
@@ -479,6 +510,16 @@ def rollback_unpaired_replayed_commits(
     cur_replayed = list(replayed_integrated)
     cur_new_ejections = list(replay_ejections)
     cur_landed = set(landed_shas) if landed_shas is not None else None
+    already_ejected_shas = {
+        _normalize_sha(e.get("commit"))
+        for e in replay_ejections
+        if isinstance(e, Mapping) and str(e.get("commit") or "").strip()
+    }
+    skipped_empty_shas = (
+        {_normalize_sha(s) for s in cur_landed if str(s).strip()}
+        - {_commit_sha_of(it) for it in cur_replayed if _commit_sha_of(it)}
+        - already_ejected_shas
+    ) if cur_landed is not None else set()
     try:
         supports_landed_out = "landed_shas_out" in inspect.signature(initialize_staging_branch_fn).parameters
     except (TypeError, ValueError):
@@ -518,9 +559,12 @@ def rollback_unpaired_replayed_commits(
         cur_base, cur_replayed, cur_new_ejections = initialize_staging_branch_fn(
             staging_branch, main_sha, safe_replayed, run_git, **replay_kwargs,
         )
-        if cur_landed is not None and not supports_landed_out:
-            cur_landed = {_commit_sha_of(it) for it in cur_replayed if _commit_sha_of(it)}
         replay_ejections.extend(cur_new_ejections)
+        if cur_landed is not None:
+            if not supports_landed_out:
+                cur_landed = {_commit_sha_of(it) for it in cur_replayed if _commit_sha_of(it)}
+            tainted = _tainted_unit_shas(expected_units, replay_ejections)
+            cur_landed.update(skipped_empty_shas - tainted)
         cur_new_ejections = list(replay_ejections)
     _reset_staging_to_main(staging_branch, main_sha, run_git, context="bounded rollback")
     if isinstance(landed_shas, set):

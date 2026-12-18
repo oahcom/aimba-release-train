@@ -46,11 +46,9 @@ try:
 except ImportError:  # pragma: no cover
     from _release_train_integrated_conflict_guard import invoke_eject_replay_failures  # type: ignore[no-redef]
 try:
-    from scripts.ci._release_train_issue_bundle import check_top_up_atomic_units, collect_expected_atomic_units
+    from scripts.ci._release_train_issue_bundle import check_top_up_atomic_units, collect_expected_atomic_units, normalize_prior_ejection_nodes
 except ImportError:  # pragma: no cover
-    from _release_train_issue_bundle import check_top_up_atomic_units, collect_expected_atomic_units  # type: ignore[no-redef]
-
-
+    from _release_train_issue_bundle import check_top_up_atomic_units, collect_expected_atomic_units, normalize_prior_ejection_nodes  # type: ignore[no-redef]
 
 from release_train_common import IntegrationLookupCache, extract_pr_comment_bodies
 from release_train_evidence import normalize_timestamp_field
@@ -787,15 +785,8 @@ def _top_up_replayed_slots(
             ):
                 cursor -= len(raw_chunk)
                 break
-            pool_shas = {
-                str((it.get("commit") or {}).get("sha") or "").strip().lower()
-                for it in prior_blocking_pool if isinstance(it, Mapping)
-            } - {""}
-            prior_ej = [
-                {"pr_number": e.get("number") if is_positive_int(e.get("number")) else None, "commit": {"sha": e.get("commit")}}
-                for e in (*replay_ejections, *(ejected or ()))
-                if isinstance(e, Mapping) and str(e.get("commit") or "").strip().lower() not in pool_shas
-            ]
+            pool_shas = {str((it.get("commit") or {}).get("sha") or "").strip().lower() for it in prior_blocking_pool if isinstance(it, Mapping)}
+            prior_ej = normalize_prior_ejection_nodes((*replay_ejections, *(ejected or ())), resolve_pr_num, exclude_shas=pool_shas)
             ok_unit, tagged_more = check_top_up_atomic_units(
                 more_verified, [*more_unverified, *prior_blocking_pool, *prior_ej], pending[cursor:],
                 need=need, repo_name=repo_name, resolve_pr_num=resolve_pr_num, get_pr_meta=get_pr_meta,

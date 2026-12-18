@@ -23,6 +23,7 @@ from scripts.ci._release_train_issue_bundle import (
     collect_squash_preserved_markers,
     extract_pr_issue_bundle_keys,
     find_tail_same_issue_shas,
+    normalize_prior_ejection_nodes,
 )
 from scripts.ci.release_train_convergence import enforce_replayed_pair_atomicity
 from scripts.ci.release_train_selection import _resolve_tail_pr_num
@@ -134,9 +135,8 @@ class OrderedCoalescingTests(unittest.TestCase):
             blocked_attestor_ledger=[blocked4],
             repo_name=REPO,
         )
-        self.assertEqual([it["pr_number"] for it in prepared], [106])
-        self.assertEqual(prepared[0]["atomic_unit_id"], "unit:issue:700")
-        self.assertEqual(prepared[0]["issue_bundle_issues"], [700])
+        # Active malformed PR #105 has indeterminate issue ownership -> Fail-Closed defers issue-bound #106 too
+        self.assertEqual(prepared, [])
 
         deferred_by_pr = {e["number"]: e for e in ejected}
         for pr_num in (101, 103, 105):
@@ -144,6 +144,10 @@ class OrderedCoalescingTests(unittest.TestCase):
             self.assertTrue(deferred_by_pr[pr_num].get("deferred"))
             self.assertTrue(deferred_by_pr[pr_num].get("transient"))
             self.assertTrue(str(deferred_by_pr[pr_num].get("reason", "")).startswith("atomic_unit_blocked_by_unverified_sibling:"))
+        self.assertIn(106, deferred_by_pr)
+        self.assertTrue(deferred_by_pr[106].get("deferred"))
+        self.assertTrue(deferred_by_pr[106].get("transient"))
+        self.assertEqual(deferred_by_pr[106].get("reason"), "atomic_unit_blocked_by_indeterminate_blocker")
 
         labeled: List[int] = []
 
@@ -652,6 +656,184 @@ class OrderedCoalescingTests(unittest.TestCase):
             )
             self.assertEqual(replayed2, [])
             self.assertEqual(landed_full, set())
+
+    # 14. [P1-A] Malformed active PR fails closed for issue-bound PRs while keeping exempt & confirmed bare commits
+    def test_14_p1a_malformed_active_pr_defers_issue_bound_but_keeps_exempt_and_bare(self) -> None:
+        s1, s2, s3, s4 = "1" * 40, "2" * 40, "3" * 40, "4" * 40
+        malformed_active = _pr_item(1401, s1, raw_refs="bad-refs")
+        issue_bound = _pr_item(1402, s2, [1450])
+        exempt_pr = _pr_item(1403, s3, [], labels=["no-issue-required"])
+        bare_commit = {"commit": {"sha": s4}, "pr_number": None, "confirmed_bare_commit": True}
+
+        surviving, deferred = build_unified_atomic_units(
+            [malformed_active, issue_bound, exempt_pr, bare_commit], [], REPO,
+        )
+        self.assertEqual([it.get("pr_number") for it in surviving], [1403, None])
+        def_by_pr = {d["pr_number"]: d for d in deferred}
+        self.assertEqual(set(def_by_pr.keys()), {1401, 1402})
+        self.assertTrue(str(def_by_pr[1401].get("reason", "")).startswith("atomic_unit_blocked_by_unverified_sibling:"))
+        self.assertEqual(def_by_pr[1402].get("reason"), "atomic_unit_blocked_by_indeterminate_blocker")
+        self.assertTrue(all(d.get("deferred") and d.get("transient") for d in deferred))
+
+    # 15. [P1-B] Rollback preserves healthy unit whose sibling was skipped_empty on main
+    def test_15_p1b_rollback_preserves_healthy_unit_with_skipped_empty_member(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-pr2-p1b-") as tmp:
+            repo, base_sha = _init_repo(Path(tmp))
+            _ok(repo, "checkout", "-b", "release/2026-12-18")
+            c1 = _commit(repo, {"already_on_main.txt": "same\n"}, "feat: issue 100 part 1 (#101)")
+            c2 = _commit(repo, {"unit100_part2.txt": "healthy\n"}, "feat: issue 100 part 2 (#102)")
+            c3 = _commit(repo, {"unit200_part1.txt": "ok-before-conflict\n"}, "feat: issue 200 part 1 (#201)")
+            c4 = _commit(repo, {"conflict.txt": "release-202\n"}, "feat: issue 200 part 2 conflict (#202)")
+
+            # Advance main with same content as c1 (triggers skipped_empty) + conflicting conflict.txt (fails c4)
+            _ok(repo, "checkout", "main")
+            main_sha = _commit(
+                repo,
+                {"already_on_main.txt": "same\n", "conflict.txt": "main-hotfix\n"},
+                "fix: main already has c1 and conflicts with c4",
+            )
+
+            v1 = _pr_item(101, c1, [100])
+            v2 = _pr_item(102, c2, [100])
+            v3 = _pr_item(201, c3, [200])
+            v4 = _pr_item(202, c4, [200])
+            meta_map = {101: v1["pr_meta"], 102: v2["pr_meta"], 201: v3["pr_meta"], 202: v4["pr_meta"]}
+            sha_to_pr = {c1: 101, c2: 102, c3: 201, c4: 202}
+
+            # First test direct rollback_unpaired_replayed_commits with real git staging
+            run_git = lambda args: _run_git(repo, args)
+            tagged, deferred = build_unified_atomic_units([v1, v2, v3, v4], [], REPO)
+            self.assertEqual(deferred, [])
+            expected_units = collect_expected_atomic_units(tagged)
+            landed_shas: set[str] = set()
+            base1, replayed1, ej1 = initialize_staging_branch(
+                "release-staging/p1b", main_sha, tagged, run_git,
+                convergence_ref="release/2026-12-18", landed_shas_out=landed_shas,
+            )
+            # c1 was skipped_empty (in landed_shas, not in replayed1); c4 conflicted
+            self.assertEqual([it["pr_number"] for it in replayed1], [102, 201])
+            self.assertIn(c1, landed_shas)
+            self.assertEqual([e["number"] for e in ej1], [202])
+
+            base_after, replayed_after, ej_after = rollback_unpaired_replayed_commits(
+                "release-staging/p1b", main_sha, base1, replayed1, ej1,
+                initialize_staging_branch, run_git, {"convergence_ref": "release/2026-12-18"},
+                expected_units=expected_units, landed_shas=landed_shas,
+            )
+            # Only unit:issue:200 (#201 + #202) rolls back; healthy unit:issue:100 (#102) survives!
+            self.assertEqual([it["pr_number"] for it in replayed_after], [102])
+            self.assertEqual(landed_shas, {c1, c2})
+            self.assertEqual(sorted(e["number"] for e in ej_after), [201, 202])
+            staged_files = set(_ok(repo, "ls-tree", "-r", "--name-only", base_after).splitlines())
+            self.assertIn("unit100_part2.txt", staged_files)
+            self.assertNotIn("unit200_part1.txt", staged_files)
+
+    # 16. [P1-C] Multi-hop same-issue <-> attestor expansion converges to fixed point in prepare_staging_attested_batch
+    def test_16_p1c_prepare_staging_fixed_point_multi_hop_issue_and_attestor(self) -> None:
+        s1, s2, s3, s4 = "1" * 40, "2" * 40, "3" * 40, "4" * 40
+        p1 = _pr_item(1, s1, [500])
+        p2 = _pr_item(2, s2, [500], attested_by_pr=3)
+        p3 = _pr_item(3, s3, [999])
+        p4 = _pr_item(4, s4, [999])
+        meta_map = {1: p1["pr_meta"], 2: p2["pr_meta"], 3: p3["pr_meta"], 4: p4["pr_meta"]}
+        sha_to_pr = {s1: 1, s2: 2, s3: 3, s4: 4}
+
+        ejected: List[Dict[str, Any]] = []
+        batch_state: Dict[str, Any] = {}
+        with mock.patch(
+            "scripts.ci._release_train_attested_replay._scan_tail_verified",
+            return_value=([p2, p3, p4], []),
+        ):
+            prepared = prepare_staging_attested_batch(
+                [p1],
+                [s1, s2, s3, s4],
+                set(),
+                lambda _shas: ([], []),
+                ejected,
+                batch_state,
+                repo_name=REPO,
+                get_pr_meta=lambda n: meta_map[n],
+                resolve_pr_num=lambda s: sha_to_pr.get(s),
+            )
+        self.assertEqual([it["pr_number"] for it in prepared], [1, 2, 3, 4])
+        self.assertEqual(ejected, [])
+        self.assertEqual({it["atomic_unit_id"] for it in prepared}, {"unit:issue:500,999"})
+
+    # 17. [P1-D] Bare commit ejection in Wave 1 does not starve unrelated issue-bound PR during top-up
+    def test_17_p1d_top_up_bare_commit_ejection_does_not_starve_issue_bound_pr(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-pr2-p1d-") as tmp:
+            repo, base_sha = _init_repo(Path(tmp))
+            _ok(repo, "checkout", "-b", "release/2026-12-18")
+            c_bare = _commit(repo, {"shared.txt": "bare-conflict\n"}, "chore: bare commit without PR")
+            c_ok = _commit(repo, {"pr301.txt": "ok\n"}, "feat: unrelated issue 350 (#301)")
+            _ok(repo, "checkout", "main")
+            main_sha = _commit(repo, {"shared.txt": "main-conflict\n"}, "fix: main conflict")
+            _ok(repo, "checkout", "-B", "release-staging/p1d", main_sha)
+
+            v_ok = _pr_item(301, c_ok, [350])
+            meta_map = {301: v_ok["pr_meta"]}
+            sha_to_pr = {c_bare: None, c_ok: 301}
+
+            replayed: List[Dict[str, Any]] = []
+            replay_ej: List[Dict[str, Any]] = [{"number": None, "commit": c_bare, "reason": "conflict"}]
+            batch_state: Dict[str, Any] = {}
+            head = _top_up_replayed_slots(
+                None, str(repo), [c_bare, c_ok], set(), 1, replayed, replay_ej,
+                effective_max=1, convergence_ref="release/2026-12-18",
+                run_audit_fn=lambda shas: ([v_ok] if c_ok in shas else [], []),
+                run_git=lambda args: _run_git(repo, args),
+                batch_state=batch_state, isolate_unverified=True,
+                repo_name=REPO, get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
+            )
+            self.assertIsNotNone(head)
+            self.assertEqual([it["pr_number"] for it in replayed], [301])
+
+            # Unit check on normalize_prior_ejection_nodes: preserves attested_by_pr and fails closed on lookup error
+            nodes = normalize_prior_ejection_nodes(
+                [
+                    {"number": 401, "commit": "a" * 40, "attested_by_pr": 402},
+                    {"number": None, "commit": "b" * 40, "confirmed_bare_commit": True},
+                    {"number": None, "commit": "c" * 40},
+                ],
+                resolve_pr_num=lambda _s: (_ for _ in ()).throw(RuntimeError("lookup failed")),
+            )
+            self.assertEqual(nodes[0]["pr_number"], 401)
+            self.assertEqual(nodes[0]["attested_by_pr"], 402)
+            self.assertTrue(nodes[1].get("confirmed_bare_commit"))
+            self.assertIsNone(nodes[2]["pr_number"])
+            self.assertNotIn("confirmed_bare_commit", nodes[2])
+
+    # 18. [P2-1] find_tail_same_issue_shas fails closed when callbacks are missing
+    def test_18_p2_1_find_tail_same_issue_shas_missing_callbacks_fail_closed(self) -> None:
+        v1 = _pr_item(1801, "1" * 40, [1850, 1851])
+        hits1, blocked1 = find_tail_same_issue_shas([v1], ["2" * 40], None, lambda _n: {}, REPO)
+        self.assertEqual(hits1, [])
+        self.assertEqual(blocked1, {1850, 1851})
+        hits2, blocked2 = find_tail_same_issue_shas([v1], ["2" * 40], lambda _s: None, None, REPO)
+        self.assertEqual(hits2, [])
+        self.assertEqual(blocked2, {1850, 1851})
+
+    # 19. [P2-2] collect_squash_preserved_markers fails closed on bare aimba-retroactive-attestation declaration
+    def test_19_p2_2_collect_squash_preserved_markers_rejects_bare_attestation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-pr2-p22-") as tmp:
+            repo, main_sha = _init_repo(Path(tmp))
+            _ok(repo, "checkout", "-b", "pr-bare-att", main_sha)
+            bare_head = _commit(
+                repo,
+                {"bare.txt": "x\n"},
+                'feat: bare marker\n\naimba-retroactive-attestation: {"version":1,"attested_commits":["' + "a" * 40 + '"]}',
+            )
+            with self.assertRaisesRegex(RuntimeError, "unclosed aimba-retroactive-attestation"):
+                collect_squash_preserved_markers(str(repo), main_sha, bare_head)
+
+            # Bare marker inside fenced or inline code block must NOT trigger false failure
+            _ok(repo, "checkout", "-b", "pr-bare-code", main_sha)
+            code_head = _commit(
+                repo,
+                {"code.txt": "y\n"},
+                'docs: example\n\n```\naimba-retroactive-attestation: {"version":1}\n```\n\n`aimba-retroactive-attestation: test`',
+            )
+            self.assertEqual(collect_squash_preserved_markers(str(repo), main_sha, code_head), [])
 
 
 if __name__ == "__main__":
