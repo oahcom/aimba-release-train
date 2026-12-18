@@ -478,7 +478,7 @@ class TurboSupervisor:
             sigkill_reap_timeout_seconds=self.sigkill_reap_timeout_seconds,
         )
 
-    def _build_interruptible_gh_cli(self) -> GitHubCLI:
+    def _build_interruptible_gh_cli(self, *, dry_run: bool = True) -> GitHubCLI:
         sup_self = self
 
         class _InterruptibleGitHubCLI(GitHubCLI):
@@ -513,7 +513,7 @@ class TurboSupervisor:
                     raise RuntimeError(f"Command failed ({cp.returncode}): {cp.stderr.strip()}")
                 return cp.stdout
 
-        return _InterruptibleGitHubCLI(self.repo, dry_run=True)
+        return _InterruptibleGitHubCLI(self.repo, dry_run=dry_run)
 
     def _default_fetch_work_identity(self, cst_date: str) -> WorkIdentity:
         branch = f"release/{cst_date}"
@@ -714,7 +714,18 @@ class TurboSupervisor:
         has_tx = has_pending_tx_checkpoint(self.lock_file)
         resolved_hook_branch: Optional[str] = None
         if not has_tx and self._pre_cycle_hooks_fn is not None:
-            hook_res = self._pre_cycle_hooks_fn(cst_date)
+            try:
+                hook_res = self._pre_cycle_hooks_fn(cst_date)
+            except InterruptedError:
+                if not self._stop_requested:
+                    raise
+                _turbo_helpers.log_turbo_event(
+                    "cycle_end", cst_date=cst_date, action="stop_requested",
+                    retry_class="none", blocker_kind="cancelled", sleep_seconds=0.0,
+                    exit_code="none", invocation_id=_turbo_helpers.current_invocation_id(),
+                    scripts_sha=_turbo_helpers.resolve_scripts_sha(),
+                )
+                return "stop_requested", 0.0
             if isinstance(hook_res, Mapping) and hook_res.get("active_release_branch"):
                 resolved_hook_branch = str(hook_res["active_release_branch"]).strip() or None
             if self._stop_requested:
@@ -811,6 +822,7 @@ class TurboSupervisor:
         exit_code = 0
         exit_action = "stop_requested"
         bg_join_timed_out = False
+        unreaped_child_failed = False
         _turbo_helpers.log_turbo_event(
             "supervisor_start",
             repo=self.repo,
@@ -831,13 +843,21 @@ class TurboSupervisor:
                     break
                 if sleep_seconds > 0 and not self._stop_requested:
                     self._sleep_interruptible(sleep_seconds)
-        except _turbo_helpers.UnreapedChildProcessError:
+        except _turbo_helpers.UnreapedChildProcessError as exc:
+            unreaped_child_failed = True
+            exit_action = "fatal_exit"
+            exit_code = 1
+            _turbo_helpers.log_turbo_event(
+                "unreaped_child_process_fatal",
+                pid=exc.pid,
+                timeout_seconds=exc.timeout_seconds,
+                cycles=cycles,
+            )
             _turbo_helpers.emit_aimba_health_v1(
                 "fatal",
                 invocation_id=_turbo_helpers.current_invocation_id(),
                 scripts_sha=_turbo_helpers.resolve_scripts_sha(),
             )
-            raise
         finally:
             self._stop_requested = True
             if self._owner_gate_thread is not None and self._owner_gate_thread.is_alive():
@@ -856,7 +876,7 @@ class TurboSupervisor:
                     )
             if close_on_exit:
                 self.close()
-        if bg_join_timed_out:
+        if bg_join_timed_out or unreaped_child_failed:
             exit_action = "fatal_exit"
             exit_code = 1
         _turbo_helpers.log_turbo_event("supervisor_exit", action=exit_action, cycles=cycles, exit_code=exit_code)
@@ -915,6 +935,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             session_db=args.session_db,
             run_owner_gate=False,
             stop_requested_fn=lambda: sup._stop_requested,
+            gh_cli_factory=lambda repo, dry_run=False: sup._build_interruptible_gh_cli(dry_run=dry_run),
+            gh_run_fn=lambda argv, timeout=30: sup._run_interruptible_gh(argv, timeout_seconds=timeout),
         ),
         owner_gate_bg_fn=lambda d, active_branch=None: _turbo_helpers.run_pre_cycle_governance_hooks(
             repo=args.repo,

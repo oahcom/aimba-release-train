@@ -49,6 +49,8 @@ DEFAULT_TURBO_POLL_INTERVAL_SECONDS = 0.1
 TURBO_POLL_INTERVAL_SECONDS_ENV = "AIMBA_TURBO_POLL_INTERVAL_SECONDS"
 DEFAULT_TURBO_SUBPROCESS_GRACE_SECONDS = 1.0
 TURBO_SUBPROCESS_GRACE_SECONDS_ENV = "AIMBA_TURBO_SUBPROCESS_GRACE_SECONDS"
+DEFAULT_TURBO_POST_EXIT_PIPE_DRAIN_SECONDS = 1.0
+TURBO_POST_EXIT_PIPE_DRAIN_SECONDS_ENV = "AIMBA_TURBO_POST_EXIT_PIPE_DRAIN_SECONDS"
 DEFAULT_TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS = 3600
 TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS_ENV = "AIMBA_TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS"
 DEFAULT_TURBO_DIGEST_WAIT_TIMEOUT_SECONDS = 180
@@ -259,6 +261,18 @@ def resolve_subprocess_grace_seconds(explicit: Optional[float] = None) -> float:
     )
 
 
+def resolve_post_exit_pipe_drain_seconds(explicit: Optional[float] = None) -> float:
+    """Bound how long stdout may remain open after the cycle leader exits."""
+    return parse_bounded_float_env(
+        TURBO_POST_EXIT_PIPE_DRAIN_SECONDS_ENV,
+        DEFAULT_TURBO_POST_EXIT_PIPE_DRAIN_SECONDS,
+        min_value=0.0 if explicit is not None else 0.1,
+        max_value=30.0,
+        strict_min=True,
+        explicit=explicit,
+    )
+
+
 def resolve_baseline_digest_max_age_seconds(
     explicit: Optional[int] = None,
     env: Optional[Mapping[str, str]] = None,
@@ -375,6 +389,43 @@ def signal_process_group(proc: Optional[subprocess.Popen[Any]], signum: int) -> 
             pass
 
 
+def _process_group_has_active_members(pgid: int) -> Optional[bool]:
+    """Return whether /proc shows a non-zombie member; None means inspection was inconclusive."""
+    try:
+        with os.scandir("/proc") as iterator:
+            entries = list(iterator)
+    except OSError:
+        return None
+    uncertain = False
+    for entry in entries:
+        if not entry.name.isdecimal():
+            continue
+        try:
+            raw = Path(entry.path, "stat").read_text(encoding="ascii")
+        except FileNotFoundError:
+            continue
+        except OSError:
+            uncertain = True
+            continue
+        close = raw.rfind(")")
+        if close < 0:
+            uncertain = True
+            continue
+        fields = raw[close + 1 :].split()
+        if len(fields) < 3:
+            uncertain = True
+            continue
+        try:
+            state = fields[0]
+            member_pgid = int(fields[2])
+        except (TypeError, ValueError):
+            uncertain = True
+            continue
+        if member_pgid == pgid and state not in {"Z", "X"}:
+            return True
+    return None if uncertain else False
+
+
 def _terminate_remaining_process_group(pgid: int, *, grace_seconds: float) -> None:
     """Ensure no descendant remains alive in pgid (SIGTERM -> bounded wait -> SIGKILL)."""
     if pgid <= 0:
@@ -385,10 +436,16 @@ def _terminate_remaining_process_group(pgid: int, *, grace_seconds: float) -> No
         return
     deadline = time.monotonic() + max(0.0, grace_seconds)
     while time.monotonic() < deadline:
+        active = _process_group_has_active_members(pgid)
+        if active is False:
+            return
         try:
             os.killpg(pgid, 0)
-        except (ProcessLookupError, PermissionError, OSError):
+        except ProcessLookupError:
             return
+        except (PermissionError, OSError):
+            # Inconclusive visibility is not proof that the group is empty.
+            pass
         time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
     try:
         os.killpg(pgid, signal.SIGKILL)
@@ -408,6 +465,7 @@ def run_cycle_streaming(
     cycle_timeout_seconds: Optional[float] = None,
     max_captured_stdout_bytes: Optional[int] = None,
     sigkill_reap_timeout_seconds: Optional[float] = None,
+    post_exit_pipe_drain_seconds: Optional[float] = None,
 ) -> tuple[int, str, str]:
     """Run a single cycle in its own session, inheriting stderr and tee-streaming stdout."""
     eff_grace = resolve_stop_grace_seconds(stop_grace_seconds)
@@ -415,6 +473,7 @@ def run_cycle_streaming(
     eff_cycle_timeout = resolve_cycle_timeout_seconds(cycle_timeout_seconds)
     eff_max_stdout_bytes = resolve_max_captured_stdout_bytes(max_captured_stdout_bytes)
     eff_reap_timeout = resolve_sigkill_reap_timeout_seconds(sigkill_reap_timeout_seconds)
+    eff_post_exit_pipe_drain = resolve_post_exit_pipe_drain_seconds(post_exit_pipe_drain_seconds)
     cycle_deadline = time.monotonic() + eff_cycle_timeout
     proc = subprocess.Popen(
         list(full_cmd),
@@ -450,6 +509,7 @@ def run_cycle_streaming(
     _maybe_trigger_stop()
     reaped = False
     sigkill_reap_failed = False
+    post_exit_pipe_drain_timed_out = False
     captured_chunks: deque[bytes] = deque()
     captured_bytes = 0
 
@@ -483,6 +543,7 @@ def run_cycle_streaming(
         if proc.stdout is not None:
             fd = proc.stdout.fileno()
             sel.register(fd, selectors.EVENT_READ, data="stdout")
+            parent_exit_drain_deadline: Optional[float] = None
             registered_wakeup_fd: Optional[int] = None
             if wakeup_rfd is not None:
                 try:
@@ -493,6 +554,19 @@ def run_cycle_streaming(
             while True:
                 _maybe_trigger_stop()
                 now = time.monotonic()
+                if proc.poll() is not None and parent_exit_drain_deadline is None:
+                    parent_exit_drain_deadline = now + eff_post_exit_pipe_drain
+                if parent_exit_drain_deadline is not None and now >= parent_exit_drain_deadline:
+                    try:
+                        sel.unregister(fd)
+                    except (KeyError, OSError, ValueError):
+                        pass
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
+                    post_exit_pipe_drain_timed_out = True
+                    break
                 if stop_deadline is not None:
                     remaining = stop_deadline - now
                     if remaining <= 0:
@@ -500,6 +574,8 @@ def run_cycle_streaming(
                     wait_t = min(eff_poll_interval, remaining)
                 else:
                     wait_t = min(eff_poll_interval, max(0.0, cycle_deadline - now))
+                if parent_exit_drain_deadline is not None:
+                    wait_t = min(wait_t, max(0.0, parent_exit_drain_deadline - now))
                 try:
                     events = sel.select(timeout=wait_t)
                 except InterruptedError:
@@ -587,7 +663,11 @@ def run_cycle_streaming(
         )
         _terminate_remaining_process_group(
             pgid,
-            grace_seconds=0.0 if sigkill_reap_failed else remaining_grace,
+            grace_seconds=(
+                0.0 if sigkill_reap_failed
+                else min(remaining_grace, eff_post_exit_pipe_drain) if post_exit_pipe_drain_timed_out
+                else remaining_grace
+            ),
         )
         if reap_error is not None:
             raise reap_error
