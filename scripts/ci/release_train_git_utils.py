@@ -84,6 +84,10 @@ except ImportError:  # pragma: no cover
         _read_head_hex40,
         merge_tree_conflicts,
     )
+try:
+    from scripts.ci._release_train_issue_bundle import collect_squash_preserved_markers
+except ImportError:  # pragma: no cover
+    from _release_train_issue_bundle import collect_squash_preserved_markers  # type: ignore[no-redef]
 _THREAD_HELD_REPO_LOCKS = threading.local()
 
 
@@ -288,11 +292,16 @@ def _build_pr_squash_commit(
         return [], f"cannot inspect tree for PR #{pr_number}"
     if mb_tree.stdout.strip() == pr_tree.stdout.strip():
         return [], None
+    try:
+        preserved_markers = collect_squash_preserved_markers(repo_dir, chosen_mb, pr_head)
+    except Exception as exc:
+        return [], f"cannot collect governance markers for PR #{pr_number}: {exc}"
     clean_lines = str(subject or "").strip().splitlines()
     clean_subj = clean_lines[0] if clean_lines else f"PR #{pr_number}"
     if f"(#{pr_number})" not in clean_subj:
         clean_subj = f"{clean_subj} (#{pr_number})"
-    msg = f"{clean_subj}\n\n(squashed from PR #{pr_number} head {pr_head})\n"
+    marker_block = ("\n" + "\n".join(preserved_markers) + "\n") if preserved_markers else ""
+    msg = f"{clean_subj}\n\n(squashed from PR #{pr_number} head {pr_head})\n{marker_block}"
     ct = _run_git(
         repo_dir,
         [
@@ -359,7 +368,7 @@ def resolve_open_pr_replay_commits(
         commits = [ln.strip().lower() for ln in rev.stdout.splitlines() if is_hex40(ln.strip())]
         if not commits:
             return [], None
-        if len(commits) == 1 or chosen_mb == clean_base:
+        if len(commits) == 1:
             return commits, None
 
     return _build_pr_squash_commit(repo_dir, chosen_mb, pr_head, pr_number, subject)
@@ -731,6 +740,7 @@ def replay_verified_commits(
     convergence_ref: Optional[str] = None,
     max_replayed: int = 0,
     ejected_pr_numbers: Optional[Collection[int]] = None,
+    landed_shas_out: Optional[set[str]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Cherry-pick audited commits in order; isolate conflicts and keep later commits eligible."""
     replayed: List[Dict[str, Any]] = []
@@ -808,6 +818,9 @@ def replay_verified_commits(
             replayed, ejected, supersedes_credit, landed_shas, items_by_sha=items_by_sha,
         )
         if not removed:
+            if landed_shas_out is not None:
+                landed_shas_out.clear()
+                landed_shas_out.update(landed_shas)
             return replayed, ejected
         excluded.update(removed)
         # Accumulate every victim so far: a later round only reports its own ejections.

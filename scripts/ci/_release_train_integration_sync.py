@@ -51,6 +51,7 @@ def initialize_staging_branch(
     integration_ref: Optional[str] = None,
     has_unverified: bool = False,
     convergence_ref: Optional[str] = None,
+    landed_shas_out: Optional[set[str]] = None,
 ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Preserve an already-integrated clean release DAG; otherwise replay on main."""
     if integration_ref and not has_unverified:
@@ -62,6 +63,13 @@ def initialize_staging_branch(
             head = run_git(["rev-parse", "HEAD"])
             if getattr(head, "returncode", 1) != 0:
                 raise RuntimeError(f"Could not resolve staging HEAD for {staging_branch}")
+            if landed_shas_out is not None:
+                landed_shas_out.clear()
+                for item in verified:
+                    c = item.get("commit")
+                    sha = str(c.get("sha") or "").strip().lower() if isinstance(c, Mapping) else ""
+                    if sha:
+                        landed_shas_out.add(sha)
             return str(head.stdout).strip(), [dict(item) for item in verified], []
         if getattr(ancestor, "returncode", 1) != 1:
             raise RuntimeError(
@@ -71,7 +79,9 @@ def initialize_staging_branch(
     checkout = run_git(["checkout", "-B", staging_branch, main_sha])
     if getattr(checkout, "returncode", 1) != 0:
         raise RuntimeError(f"Could not initialize {staging_branch} at main {main_sha}")
-    replayed, ejected = replay_verified_commits(verified, run_git, convergence_ref=convergence_ref)
+    replayed, ejected = replay_verified_commits(
+        verified, run_git, convergence_ref=convergence_ref, landed_shas_out=landed_shas_out,
+    )
     head = run_git(["rev-parse", "HEAD"])
     if getattr(head, "returncode", 1) != 0:
         raise RuntimeError(f"Could not resolve staging HEAD for {staging_branch}")

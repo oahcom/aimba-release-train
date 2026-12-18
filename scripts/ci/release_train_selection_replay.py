@@ -45,6 +45,10 @@ try:
     from scripts.ci._release_train_integrated_conflict_guard import invoke_eject_replay_failures
 except ImportError:  # pragma: no cover
     from _release_train_integrated_conflict_guard import invoke_eject_replay_failures  # type: ignore[no-redef]
+try:
+    from scripts.ci._release_train_issue_bundle import check_top_up_atomic_units, collect_expected_atomic_units
+except ImportError:  # pragma: no cover
+    from _release_train_issue_bundle import check_top_up_atomic_units, collect_expected_atomic_units  # type: ignore[no-redef]
 
 
 
@@ -728,6 +732,11 @@ def _top_up_replayed_slots(
     initialize_staging_branch_fn: Optional[Callable[..., Any]] = None,
     init_kwargs: Optional[Mapping[str, Any]] = None,
     is_bridge: Optional[Callable[[str], bool]] = None,
+    repo_name: str = "",
+    get_pr_meta: Optional[Callable[[int], Any]] = None,
+    resolve_pr_num: Optional[Callable[[str], Optional[int]]] = None,
+    expected_units: Optional[Dict[str, frozenset[str]]] = None,
+    landed_shas: Optional[set[str]] = None,
 ) -> Optional[str]:
     """Keep scanning past replay/merge-tree failures so failed cherry-picks never consume max_commits slots."""
     from release_train_integration import replay_verified_commits
@@ -777,6 +786,17 @@ def _top_up_replayed_slots(
             ):
                 cursor -= len(raw_chunk)
                 break
+            prior_ej = [{"pr_number": e.get("number"), "commit": {"sha": e.get("commit")}} for e in replay_ejections if isinstance(e, dict)]
+            ok_unit, tagged_more = check_top_up_atomic_units(
+                more_verified, [*more_unverified, *prior_ej], pending[cursor:],
+                need=need, repo_name=repo_name, resolve_pr_num=resolve_pr_num, get_pr_meta=get_pr_meta,
+            )
+            if not ok_unit:
+                cursor -= len(raw_chunk)
+                break
+            more_verified = tagged_more
+            if expected_units is not None:
+                expected_units.update(collect_expected_atomic_units(more_verified))
         more_unverified, _more_blocked_attestors = split_blocked_attestor_ledger(more_unverified)
         more_unverified, _more_structural_skips = split_structural_skips(more_unverified)
         if _record_top_up_unverified(
@@ -787,9 +807,13 @@ def _top_up_replayed_slots(
         ):
             isolated_any = True
         if more_verified:
+            chunk_landed: set[str] = set()
             more_replayed, more_ejected = replay_verified_commits(
                 more_verified, run_git, convergence_ref=convergence_ref, max_replayed=need,
+                landed_shas_out=chunk_landed,
             )
+            if landed_shas is not None:
+                landed_shas.update(chunk_landed)
         else:
             more_replayed, more_ejected = [], []
         if more_replayed:
@@ -806,6 +830,7 @@ def _top_up_replayed_slots(
             rolled_base, rolled_replayed, _ = rollback_unpaired_replayed_commits(
                 staging_branch, main_sha, "", replayed, replay_ejections,
                 initialize_staging_branch_fn, run_git, init_kwargs or {},
+                expected_units=expected_units, landed_shas=landed_shas,
             )
             if rolled_base:
                 replayed[:] = rolled_replayed
@@ -836,12 +861,16 @@ def _initialize_and_top_up_staging_branch(
     bridge_state: Optional[Dict[str, Any]] = None,
     is_bridge: Optional[Callable[[str], bool]] = None,
     repo_name: str = "",
+    get_pr_meta: Optional[Callable[[int], Any]] = None,
+    resolve_pr_num: Optional[Callable[[str], Optional[int]]] = None,
 ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Initialize staging from verified commits, top up slots on replay ejections, then eject failures."""
     prepared_before_truncation = prepare_staging_attested_batch(
         verified_integrated, raw_commit_shas, already_replayed_shas, run_audit_fn, ejected, batch_state,
         isolated_unverified=isolated_unverified, repo_dir=tmpdir,
         blocked_attestor_ledger=(batch_state or {}).get("blocked_attestor_ledger") or (),
+        repo_name=repo_name, get_pr_meta=get_pr_meta, resolve_pr_num=resolve_pr_num,
+        remaining_unverified=unverified_integrated,
     )
     remaining_isolated = filter_remaining_isolated(isolated_unverified, prepared_before_truncation)
     remaining_unverified = filter_remaining_isolated(unverified_integrated, prepared_before_truncation)
@@ -903,13 +932,18 @@ def _initialize_and_top_up_staging_branch(
         # inheriting merge commits from the release branch.
         "has_unverified": bool(
             remaining_unverified or remaining_isolated
-            or structural_linear_replay
-            or cap_deferred
+            or structural_linear_replay or cap_deferred
+            or (batch_state or {}).get("deferred_issue_bundle_commits")
         ),
     }
+    expected_units = collect_expected_atomic_units(verified_integrated)
+    landed_shas: set[str] = set()
     try:
-        if "convergence_ref" in inspect.signature(initialize_staging_branch_fn).parameters:
+        init_params = inspect.signature(initialize_staging_branch_fn).parameters
+        if "convergence_ref" in init_params:
             init_kwargs["convergence_ref"] = integration_ref
+        if "landed_shas_out" in init_params:
+            init_kwargs["landed_shas_out"] = landed_shas
     except (TypeError, ValueError):
         pass
     integration_base_sha, replayed_integrated, replay_ejections = initialize_staging_branch_fn(
@@ -918,6 +952,7 @@ def _initialize_and_top_up_staging_branch(
     integration_base_sha, replayed_integrated, replay_ejections = rollback_unpaired_replayed_commits(
         staging_branch, main_sha, integration_base_sha, replayed_integrated, replay_ejections,
         initialize_staging_branch_fn, run_git, init_kwargs,
+        expected_units=expected_units, landed_shas=landed_shas if "landed_shas_out" in init_kwargs else None,
     )
     if effective_max > 0 and replay_ejections and len(replayed_integrated) < effective_max and not cap_deferred:
         new_head = _top_up_replayed_slots(
@@ -928,7 +963,8 @@ def _initialize_and_top_up_staging_branch(
             isolate_unverified=isolate_unverified, ejected=ejected,
             staging_branch=staging_branch, main_sha=main_sha,
             initialize_staging_branch_fn=initialize_staging_branch_fn, init_kwargs=init_kwargs,
-            is_bridge=is_bridge,
+            is_bridge=is_bridge, repo_name=repo_name, get_pr_meta=get_pr_meta,
+            resolve_pr_num=resolve_pr_num, expected_units=expected_units, landed_shas=landed_shas,
         )
         if new_head:
             integration_base_sha = new_head

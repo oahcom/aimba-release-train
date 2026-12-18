@@ -575,7 +575,13 @@ class ReleaseTrainPromotionSplitHardeningTests(unittest.TestCase):
             )
         self.assertEqual([c.pr_number for c in accepted], [820])
         self.assertEqual(ejected, [])
-        self.assertEqual(head_sha, c2)
+        # Tier-2 PR Squash flattens the 2-commit open PR into 1 atomic linear commit with identical tree.
+        self.assertNotEqual(head_sha, self.base)
+        self.assertEqual(
+            self.git.run("rev-parse", f"{head_sha}^{{tree}}"),
+            self.git.run("rev-parse", f"{c2}^{{tree}}"),
+        )
+        self.assertEqual(self.git.run("rev-list", "--count", f"{self.base}..{head_sha}"), "1")
 
 
 
