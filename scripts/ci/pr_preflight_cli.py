@@ -258,6 +258,29 @@ def _git_diff_stat(
     return out.strip() if out is not None else ""
 
 
+def _has_local_git_repo(
+    repo_root: Path,
+    *,
+    deadline_monotonic: float | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> bool:
+    root = Path(repo_root)
+    if not root.exists():
+        return False
+    if (root / ".git").exists():
+        return True
+    proc = _run_git_with_deadline(
+        ["git", "rev-parse", "--git-dir"],
+        cwd=root,
+        check=False,
+        default_timeout=10.0 if deadline_monotonic is not None else None,
+        deadline_monotonic=deadline_monotonic,
+        clock_fn=clock_fn,
+        context="git rev-parse --git-dir",
+    )
+    return proc.returncode == 0
+
+
 def _resolve_default_session_db() -> str:
     return (
         os.environ.get("AIMBA_PREFLIGHT_SESSION_DB")
@@ -378,6 +401,36 @@ def build_preflight_plan(
         owner_ids_for_plan.append(orphan_fallback_owner)
 
     if owner_ids_for_plan:
+        effective_diff_summary = diff_summary
+        if (
+            include_layer2
+            and files
+            and not (effective_diff_summary or "").strip()
+            and _HEX40_RE.fullmatch(norm_base)
+            and _HEX40_RE.fullmatch(norm_head)
+            and norm_base != norm_head
+            and _has_local_git_repo(
+                repo_root,
+                deadline_monotonic=deadline_monotonic,
+                clock_fn=clock_fn,
+            )
+        ):
+            _validate_and_resolve_commit_ref(
+                repo_root, norm_base, label="--base",
+                deadline_monotonic=deadline_monotonic, clock_fn=clock_fn,
+            )
+            _validate_and_resolve_commit_ref(
+                repo_root, norm_head, label="--head",
+                deadline_monotonic=deadline_monotonic, clock_fn=clock_fn,
+            )
+            effective_diff_summary = _git_diff_stat(
+                repo_root,
+                norm_base,
+                norm_head,
+                resolved=True,
+                deadline_monotonic=deadline_monotonic,
+                clock_fn=clock_fn,
+            )
         has_non_chief = any(
             not (
                 str(oid).strip().upper() == chief_upper
@@ -423,7 +476,7 @@ def build_preflight_plan(
                 release_sha=norm_head,
                 pr_numbers=(pr_number,),
                 changed_files=files,
-                diff_summary=diff_summary,
+                diff_summary=effective_diff_summary,
                 trusted_ref=effective_trusted_ref,
                 impacted_owners=impacted_owners,
                 domain_scoped=not is_chief,
