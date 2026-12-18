@@ -399,7 +399,7 @@ class _StagingRefManager:
             if self.wal is not None:
                 self.wal.clear_remote_branch(branch)
             return True
-        except Exception as cleanup_exc:
+        except (Exception, RunCancelledError) as cleanup_exc:
             print(
                 f"WARNING: failed to delete split CI staging branch {branch}: "
                 f"{type(cleanup_exc).__name__}: {cleanup_exc}",
@@ -598,7 +598,7 @@ class _StagingRefManager:
                     if fut.result(timeout=rem):
                         with self._lock:
                             self.tracked_remote_branches.pop(br, None)
-                except Exception:
+                except (Exception, RunCancelledError):
                     pass
 
 def _resolve_exact_candidates(

@@ -32,7 +32,7 @@ _HEX40_PATH_RE = re.compile(r"^[0-9a-f]{40}$")
 _CACHED_SCRIPTS_SHA: Optional[str] = None
 
 
-class RunCancelledError(InterruptedError):
+class RunCancelledError(BaseException):
     """Raised when an active release-train run is cancelled by SIGTERM/SIGINT or circuit-breaker."""
 
 

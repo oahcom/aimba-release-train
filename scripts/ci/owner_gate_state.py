@@ -317,9 +317,8 @@ def verify_trusted_p0_hotfix_actor(
                 break
     except Exception as exc:
         from gh_transient_retry import RateLimitExceededError
-        from release_train_signal_guard import RunCancelledError
 
-        if isinstance(exc, (RunCancelledError, RateLimitExceededError)):
+        if isinstance(exc, RateLimitExceededError):
             raise
         return False, "p0_hotfix_denied_api_error"
     if not reached_end:
