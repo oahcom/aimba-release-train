@@ -31,15 +31,9 @@ from release_train_git_utils import (
 )
 from release_train_selection import bisect_batch
 try:
-    from scripts.ci._release_train_parallel_split import SpeculativeState, run_parallel_disjoint_splits
     from scripts.ci._release_train_promotion_isolation_helpers import invoke_verify_candidate_ci, resolve_active_cancel_event
-    from scripts.ci.release_train_split_config import SplitExecutionConfig
-    from scripts.ci.release_train_worktree_pool import WorktreePool
 except ImportError:  # pragma: no cover
-    from _release_train_parallel_split import SpeculativeState, run_parallel_disjoint_splits  # type: ignore[no-redef]
     from _release_train_promotion_isolation_helpers import invoke_verify_candidate_ci, resolve_active_cancel_event  # type: ignore[no-redef]
-    from release_train_split_config import SplitExecutionConfig  # type: ignore[no-redef]
-    from release_train_worktree_pool import WorktreePool  # type: ignore[no-redef]
 
 
 class CIQueueTimeoutError(RuntimeError):
@@ -435,10 +429,6 @@ def _run_chunk_bisect_and_verify(
     verify_candidate_ci: Callable[..., Tuple[bool, List[str]]],
     isolated_failure_cls: type,
     convergence_ref: Optional[str] = None,
-    split_config: Optional[SplitExecutionConfig] = None,
-    spec_state: Optional[SpeculativeState] = None,
-    worktree_pool: Optional[WorktreePool] = None,
-    max_lanes: int = 1,
 ) -> Tuple[str, List[Any], List[Any]]:
     """Bisect one chunk of atomic units and return (next_base, accepted_items, ejected_failures)."""
     conflict_shas: Set[str] = set()
@@ -486,57 +476,6 @@ def _run_chunk_bisect_and_verify(
     if not prescreened_units:
         _checkout_reset_staging(repo_dir, staging_branch, chunk_base)
         return chunk_base, [], pre_ejected
-
-    use_parallel = (
-        split_config is not None
-        and worktree_pool is not None
-        and split_config.speculative_mode != "serial_legacy"
-        and len(prescreened_units) > 1
-        and max_lanes > 1
-    )
-    if use_parallel and split_config is not None and worktree_pool is not None:
-        if spec_state is not None and spec_state.should_speculate_full_chunk(len(prescreened_units)):
-            spec_ok, _spec_reasons, spec_sha = _probe_units(
-                prescreened_units, lane_id="speculative", cancel_event=resolve_active_cancel_event(),
-            )
-            if spec_ok and spec_sha:
-                spec_state.on_speculative_green()
-                _checkout_reset_staging(repo_dir, staging_branch, spec_sha)
-                return spec_sha, _flatten_units(prescreened_units), list(pre_ejected)
-            spec_state.on_speculative_red()
-
-        next_base, par_accepted, par_ejected = run_parallel_disjoint_splits(
-            prescreened_units=prescreened_units,
-            chunk_base=chunk_base,
-            repo_dir=repo_dir,
-            staging_branch=staging_branch,
-            candidate_commits=candidate_commits,
-            orig_order=orig_order,
-            total_candidates=total_candidates,
-            verify_candidate_ci=verify_candidate_ci,
-            isolated_failure_cls=isolated_failure_cls,
-            convergence_ref=convergence_ref,
-            split_config=split_config,
-            worktree_pool=worktree_pool,
-            max_lanes=max_lanes,
-            prescreen_ejected_count=len(pre_ejected),
-            helpers={
-                "flatten_units": _flatten_units,
-                "ci_timeout_cls": CIQueueTimeoutError,
-                "is_ci_timeout": _is_ci_queue_timeout,
-                "run_bisect_probe": run_bisect_probe,
-                "replay_subset_locally": _replay_subset_locally,
-                "checkout_reset_staging": _checkout_reset_staging,
-                "can_ff": _can_fast_forward_prefix,
-                "check_ff_conv": check_ff_convergence_conflicts,
-                "replay_verified": replay_verified_commits,
-                "record_conflicts": record_replay_conflicts,
-                "merge_tree": merge_tree_conflicts,
-            },
-        )
-        if spec_state is not None and not par_ejected and len(par_accepted) == len(_flatten_units(prescreened_units)):
-            spec_state.on_parallel_all_clean()
-        return next_base, par_accepted, [*pre_ejected, *par_ejected]
 
     ok_units, bad_units, probe_cache = run_bisect_probe(
         prescreened_units,

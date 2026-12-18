@@ -21,19 +21,29 @@ from release_train_promotion_split import (
     PromotionCandidate, PromotionSplitResult, _invoke_owner_approval_callback, promote_decoupled_batch,
 )
 try:
+    from scripts.ci._release_train_promotion_split_helpers import (
+        CleanupWAL,
+        DEFAULT_MAX_CI_PROBES_PER_CYCLE,
+        DEFAULT_MIN_CORE_RATE_REMAINING,
+        resolve_pending_cleanup_dir,
+        warn_legacy_track_b_env_vars,
+    )
     from scripts.ci.gh_transient_retry import RateLimitExceededError
     from scripts.ci.release_train_signal_guard import RunCancelledError, get_active_signal_guard
-    from scripts.ci.release_train_split_config import SplitExecutionConfig, load_split_execution_config
-    from scripts.ci.release_train_worktree_pool import CleanupWAL, resolve_pending_cleanup_dir
     from scripts.ci._release_train_integrated_conflict_guard import (
         _eject_integrated_pr,
         _resolve_integrated_conflict_escalation_threshold,
     )
 except ImportError:  # pragma: no cover
+    from _release_train_promotion_split_helpers import (  # type: ignore[no-redef]
+        CleanupWAL,
+        DEFAULT_MAX_CI_PROBES_PER_CYCLE,
+        DEFAULT_MIN_CORE_RATE_REMAINING,
+        resolve_pending_cleanup_dir,
+        warn_legacy_track_b_env_vars,
+    )
     from gh_transient_retry import RateLimitExceededError  # type: ignore[no-redef]
     from release_train_signal_guard import RunCancelledError, get_active_signal_guard  # type: ignore[no-redef]
-    from release_train_split_config import SplitExecutionConfig, load_split_execution_config  # type: ignore[no-redef]
-    from release_train_worktree_pool import CleanupWAL, resolve_pending_cleanup_dir  # type: ignore[no-redef]
     from _release_train_integrated_conflict_guard import (  # type: ignore[no-redef]
         _eject_integrated_pr,
         _resolve_integrated_conflict_escalation_threshold,
@@ -67,7 +77,6 @@ def promote_approved_candidates(
     integrated_pr_numbers: Sequence[int] = (),
     integrated_commit_shas: Optional[Dict[int, str]] = None,
     preverified_ci_shas: Optional[Sequence[str]] = None,
-    split_config: Optional[SplitExecutionConfig] = None,
     convergence_ref_override: Optional[str] = None,
 ) -> PromotionSplitResult:
     """Prepare candidates, obtain exact-target A-I approval, then execute Phase 2."""
@@ -77,9 +86,7 @@ def promote_approved_candidates(
     if not candidates:
         return _empty_promotion_result(expected_main_sha, today_branch)
 
-    eff_split_config = split_config
-    if eff_split_config is None:
-        eff_split_config = load_split_execution_config(explicit_batch_size=max(1, min(128, int(batch_size))))
+    warn_legacy_track_b_env_vars()
 
     staging_prefix = today_branch.replace("release/", "release-staging/split-", 1)
     local_staging_branch = f"{staging_prefix}-{uuid.uuid4().hex[:10]}"
@@ -87,7 +94,7 @@ def promote_approved_candidates(
     staging_mgr = _StagingRefManager(
         gh, repo_dir=repo_dir, staging_prefix=staging_prefix, required_checks=required_checks,
         timeout_per_pr=timeout_per_pr, wait_for_checks=wait_for_checks, preverified_ci_shas=preverified_ci_shas,
-        split_config=eff_split_config, wal=wal,
+        wal=wal,
     )
 
     try:
@@ -130,8 +137,6 @@ def promote_approved_candidates(
             staging_branch=local_staging_branch,
             partial_batch=partial_batch,
             sync_staging_ref=staging_mgr.sync_ref,
-            split_config=eff_split_config,
-            wal=wal,
             convergence_ref_override=convergence_ref_override,
         )
     finally:
@@ -320,7 +325,8 @@ class _StagingRefManager:
         self, gh: Any, *, repo_dir: str, staging_prefix: str, required_checks: Sequence[str],
         timeout_per_pr: int, wait_for_checks: Callable[..., Tuple[bool, List[str]]],
         preverified_ci_shas: Optional[Sequence[str]],
-        split_config: Optional[SplitExecutionConfig] = None,
+        max_ci_probes_per_cycle: int = DEFAULT_MAX_CI_PROBES_PER_CYCLE,
+        min_core_rate_remaining: int = DEFAULT_MIN_CORE_RATE_REMAINING,
         wal: Optional[CleanupWAL] = None,
     ) -> None:
         self.gh = gh
@@ -330,7 +336,8 @@ class _StagingRefManager:
         self.timeout_per_pr = timeout_per_pr
         self.wait_for_checks = wait_for_checks
         self.preverified_set = {str(s).strip().lower() for s in (preverified_ci_shas or ()) if s and str(s).strip()}
-        self.split_config = split_config or SplitExecutionConfig()
+        self.max_ci_probes_per_cycle = max(1, int(max_ci_probes_per_cycle))
+        self.min_core_rate_remaining = max(0, int(min_core_rate_remaining))
         self.wal = wal
         self._lock = threading.RLock()
         self.active_remote_branch: Optional[str] = None
@@ -402,9 +409,9 @@ class _StagingRefManager:
 
     def _check_probe_budget_and_rate(self, *, check_rate_limit: bool = True) -> None:
         with self._lock:
-            if self._probe_count >= self.split_config.max_ci_probes_per_cycle:
+            if self._probe_count >= self.max_ci_probes_per_cycle:
                 raise RuntimeError(
-                    f"Fail-Closed: split CI probe budget exhausted ({self._probe_count}/{self.split_config.max_ci_probes_per_cycle})"
+                    f"Fail-Closed: split CI probe budget exhausted ({self._probe_count}/{self.max_ci_probes_per_cycle})"
                 )
             self._probe_count += 1
             now_m = time.monotonic()
@@ -423,10 +430,10 @@ class _StagingRefManager:
             except (RuntimeError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError, OSError):
                 core_rem = None
                 reset_epoch = None
-            if core_rem is not None and core_rem < self.split_config.min_core_rate_remaining:
+            if core_rem is not None and core_rem < self.min_core_rate_remaining:
                 wait_s = max(30.0, float(reset_epoch - time.time())) if reset_epoch else 300.0
                 raise RateLimitExceededError(
-                    f"Fail-Closed: GitHub Core rate limit remaining {core_rem} < {self.split_config.min_core_rate_remaining}",
+                    f"Fail-Closed: GitHub Core rate limit remaining {core_rem} < {self.min_core_rate_remaining}",
                     resource="core",
                     remaining=core_rem,
                     reset_epoch=reset_epoch,

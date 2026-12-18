@@ -245,7 +245,7 @@ print("{{}}")
 
 def test_cleanup_wal_records_and_prunes_orphaned_aimba_release_train_tmp_dir(tmp_path: Path) -> None:
     """P1-2a: CleanupWAL records aimba-release-train-* tmp dirs and startup_gc prunes orphans."""
-    from scripts.ci.release_train_worktree_pool import CleanupWAL, prune_orphaned_worktrees_and_tmp
+    from scripts.ci._release_train_promotion_split_helpers import CleanupWAL, prune_orphaned_worktrees_and_tmp
 
     wal_dir = tmp_path / "wal"
     orphan_dir = tmp_path / "aimba-release-train-orphan123"
@@ -269,11 +269,10 @@ def test_cleanup_wal_records_and_prunes_orphaned_aimba_release_train_tmp_dir(tmp
 
 
 def test_speculative_probe_enforces_budget_and_cancel_event(tmp_path: Path) -> None:
-    """P1-3: Speculative full-chunk probe honors cancel_event and max_ci_probes_per_cycle."""
+    """P1-3: Isolated CI probe honors cancel_event and max_ci_probes_per_cycle."""
     from scripts.ci.release_train_promotion_entry import _StagingRefManager
     from scripts.ci.release_train_promotion_split import PromotionCandidate
     from scripts.ci.release_train_signal_guard import RunCancelledError
-    from scripts.ci.release_train_split_config import SplitExecutionConfig
 
     class _FakeGH:
         def _git_remote(self, args, **_kw):
@@ -285,7 +284,6 @@ def test_speculative_probe_enforces_budget_and_cancel_event(tmp_path: Path) -> N
         def get_check_runs(self, sha):
             return []
 
-    cfg = SplitExecutionConfig(max_ci_probes_per_cycle=1)
     mgr = _StagingRefManager(
         _FakeGH(),
         repo_dir=str(tmp_path),
@@ -294,7 +292,7 @@ def test_speculative_probe_enforces_budget_and_cancel_event(tmp_path: Path) -> N
         timeout_per_pr=10,
         wait_for_checks=lambda *_a, **_kw: (True, []),
         preverified_ci_shas=(),
-        split_config=cfg,
+        max_ci_probes_per_cycle=1,
     )
     cand = PromotionCandidate(pr_number=1, sha="a" * 40, head_sha="a" * 40)
 
@@ -311,51 +309,38 @@ def test_speculative_probe_enforces_budget_and_cancel_event(tmp_path: Path) -> N
         mgr.verify_candidate_ci_isolated("b" * 40, [cand], lane_id="speculative", cancel_event=active)
 
 
-def test_promote_approved_candidates_fail_closed_on_malformed_split_config(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+def test_legacy_track_b_env_vars_ignored_while_active_env_vars_enforced(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """P2-1: Malformed split execution env vars raise ValueError instead of silent fallback."""
-    from scripts.ci.release_train_promotion_entry import promote_approved_candidates
+    """Legacy vm43-ops Track B env vars are safely ignored; active env vars remain fail-closed."""
+    from scripts.ci._release_train_promotion_split_helpers import (
+        resolve_promotion_batch_size,
+        resolve_shutdown_cleanup_budget_seconds,
+        resolve_stale_tmp_max_age_seconds,
+    )
 
+    monkeypatch.setenv("AIMBA_SPECULATIVE_MODE", "definitely_invalid_mode")
     monkeypatch.setenv("AIMBA_MAX_PARALLEL_SPLITS", "not-an-integer")
+    monkeypatch.setenv("AIMBA_MAX_CONCURRENT_CI_PROBES", "0")
+    monkeypatch.setenv("AIMBA_PROMOTION_BATCH_SIZE", "8")
+    assert resolve_promotion_batch_size(None) == 8
+    err = capsys.readouterr().err
+    assert "AIMBA_SPECULATIVE_MODE" in err
+    assert "AIMBA_MAX_PARALLEL_SPLITS" in err
+    assert "AIMBA_MAX_CONCURRENT_CI_PROBES" in err
+
+    assert resolve_shutdown_cleanup_budget_seconds(
+        env={"AIMBA_TURBO_STOP_GRACE_SECONDS": "25", "AIMBA_SHUTDOWN_CLEANUP_BUDGET_SECONDS": "15"}
+    ) == 15.0
+    assert resolve_stale_tmp_max_age_seconds(env={"AIMBA_STALE_TMP_MAX_AGE_SECONDS": "600"}) == 600.0
     with pytest.raises(ValueError):
-        promote_approved_candidates(
-            object(),
-            repo="oahcom/AiMemoryBrainArchitecture",
-            repo_dir=str(tmp_path),
-            lock_path=tmp_path / "rt.lock",
-            today_branch="release/2026-12-14",
-            tag_base="v2026.12.14",
-            expected_main_sha="a" * 40,
-            accepted_prs=[1],
-            candidate_prs=[SimpleNamespace(number=1, head_sha="b" * 40, comments=[], title="PR 1")],
-            required_checks=("ci",),
-            review_verifier=lambda *_a, **_kw: (True, ""),
-            session_verifier=None,
-            batch_size=4,
-            timeout_per_pr=10,
-            now=datetime.now(timezone.utc),
-            wait_for_checks=lambda *_a, **_kw: (True, []),
-            on_promotion_started=lambda: None,
-            write_tx_checkpoint=lambda *_a, **_kw: None,
-            clear_tx_checkpoint=lambda *_a, **_kw: None,
-            run_phase2_promotion=lambda *_a, **_kw: "a" * 40,
-            owner_approval_callback=lambda *_a, **_kw: ("APPROVED", None, [1]),
-            integrated_pr_numbers=[1],
-            integrated_commit_shas={1: "b" * 40},
+        resolve_promotion_batch_size(None, env={"AIMBA_PROMOTION_BATCH_SIZE": "0"})
+    with pytest.raises(ValueError):
+        resolve_shutdown_cleanup_budget_seconds(
+            env={"AIMBA_TURBO_STOP_GRACE_SECONDS": "10", "AIMBA_SHUTDOWN_CLEANUP_BUDGET_SECONDS": "10"}
         )
-
-
-def test_disjoint_planner_multi_segment_double_star_glob() -> None:
-    """P2-2: Multi-segment `**/a/b.json` and `a/**/b.json` globs match at all depths."""
-    from scripts.ci.release_train_disjoint_planner import _glob_matches_path
-
-    assert _glob_matches_path("x/y/a/b.json", "**/a/b.json") is True
-    assert _glob_matches_path("a/b.json", "**/a/b.json") is True
-    assert _glob_matches_path("a/x/y/b.json", "a/**/b.json") is True
-    assert _glob_matches_path("a/b.json", "a/**/b.json") is True
-    assert _glob_matches_path("a/x/c.json", "a/**/b.json") is False
-    assert _glob_matches_path("dir/sub/file.py", "dir/**") is True
+    with pytest.raises(ValueError):
+        resolve_stale_tmp_max_age_seconds(env={"AIMBA_STALE_TMP_MAX_AGE_SECONDS": "10"})
 
 
 def test_chatgpt_eval_dispatch_gemini_only_fail_closed_on_wrong_provider(tmp_path: Path) -> None:
@@ -394,7 +379,7 @@ def test_chatgpt_eval_dispatch_gemini_only_fail_closed_on_wrong_provider(tmp_pat
 
 def test_prune_orphaned_wal_deletes_remote_branch_when_local_repo_deleted(tmp_path: Path) -> None:
     """Startup GC deletes orphaned remote staging branch via ephemeral git repo when local repo_dir is gone."""
-    from scripts.ci.release_train_worktree_pool import CleanupWAL, prune_orphaned_worktrees_and_tmp
+    from scripts.ci._release_train_promotion_split_helpers import CleanupWAL, prune_orphaned_worktrees_and_tmp
 
     origin_bare = tmp_path / "origin.git"
     subprocess.run(["git", "init", "--bare", str(origin_bare)], check=True, capture_output=True, text=True)
@@ -434,7 +419,7 @@ def test_enter_cycle_signal_guard_and_gc_sweeps_untracked_stale_tmp_dirs(
 ) -> None:
     """enter_cycle_signal_guard_and_gc sweeps legacy untracked aimba-release-train-* dirs under lock."""
     from contextlib import ExitStack
-    from scripts.ci.release_train_worktree_pool import enter_cycle_signal_guard_and_gc
+    from scripts.ci._release_train_promotion_split_helpers import enter_cycle_signal_guard_and_gc
 
     fake_tmp = tmp_path / "tmp"
     fake_tmp.mkdir()
@@ -462,7 +447,7 @@ def test_run_git_uncancellable_injects_github_git_env_and_terminal_prompt_zero(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     """_run_git_uncancellable merges build_github_git_env() auth and GIT_TERMINAL_PROMPT=0."""
-    from scripts.ci import release_train_worktree_pool as wp
+    from scripts.ci import _release_train_promotion_split_helpers as wp
 
     captured_env: dict[str, str] = {}
 

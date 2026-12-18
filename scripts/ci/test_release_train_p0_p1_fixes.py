@@ -19,12 +19,11 @@ for _p in (str(_CI_DIR), str(_REPO_ROOT)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import scripts.ci._release_train_promotion_split_helpers as wt_pool
 import scripts.ci.chatgpt_eval_dispatch as ced
-import scripts.ci.release_train_disjoint_planner as planner
 import scripts.ci.release_train_preflight as preflight
 import scripts.ci.release_train_promotion_entry as promo_entry
 import scripts.ci.release_train_signal_guard as sig_guard
-import scripts.ci.release_train_worktree_pool as wt_pool
 
 
 def _wait_for_file(path: Path, timeout: float = 10.0) -> None:
@@ -294,33 +293,9 @@ def test_wal_tracks_main_temp_workspace_and_startup_gc_reaps_orphan(tmp_path: Pa
 
 
 def test_promotion_entry_fail_closed_config_and_auto_probe_rate_quota(monkeypatch: pytest.MonkeyPatch) -> None:
-    """P1-2: invalid split config raises ValueError; auto-mode speculative probe enforces rate/budget & cancel."""
+    """P1-2: legacy Track B env vars are safely ignored; isolated CI probe enforces rate/budget & cancel."""
     monkeypatch.setenv("AIMBA_SPECULATIVE_MODE", "definitely_invalid_mode")
-    cand = type("C", (), {"number": 1, "head_sha": "a" * 40, "comments": (), "title": "t"})()
-    with pytest.raises(ValueError, match="AIMBA_SPECULATIVE_MODE"):
-        promo_entry.promote_approved_candidates(
-            object(),
-            repo="oahcom/AiMemoryBrainArchitecture",
-            repo_dir="/tmp",
-            lock_path=Path("/tmp/x.lock"),
-            today_branch="release/2026-12-14",
-            tag_base="v2026.12.14",
-            expected_main_sha="b" * 40,
-            accepted_prs=[1],
-            candidate_prs=[cand],
-            required_checks=["ci"],
-            review_verifier=lambda *a, **k: (True, "ok"),
-            session_verifier=None,
-            batch_size=4,
-            timeout_per_pr=60,
-            now=None,  # type: ignore[arg-type]
-            wait_for_checks=lambda *a, **k: (True, []),
-            on_promotion_started=lambda: None,
-            write_tx_checkpoint=lambda *a, **k: None,
-            clear_tx_checkpoint=lambda *a, **k: None,
-            run_phase2_promotion=lambda *a, **k: "v",
-            owner_approval_callback=lambda *a, **k: ("", None, ()),
-        )
+    assert wt_pool.resolve_promotion_batch_size(None, env={"AIMBA_SPECULATIVE_MODE": "definitely_invalid_mode"}) == 16
 
     class _StubGH:
         def _git_remote(self, subargs, **_kw):
@@ -330,7 +305,6 @@ def test_promotion_entry_fail_closed_config_and_auto_probe_rate_quota(monkeypatc
         def get_check_runs(self, sha):
             return []
 
-    cfg = promo_entry.SplitExecutionConfig(max_ci_probes_per_cycle=1, min_core_rate_remaining=500)
     mgr = promo_entry._StagingRefManager(
         _StubGH(),
         repo_dir="/tmp",
@@ -339,7 +313,8 @@ def test_promotion_entry_fail_closed_config_and_auto_probe_rate_quota(monkeypatc
         timeout_per_pr=60,
         wait_for_checks=lambda *a, **k: (True, []),
         preverified_ci_shas=None,
-        split_config=cfg,
+        max_ci_probes_per_cycle=1,
+        min_core_rate_remaining=500,
     )
     assert mgr.verify_candidate_ci_isolated("c" * 40, ()) == (True, [])
     assert mgr._probe_count == 1
@@ -351,23 +326,6 @@ def test_promotion_entry_fail_closed_config_and_auto_probe_rate_quota(monkeypatc
         guard.request_cancel(signal.SIGTERM)
         with pytest.raises(sig_guard.RunCancelledError):
             mgr.verify_candidate_ci_isolated("e" * 40, ())
-
-
-def test_disjoint_planner_multi_segment_double_star_globs() -> None:
-    """P1-3: multi-segment `**` glob matching covers **/a/b.json, a/**/b/c.py, and root a/b.json."""
-    assert planner._glob_matches_path("a/b.json", "**/a/b.json") is True
-    assert planner._glob_matches_path("x/a/b.json", "**/a/b.json") is True
-    assert planner._glob_matches_path("x/y/a/b.json", "**/a/b.json") is True
-    assert planner._glob_matches_path("xa/b.json", "**/a/b.json") is False
-    assert planner._glob_matches_path("a/b.json/extra", "**/a/b.json") is False
-
-    assert planner._glob_matches_path("a/b/c.py", "a/**/b/c.py") is True
-    assert planner._glob_matches_path("a/x/b/c.py", "a/**/b/c.py") is True
-    assert planner._glob_matches_path("a/x/y/b/c.py", "a/**/b/c.py") is True
-    assert planner._glob_matches_path("x/a/b/c.py", "a/**/b/c.py") is False
-
-    assert planner._glob_matches_path("a/b.json", "a/b.json") is True
-    assert planner._glob_matches_path("sub/a/b.json", "a/b.json") is False
 
 
 def test_chatgpt_eval_dispatch_so_mcp_resource_exhausted_backoff_and_channel_guard(tmp_path: Path) -> None:
