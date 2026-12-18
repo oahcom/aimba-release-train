@@ -17,6 +17,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import scripts.ci.release_train as rt  # noqa: E402
+from scripts.ci.test_git_gh_helpers_support import run_git  # noqa: E402
 
 _FROZEN_SAME_DAY_CST = datetime(2026, 12, 8, 10, 0, tzinfo=rt.CST)
 
@@ -49,12 +50,8 @@ def _freeze_cst_clock(frozen_now: datetime):
         yield
 
 
-
 def _git(cwd: Path, *args: str) -> str:
-    proc = subprocess.run(["git", *args], cwd=cwd, text=True, capture_output=True)
-    if proc.returncode != 0:
-        raise AssertionError(f"git {' '.join(args)} failed: {proc.stderr}")
-    return proc.stdout.strip()
+    return run_git(cwd, *args, check=True).stdout.strip()
 
 
 def _init_local_repo(root: Path, *, create_today: Optional[str] = None) -> tuple[Path, Path, str]:

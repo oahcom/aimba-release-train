@@ -16,34 +16,19 @@ from scripts.ci.release_train_git_utils import (
     _replay_one_commit,
     replay_verified_commits,
 )
+from scripts.ci.test_git_gh_helpers_support import init_git_repo, run_git
 
 
 def _run_git(repo: Path, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=str(repo),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    return run_git(repo, *args)
 
 
 def _ok(repo: Path, *args: str) -> str:
-    proc = _run_git(repo, args)
-    if proc.returncode != 0:
-        raise AssertionError(f"git {' '.join(args)} failed: {proc.stderr or proc.stdout}")
-    return proc.stdout.strip()
+    return run_git(repo, *args, check=True).stdout.strip()
 
 
-def _init_repo(tmp: Path) -> Tuple[Path, str]:
-    repo = tmp / "repo"
-    repo.mkdir()
-    _ok(repo, "init", "-b", "main")
-    _ok(repo, "config", "user.name", "Tester")
-    _ok(repo, "config", "user.email", "tester@example.invalid")
-    (repo / "base.txt").write_text("A\n", encoding="utf-8")
-    _ok(repo, "add", ".")
-    _ok(repo, "commit", "-m", "commit A on main")
+def _init_repo(tmp: Path) -> tuple[Path, str]:
+    repo = init_git_repo(tmp / "repo", name="test", email="test@local", initial_files={"base.txt": "base\n"})
     return repo, _ok(repo, "rev-parse", "HEAD")
 
 

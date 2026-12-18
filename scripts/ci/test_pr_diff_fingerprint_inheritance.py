@@ -19,26 +19,17 @@ from scripts.ci import release_train_evidence as ev
 from scripts.ci import release_train_git_utils as git_utils
 from scripts.ci import pr_owner_gate as gate
 from scripts.ci._release_train_diff_fingerprint import format_owner_gate_receipt
+from scripts.ci.test_git_gh_helpers_support import init_git_repo, run_git
 
 
 def _git(repo: Path, *args: str) -> str:
-    proc = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return proc.stdout.strip()
+    return run_git(repo, *args, check=True).stdout.strip()
 
 
 def _init_repo(repo: Path) -> str:
-    _git(repo, "init", "-b", "main")
-    _git(repo, "config", "user.name", "Test Bot")
-    _git(repo, "config", "user.email", "test@example.com")
-    (repo / "shared.txt").write_text("base-shared\n", encoding="utf-8")
-    (repo / "feature.py").write_text("VALUE = 1\n", encoding="utf-8")
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-m", "chore: initial main commit")
+    init_git_repo(repo, name="Test Bot", email="test@example.com",
+                  initial_files={"shared.txt": "base-shared\n", "feature.py": "VALUE = 1\n"},
+                  initial_message="chore: initial main commit")
     return _git(repo, "rev-parse", "HEAD")
 
 

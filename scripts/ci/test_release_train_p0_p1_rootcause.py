@@ -26,17 +26,11 @@ import release_train_git_utils as git_utils
 import owner_rejection as owner_rej
 import release_train_promotion_split as promo_split
 import release_train_status as rts
+from test_git_gh_helpers_support import run_git
 
 
 def _git(cwd: Path, *args: str) -> str:
-    proc = subprocess.run(
-        ["git", *args],
-        cwd=str(cwd),
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return proc.stdout.strip()
+    return run_git(cwd, *args, check=True).stdout.strip()
 
 
 def _init_linear_repo(root: Path, count: int) -> tuple[Path, list[str]]:

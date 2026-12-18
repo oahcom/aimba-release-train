@@ -15,33 +15,16 @@ from scripts.ci.release_train_integration import (
     _is_clean_main_convergence_merge,
     audit_integrated_commits,
 )
+from scripts.ci.test_git_gh_helpers_support import init_git_repo, run_git
 
 
 def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    env = {
-        **os.environ,
-        "GIT_AUTHOR_NAME": "Test Bot",
-        "GIT_AUTHOR_EMAIL": "test@local",
-        "GIT_COMMITTER_NAME": "Test Bot",
-        "GIT_COMMITTER_EMAIL": "test@local",
-    }
-    return subprocess.run(
-        ["git", *args],
-        cwd=str(repo),
-        capture_output=True,
-        text=True,
-        check=check,
-        env=env,
-    )
+    env = {**os.environ, "GIT_AUTHOR_NAME": "Test Bot", "GIT_AUTHOR_EMAIL": "test@local", "GIT_COMMITTER_NAME": "Test Bot", "GIT_COMMITTER_EMAIL": "test@local"}
+    return run_git(repo, *args, check=check, env=env)
 
 
 def _init_repo(tmp: str) -> Path:
-    repo = Path(tmp) / "repo"
-    repo.mkdir()
-    _git(repo, "init", "-b", "main")
-    _git(repo, "config", "user.name", "Test Bot")
-    _git(repo, "config", "user.email", "test@local")
-    return repo
+    return init_git_repo(Path(tmp) / "repo", name="Test Bot", email="test@local")
 
 
 def _commit_files(repo: Path, files: dict[str, str | None], message: str) -> str:

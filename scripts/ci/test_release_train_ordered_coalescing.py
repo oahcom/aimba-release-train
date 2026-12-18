@@ -31,47 +31,25 @@ from scripts.ci.release_train_selection_replay import (
     _initialize_and_top_up_staging_branch,
     _top_up_replayed_slots,
 )
+from scripts.ci.test_git_gh_helpers_support import commit_files, init_git_repo, run_git
 
 REPO = "oahcom/AiMemoryBrainArchitecture"
 
 
 def _run_git(repo: Path, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=str(repo),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    return run_git(repo, *args)
 
 
 def _ok(repo: Path, *args: str) -> str:
-    proc = _run_git(repo, args)
-    if proc.returncode != 0:
-        raise AssertionError(f"git {' '.join(args)} failed: {proc.stderr or proc.stdout}")
-    return proc.stdout.strip()
+    return run_git(repo, *args, check=True).stdout.strip()
 
 
-def _init_repo(tmp: Path) -> Tuple[Path, str]:
-    repo = tmp / "repo"
-    repo.mkdir()
-    _ok(repo, "init", "-b", "main")
-    _ok(repo, "config", "user.name", "Tester")
-    _ok(repo, "config", "user.email", "tester@example.invalid")
-    (repo / "base.txt").write_text("base\n", encoding="utf-8")
-    _ok(repo, "add", ".")
-    _ok(repo, "commit", "-m", "base on main")
+def _init_repo(tmp: Path) -> tuple[Path, str]:
+    repo = init_git_repo(tmp / "repo", name="test", email="test@local", initial_files={"base.txt": "base\n"})
     return repo, _ok(repo, "rev-parse", "HEAD")
 
 
-def _commit(repo: Path, files: Dict[str, str], message: str) -> str:
-    for rel, content in files.items():
-        path = repo / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
-    _ok(repo, "add", "-A")
-    _ok(repo, "commit", "-m", message)
-    return _ok(repo, "rev-parse", "HEAD")
+_commit = commit_files
 
 
 def _issue_refs(issues: Sequence[int], *, repo_name: str = REPO) -> List[Dict[str, Any]]:

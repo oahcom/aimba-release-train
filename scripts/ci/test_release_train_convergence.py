@@ -18,28 +18,19 @@ from scripts.ci.release_train_convergence import (
     find_blocking_ancestors,
     validate_convergence_decision,
 )
+from scripts.ci.test_git_gh_helpers_support import commit_files, init_git_repo, run_git
 
 
 def _git(cwd: Path, *args: str) -> str:
-    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True)
-    return proc.stdout.strip()
+    return run_git(cwd, *args, check=True).stdout.strip()
 
 
 class _MiniGitRepo:
     def __init__(self, root: Path) -> None:
-        self.root = root
-        _git(root, "init", "-q")
-        _git(root, "config", "user.name", "test")
-        _git(root, "config", "user.email", "test@example.com")
-        self.commit("init.txt", "init\n", "chore: init")
+        self.root = init_git_repo(root, name="test", email="test@example.com", initial_files={"init.txt": "init\n"}, initial_message="chore: init")
 
     def commit(self, rel: str, content: str, msg: str) -> str:
-        p = self.root / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content, encoding="utf-8")
-        _git(self.root, "add", rel)
-        _git(self.root, "commit", "-q", "-m", msg)
-        return _git(self.root, "rev-parse", "HEAD")
+        return commit_files(self.root, {rel: content}, msg)
 
 
 class ReleaseTrainConvergenceTests(unittest.TestCase):
@@ -352,7 +343,6 @@ class ReleaseTrainConvergenceTests(unittest.TestCase):
             )
         self.assertEqual(len(payload), 1)
         self.assertIn("owner-reject", payload[0]["labels"])
-
 
 
     def test_collect_blocking_ancestors_malformed_metadata_fails_closed(self) -> None:

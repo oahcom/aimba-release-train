@@ -19,17 +19,11 @@ import release_train_git_utils as rtgu
 import pr_owner_gate as rtog
 import release_train_selection_replay as rtsr
 from release_train_github import CandidatePR
+from test_git_gh_helpers_support import run_git
 
 
-def _git(repo: Path, *args: str) -> str:
-    proc = subprocess.run(
-        ["git", *args],
-        cwd=str(repo),
-        text=True,
-        capture_output=True,
-        check=True,
-    )
-    return proc.stdout.strip()
+def _git(cwd: Path, *args: str) -> str:
+    return run_git(cwd, *args, check=True).stdout.strip()
 
 
 def _init_diverged_repo(tmp: Path) -> Tuple[Path, Path, str, str]:
@@ -330,7 +324,6 @@ class TestIsolationSlotBudgetAntiStarvation(unittest.TestCase):
             self.assertEqual(ver2, [])
             self.assertEqual(len(unver2), 2)
             self.assertTrue(partial2)
-
 
 
 class TestGeminiNeonAuditHardeningCases(unittest.TestCase):

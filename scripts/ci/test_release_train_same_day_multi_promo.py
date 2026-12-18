@@ -19,13 +19,11 @@ import scripts.ci.release_train_status as rts  # noqa: E402
 from scripts.ci.release_train_integration import should_keep_release_branch_locked  # noqa: E402
 from scripts.ci.release_train_locking import _validate_checkpoint_for_watchdog  # noqa: E402
 from scripts.ci.release_train_phase2 import run_phase2_promotion  # noqa: E402
+from scripts.ci.test_git_gh_helpers_support import run_git  # noqa: E402
 
 
 def _git(cwd: Path, *args: str) -> str:
-    proc = subprocess.run(["git", *args], cwd=cwd, text=True, capture_output=True)
-    if proc.returncode != 0:
-        raise AssertionError(f"git {' '.join(args)} failed: {proc.stderr}")
-    return proc.stdout.strip()
+    return run_git(cwd, *args, check=True).stdout.strip()
 
 
 class _FakePhase2GH:

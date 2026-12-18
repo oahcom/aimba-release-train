@@ -45,23 +45,15 @@ from release_train_promotion_isolation import CIQueueTimeoutError
 from release_train_promotion_split import PromotionSplitResult
 from release_train_selection import CST
 from release_train_selection_replay import _top_up_replayed_slots
+from test_git_gh_helpers_support import run_git
 
 
 def _git(cwd: Path, *args: str, env: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=str(cwd),
-        text=True,
-        capture_output=True,
-        env=env,
-    )
+    return run_git(cwd, *args, env=env)
 
 
 def _git_ok(cwd: Path, *args: str, env: Optional[Dict[str, str]] = None) -> str:
-    proc = _git(cwd, *args, env=env)
-    if proc.returncode != 0:
-        raise AssertionError(f"git {' '.join(args)} failed: {proc.stderr or proc.stdout}")
-    return proc.stdout.strip()
+    return run_git(cwd, *args, check=True, env=env).stdout.strip()
 
 
 class TestMainExit2StormGuard(unittest.TestCase):

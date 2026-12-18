@@ -20,6 +20,7 @@ from scripts.ci import _release_train_turbo_helpers as turbo_helpers
 from scripts.ci import release_train_git_utils as git_utils
 from scripts.ci import release_train_main_sync as msync
 from scripts.ci import release_train_phase2 as phase2
+from scripts.ci.test_git_gh_helpers_support import run_git
 
 REQUIRED_CHECKS = (
     "BMCP conformance suite (hard gate)",
@@ -29,8 +30,7 @@ REQUIRED_CHECKS = (
 
 
 def _git(cwd: Path, *args: str) -> str:
-    proc = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=True)
-    return proc.stdout.strip()
+    return run_git(cwd, *args, check=True).stdout.strip()
 
 
 def _init_test_repos() -> tuple[Path, Path, Path]:
