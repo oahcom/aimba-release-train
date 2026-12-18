@@ -394,3 +394,17 @@ def test_chatgpt_eval_dispatch_so_mcp_resource_exhausted_backoff_and_channel_gua
         ced._dispatch_gemini_single_turn(
             _WrongChannelClient(), "prompt", send_timeout=60, env=env, sleep_fn=lambda _s: None,
         )
+
+
+def test_run_cancelled_error_inherits_base_exception_and_escapes_except_exception() -> None:
+    """S1-1: RunCancelledError must inherit directly from BaseException, not Exception."""
+    assert issubclass(sig_guard.RunCancelledError, BaseException)
+    assert not issubclass(sig_guard.RunCancelledError, Exception)
+
+    swallowed = False
+    with pytest.raises(sig_guard.RunCancelledError, match="sigterm-propagate"):
+        try:
+            raise sig_guard.RunCancelledError("sigterm-propagate")
+        except Exception:
+            swallowed = True
+    assert swallowed is False

@@ -92,6 +92,15 @@ def _gh_run(args: Sequence[str], *, timeout: int = 30) -> subprocess.CompletedPr
     return subprocess.run(["gh", *args], capture_output=True, text=True, timeout=timeout, check=False)
 
 
+def _run_gh_with(
+    gh_run_fn: Callable[..., subprocess.CompletedProcess[str]] | None,
+    args: Sequence[str],
+    *,
+    timeout: int = 30,
+) -> subprocess.CompletedProcess[str]:
+    return _gh_run(args, timeout=timeout) if gh_run_fn is None else gh_run_fn(["gh", *args], timeout=timeout)
+
+
 def _extract_synced_shas(text: str) -> set[str]:
     return {m.group(1).lower() for m in SYNCED_TRAILER_RE.finditer(text or "")}
 
@@ -145,11 +154,14 @@ def is_trusted_sync_pr_for_main(
     return norm in _extract_synced_shas(last_text)
 
 
-def _default_verify_commit_trusted(repo: str, commit_sha: str, trusted_logins: frozenset[str]) -> bool:
+def _default_verify_commit_trusted(
+    repo: str, commit_sha: str, trusted_logins: frozenset[str],
+    *, gh_run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> bool:
     norm = (commit_sha or "").strip().lower()
     if not repo or not _HEX40_RE.fullmatch(norm):
         return False
-    proc = _gh_run(["api", f"repos/{repo}/commits/{norm}"], timeout=20)
+    proc = _run_gh_with(gh_run_fn, ["api", f"repos/{repo}/commits/{norm}"], timeout=20)
     if proc.returncode != 0:
         return False
     try:
@@ -254,8 +266,9 @@ def _evaluate_sync_pr_checks(pr: Mapping[str, Any], *, required_checks: Sequence
 
 def _default_find_open_sync_pr(
     repo: str, sync_branch: str, active_release_branch: str, *, trusted_logins: frozenset[str] | None = None,
+    gh_run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> dict[str, Any] | None:
-    proc = _gh_run([
+    proc = _run_gh_with(gh_run_fn, [
         "pr", "list", "--repo", repo, "--head", sync_branch, "--base", active_release_branch,
         "--state", "open", "--limit", "20",
         "--json", "number,body,headRefOid,mergeable,statusCheckRollup,author,commits,isCrossRepository",
@@ -272,11 +285,14 @@ def _default_find_open_sync_pr(
     return None
 
 
-def _default_merge_sync_pr(repo: str, pr_number: int, *, main_sha: str = "") -> None:
+def _default_merge_sync_pr(
+    repo: str, pr_number: int, *, main_sha: str = "",
+    gh_run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> None:
     cmd = ["pr", "merge", str(pr_number), "--repo", repo, "--squash", "--delete-branch"]
     if main_sha and _HEX40_RE.fullmatch(main_sha.strip().lower()):
         cmd.extend(["--body", f"Automated main-to-release sync.\n\nSynced-Main-SHA: {main_sha.strip().lower()}"])
-    proc = _gh_run(cmd, timeout=60)
+    proc = _run_gh_with(gh_run_fn, cmd, timeout=60)
     if proc.returncode != 0:
         raise RuntimeError(f"gh pr merge #{pr_number} --squash failed (rc={proc.returncode}): {proc.stderr.strip()[:300]}")
 
@@ -284,6 +300,7 @@ def _default_merge_sync_pr(repo: str, pr_number: int, *, main_sha: str = "") -> 
 def _default_create_or_update_sync_pr(
     repo: str, *, sync_branch: str, active_release_branch: str,
     main_sha: str, had_conflicts: bool, existing_pr_number: int | None,
+    gh_run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> int:
     title = f"chore(release-train): sync main ({main_sha[:12]}) into {active_release_branch}"
     note = "Resolved merge conflicts via AI conflict resolver (preserving main hotfix logic)." if had_conflicts else "Clean merge with zero conflicts."
@@ -293,14 +310,14 @@ def _default_create_or_update_sync_pr(
         f"Synced-Main-SHA: {main_sha}\n"
     )
     if existing_pr_number is not None:
-        proc = _gh_run(["pr", "edit", str(existing_pr_number), "--repo", repo, "--title", title, "--body", body])
+        proc = _run_gh_with(gh_run_fn, ["pr", "edit", str(existing_pr_number), "--repo", repo, "--title", title, "--body", body])
         if proc.returncode != 0:
             raise RuntimeError(f"gh pr edit #{existing_pr_number} failed: {proc.stderr.strip()[:300]}")
         return existing_pr_number
     base_cmd = ["pr", "create", "--repo", repo, "--base", active_release_branch, "--head", sync_branch, "--title", title, "--body", body]
-    proc = _gh_run([*base_cmd, "--label", SYNC_LABEL])
+    proc = _run_gh_with(gh_run_fn, [*base_cmd, "--label", SYNC_LABEL])
     if proc.returncode != 0:
-        proc = _gh_run(base_cmd)
+        proc = _run_gh_with(gh_run_fn, base_cmd)
     if proc.returncode != 0:
         raise RuntimeError(f"gh pr create sync PR failed (rc={proc.returncode}): {proc.stderr.strip()[:300]}")
     m = re.search(r"/pull/(\d+)", proc.stdout or "")
@@ -525,6 +542,7 @@ def sync_main_to_active_release(
     create_or_update_pr_fn: Callable[..., int] = _default_create_or_update_sync_pr,
     push_sync_branch_fn: Callable[..., None] = _default_push_sync_branch,
     verify_commit_trusted_fn: Callable[[str], bool] | None = None,
+    gh_run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     fetch_remote: bool = True,
 ) -> MainSyncResult:
     sync_branch = sync_branch_for_release(active_release_branch)
@@ -557,7 +575,10 @@ def sync_main_to_active_release(
                 return MainSyncResult(action="branch_missing", active_release_branch=active_release_branch, sync_branch=sync_branch, detail=f"origin/{active_release_branch} not found")
             main_sha, release_sha = main_res.stdout.strip().lower(), rel_res.stdout.strip().lower()
 
-            if is_main_already_synced(repo_path, main_sha=main_sha, release_sha=release_sha, repo=repo, trusted_authors=trusted, verify_commit_trusted_fn=verify_commit_trusted_fn):
+            verifier = verify_commit_trusted_fn or (
+                (lambda sha: _default_verify_commit_trusted(repo, sha, trusted, gh_run_fn=gh_run_fn)) if repo else None
+            )
+            if is_main_already_synced(repo_path, main_sha=main_sha, release_sha=release_sha, repo=repo, trusted_authors=trusted, verify_commit_trusted_fn=verifier):
                 return MainSyncResult(action="already_synced", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha)
             if _is_mid_relay_cherry_pick_only(repo_path, main_sha=main_sha, release_sha=release_sha):
                 return MainSyncResult(
@@ -571,7 +592,7 @@ def sync_main_to_active_release(
 
             req_checks = list(required_checks) if required_checks is not None else list(load_required_checks(repo_path))
             open_pr = (
-                find_open_sync_pr_fn(repo, sync_branch, active_release_branch, trusted_logins=trusted)
+                find_open_sync_pr_fn(repo, sync_branch, active_release_branch, trusted_logins=trusted, gh_run_fn=gh_run_fn)
                 if find_open_sync_pr_fn is _default_find_open_sync_pr
                 else find_open_sync_pr_fn(repo, sync_branch, active_release_branch)
             )
@@ -579,7 +600,10 @@ def sync_main_to_active_release(
                 pr_num = int(open_pr["number"])
                 state = _evaluate_sync_pr_checks(open_pr, required_checks=req_checks)
                 if state == "ready_to_merge":
-                    merge_sync_pr_fn(repo, pr_num, main_sha=main_sha)
+                    merge_kwargs: dict[str, Any] = {"main_sha": main_sha}
+                    if merge_sync_pr_fn is _default_merge_sync_pr and gh_run_fn is not None:
+                        merge_kwargs["gh_run_fn"] = gh_run_fn
+                    merge_sync_pr_fn(repo, pr_num, **merge_kwargs)
                     return MainSyncResult(action="merged", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, pr_number=pr_num)
                 action = "pr_checks_failed" if state == "failed" else "pr_pending"
                 return MainSyncResult(action=action, active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, pr_number=pr_num)
@@ -643,6 +667,7 @@ def sync_main_to_active_release(
         pr_num = create_or_update_pr_fn(
             repo, sync_branch=sync_branch, active_release_branch=active_release_branch,
             main_sha=main_sha, had_conflicts=had_conflicts, existing_pr_number=existing_num,
+            **({"gh_run_fn": gh_run_fn} if create_or_update_pr_fn is _default_create_or_update_sync_pr else {}),
         )
         return MainSyncResult(
             action="pr_updated" if existing_num is not None else "pr_created",

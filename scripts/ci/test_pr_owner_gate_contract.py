@@ -240,6 +240,399 @@ class TestPrOwnerGateAndWave1BArchitecture(unittest.TestCase):
                 self.assertEqual(len(removed), want_rm)
                 self.assertEqual(len(reissued), want_re)
 
+    def test_verify_issue_owner_comments_fenced_conflict_trailing_and_malformed_diagnostics(self) -> None:
+        sha = "d" * 40
+        sid = "55555555-5555-4555-8555-555555555555"
+        approve_block = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: B\n"
+            f"release_sha: {sha}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: verified diff and tests cleanly across module\n"
+        )
+        reject_block = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: B\n"
+            f"release_sha: {sha}\n"
+            f"session_id: {sid}\n"
+            "verdict: REJECT\n"
+            "rejected_prs: #4230\n"
+            "summary: found regression in scripts/ci/owner_verdict.py\n"
+        )
+
+        # 1. Unfenced APPROVE + fenced REJECT must Fail-Closed before verify_owner_session_fn is called
+        verify_calls: list[str] = []
+        diags_conflict: list[dict] = []
+        conflict_res = pog.verify_issue_owner_comments(
+            [{"body": f"{approve_block}\n\n```text\n{reject_block}```\n"}],
+            owner_id="B",
+            stage="module",
+            round_num=1,
+            last_good_sha=sha,
+            session_db="/tmp/unused.sqlite3",
+            expected_prompt_sha="0" * 64,
+            verify_owner_session_fn=lambda *a, **kw: (verify_calls.append(a[1]) or (True, "ok")),
+            approval_diagnostics=diags_conflict,
+        )
+        self.assertEqual(verify_calls, [])
+        self.assertEqual(len(conflict_res), 1)
+        self.assertEqual(conflict_res[0].verdict, ov.VERDICT_UNKNOWN)
+        self.assertEqual(conflict_res[0].bug_code, ov.BUG_CODE_CONFLICTING_VERDICT)
+        self.assertEqual(len(diags_conflict), 1)
+        self.assertEqual(diags_conflict[0]["bug_code"], ov.BUG_CODE_CONFLICTING_VERDICT)
+
+        # 2. Valid trailing fenced APPROVE and REJECT extract session_id and invoke verify_owner_session_fn
+        for verdict_label, block, want_verdict in (
+            ("trailing_fenced_approve", approve_block, ov.VERDICT_APPROVE),
+            ("trailing_fenced_reject", reject_block, ov.VERDICT_REJECT),
+        ):
+            with self.subTest(trailing_case=verdict_label):
+                seen_sids: list[str] = []
+                diags_ok: list[dict] = []
+                res = pog.verify_issue_owner_comments(
+                    [{"body": f"Review summary.\n\n```yaml\n{block}```\n"}],
+                    owner_id="B",
+                    stage="module",
+                    round_num=1,
+                    last_good_sha=sha,
+                    session_db="/tmp/unused.sqlite3",
+                    expected_prompt_sha="0" * 64,
+                    verify_owner_session_fn=lambda _db, s, *_a, **_kw: (seen_sids.append(s) or True, "ok"),
+                    approval_diagnostics=diags_ok,
+                )
+                self.assertEqual(seen_sids, [sid])
+                self.assertEqual(len(res), 1)
+                self.assertEqual(res[0].verdict, want_verdict)
+                self.assertEqual(res[0].session_id, sid)
+                self.assertEqual(diags_ok, [])
+
+        # 3. Malformed trailing fenced comment targeting same (owner_id, last_good_sha) must not be swallowed
+        malformed_trailing = (
+            "Review summary.\n\n```yaml\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: B\n"
+            f"release_sha: {sha}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: lgtm\n"
+            "```\n"
+        )
+        diags_malformed: list[dict] = []
+        malformed_res = pog.verify_issue_owner_comments(
+            [{"body": malformed_trailing}],
+            owner_id="B",
+            stage="module",
+            round_num=1,
+            last_good_sha=sha,
+            session_db="/tmp/unused.sqlite3",
+            expected_prompt_sha="0" * 64,
+            verify_owner_session_fn=lambda *a, **kw: (True, "ok"),
+            approval_diagnostics=diags_malformed,
+        )
+        self.assertEqual(len(malformed_res), 1)
+        self.assertEqual(malformed_res[0].verdict, ov.VERDICT_UNKNOWN)
+        self.assertEqual(malformed_res[0].bug_code, ov.BUG_CODE_MALFORMED_APPROVAL_BLOCK)
+        self.assertEqual(len(diags_malformed), 1)
+        self.assertEqual(diags_malformed[0]["bug_code"], ov.BUG_CODE_MALFORMED_APPROVAL_BLOCK)
+
+
+    def test_default_run_owner_review_and_preflight_fallback_produce_nonzero_diff_bytes(self) -> None:
+        import contextlib as _contextlib
+        import io as _io
+        import json as _json
+        import shutil as _shutil
+        import subprocess as _subprocess
+        import tempfile as _tempfile
+        from unittest import mock as _mock
+        from scripts.ci import pr_preflight_cli
+
+        repo_prompts = Path(__file__).resolve().parents[2] / "14-ai-development" / "prompts"
+        with _tempfile.TemporaryDirectory(prefix="aimba-owner-diff-") as td:
+            root = Path(td)
+            bare = root / "origin.git"
+            work = root / "work"
+            _subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+            _subprocess.run(["git", "init", "-b", "main", str(work)], check=True, capture_output=True)
+            _subprocess.run(["git", "config", "user.name", "Owner Gate Test"], cwd=work, check=True)
+            _subprocess.run(["git", "config", "user.email", "owner-gate@example.invalid"], cwd=work, check=True)
+            _shutil.copytree(repo_prompts, work / "14-ai-development" / "prompts")
+            target = work / "scripts" / "ci" / "sample_gate_target.py"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("VALUE = 1\n", encoding="utf-8")
+            _subprocess.run(["git", "add", "."], cwd=work, check=True)
+            _subprocess.run(["git", "commit", "-m", "base"], cwd=work, check=True, capture_output=True)
+            base_sha = _subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=work, text=True, capture_output=True, check=True
+            ).stdout.strip()
+            _subprocess.run(["git", "remote", "add", "origin", str(bare)], cwd=work, check=True)
+            _subprocess.run(["git", "push", "origin", "main"], cwd=work, check=True, capture_output=True)
+            _subprocess.run(["git", "checkout", "-b", "pr-branch"], cwd=work, check=True, capture_output=True)
+            target.write_text("VALUE = 2\nEXTRA = 'real-change'\n", encoding="utf-8")
+            _subprocess.run(["git", "add", "."], cwd=work, check=True)
+            _subprocess.run(["git", "commit", "-m", "feat: real change"], cwd=work, check=True, capture_output=True)
+            head_sha = _subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=work, text=True, capture_output=True, check=True
+            ).stdout.strip()
+            _subprocess.run(["git", "push", "origin", f"{head_sha}:refs/pull/401/head"], cwd=work, check=True, capture_output=True)
+
+            captured_plans: list[dict] = []
+
+            def _fake_dispatch(plan: dict, **_kw) -> dict:
+                captured_plans.append(plan)
+                return {
+                    k: {"returncode": 0, "validation_ok": True, "verdict": "APPROVE", "summary": "ok"}
+                    for k in plan.get("prompts", {})
+                }
+
+            def _parse_scope_metrics(stderr_text: str) -> list[dict]:
+                prefix = "[release-train] domain prompt scope: "
+                out: list[dict] = []
+                for line in stderr_text.splitlines():
+                    if prefix in line:
+                        out.append(_json.loads(line.split(prefix, 1)[1]))
+                return out
+
+            pr = {
+                "number": 401,
+                "title": "PR #401",
+                "headRefOid": head_sha,
+                "baseRefOid": base_sha,
+                "baseRefName": "main",
+                "labels": [],
+                "isDraft": False,
+            }
+            err_gate = _io.StringIO()
+            with _mock.patch.object(pog, "_gh_api_paginate_list", return_value=[{"filename": "scripts/ci/sample_gate_target.py"}]), \
+                 _mock.patch.object(pr_preflight_cli, "dispatch_preflight_prompts", side_effect=_fake_dispatch), \
+                 _contextlib.redirect_stderr(err_gate):
+                outcome = pog._default_run_owner_review(
+                    "oahcom/AiMemoryBrainArchitecture",
+                    pr,
+                    eval_cmd="echo ok",
+                    repo_root=work,
+                    session_db=root / "nonexistent.db",
+                )
+            self.assertEqual(outcome.status, "passed")
+            self.assertEqual(len(captured_plans), 1)
+            prompts = captured_plans[0].get("prompts") or {}
+            self.assertTrue(prompts)
+            gate_metrics = _parse_scope_metrics(err_gate.getvalue())
+            self.assertEqual(len(gate_metrics), len(prompts))
+            for m in gate_metrics:
+                self.assertGreater(int(m["raw_diff_bytes"]), 0)
+                self.assertGreater(int(m["scoped_diff_bytes"]), 0)
+
+            err_direct = _io.StringIO()
+            with _contextlib.redirect_stderr(err_direct):
+                direct_plan = pr_preflight_cli.build_preflight_plan(
+                    repo="oahcom/AiMemoryBrainArchitecture",
+                    repo_root=work,
+                    pr_number=401,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    changed_files=["scripts/ci/sample_gate_target.py"],
+                    diff_summary="",
+                    layer="2",
+                )
+            self.assertTrue(direct_plan.get("prompts"))
+            direct_metrics = _parse_scope_metrics(err_direct.getvalue())
+            self.assertEqual(len(direct_metrics), len(direct_plan["prompts"]))
+            for m in direct_metrics:
+                self.assertGreater(int(m["raw_diff_bytes"]), 0)
+                self.assertGreater(int(m["scoped_diff_bytes"]), 0)
+
+    def test_diff_summary_evidence_failure_fail_closed_blocks_dispatch(self) -> None:
+        import shutil as _shutil
+        import subprocess as _subprocess
+        import tempfile as _tempfile
+        from unittest import mock as _mock
+        from scripts.ci import pr_preflight_cli
+
+        repo_prompts = Path(__file__).resolve().parents[2] / "14-ai-development" / "prompts"
+        with _tempfile.TemporaryDirectory(prefix="aimba-owner-diff-failclosed-") as td:
+            root = Path(td)
+            bare = root / "origin.git"
+            work = root / "work"
+            _subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+            _subprocess.run(["git", "init", "-b", "main", str(work)], check=True, capture_output=True)
+            _subprocess.run(["git", "config", "user.name", "Owner Gate Test"], cwd=work, check=True)
+            _subprocess.run(["git", "config", "user.email", "owner-gate@example.invalid"], cwd=work, check=True)
+            _shutil.copytree(repo_prompts, work / "14-ai-development" / "prompts")
+            target = work / "scripts" / "ci" / "sample_gate_target.py"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("VALUE = 1\n", encoding="utf-8")
+            _subprocess.run(["git", "add", "."], cwd=work, check=True)
+            _subprocess.run(["git", "commit", "-m", "base"], cwd=work, check=True, capture_output=True)
+            base_sha = _subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=work, text=True, capture_output=True, check=True
+            ).stdout.strip()
+            _subprocess.run(["git", "remote", "add", "origin", str(bare)], cwd=work, check=True)
+            _subprocess.run(["git", "push", "origin", "main"], cwd=work, check=True, capture_output=True)
+
+            # Normal PR commit (valid merge-base) for git diff --stat failure case
+            _subprocess.run(["git", "checkout", "-b", "pr-valid"], cwd=work, check=True, capture_output=True)
+            target.write_text("VALUE = 2\n", encoding="utf-8")
+            _subprocess.run(["git", "add", "."], cwd=work, check=True)
+            _subprocess.run(["git", "commit", "-m", "feat: valid pr"], cwd=work, check=True, capture_output=True)
+            valid_head_sha = _subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=work, text=True, capture_output=True, check=True
+            ).stdout.strip()
+            _subprocess.run(["git", "push", "origin", f"{valid_head_sha}:refs/pull/403/head"], cwd=work, check=True, capture_output=True)
+
+            # Orphan commit (no merge-base with base_sha)
+            _subprocess.run(["git", "checkout", "--orphan", "pr-orphan"], cwd=work, check=True, capture_output=True)
+            _subprocess.run(["git", "rm", "-rf", "."], cwd=work, check=True, capture_output=True)
+            _shutil.copytree(repo_prompts, work / "14-ai-development" / "prompts")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("VALUE = 99\n", encoding="utf-8")
+            _subprocess.run(["git", "add", "."], cwd=work, check=True)
+            _subprocess.run(["git", "commit", "-m", "orphan commit"], cwd=work, check=True, capture_output=True)
+            orphan_head_sha = _subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=work, text=True, capture_output=True, check=True
+            ).stdout.strip()
+            _subprocess.run(["git", "push", "origin", f"{orphan_head_sha}:refs/pull/402/head"], cwd=work, check=True, capture_output=True)
+            _subprocess.run(["git", "checkout", "main"], cwd=work, check=True, capture_output=True)
+
+            missing_sha = "deadbeef" * 5
+            changed = ["scripts/ci/sample_gate_target.py"]
+
+            # Case 1: No merge-base -> both _default_run_owner_review and build_preflight_plan fail closed
+            pr_orphan = {
+                "number": 402,
+                "title": "PR #402 orphan",
+                "headRefOid": orphan_head_sha,
+                "baseRefOid": base_sha,
+                "baseRefName": "main",
+                "labels": [],
+                "isDraft": False,
+            }
+            with _mock.patch.object(pog, "_gh_api_paginate_list", return_value=[{"filename": changed[0]}]), \
+                 _mock.patch.object(pr_preflight_cli, "dispatch_preflight_prompts") as mock_dispatch:
+                with self.assertRaises(ValueError):
+                    pog._default_run_owner_review(
+                        "oahcom/AiMemoryBrainArchitecture",
+                        pr_orphan,
+                        eval_cmd="echo ok",
+                        repo_root=work,
+                        session_db=root / "nonexistent.db",
+                    )
+                self.assertEqual(mock_dispatch.call_count, 0)
+
+            with self.assertRaises(ValueError):
+                pr_preflight_cli.build_preflight_plan(
+                    repo="oahcom/AiMemoryBrainArchitecture",
+                    repo_root=work,
+                    pr_number=402,
+                    base_sha=base_sha,
+                    head_sha=orphan_head_sha,
+                    changed_files=changed,
+                    diff_summary="",
+                    layer="2",
+                )
+
+            # Case 2: Invalid / non-existent 40-hex SHA in real git repo -> fail closed
+            real_run = _subprocess.run
+
+            def _allow_fetch_only(cmd, *args, **kwargs):
+                if isinstance(cmd, (list, tuple)) and len(cmd) >= 2 and cmd[0] == "git" and cmd[1] == "fetch":
+                    return _subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                return real_run(cmd, *args, **kwargs)
+
+            pr_missing = {
+                "number": 404,
+                "title": "PR #404 missing sha",
+                "headRefOid": missing_sha,
+                "baseRefOid": base_sha,
+                "baseRefName": "main",
+                "labels": [],
+                "isDraft": False,
+            }
+            with _mock.patch.object(pog, "_gh_api_paginate_list", return_value=[{"filename": changed[0]}]), \
+                 _mock.patch.object(pog.subprocess, "run", side_effect=_allow_fetch_only), \
+                 _mock.patch.object(pr_preflight_cli, "dispatch_preflight_prompts") as mock_dispatch:
+                with self.assertRaises(ValueError):
+                    pog._default_run_owner_review(
+                        "oahcom/AiMemoryBrainArchitecture",
+                        pr_missing,
+                        eval_cmd="echo ok",
+                        repo_root=work,
+                        session_db=root / "nonexistent.db",
+                    )
+                self.assertEqual(mock_dispatch.call_count, 0)
+
+            with self.assertRaises(ValueError):
+                pr_preflight_cli.build_preflight_plan(
+                    repo="oahcom/AiMemoryBrainArchitecture",
+                    repo_root=work,
+                    pr_number=404,
+                    base_sha=base_sha,
+                    head_sha=missing_sha,
+                    changed_files=changed,
+                    diff_summary="",
+                    layer="2",
+                )
+
+            # Case 3: git diff --stat non-zero exit code -> fail closed
+            def _fail_diff_stat(cmd, *args, **kwargs):
+                if isinstance(cmd, (list, tuple)) and "diff" in cmd and "--stat" in cmd:
+                    raise _subprocess.CalledProcessError(128, list(cmd), stderr="fatal: bad object")
+                return real_run(cmd, *args, **kwargs)
+
+            pr_valid = {
+                "number": 403,
+                "title": "PR #403 diff stat error",
+                "headRefOid": valid_head_sha,
+                "baseRefOid": base_sha,
+                "baseRefName": "main",
+                "labels": [],
+                "isDraft": False,
+            }
+            with _mock.patch.object(pog, "_gh_api_paginate_list", return_value=[{"filename": changed[0]}]), \
+                 _mock.patch.object(pr_preflight_cli.subprocess, "run", side_effect=_fail_diff_stat), \
+                 _mock.patch.object(pr_preflight_cli, "dispatch_preflight_prompts") as mock_dispatch:
+                with self.assertRaises(_subprocess.CalledProcessError):
+                    pog._default_run_owner_review(
+                        "oahcom/AiMemoryBrainArchitecture",
+                        pr_valid,
+                        eval_cmd="echo ok",
+                        repo_root=work,
+                        session_db=root / "nonexistent.db",
+                    )
+                self.assertEqual(mock_dispatch.call_count, 0)
+
+            with _mock.patch.object(pr_preflight_cli.subprocess, "run", side_effect=_fail_diff_stat):
+                with self.assertRaises(_subprocess.CalledProcessError):
+                    pr_preflight_cli.build_preflight_plan(
+                        repo="oahcom/AiMemoryBrainArchitecture",
+                        repo_root=work,
+                        pr_number=403,
+                        base_sha=base_sha,
+                        head_sha=valid_head_sha,
+                        changed_files=changed,
+                        diff_summary="",
+                        layer="2",
+                    )
+
+            # Case 4: Pure in-memory non-git repo_root stays compatible in build_preflight_plan
+            non_git = root / "non_git_workspace"
+            non_git.mkdir(parents=True, exist_ok=True)
+            with _mock.patch.object(pr_preflight_cli, "_git_diff_stat") as mock_diff_stat, \
+                 _mock.patch.object(pr_preflight_cli, "build_owner_review_prompt", return_value="in-memory prompt"):
+                in_memory_plan = pr_preflight_cli.build_preflight_plan(
+                    repo="oahcom/AiMemoryBrainArchitecture",
+                    repo_root=non_git,
+                    pr_number=405,
+                    base_sha="a" * 40,
+                    head_sha="b" * 40,
+                    changed_files=changed,
+                    diff_summary="",
+                    layer="2",
+                )
+            self.assertEqual(mock_diff_stat.call_count, 0)
+            self.assertTrue(in_memory_plan.get("prompts"))
 
 if __name__ == "__main__":
     unittest.main()

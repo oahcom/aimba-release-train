@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import timedelta
 import inspect
 from pathlib import Path
+import re
 import sys
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -25,7 +26,6 @@ except ImportError:  # pragma: no cover
     )
 
 from release_train_git_utils import replay_verified_commits
-from release_train_signal_guard import RunCancelledError
 
 
 def fetch_release_branch(
@@ -52,6 +52,10 @@ def initialize_staging_branch(
     has_unverified: bool = False,
     convergence_ref: Optional[str] = None,
     landed_shas_out: Optional[set[str]] = None,
+    max_replayed: int = 0,
+    external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
+    cap_deferred_out: Optional[List[str]] = None,
+    commit_order: Optional[Mapping[str, int]] = None,
 ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Preserve an already-integrated clean release DAG; otherwise replay on main."""
     if integration_ref and not has_unverified:
@@ -80,12 +84,93 @@ def initialize_staging_branch(
     if getattr(checkout, "returncode", 1) != 0:
         raise RuntimeError(f"Could not initialize {staging_branch} at main {main_sha}")
     replayed, ejected = replay_verified_commits(
-        verified, run_git, convergence_ref=convergence_ref, landed_shas_out=landed_shas_out,
+        verified,
+        run_git,
+        convergence_ref=convergence_ref,
+        max_replayed=max_replayed,
+        landed_shas_out=landed_shas_out,
+        external_later_items_fn=external_later_items_fn,
+        cap_deferred_out=cap_deferred_out,
+        commit_order=commit_order,
     )
     head = run_git(["rev-parse", "HEAD"])
     if getattr(head, "returncode", 1) != 0:
         raise RuntimeError(f"Could not resolve staging HEAD for {staging_branch}")
     return str(head.stdout).strip(), replayed, ejected
+
+
+def _resolve_partial_batch_convergence_ref(
+    run_git: Callable[[Sequence[str]], Any],
+    integration_ref: str,
+    *,
+    partial_batch: bool,
+    cut_sha: Optional[str],
+) -> Tuple[str, Optional[str]]:
+    """Align partial-batch convergence_ref to cut_sha (Fail-Closed on non-partial/invalid/non-ancestor)."""
+    norm_cut = str(cut_sha or "").strip().lower()
+    if (
+        not partial_batch
+        or not re.fullmatch(r"[0-9a-f]{40}", norm_cut)
+        or getattr(run_git(["merge-base", "--is-ancestor", norm_cut, integration_ref]), "returncode", 1) != 0
+    ):
+        return integration_ref, None
+    return norm_cut, norm_cut
+
+
+def bind_staging_init_kwargs(
+    initialize_staging_branch_fn: Callable[..., Any],
+    init_kwargs: Dict[str, Any],
+    *,
+    effective_convergence_ref: str,
+    landed_shas: set[str],
+    effective_max: int,
+    tail_supersedes_provider: Callable[[str], Sequence[Mapping[str, Any]]],
+    replay_cap_deferred: List[str],
+    raw_commit_shas: Sequence[str],
+) -> None:
+    """Populate optional replay kwargs supported by ``initialize_staging_branch_fn``."""
+    try:
+        init_params = inspect.signature(initialize_staging_branch_fn).parameters
+        if "convergence_ref" in init_params:
+            init_kwargs["convergence_ref"] = effective_convergence_ref
+        if "landed_shas_out" in init_params:
+            init_kwargs["landed_shas_out"] = landed_shas
+        if "max_replayed" in init_params and effective_max > 0:
+            init_kwargs["max_replayed"] = effective_max
+        if "external_later_items_fn" in init_params:
+            init_kwargs["external_later_items_fn"] = tail_supersedes_provider
+        if "cap_deferred_out" in init_params:
+            init_kwargs["cap_deferred_out"] = replay_cap_deferred
+        if "commit_order" in init_params:
+            init_kwargs["commit_order"] = {sha.strip().lower(): i for i, sha in enumerate(raw_commit_shas) if sha}
+    except (TypeError, ValueError):
+        pass
+
+
+def merge_replay_cap_deferred(
+    cap_deferred: List[str],
+    replay_cap_deferred: Sequence[str],
+    replayed_integrated: Sequence[Mapping[str, Any]],
+    batch_state: Optional[Dict[str, Any]],
+) -> bool:
+    """Merge replay-time cap deferrals into ``cap_deferred`` and update ``batch_state``."""
+    if not replay_cap_deferred:
+        return False
+    seen_deferred = {sha.strip().lower() for sha in cap_deferred if sha}
+    for sha in replay_cap_deferred:
+        norm = sha.strip().lower()
+        if norm and norm not in seen_deferred:
+            cap_deferred.append(sha)
+            seen_deferred.add(norm)
+    if batch_state is not None:
+        batch_state.update(
+            partial_batch=True,
+            prefix_truncated=True,
+            full_branch_fast_forward=False,
+            selected_commits=len(replayed_integrated),
+            cap_deferred_commits=list(cap_deferred),
+        )
+    return True
 
 
 def should_keep_release_branch_locked(
@@ -215,8 +300,6 @@ def retarget_open_prs(
             try:
                 gh.retarget_pr_base(number, new_base)
                 retargeted.append(number)
-            except RunCancelledError:
-                raise
             except Exception as exc:
                 failures.append({"number": number, "error": f"{type(exc).__name__}: {exc}"})
     return retargeted

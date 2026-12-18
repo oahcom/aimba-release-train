@@ -1,7 +1,6 @@
 """Cohesive integration-branch replay helpers for release_train_selection.py."""
 from __future__ import annotations
 
-import inspect
 import re
 import subprocess
 import sys
@@ -21,6 +20,7 @@ try:
     from scripts.ci._release_train_attested_replay import (
         _can_bridge_already_replayed_commits,
         _invoke_run_audit_with_tail,
+        build_tail_supersedes_provider,
         filter_remaining_isolated,
         prepare_staging_attested_batch,
         resolve_staging_integration_ref,
@@ -34,6 +34,7 @@ except ImportError:  # pragma: no cover
     from _release_train_attested_replay import (  # type: ignore[no-redef]
         _can_bridge_already_replayed_commits,
         _invoke_run_audit_with_tail,
+        build_tail_supersedes_provider,
         filter_remaining_isolated,
         prepare_staging_attested_batch,
         resolve_staging_integration_ref,
@@ -45,8 +46,12 @@ except ImportError:  # pragma: no cover
 
 try:
     from scripts.ci._release_train_integrated_conflict_guard import invoke_eject_replay_failures
+    from scripts.ci._release_train_integration_sync import _resolve_partial_batch_convergence_ref, bind_staging_init_kwargs, merge_replay_cap_deferred
+    from scripts.ci._release_train_tree_prefix_skip import _compute_verbatim_patch_id, _find_tree_equivalent_squash_prefix_shas
 except ImportError:  # pragma: no cover
     from _release_train_integrated_conflict_guard import invoke_eject_replay_failures  # type: ignore[no-redef]
+    from _release_train_integration_sync import _resolve_partial_batch_convergence_ref, bind_staging_init_kwargs, merge_replay_cap_deferred  # type: ignore[no-redef]
+    from _release_train_tree_prefix_skip import _compute_verbatim_patch_id, _find_tree_equivalent_squash_prefix_shas  # type: ignore[no-redef]
 try:
     from scripts.ci._release_train_issue_bundle import check_top_up_atomic_units, collect_expected_atomic_units, normalize_prior_ejection_nodes
 except ImportError:  # pragma: no cover
@@ -67,15 +72,6 @@ from release_train_integration import (
 )
 
 _CHERRY_PICK_FOOTER_RE = re.compile(r"(?m)^\(cherry picked from commit ([0-9a-f]{40})\)$")
-_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
-
-
-def _resolve_partial_batch_convergence_ref(run_git: Callable[[Sequence[str]], Any], integration_ref: str, *, partial_batch: bool, cut_sha: Optional[str]) -> Tuple[str, Optional[str]]:
-    """Align partial-batch convergence_ref to cut_sha (Fail-Closed on non-partial/invalid/non-ancestor)."""
-    norm_cut = str(cut_sha or "").strip().lower()
-    if not partial_batch or not _HEX40_RE.fullmatch(norm_cut) or getattr(run_git(["merge-base", "--is-ancestor", norm_cut, integration_ref]), "returncode", 1) != 0:
-        return integration_ref, None
-    return norm_cut, norm_cut
 
 
 class _ReleaseBaseResolver:
@@ -206,29 +202,6 @@ def _collect_raw_integration_commits(
     return raw_commit_shas, bridge_expanded
 
 
-def _compute_verbatim_patch_id(gh: Any, tmpdir: str, sha: str, patch_ids: Dict[str, str]) -> str:
-    """Compute and memoize git verbatim patch-id for a commit (Fail-Closed on git error)."""
-    if sha in patch_ids:
-        return patch_ids[sha]
-    patch = gh._run(
-        ["git", "show", "--first-parent", "--format=", "--unified=0", "--no-color", "--binary", sha],
-        cwd=tmpdir,
-    )
-    result = subprocess.run(
-        ["git", "patch-id", "--verbatim"],
-        cwd=tmpdir,
-        input=patch,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    if result.returncode:
-        raise RuntimeError(f"Could not compute verbatim patch-id for {sha}: {result.stderr.strip()}")
-    tokens = result.stdout.split()
-    patch_ids[sha] = tokens[0] if tokens else ""
-    return patch_ids[sha]
-
-
 def _find_already_replayed_shas(
     gh: Any,
     tmpdir: str,
@@ -236,9 +209,18 @@ def _find_already_replayed_shas(
     mb_target: str,
     *,
     candidate_shas: Optional[set[str]] = None,
+    raw_commit_shas: Optional[Sequence[str]] = None,
 ) -> set[str]:
-    """Identify original commit SHAs already cherry-picked verbatim onto main_sha."""
+    """Identify original commit SHAs already replayed verbatim or squash-covered onto main_sha."""
     already_replayed_shas: set[str] = set()
+    if raw_commit_shas:
+        tree_prefix_shas = _find_tree_equivalent_squash_prefix_shas(
+            tmpdir, main_sha, raw_commit_shas,
+        )
+        if candidate_shas is not None:
+            already_replayed_shas.update(sha for sha in tree_prefix_shas if sha in candidate_shas)
+        else:
+            already_replayed_shas.update(tree_prefix_shas)
     merge_base = gh._run(["git", "merge-base", main_sha, mb_target], cwd=tmpdir).strip()
     if merge_base == main_sha:
         return already_replayed_shas
@@ -251,6 +233,8 @@ def _find_already_replayed_shas(
         message = gh._run(["git", "show", "-s", "--format=%B", replayed_sha], cwd=tmpdir)
         for original_sha in _CHERRY_PICK_FOOTER_RE.findall(message):
             if candidate_shas is not None and original_sha not in candidate_shas:
+                continue
+            if original_sha in already_replayed_shas:
                 continue
             replayed_patch = _compute_verbatim_patch_id(gh, tmpdir, replayed_sha, patch_ids)
             if replayed_patch and replayed_patch == _compute_verbatim_patch_id(gh, tmpdir, original_sha, patch_ids):
@@ -872,12 +856,14 @@ def _initialize_and_top_up_staging_branch(
     resolve_pr_num: Optional[Callable[[str], Optional[int]]] = None, convergence_ref_out: Optional[List[str]] = None,
 ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Initialize staging from verified commits, top up slots on replay ejections, then eject failures."""
+    tail_scan_state: Dict[str, Any] = {}
     prepared_before_truncation = prepare_staging_attested_batch(
         verified_integrated, raw_commit_shas, already_replayed_shas, run_audit_fn, ejected, batch_state,
         isolated_unverified=isolated_unverified, repo_dir=tmpdir,
         blocked_attestor_ledger=(batch_state or {}).get("blocked_attestor_ledger") or (),
         repo_name=repo_name, get_pr_meta=get_pr_meta, resolve_pr_num=resolve_pr_num,
         remaining_unverified=unverified_integrated,
+        tail_scan_state=tail_scan_state,
     )
     remaining_isolated = filter_remaining_isolated(isolated_unverified, prepared_before_truncation)
     remaining_unverified = filter_remaining_isolated(unverified_integrated, prepared_before_truncation)
@@ -885,15 +871,13 @@ def _initialize_and_top_up_staging_branch(
     # the atomic (A, B) bundle. Truncate to a prefix of atomic units
     # before any replay so a deferred unit can never be replayed out of order.
     verified_integrated, cap_deferred = truncate_prepared_batch(prepared_before_truncation, effective_max)
+    cap_deferred_sha_set = {sha.strip().lower() for sha in cap_deferred if sha}
+    cap_deferred_items = [it for it in prepared_before_truncation if str(((it.get("commit") or {}).get("sha")) or "").strip().lower() in cap_deferred_sha_set]
     if cap_deferred:
         partial_batch = True
         cut_sha = None
         if batch_state is not None:
-            batch_state["partial_batch"] = True
-            batch_state["prefix_truncated"] = True
-            batch_state["full_branch_fast_forward"] = False
-            batch_state["selected_commits"] = len(verified_integrated)
-            batch_state["cap_deferred_commits"] = list(cap_deferred)
+            batch_state.update(partial_batch=True, prefix_truncated=True, full_branch_fast_forward=False, selected_commits=len(verified_integrated), cap_deferred_commits=list(cap_deferred))
             if not verified_integrated:
                 batch_state["cap_starved"] = True
     run_git = lambda args: subprocess.run(["git", *args], cwd=tmpdir, capture_output=True, text=True, timeout=120)
@@ -946,14 +930,19 @@ def _initialize_and_top_up_staging_branch(
     expected_units = collect_expected_atomic_units(verified_integrated)
     landed_shas: set[str] = set()
     effective_convergence_ref, aligned_cut_ref = _resolve_partial_batch_convergence_ref(run_git, integration_ref, partial_batch=partial_batch, cut_sha=None if cap_deferred else (cut_sha or (commit_shas[-1] if commit_shas else None)))
-    try:
-        init_params = inspect.signature(initialize_staging_branch_fn).parameters
-        if "convergence_ref" in init_params:
-            init_kwargs["convergence_ref"] = effective_convergence_ref
-        if "landed_shas_out" in init_params:
-            init_kwargs["landed_shas_out"] = landed_shas
-    except (TypeError, ValueError):
-        pass
+    tail_supersedes_provider = build_tail_supersedes_provider(
+        raw_commit_shas, already_replayed_shas, verified_integrated, run_audit_fn,
+        cap_deferred_items=cap_deferred_items, tail_scan_state=tail_scan_state,
+        isolated_unverified=remaining_isolated,
+        blocked_attestor_ledger=(batch_state or {}).get("blocked_attestor_ledger") or (),
+        structural_skip_shas=structural_skip_shas, full_convergence_ref=integration_ref,
+    )
+    replay_cap_deferred: List[str] = []
+    bind_staging_init_kwargs(
+        initialize_staging_branch_fn, init_kwargs, effective_convergence_ref=effective_convergence_ref,
+        landed_shas=landed_shas, effective_max=effective_max, tail_supersedes_provider=tail_supersedes_provider,
+        replay_cap_deferred=replay_cap_deferred, raw_commit_shas=raw_commit_shas,
+    )
     integration_base_sha, replayed_integrated, replay_ejections = initialize_staging_branch_fn(
         staging_branch, main_sha, verified_integrated, run_git, **init_kwargs,
     )
@@ -964,6 +953,8 @@ def _initialize_and_top_up_staging_branch(
         original_verified=verified_integrated,
     )
     topped_up = False
+    if merge_replay_cap_deferred(cap_deferred, replay_cap_deferred, replayed_integrated, batch_state):
+        partial_batch, aligned_cut_ref = True, None
     if effective_max > 0 and replay_ejections and len(replayed_integrated) < effective_max and not cap_deferred:
         if "convergence_ref" in init_kwargs:
             init_kwargs["convergence_ref"] = integration_ref

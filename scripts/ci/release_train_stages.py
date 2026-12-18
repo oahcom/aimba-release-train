@@ -78,7 +78,7 @@ class BranchUnlockGuard:
                     raise
                 self._gh.reconcile_integration_release_protection(self._br, req, locked=False)
             self.unlocked = True
-        except Exception as exc:
+        except (Exception, RunCancelledError) as exc:
             print(f"CRITICAL: failed to unlock {self._br} during cleanup: {exc}", file=sys.stderr)
             if propagate_errors:
                 self.unlocked = True
@@ -99,7 +99,7 @@ class StagingBranchGuard:
             return
         try:
             self._rt.delete_staging_with_lease(self._gh, self._dir, self._br, self.lease_sha, timeout=30)
-        except Exception as exc:
+        except (Exception, RunCancelledError) as exc:
             print(f"WARNING: failed to delete staging branch {self._br}: {type(exc).__name__}: {exc}", file=sys.stderr)
 
 
@@ -148,8 +148,6 @@ def stage_preflight_and_branch(
         if callable(retarget_rollover_fn) and not type(gh).__module__.startswith("unittest.mock"):
             try:
                 rr_res = retarget_rollover_fn(gh, tb, dry_run=cfg.dry_run)
-            except RunCancelledError:
-                raise
             except Exception as exc:
                 err_msg = f"{type(exc).__name__}: {exc}"
                 if not any(m in err_msg for m in ("GH_TOKEN", "gh auth login", "not logged into")):

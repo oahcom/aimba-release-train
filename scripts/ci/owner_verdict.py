@@ -1705,17 +1705,19 @@ def _parse_owner_approval_with_code(
     text: str, *, expected_owner: str, expected_sha: str,
     expected_session_id: str | None = None, require_expected_session_id: bool = False,
     require_eleven_questions: bool = False, ignore_other_target_blocks: bool = False,
+    allow_trailing_fenced_approval: bool | None = None,
 ) -> tuple[OwnerApproval | None, str, str]:
     if require_expected_session_id and not (expected_session_id and expected_session_id.strip()):
         return None, f"Owner {expected_owner}: missing required dispatcher expected_session_id (Fail-Closed)", BUG_CODE_BINDING_PROTOCOL_ERROR
     raw = text or ""
-    fenced_scan = scan_authoritative_fenced_approvals(raw) if require_expected_session_id else None
-    pre_tf = fenced_scan.trailing if fenced_scan is not None else None
+    allow_tf = bool(require_expected_session_id) if allow_trailing_fenced_approval is None else bool(allow_trailing_fenced_approval)
+    fenced_scan = scan_authoritative_fenced_approvals(raw)
+    pre_tf = fenced_scan.trailing if allow_tf else None
     auth, block_auth, aborted = strip_non_authoritative_both_with_meta(raw[:pre_tf.start()] if pre_tf is not None else raw)
     auth = strip_approval_wrapper_tags(auth)
     block_auth = strip_approval_wrapper_tags(block_auth, preserve_inline_backticks=True, mask_fn=mask_inline_backticks_preserving_offsets)
-    tf_match = None if aborted else pre_tf
-    closed_fenced_inners = fenced_scan.closed_inners if fenced_scan is not None else ()
+    tf_match = pre_tf if (allow_tf and not aborted) else None
+    closed_fenced_inners = fenced_scan.closed_inners
     candidate_bodies, fenced_inners, used_tf = _collect_approval_candidates(
         auth, block_auth, tf_match, closed_fenced_inners,
         expected_owner=expected_owner, expected_sha=expected_sha,
@@ -1753,8 +1755,9 @@ def _parse_owner_approval_with_code(
 def parse_owner_approval(
     text: str, *, expected_owner: str, expected_sha: str,
     expected_session_id: str | None = None, require_expected_session_id: bool = False, require_eleven_questions: bool = False,
+    allow_trailing_fenced_approval: bool | None = None,
 ) -> tuple[OwnerApproval | None, str]:
-    parsed, reason, _ = _parse_owner_approval_with_code(text, expected_owner=expected_owner, expected_sha=expected_sha, expected_session_id=expected_session_id, require_expected_session_id=require_expected_session_id, require_eleven_questions=require_eleven_questions)
+    parsed, reason, _ = _parse_owner_approval_with_code(text, expected_owner=expected_owner, expected_sha=expected_sha, expected_session_id=expected_session_id, require_expected_session_id=require_expected_session_id, require_eleven_questions=require_eleven_questions, allow_trailing_fenced_approval=allow_trailing_fenced_approval)
     return parsed, reason
 
 _ORIGINAL_PARSE_OWNER_APPROVAL = parse_owner_approval
@@ -1763,11 +1766,21 @@ def parse_owner_approval_tristate(
     text: str, *, expected_owner: str, expected_sha: str,
     expected_session_id: str | None = None, require_expected_session_id: bool = False,
     require_eleven_questions: bool = False, ignore_other_target_blocks: bool = False,
+    allow_trailing_fenced_approval: bool | None = None,
 ) -> tuple[OwnerApproval, str]:
     if parse_owner_approval is _ORIGINAL_PARSE_OWNER_APPROVAL:
-        parsed, reason, code = _parse_owner_approval_with_code(text, expected_owner=expected_owner, expected_sha=expected_sha, expected_session_id=expected_session_id, require_expected_session_id=require_expected_session_id, require_eleven_questions=require_eleven_questions, ignore_other_target_blocks=ignore_other_target_blocks)
+        parsed, reason, code = _parse_owner_approval_with_code(text, expected_owner=expected_owner, expected_sha=expected_sha, expected_session_id=expected_session_id, require_expected_session_id=require_expected_session_id, require_eleven_questions=require_eleven_questions, ignore_other_target_blocks=ignore_other_target_blocks, allow_trailing_fenced_approval=allow_trailing_fenced_approval)
     else:
-        parsed, reason = parse_owner_approval(text, expected_owner=expected_owner, expected_sha=expected_sha, expected_session_id=expected_session_id, require_expected_session_id=require_expected_session_id, require_eleven_questions=require_eleven_questions)
+        kw: dict[str, Any] = {
+            "expected_owner": expected_owner,
+            "expected_sha": expected_sha,
+            "expected_session_id": expected_session_id,
+            "require_expected_session_id": require_expected_session_id,
+            "require_eleven_questions": require_eleven_questions,
+        }
+        if allow_trailing_fenced_approval is not None:
+            kw["allow_trailing_fenced_approval"] = allow_trailing_fenced_approval
+        parsed, reason = parse_owner_approval(text, **kw)
         code = ""
     if parsed is not None:
         return parsed, reason

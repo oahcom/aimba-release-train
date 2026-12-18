@@ -68,7 +68,8 @@ from scripts.ci.owner_verdict import (
     VERDICT_CLASSIFICATION_BUG, VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN,
     ApprovalGateDecision, OwnerApproval, block_targets_owner_sha, build_owner_review_prompt,
     build_unknown_bug_diagnostic, classify_unknown_bug_code, classify_verdict, parse_owner_approval,
-    parse_owner_approval_tristate, strip_non_authoritative_markdown, verify_all_owner_approvals,
+    parse_owner_approval_tristate, scan_authoritative_fenced_approvals, strip_non_authoritative_markdown,
+    verify_all_owner_approvals,
 )
 from scripts.ci.release_train_drift_gate import (collect_git_raw_diff_entries, compute_owner_domain_scope_fingerprint)
 from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
@@ -82,7 +83,6 @@ from scripts.ci.release_train_github import build_github_git_env
 from scripts.ci.gh_transient_retry import RateLimitExceededError
 from scripts.ci.release_train_promotion_isolation import run_bisect_probe
 from scripts.ci.release_train_selection import BLOCKING_LABELS, CandidatePR, bisect_batch
-from scripts.ci.release_train_signal_guard import RunCancelledError
 
 READY_FOR_RELEASE_LABEL = _READY_FOR_RELEASE_LABEL
 PR_GATE_WORKFLOW_NAME = "pr-gate.yml"
@@ -201,7 +201,7 @@ def pr_scan_priority_key(
             try:
                 verified, reason = hotfix_verifier_fn(repo, pr_number, hotfix_label, trusted_logins)
             except Exception as exc:
-                if isinstance(exc, (RunCancelledError, RateLimitExceededError)):
+                if isinstance(exc, RateLimitExceededError):
                     raise
                 verified, reason = False, "p0_hotfix_denied_api_error"
             if verified:
@@ -717,12 +717,17 @@ def fetch_issue_comments(gh: Any, repo: str, approval_issue: int) -> List[Dict[s
     return comments
 
 def _is_issue_comment_for_other_target(body: str, *, owner_id: str, last_good_sha: str, bug_code: str) -> bool:
-    if bug_code == "missing_approval_block":
-        return True
-    blocks = list(APPROVAL_BLOCK_RE.finditer(strip_non_authoritative_markdown(body or "")))
-    if not blocks:
-        return True
-    return not any(block_targets_owner_sha(m.group("body"), expected_owner=owner_id, expected_sha=last_good_sha) for m in blocks)
+    raw = body or ""
+    blocks = list(APPROVAL_BLOCK_RE.finditer(strip_non_authoritative_markdown(raw)))
+    fenced_scan = scan_authoritative_fenced_approvals(raw)
+    fenced_sources = list(fenced_scan.closed_inners)
+    if fenced_scan.trailing is not None and fenced_scan.trailing.inner not in fenced_sources:
+        fenced_sources.append(fenced_scan.trailing.inner)
+    for inner in fenced_sources:
+        blocks.extend(APPROVAL_BLOCK_RE.finditer(inner))
+    if any(block_targets_owner_sha(m.group("body"), expected_owner=owner_id, expected_sha=last_good_sha) for m in blocks):
+        return False
+    return True
 
 def verify_issue_owner_comments(
     raw_comments: Sequence[Dict[str, Any]], *, owner_id: str, stage: str, round_num: int,
@@ -738,6 +743,7 @@ def verify_issue_owner_comments(
         parsed, parse_reason = parse_owner_approval_tristate(
             body, expected_owner=owner_id, expected_sha=last_good_sha,
             require_eleven_questions=require_eq, ignore_other_target_blocks=True,
+            allow_trailing_fenced_approval=True,
         )
         if parsed.is_bug or parsed.verdict == VERDICT_UNKNOWN:
             bug_code = (parsed.bug_code or "").strip()
@@ -1213,10 +1219,21 @@ def _default_run_owner_review(
             changed_files = [str(f["filename"]) for f in files if f.get("filename")]
             _prep_timeout(1.0)
             last_prep_truncated = False
+            diff_summary = ""
+            if changed_files:
+                diff_summary = pr_preflight_cli._git_diff_stat(
+                    repo_root,
+                    base_sha,
+                    head_sha,
+                    resolved=True,
+                    deadline_monotonic=cycle_deadline,
+                    clock_fn=clock_fn,
+                )
             plan_kw: dict[str, Any] = {
                 "repo": repo, "repo_root": repo_root, "pr_number": pr_number, "base_sha": base_sha, "head_sha": head_sha,
                 "changed_files": changed_files, "pr_title": str(pr.get("title") or ""),
                 "release_branch": str(pr.get("baseRefName") or "release/preflight"), "layer": "2",
+                "diff_summary": diff_summary,
                 "deadline_monotonic": cycle_deadline,
             }
             if clock_fn is not time.monotonic:
@@ -1394,7 +1411,7 @@ def evaluate_pr_owner_gate(
         return act
 
     assert latest is not None
-    if latest.status in ("passed", "auto_bypassed"):
+    if latest.status == "passed" or (latest.status == "auto_bypassed" and not isinstance(latest.run, bool) and latest.run == MAX_OWNER_GATE_RUNS and getattr(latest, "max_runs", None) in (None, MAX_OWNER_GATE_RUNS)):
         if (latest.head or "").strip().lower() == head_sha.strip().lower():
             if latest.created_at:
                 _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number, only_before_created_at=latest.created_at)
@@ -1549,7 +1566,11 @@ def scan_release_prs_for_owner_gate(
 
         def _maybe_auto_merge(act: PRGateAction, pr: Mapping[str, Any], comments: Sequence[Mapping[str, Any]]) -> PRGateAction:
             nonlocal auto_merge_reserved
-            if act.action != "already_passed" or not auto_merge_enabled:
+            # A same-head `already_bypassed` receipt is an Owner-gate pass (2-run cap reached), just like
+            # `already_passed`; it must enter the auto-merge path instead of dead-ending silently.
+            # All merge safety gates are re-checked inside `maybe_auto_squash_merge`; this only makes
+            # refusals/merges observable via `AUTO_MERGE_REFUSED`/`auto_merged` logs.
+            if not auto_merge_enabled or not (act.action == "already_passed" or (act.action == "already_bypassed" and act.run_number == MAX_OWNER_GATE_RUNS)):
                 return act
             if _effective_stop_requested():
                 return PRGateAction(pr_number=act.pr_number, head_sha=act.head_sha, action="auto_merge_aborted", run_number=act.run_number, status="aborted", detail="stop requested before auto-squash-merge")
@@ -1678,7 +1699,7 @@ def scan_release_prs_for_owner_gate(
             except BaseException:
                 abort_ctrl.trigger()
                 raise
-            if not cap_hit and act.action == "already_passed" and auto_merge_enabled:
+            if not cap_hit and auto_merge_enabled and (act.action == "already_passed" or (act.action == "already_bypassed" and act.run_number == MAX_OWNER_GATE_RUNS)):
                 act = _maybe_auto_merge(act, pr, comments)
             return None if cap_hit else act
 

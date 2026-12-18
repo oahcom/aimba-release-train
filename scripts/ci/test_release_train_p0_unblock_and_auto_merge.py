@@ -14,6 +14,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
@@ -107,6 +108,14 @@ def _valid_owner_gate_receipt_comment(
         "author": {"login": author},
         "createdAt": created_at,
         "body": f"{format_owner_gate_receipt(run, head_sha, status)}\n### AIMBA Owner Gate",
+    }
+
+
+def _auto_bypassed_receipt_with_fp(head_sha: str, fp: str, *, run: int = 2) -> dict[str, Any]:
+    return {
+        "author": {"login": "oahcom"},
+        "createdAt": "2026-12-14T01:05:00Z",
+        "body": f"{format_owner_gate_receipt(run, head_sha, 'auto_bypassed', diff_fingerprint=fp)}\n### AIMBA Owner Gate",
     }
 
 
@@ -533,7 +542,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
             ("missing_owner_receipt", _make_ready_pr(3213), [_valid_v2_review_evidence_comment()], BRANCH, _green_check_runs()),
             ("untrusted_owner_receipt", _make_ready_pr(3214), [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment(author="random-user")], BRANCH, _green_check_runs()),
             ("changes_requested_receipt", _make_ready_pr(3215), [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment(status="changes_requested")], BRANCH, _green_check_runs()),
-            ("auto_bypassed_receipt", _make_ready_pr(3216), [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment(status="auto_bypassed")], BRANCH, _green_check_runs()),
+            ("stale_auto_bypassed_receipt", _make_ready_pr(3216), [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment(head_sha=OTHER_SHA, status="auto_bypassed")], BRANCH, _green_check_runs()),
             ("stale_head_receipt", _make_ready_pr(3217), [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment(head_sha=OTHER_SHA)], BRANCH, _green_check_runs()),
             ("spoofed_check_app_id", _make_ready_pr(3218), base_comments, BRANCH, _green_check_runs(app_id=99999)),
             ("missing_required_check", _make_ready_pr(3219), base_comments, BRANCH, _green_check_runs(REQUIRED_CHECKS[:2])),
@@ -579,6 +588,194 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 self.assertEqual(res.status, "refused", msg=f"{label} returned {res}")
                 self.assertFalse(res.merged)
         self.assertEqual(merge_calls, [])
+
+    def test_same_head_auto_bypassed_receipt_merges_when_all_gates_pass(self) -> None:
+        pr = _make_ready_pr(3230)
+        comments = [
+            _valid_v2_review_evidence_comment(),
+            _valid_owner_gate_receipt_comment(run=2, status="auto_bypassed"),
+        ]
+        merge_calls: list[Any] = []
+        res = auto_merge.maybe_auto_squash_merge(
+            REPO,
+            pr,
+            comments=comments,
+            active_release_branch=BRANCH,
+            trusted_logins=TRUSTED,
+            required_checks=REQUIRED_CHECKS,
+            env={},
+            session_verifier=_ok_session_verifier,
+            get_pr_fn=lambda _r, _n: dict(pr),
+            get_comments_fn=lambda _r, _n: list(comments),
+            get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+            run_merge_fn=lambda cmd, **_kw: (
+                merge_calls.append(cmd),
+                subprocess.CompletedProcess(list(cmd), 0, stdout="merged", stderr=""),
+            )[1],
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(res.status, "merged", msg=res.reason)
+        self.assertTrue(res.merged)
+        self.assertEqual(len(merge_calls), 1)
+        self.assertIn("--match-head-commit", merge_calls[0])
+        self.assertIn(HEAD_SHA, merge_calls[0])
+
+    def test_auto_bypassed_receipt_does_not_loosen_other_gates(self) -> None:
+        bypassed_comments = [
+            _valid_v2_review_evidence_comment(),
+            _valid_owner_gate_receipt_comment(run=2, status="auto_bypassed"),
+        ]
+        cases: list[tuple[str, dict[str, Any], list[dict[str, Any]], str | None, list[dict[str, Any]]]] = [
+            ("missing_ready_for_release_label", _make_pr(3231, labels=[]), bypassed_comments, BRANCH, _green_check_runs()),
+            ("blocking_label", _make_ready_pr(3232, labels=[READY_LABEL, "do-not-merge"]), bypassed_comments, BRANCH, _green_check_runs()),
+            ("draft_pr", _make_ready_pr(3240, is_draft=True), bypassed_comments, BRANCH, _green_check_runs()),
+            ("merge_state_dirty", _make_ready_pr(3233, merge_state="DIRTY"), bypassed_comments, BRANCH, _green_check_runs()),
+            (
+                "failed_required_check",
+                _make_ready_pr(3234),
+                bypassed_comments,
+                BRANCH,
+                [
+                    *_green_check_runs(REQUIRED_CHECKS[:2]),
+                    {
+                        "id": 999,
+                        "name": REQUIRED_CHECKS[2],
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "created_at": "2026-12-14T01:02:00Z",
+                        "app": {"id": REQUIRED_CHECKS_APP_ID},
+                    },
+                ],
+            ),
+            (
+                "missing_review_evidence",
+                _make_ready_pr(3235),
+                [_valid_owner_gate_receipt_comment(run=2, status="auto_bypassed")],
+                BRANCH,
+                _green_check_runs(),
+            ),
+            (
+                "stale_auto_bypassed_receipt",
+                _make_ready_pr(3236),
+                [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment(head_sha=OTHER_SHA, run=2, status="auto_bypassed")],
+                BRANCH,
+                _green_check_runs(),
+            ),
+            (
+                "stale_auto_bypassed_receipt_with_fp",
+                _make_ready_pr(3237),
+                [_valid_v2_review_evidence_comment(), _auto_bypassed_receipt_with_fp(OTHER_SHA, "ab" * 32)],
+                BRANCH,
+                _green_check_runs(),
+            ),
+            (
+                "run1_auto_bypassed_receipt",
+                _make_ready_pr(3238),
+                [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment(run=1, status="auto_bypassed")],
+                BRANCH,
+                _green_check_runs(),
+            ),
+        ]
+        merge_calls: list[Any] = []
+        for label, pr, comments, active_br, checks in cases:
+            with self.subTest(case=label), contextlib.redirect_stderr(io.StringIO()):
+                res = auto_merge.maybe_auto_squash_merge(
+                    REPO,
+                    pr,
+                    comments=comments,
+                    active_release_branch=active_br,
+                    trusted_logins=TRUSTED,
+                    required_checks=REQUIRED_CHECKS,
+                    env={},
+                    session_verifier=_ok_session_verifier,
+                    get_pr_fn=lambda _r, _n, p=pr: dict(p),
+                    get_comments_fn=lambda _r, _n, cm=comments: list(cm),
+                    get_check_runs_fn=lambda _r, _sha, c=checks: c,
+                    run_merge_fn=lambda cmd, **_kw: merge_calls.append((label, cmd)),
+                    sleep_fn=lambda _s: None,
+                )
+                self.assertEqual(res.status, "refused", msg=f"{label} returned {res}")
+                self.assertFalse(res.merged)
+        self.assertEqual(merge_calls, [])
+
+    def test_auto_bypassed_receipt_requires_max_owner_gate_runs(self) -> None:
+        pr = _make_ready_pr(3239)
+        run1_comments = [
+            _valid_v2_review_evidence_comment(),
+            _valid_owner_gate_receipt_comment(run=1, status="auto_bypassed"),
+        ]
+        merge_calls: list[Any] = []
+        with contextlib.redirect_stderr(io.StringIO()):
+            res = auto_merge.maybe_auto_squash_merge(
+                REPO,
+                pr,
+                comments=run1_comments,
+                active_release_branch=BRANCH,
+                trusted_logins=TRUSTED,
+                required_checks=REQUIRED_CHECKS,
+                env={},
+                session_verifier=_ok_session_verifier,
+                get_pr_fn=lambda _r, _n: dict(pr),
+                get_comments_fn=lambda _r, _n: list(run1_comments),
+                get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
+                sleep_fn=lambda _s: None,
+            )
+        self.assertEqual(res.status, "refused", msg=res.reason)
+        self.assertFalse(res.merged)
+        self.assertIn("run=1/2", res.reason)
+        self.assertEqual(merge_calls, [])
+
+        fake_bad_max_runs = SimpleNamespace(
+            run=2,
+            max_runs=3,
+            head=HEAD_SHA,
+            status="auto_bypassed",
+            created_at="2026-12-14T01:05:00Z",
+            author="oahcom",
+            comment_index=1,
+            fp="",
+        )
+        with (
+            mock.patch.object(auto_merge, "parse_trusted_receipts", return_value=[fake_bad_max_runs]),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            res_max = auto_merge.maybe_auto_squash_merge(
+                REPO,
+                pr,
+                comments=run1_comments,
+                active_release_branch=BRANCH,
+                trusted_logins=TRUSTED,
+                required_checks=REQUIRED_CHECKS,
+                env={},
+                session_verifier=_ok_session_verifier,
+                get_pr_fn=lambda _r, _n: dict(pr),
+                get_comments_fn=lambda _r, _n: list(run1_comments),
+                get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
+                sleep_fn=lambda _s: None,
+            )
+        self.assertEqual(res_max.status, "refused", msg=res_max.reason)
+        self.assertFalse(res_max.merged)
+        self.assertIn("run=2/3", res_max.reason)
+        self.assertEqual(merge_calls, [])
+
+        scan_auto_merge_calls: list[int] = []
+        with contextlib.redirect_stderr(io.StringIO()):
+            actions = gate.scan_release_prs_for_owner_gate(
+                REPO,
+                active_release_branch=BRANCH,
+                trusted_logins=list(TRUSTED),
+                list_prs_fn=lambda _r, _b: [pr],
+                get_comments_fn=lambda _r, _n: list(run1_comments),
+                rerun_pr_gate_fn=lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("run=1 auto_bypassed must not rerun gate")),
+                run_owner_review_fn=lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("no owner review expected")),
+                auto_squash_merge=True,
+                session_verifier=_ok_session_verifier,
+                auto_merge_fn=lambda _r, p, **_k: (scan_auto_merge_calls.append(int(p["number"])), None)[1],
+            )
+        self.assertEqual([(a.pr_number, a.action, a.run_number) for a in actions], [(3239, "awaiting_explicit_retry", 1)])
+        self.assertEqual(scan_auto_merge_calls, [])
 
     def test_attestation_abort_on_malformed_body_or_sha_loss(self) -> None:
         comments = [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment()]
@@ -1385,6 +1582,132 @@ class TestWiringOwnerGateAndTurboHooks(unittest.TestCase):
             (3503, "auto_merge_attestation_abort"),
             (3504, "auto_merge_refused"),
         ])
+
+    def test_scan_wires_auto_merge_for_same_head_auto_bypassed_serial_and_concurrent(self) -> None:
+        prs = [_make_ready_pr(3520 + i) for i in range(4)]
+        comments = [
+            _valid_v2_review_evidence_comment(),
+            _valid_owner_gate_receipt_comment(run=2, status="auto_bypassed"),
+        ]
+
+        for concurrent_prs in (1, 4):
+            merge_calls: list[int] = []
+            call_lock = threading.Lock()
+
+            def _fake_merge(_repo: str, pr: dict[str, Any], **_kw: Any) -> auto_merge.AutoMergeResult:
+                with call_lock:
+                    merge_calls.append(int(pr["number"]))
+                return auto_merge.AutoMergeResult(int(pr["number"]), HEAD_SHA, status="merged", merged=True, reason="merged")
+
+            with self.subTest(concurrent_prs=concurrent_prs), contextlib.redirect_stderr(io.StringIO()):
+                actions = gate.scan_release_prs_for_owner_gate(
+                    REPO,
+                    active_release_branch=BRANCH,
+                    trusted_logins=list(TRUSTED),
+                    list_prs_fn=lambda _r, _b: list(prs),
+                    get_comments_fn=lambda _r, _n: comments,
+                    rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                    run_owner_review_fn=lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("already_bypassed must not re-run review")),
+                    auto_squash_merge=True,
+                    max_concurrent_prs=concurrent_prs,
+                    session_verifier=_ok_session_verifier,
+                    auto_merge_fn=_fake_merge,
+                )
+            self.assertEqual(sorted(merge_calls), [3520, 3521, 3522, 3523])
+            self.assertEqual(
+                sorted((a.pr_number, a.action, a.status) for a in actions),
+                [(3520 + i, "auto_merged", "merged") for i in range(4)],
+            )
+
+    def test_scan_never_wires_auto_merge_for_non_pass_actions(self) -> None:
+        pr_await_retry = _make_ready_pr(3530)
+        pr_wait_new_commit = _make_ready_pr(3531)
+        pr_stale_bypassed = _make_ready_pr(3532)
+        comments_by_pr: dict[int, list[dict[str, Any]]] = {
+            3530: [_valid_owner_gate_receipt_comment(run=1, status="changes_requested")],
+            3531: [
+                _valid_owner_gate_receipt_comment(run=1, status="changes_requested"),
+                _valid_owner_gate_receipt_comment(run=2, status="changes_requested"),
+            ],
+            3532: [_valid_owner_gate_receipt_comment(head_sha=OTHER_SHA, run=2, status="auto_bypassed")],
+        }
+        auto_merge_calls: list[int] = []
+        with contextlib.redirect_stderr(io.StringIO()):
+            actions = gate.scan_release_prs_for_owner_gate(
+                REPO,
+                active_release_branch=BRANCH,
+                trusted_logins=list(TRUSTED),
+                list_prs_fn=lambda _r, _b: [pr_await_retry, pr_wait_new_commit, pr_stale_bypassed],
+                get_comments_fn=lambda _r, n: list(comments_by_pr[int(n)]),
+                rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                post_comment_fn=lambda *_a, **_k: None,
+                run_owner_review_fn=lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("no owner review expected")),
+                auto_squash_merge=True,
+                auto_merge_fn=lambda _r, p, **_k: (auto_merge_calls.append(int(p["number"])), None)[1],
+            )
+        self.assertEqual(
+            sorted((a.pr_number, a.action) for a in actions),
+            [(3530, "awaiting_explicit_retry"), (3531, "waiting_for_new_commit"), (3532, "awaiting_explicit_retry")],
+        )
+        self.assertEqual(auto_merge_calls, [])
+
+    def test_scan_already_bypassed_respects_auto_merge_toggle(self) -> None:
+        pr = _make_ready_pr(3540)
+        comments = [_valid_owner_gate_receipt_comment(run=2, status="auto_bypassed")]
+        auto_merge_calls: list[int] = []
+        with contextlib.redirect_stderr(io.StringIO()):
+            actions = gate.scan_release_prs_for_owner_gate(
+                REPO,
+                active_release_branch=BRANCH,
+                trusted_logins=list(TRUSTED),
+                list_prs_fn=lambda _r, _b: [pr],
+                get_comments_fn=lambda _r, _n: comments,
+                rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                auto_squash_merge=False,
+                auto_merge_fn=lambda _r, p, **_k: (auto_merge_calls.append(int(p["number"])), None)[1],
+            )
+        self.assertEqual([(a.pr_number, a.action, a.status) for a in actions], [(3540, "already_bypassed", "auto_bypassed")])
+        self.assertEqual(auto_merge_calls, [])
+
+    def test_scan_same_head_auto_bypassed_round_trip_merges_via_real_auto_merge(self) -> None:
+        pr = _make_ready_pr(3550, body=f"Auto-bypassed PR\n\n{_attestation_block([ATTESTED_SHA_1])}")
+        comments = [
+            _valid_v2_review_evidence_comment(),
+            _valid_owner_gate_receipt_comment(run=2, status="auto_bypassed"),
+        ]
+        merged_stdin: list[str | None] = []
+
+        def _auto_merge_real(_repo: str, p: dict[str, Any], **kw: Any) -> auto_merge.AutoMergeResult:
+            return auto_merge.maybe_auto_squash_merge(
+                REPO,
+                p,
+                required_checks=REQUIRED_CHECKS,
+                env={},
+                get_pr_fn=lambda _r, _n: dict(pr),
+                get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                run_merge_fn=lambda cmd, *, input_text=None: (
+                    merged_stdin.append(input_text),
+                    subprocess.CompletedProcess(list(cmd), 0, stdout="merged", stderr=""),
+                )[1],
+                **kw,
+            )
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            actions = gate.scan_release_prs_for_owner_gate(
+                REPO,
+                active_release_branch=BRANCH,
+                trusted_logins=list(TRUSTED),
+                list_prs_fn=lambda _r, _b: [pr],
+                get_comments_fn=lambda _r, _n: list(comments),
+                rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                run_owner_review_fn=lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("should not re-run review")),
+                auto_squash_merge=True,
+                session_verifier=_ok_session_verifier,
+                auto_merge_fn=_auto_merge_real,
+            )
+        self.assertEqual([(a.pr_number, a.action, a.status) for a in actions], [(3550, "auto_merged", "merged")])
+        self.assertEqual(len(merged_stdin), 1)
+        self.assertIn("Auto-bypassed PR", merged_stdin[0] or "")
 
     def test_scan_enforces_max_auto_merges_per_cycle_serial_and_concurrent(self) -> None:
         prs = [_make_ready_pr(3601 + i) for i in range(4)]

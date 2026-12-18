@@ -550,7 +550,7 @@ def _select_candidate_pr(
                 poll_budget=poll_budget,
             )
         except Exception as exc:
-            if isinstance(exc, (RateLimitExceededError, RunCancelledError)):
+            if isinstance(exc, RateLimitExceededError):
                 raise
             skipped.append((cand.number, f"gate_error:{type(exc).__name__}:{exc}"))
             continue
@@ -563,14 +563,14 @@ def _select_candidate_pr(
 
 def _unlock_merge_and_relock(
     gh: Any, repo: str, sel: _Cand, prof: Any, cb: Optional[str | Path],
-) -> tuple[str, Optional[Exception], Optional[Exception], Optional[Exception]]:
+) -> tuple[str, Optional[BaseException], Optional[BaseException], Optional[BaseException]]:
     checks = [c.context for c in prof.required_ci.checks]
     specs = [(c.context, c.app_id) for c in prof.required_ci.checks] if prof.required_ci.source == "inline_checks" else None
     bp = prof.branch_protection
     merged_sha = ""
-    merge_exc: Optional[Exception] = None
-    merge_fallback_exc: Optional[Exception] = None
-    relock_exc: Optional[Exception] = None
+    merge_exc: Optional[BaseException] = None
+    merge_fallback_exc: Optional[BaseException] = None
+    relock_exc: Optional[BaseException] = None
     unlock_attempted = False
 
     try:
