@@ -16,12 +16,18 @@ sys.modules.setdefault("scripts.ci._release_train_issue_bundle", sys.modules[__n
 
 from release_train_common import is_positive_int
 from release_train_issue_binding import (
+    _FENCE_OPEN_RE,
+    _INLINE_CODE_RE,
+    _UNCLOSED_INLINE_CODE_RE,
     _extract_repo_full_name,
     _has_issue_exemption_label,
+    _strip_markdown_non_prose,
     _url_matches_target_repo,
+    extract_linked_issue_numbers,
 )
 
 _ATTESTATION_MARKER_RE = re.compile(r"<!--\s*aimba-retroactive-attestation\s*:[\s\S]*?-->", re.IGNORECASE)
+_ATTESTATION_OPEN_RE = re.compile(r"<!--\s*aimba-retroactive-attestation\s*:", re.IGNORECASE)
 _SUPERSEDES_HTML_RE = re.compile(r"<!--\s*aimba-supersedes-commit\s*:[\s\S]*?-->", re.IGNORECASE)
 _SUPERSEDES_TRAILER_RE = re.compile(r"(?im)^(?:Aimba-)?Supersedes-Commit:\s*\S.*$")
 
@@ -54,7 +60,7 @@ def extract_pr_issue_bundle_keys(
     pr_meta: Optional[Mapping[str, Any]],
     repo_name: str,
 ) -> Tuple[Tuple[int, ...], Optional[str]]:
-    """Extract same-repo closingIssuesReferences keys (Fail-Closed on malformed metadata)."""
+    """Extract same-repo linked issue keys via GraphQL refs + PR title/body (Fail-Closed)."""
     if isinstance(item, Mapping) and item.get("metadata_validation_error"):
         return (), f"metadata_validation_error:{item['metadata_validation_error']}"
     if _is_confirmed_bare(item, pr_meta):
@@ -70,12 +76,17 @@ def extract_pr_issue_bundle_keys(
     if _has_issue_exemption_label(meta.get("labels")):
         return (), None
     if "closingIssuesReferences" not in meta:
-        return (), None
+        return (), f"missing_closing_issues_references:#{pr_num}"
     raw_refs = meta.get("closingIssuesReferences")
     if not isinstance(raw_refs, list):
         return (), f"malformed_closing_issues_references:#{pr_num}"
+    raw_title = meta.get("title")
+    if raw_title is not None and not isinstance(raw_title, str):
+        return (), f"malformed_pr_title:#{pr_num}"
+    raw_body = meta.get("body")
+    if raw_body is not None and not isinstance(raw_body, str):
+        return (), f"malformed_pr_body:#{pr_num}"
     target_repo = str(repo_name or "").strip().lower()
-    issues: List[int] = []
     for ref in raw_refs:
         if not isinstance(ref, Mapping):
             return (), f"malformed_closing_issue_ref:#{pr_num}"
@@ -85,21 +96,21 @@ def extract_pr_issue_bundle_keys(
         has_repo, has_url = "repository" in ref, "url" in ref
         if not (has_repo or has_url):
             return (), f"malformed_closing_issue_repo:#{pr_num}"
-        same_repo = True
         if has_repo:
             ref_repo = _extract_repo_full_name(ref.get("repository"))
             if not ref_repo:
                 return (), f"malformed_closing_issue_repo:#{pr_num}"
-            if target_repo and ref_repo != target_repo:
-                same_repo = False
-        if same_repo and has_url:
+        if has_url:
             raw_url = ref.get("url")
             if not isinstance(raw_url, str) or not raw_url.strip():
                 return (), f"malformed_closing_issue_url:#{pr_num}"
-            if target_repo and not _url_matches_target_repo(raw_url, target_repo):
-                same_repo = False
-        if same_repo and int(num) not in issues:
-            issues.append(int(num))
+    issues = extract_linked_issue_numbers(
+        title=raw_title or "",
+        body=raw_body or "",
+        repo_name=target_repo,
+        closing_issue_refs=raw_refs,
+        pr_number=int(pr_num),
+    )
     return tuple(sorted(issues)), None
 
 
@@ -197,6 +208,7 @@ def build_unified_atomic_units(
     node_poisoned: List[bool] = [i >= n_active for i in range(len(nodes))]
     pr_hub: Dict[int, int] = {}
     issue_hub: Dict[int, int] = {}
+    has_indeterminate_blocker = False
 
     for idx, node in enumerate(nodes):
         pr_num = node.get("pr_number")
@@ -214,10 +226,14 @@ def build_unified_atomic_units(
                 meta = get_pr_meta(int(pr_num))
             except Exception:
                 node_poisoned[idx] = True
+                if idx >= n_active:
+                    has_indeterminate_blocker = True
                 continue
         keys, err = extract_pr_issue_bundle_keys(node, meta, target_repo)
         if err is not None:
             node_poisoned[idx] = True
+            if idx >= n_active:
+                has_indeterminate_blocker = True
             continue
         node_issues[idx] = keys
         if any(k in blocked_issue_set for k in keys):
@@ -271,6 +287,11 @@ def build_unified_atomic_units(
             rec["deferred"] = True
             rec["transient"] = True
             rec["reason"] = f"atomic_unit_blocked_by_unverified_sibling:{unit_id}"
+            deferred.append(rec)
+        elif has_indeterminate_blocker and comp_issues:
+            rec["deferred"] = True
+            rec["transient"] = True
+            rec["reason"] = "atomic_unit_blocked_by_indeterminate_blocker"
             deferred.append(rec)
         else:
             surviving.append(rec)
@@ -326,6 +347,25 @@ def check_top_up_atomic_units(
     return True, surviving
 
 
+def _strip_markdown_code(text: str) -> str:
+    """Strip fenced/indented code blocks and inline code while preserving HTML comments."""
+    kept: List[str] = []
+    fence_char: Optional[str] = None
+    fence_len = 0
+    for line in text.splitlines():
+        if fence_char is not None:
+            if re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line):
+                fence_char, fence_len = None, 0
+            continue
+        fence_match = _FENCE_OPEN_RE.match(line)
+        if fence_match:
+            fence_char, fence_len = fence_match.group(1)[0], len(fence_match.group(1))
+            continue
+        if not (line.startswith("    ") or line.startswith("\t")):
+            kept.append(line)
+    return _UNCLOSED_INLINE_CODE_RE.sub(" ", _INLINE_CODE_RE.sub(" ", "\n".join(kept)))
+
+
 def collect_squash_preserved_markers(repo_dir: str, base_sha: str, head_sha: str) -> List[str]:
     """Collect attestation and supersedes governance markers across base_sha..head_sha (Fail-Closed)."""
     rev = subprocess.run(
@@ -346,8 +386,16 @@ def collect_squash_preserved_markers(repo_dir: str, base_sha: str, head_sha: str
             detail = (show.stderr or show.stdout or "").strip()
             raise RuntimeError(f"Fail-Closed: git show failed for {sha[:12]}: {detail}")
         body = show.stdout or ""
-        for pat in (_ATTESTATION_MARKER_RE, _SUPERSEDES_HTML_RE, _SUPERSEDES_TRAILER_RE):
-            for match in pat.findall(body):
+        code_stripped = _strip_markdown_code(body)
+        if _ATTESTATION_OPEN_RE.search(_ATTESTATION_MARKER_RE.sub(" ", code_stripped)):
+            raise RuntimeError(f"Fail-Closed: unclosed aimba-retroactive-attestation marker in commit {sha[:12]}")
+        prose = _strip_markdown_non_prose(body)
+        for pat, source in (
+            (_ATTESTATION_MARKER_RE, code_stripped),
+            (_SUPERSEDES_HTML_RE, code_stripped),
+            (_SUPERSEDES_TRAILER_RE, prose),
+        ):
+            for match in pat.findall(source):
                 text = match.strip()
                 if text and text not in seen:
                     seen.add(text)

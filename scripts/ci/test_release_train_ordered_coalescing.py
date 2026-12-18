@@ -25,6 +25,7 @@ from scripts.ci._release_train_issue_bundle import (
     find_tail_same_issue_shas,
 )
 from scripts.ci.release_train_convergence import enforce_replayed_pair_atomicity
+from scripts.ci.release_train_selection import _resolve_tail_pr_num
 from scripts.ci.release_train_selection_replay import (
     _initialize_and_top_up_staging_branch,
     _top_up_replayed_slots,
@@ -464,6 +465,193 @@ class OrderedCoalescingTests(unittest.TestCase):
         self.assertEqual(len(surviving), 3)
         unit_ids = [it["atomic_unit_id"] for it in surviving]
         self.assertEqual(len(set(unit_ids)), 3)
+
+    # 9. [P0-1] Wave-1 isolated_unverified blocks same-issue sibling PR in top-up window
+    def test_09_wave1_isolated_unverified_blocks_same_issue_sibling_in_top_up(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-pr2-p01-") as tmp:
+            repo, base_sha = _init_repo(Path(tmp))
+            _ok(repo, "checkout", "-b", "release/2026-12-18")
+            c_iso = _commit(repo, {"iso.txt": "iso\n"}, "feat: issue 910 part 1 (#901)")
+            c_conf = _commit(repo, {"shared.txt": "rel\n"}, "feat: conflict (#902)")
+            c_sib = _commit(repo, {"sib.txt": "sib\n"}, "feat: issue 910 part 2 (#903)")
+            _ok(repo, "checkout", "main")
+            main_sha = _commit(repo, {"shared.txt": "main\n"}, "fix: main conflict")
+
+            u_iso = _pr_item(901, c_iso, [910])
+            v_conf = _pr_item(902, c_conf, [911])
+            v_sib = _pr_item(903, c_sib, [910])
+            meta_map = {901: u_iso["pr_meta"], 902: v_conf["pr_meta"], 903: v_sib["pr_meta"]}
+            sha_to_pr = {c_iso: 901, c_conf: 902, c_sib: 903}
+
+            batch_state: Dict[str, Any] = {}
+            ejected: List[Dict[str, Any]] = []
+            _base, replayed, _replay_ej = _initialize_and_top_up_staging_branch(
+                None, str(repo), main_sha, "release/2026-12-18", "release-staging/p01", "release/2026-12-18",
+                cut_sha=None, partial_batch=True, raw_commit_shas=[c_iso, c_conf, c_sib],
+                already_replayed_shas=set(), commit_shas=[c_iso, c_conf], commit_shas_count=2,
+                verified_integrated=[v_conf], unverified_integrated=[u_iso], isolated_unverified=[u_iso],
+                effective_max=1, isolate_unverified=True, ejected=ejected, batch_state=batch_state,
+                run_audit_fn=lambda shas: ([v_sib] if c_sib in shas else [], []),
+                initialize_staging_branch_fn=initialize_staging_branch,
+                eject_replay_failures_fn=lambda *_a, **_k: None,
+                repo_name=REPO, get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
+            )
+            # c_conf failed replay -> top-up scans c_sib (Issue #910), which MUST be blocked by Wave-1 u_iso (#901)!
+            self.assertEqual(replayed, [])
+            self.assertTrue(batch_state.get("partial_batch"))
+
+    # 10. [P0-2 + P1-01] Body/title issue binding, missing closingIssuesReferences Fail-Closed, indeterminate blocker propagation
+    def test_10_body_issue_binding_missing_key_fail_closed_and_indeterminate_blocker(self) -> None:
+        s1, s2, s3, s4, s5 = "1" * 40, "2" * 40, "3" * 40, "4" * 40, "5" * 40
+        pr_body = _pr_item(1001, s1, [])
+        pr_body["pr_meta"]["body"] = "Part of #777\nRelated Issue: #778\nRefs other/repo#999"
+        keys, err = extract_pr_issue_bundle_keys(pr_body, None, REPO)
+        self.assertIsNone(err)
+        self.assertEqual(keys, (777, 778))
+
+        # Missing closingIssuesReferences key on non-exempt PR -> Fail-Closed
+        pr_missing_key = _pr_item(1002, s2, [])
+        del pr_missing_key["pr_meta"]["closingIssuesReferences"]
+        mk_keys, mk_err = extract_pr_issue_bundle_keys(pr_missing_key, None, REPO)
+        self.assertEqual(mk_keys, ())
+        self.assertEqual(mk_err, "missing_closing_issues_references:#1002")
+
+        # Exempt PR missing closingIssuesReferences still succeeds with empty keys
+        pr_exempt_no_key = _pr_item(1003, s3, [], labels=["no-issue-required"])
+        del pr_exempt_no_key["pr_meta"]["closingIssuesReferences"]
+        self.assertEqual(extract_pr_issue_bundle_keys(pr_exempt_no_key, None, REPO), ((), None))
+
+        # Indeterminate blocker (get_pr_meta raises / missing key) defers all issue-bound active units,
+        # while leaving no-issue-required and unlinked confirmed_bare_commit untouched.
+        active_issue = _pr_item(1004, s4, [880])
+        active_bare = {"commit": {"sha": s5}, "pr_number": None, "confirmed_bare_commit": True}
+        indeterminate_blocker = {"pr_number": 1099, "commit": {"sha": "9" * 40}}
+
+        def _boom(_n: int) -> Any:
+            raise RuntimeError("gh api 502")
+
+        surviving, deferred = build_unified_atomic_units(
+            [active_issue, pr_exempt_no_key, active_bare],
+            [indeterminate_blocker],
+            REPO,
+            get_pr_meta=_boom,
+        )
+        self.assertEqual([it.get("pr_number") for it in surviving], [1003, None])
+        self.assertEqual([it.get("pr_number") for it in deferred], [1004])
+        self.assertTrue(deferred[0].get("deferred") and deferred[0].get("transient"))
+        self.assertEqual(deferred[0].get("reason"), "atomic_unit_blocked_by_indeterminate_blocker")
+
+    # 11. [P1-1] Tail subject (#9999) verified against PR metadata before trusting; falls back cleanly to resolve_pr_num
+    def test_11_resolve_tail_pr_num_validates_sha_and_does_not_false_block_fake_pr_suffix(self) -> None:
+        s1, s_fake, s_real = "1" * 40, "a" * 40, "b" * 40
+        v1 = _pr_item(1101, s1, [1150])
+        real_meta = _pr_item(1102, s_real, [1150])["pr_meta"]
+        other_meta = _pr_item(9999, "c" * 40, [1150])["pr_meta"]  # SHA does NOT match s_fake!
+
+        subjects = {
+            s_fake: "chore: cherry-pick note (#9999)",
+            s_real: "feat: real sibling (#1102)",
+        }
+        meta_map = {1101: v1["pr_meta"], 1102: real_meta, 9999: other_meta}
+        fallback_calls: List[str] = []
+
+        def _auth_resolve(sha: str) -> Optional[int]:
+            fallback_calls.append(sha)
+            return None
+
+        resolver = lambda sha: _resolve_tail_pr_num(
+            sha,
+            get_subject=lambda s: subjects[s],
+            get_pr_meta=lambda n: meta_map[n],
+            resolve_pr_num=_auth_resolve,
+        )
+        # s_fake has mismatched #9999 -> falls back to authoritative lookup (None) -> NOT poisoned!
+        # s_real has matching #1102 -> trusted directly without fallback!
+        hits, blocked = find_tail_same_issue_shas([v1], [s_fake, s_real], resolver, lambda n: meta_map[n], REPO)
+        self.assertEqual(fallback_calls, [s_fake])
+        self.assertEqual(hits, [s_real])
+        self.assertEqual(blocked, set())
+
+    # 12. [P1-2] collect_squash_preserved_markers strips code blocks/inline code and fails closed on unclosed attestation
+    def test_12_collect_squash_preserved_markers_strips_code_and_rejects_unclosed_attestation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-pr2-p12-") as tmp:
+            repo, main_sha = _init_repo(Path(tmp))
+            _ok(repo, "checkout", "-b", "pr-code-markers", main_sha)
+            real_att = '<!-- aimba-retroactive-attestation: {"version":1,"attested_commits":["' + "a" * 40 + '"]} -->'
+            fake_att = '<!-- aimba-retroactive-attestation: {"version":1,"attested_commits":["' + "f" * 40 + '"]} -->'
+            real_sup = f"Supersedes-Commit: {'b' * 40}"
+            fake_sup = f"Supersedes-Commit: {'e' * 40}"
+            msg = (
+                "feat: docs and real marker\n\n"
+                "```markdown\n"
+                f"{fake_att}\n"
+                f"{fake_sup}\n"
+                "<!-- aimba-retroactive-attestation: unclosed example inside fence\n"
+                "```\n\n"
+                f"Inline example: `{fake_att}` and `{fake_sup}`\n\n"
+                f"{real_att}\n"
+                f"{real_sup}\n"
+            )
+            head_ok = _commit(repo, {"doc.md": "ok\n"}, msg)
+            markers = collect_squash_preserved_markers(str(repo), main_sha, head_ok)
+            self.assertIn(real_att, markers)
+            self.assertIn(real_sup, markers)
+            self.assertNotIn(fake_att, markers)
+            self.assertNotIn(fake_sup, markers)
+
+            # Unclosed attestation comment in prose -> Fail-Closed RuntimeError
+            _ok(repo, "checkout", "-b", "pr-unclosed", main_sha)
+            _commit(repo, {"bad1.txt": "1\n"}, "feat: step 1")
+            bad_head = _commit(
+                repo,
+                {"bad.txt": "x\n"},
+                'feat: malformed\n\n<!-- aimba-retroactive-attestation: {"version":1',
+            )
+            with self.assertRaisesRegex(RuntimeError, "unclosed aimba-retroactive-attestation"):
+                collect_squash_preserved_markers(str(repo), main_sha, bad_head)
+            fc_commits, fc_err = rtgu.resolve_open_pr_replay_commits(
+                str(repo), bad_head, main_sha, pr_number=1201, subject="feat: bad",
+            )
+            self.assertEqual(fc_commits, [])
+            self.assertIn("unclosed aimba-retroactive-attestation", fc_err or "")
+
+    # 13. [P1-3] rollback_unpaired_replayed_commits syncs caller landed_shas on both partial and full rollback
+    def test_13_rollback_syncs_caller_landed_shas_on_partial_and_full_rollback(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-pr2-p13-") as tmp:
+            repo, base_sha = _init_repo(Path(tmp))
+            _ok(repo, "checkout", "-b", "release/2026-12-18")
+            c1 = _commit(repo, {"u1.txt": "1\n"}, "feat: unit part 1 (#1301)")
+            c2 = _commit(repo, {"u2.txt": "2\n"}, "feat: unit part 2 (#1302)")
+            c3 = _commit(repo, {"solo.txt": "3\n"}, "feat: solo (#1303)")
+
+            u1 = {**_pr_item(1301, c1, [1350]), "atomic_unit_id": "unit:issue:1350"}
+            u2 = {**_pr_item(1302, c2, [1350]), "atomic_unit_id": "unit:issue:1350"}
+            u3 = {**_pr_item(1303, c3, [1351]), "atomic_unit_id": "unit:issue:1351"}
+            expected_units = collect_expected_atomic_units([u1, u2, u3])
+            run_git = lambda args: _run_git(repo, args)
+
+            # Case A: partial rollback (c2 failed -> c1 rolled back, c3 survives) -> landed_shas drops c1, keeps c3
+            landed_partial = {c1, c3}
+            _ok(repo, "checkout", "-B", "release-staging/p13", base_sha)
+            _base, replayed, _ej = rollback_unpaired_replayed_commits(
+                "release-staging/p13", base_sha, base_sha,
+                [u1, u3], [{"number": 1302, "commit": c2, "reason": "conflict"}],
+                initialize_staging_branch, run_git, {"convergence_ref": "release/2026-12-18"},
+                expected_units=expected_units, landed_shas=landed_partial,
+            )
+            self.assertEqual([it["pr_number"] for it in replayed], [1303])
+            self.assertEqual(landed_partial, {c3})
+
+            # Case B: full rollback (only c1 was replayed, c2 failed -> reset to main) -> landed_shas cleared!
+            landed_full = {c1}
+            _base2, replayed2, _ej2 = rollback_unpaired_replayed_commits(
+                "release-staging/p13", base_sha, base_sha,
+                [u1], [{"number": 1302, "commit": c2, "reason": "conflict"}],
+                initialize_staging_branch, run_git, {"convergence_ref": "release/2026-12-18"},
+                expected_units=expected_units, landed_shas=landed_full,
+            )
+            self.assertEqual(replayed2, [])
+            self.assertEqual(landed_full, set())
 
 
 if __name__ == "__main__":

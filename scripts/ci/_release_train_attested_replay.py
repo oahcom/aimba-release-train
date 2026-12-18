@@ -499,22 +499,32 @@ def rollback_unpaired_replayed_commits(
             extra_ejections.extend(step_ejections)
             cur_new_ejections = [*cur_new_ejections, *step_ejections]
         if not rollback_needed:
+            if isinstance(landed_shas, set) and cur_landed is not None:
+                landed_shas.clear()
+                landed_shas.update(cur_landed)
             return cur_base, cur_replayed, replay_ejections
         replay_ejections.extend(extra_ejections)
         if not safe_replayed:
             _reset_staging_to_main(staging_branch, main_sha, run_git, context="atomic rollback")
+            if isinstance(landed_shas, set):
+                landed_shas.clear()
             return main_sha, [], replay_ejections
         replay_kwargs = {**init_kwargs, "integration_ref": None, "has_unverified": True}
         if supports_landed_out and cur_landed is not None:
+            cur_landed.clear()
             replay_kwargs["landed_shas_out"] = cur_landed
         else:
             replay_kwargs.pop("landed_shas_out", None)
         cur_base, cur_replayed, cur_new_ejections = initialize_staging_branch_fn(
             staging_branch, main_sha, safe_replayed, run_git, **replay_kwargs,
         )
+        if cur_landed is not None and not supports_landed_out:
+            cur_landed = {_commit_sha_of(it) for it in cur_replayed if _commit_sha_of(it)}
         replay_ejections.extend(cur_new_ejections)
         cur_new_ejections = list(replay_ejections)
     _reset_staging_to_main(staging_branch, main_sha, run_git, context="bounded rollback")
+    if isinstance(landed_shas, set):
+        landed_shas.clear()
     return main_sha, [], replay_ejections
 
 

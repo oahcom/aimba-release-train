@@ -413,6 +413,23 @@ def _finalize_replayed_batch(
     return integrated_prs
 
 
+def _resolve_tail_pr_num(sha: str, *, get_subject: Callable[[str], str], get_pr_meta: Callable[[int], Any], resolve_pr_num: Callable[[str], Optional[int]]) -> Optional[int]:
+    """Resolve tail commit PR number; trust subject (#NNN) only when PR metadata matches sha."""
+    norm_sha = str(sha or "").strip().lower()
+    nums = extract_pr_numbers_from_commits([get_subject(sha)])
+    if nums:
+        try:
+            meta = get_pr_meta(nums[0])
+        except Exception:
+            meta = None
+        if isinstance(meta, dict):
+            mc = meta.get("mergeCommit")
+            mc_oid = str(mc.get("oid") or "").strip().lower() if isinstance(mc, dict) else ""
+            if norm_sha and norm_sha in (mc_oid, str(meta.get("headRefOid") or "").strip().lower()):
+                return nums[0]
+    return resolve_pr_num(sha)
+
+
 def audit_and_replay_integration_branch(
     gh: Any,
     repo: str,
@@ -548,11 +565,9 @@ def audit_and_replay_integration_branch(
         ejected=ejected, partial_batch=partial_batch, batch_state=batch_state,
         has_candidate_prs=has_candidate_prs,
     )
-    def resolve_tail_pr_num(sha: str) -> Optional[int]:
-        nums = extract_pr_numbers_from_commits([get_subject(sha)])
-        if nums:
-            return nums[0]
-        return resolve_pr_num(sha)
+    resolve_tail_pr_num = lambda s: _resolve_tail_pr_num(
+        s, get_subject=get_subject, get_pr_meta=get_pr_meta, resolve_pr_num=resolve_pr_num,
+    )
 
     remaining_isolated: List[Dict[str, Any]] = []
     integration_base_sha, replayed_integrated, replay_ejections = _initialize_and_top_up_staging_branch(

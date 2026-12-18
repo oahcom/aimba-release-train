@@ -737,6 +737,7 @@ def _top_up_replayed_slots(
     resolve_pr_num: Optional[Callable[[str], Optional[int]]] = None,
     expected_units: Optional[Dict[str, frozenset[str]]] = None,
     landed_shas: Optional[set[str]] = None,
+    prior_blocking_pool: Sequence[Any] = (),
 ) -> Optional[str]:
     """Keep scanning past replay/merge-tree failures so failed cherry-picks never consume max_commits slots."""
     from release_train_integration import replay_verified_commits
@@ -786,9 +787,17 @@ def _top_up_replayed_slots(
             ):
                 cursor -= len(raw_chunk)
                 break
-            prior_ej = [{"pr_number": e.get("number"), "commit": {"sha": e.get("commit")}} for e in replay_ejections if isinstance(e, dict)]
+            pool_shas = {
+                str((it.get("commit") or {}).get("sha") or "").strip().lower()
+                for it in prior_blocking_pool if isinstance(it, Mapping)
+            } - {""}
+            prior_ej = [
+                {"pr_number": e.get("number") if is_positive_int(e.get("number")) else None, "commit": {"sha": e.get("commit")}}
+                for e in (*replay_ejections, *(ejected or ()))
+                if isinstance(e, Mapping) and str(e.get("commit") or "").strip().lower() not in pool_shas
+            ]
             ok_unit, tagged_more = check_top_up_atomic_units(
-                more_verified, [*more_unverified, *prior_ej], pending[cursor:],
+                more_verified, [*more_unverified, *prior_blocking_pool, *prior_ej], pending[cursor:],
                 need=need, repo_name=repo_name, resolve_pr_num=resolve_pr_num, get_pr_meta=get_pr_meta,
             )
             if not ok_unit:
@@ -965,6 +974,7 @@ def _initialize_and_top_up_staging_branch(
             initialize_staging_branch_fn=initialize_staging_branch_fn, init_kwargs=init_kwargs,
             is_bridge=is_bridge, repo_name=repo_name, get_pr_meta=get_pr_meta,
             resolve_pr_num=resolve_pr_num, expected_units=expected_units, landed_shas=landed_shas,
+            prior_blocking_pool=(*remaining_isolated, *remaining_unverified, *((batch_state or {}).get("blocked_attestor_ledger") or ())),
         )
         if new_head:
             integration_base_sha = new_head
