@@ -91,7 +91,7 @@ class TestReleaseTrainTurboSupervisor(unittest.TestCase):
 
     def test_04_partial_batch_with_remaining_eligible_prs_retries_immediately(self) -> None:
         payload = json.dumps({
-            "status": "blocked", "promoted": False, "partial_batch": True,
+            "status": "blocked", "promoted": True, "partial_batch": True,
             "accepted_prs": [101],
             "main_before": "a" * 40, "main_after": "a" * 40,
             "retry_class": "progress", "retry_after_seconds": 0, "blocker_kind": "none",
@@ -1229,7 +1229,7 @@ class TestReleaseTrainTurboSupervisor(unittest.TestCase):
         })
         partial_payload = json.dumps({
             "status": "blocked",
-            "promoted": False,
+            "promoted": True,
             "partial_batch": True,
             "accepted_prs": [101],
             "retry_class": "progress",

@@ -14,9 +14,9 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 from _release_train_issue_bundle import (
+    _same_issue_bundle_members,
     build_unified_atomic_units,
     collect_expected_atomic_units,
-    find_same_issue_bundle_reconciler,
 )
 from release_train_convergence import enforce_replayed_pair_atomicity
 from release_train_git_utils import (
@@ -364,7 +364,7 @@ class TestIssueBundleConflictReconciliation(unittest.TestCase):
             self.assertFalse((work / "from_a.txt").exists())
 
     def test_self_match_and_malformed_bundle_ids_rejected(self) -> None:
-        """Negative: find_same_issue_bundle_reconciler rejects self-match and malformed bundle IDs."""
+        """Negative: _same_issue_bundle_members rejects self-match and malformed bundle IDs."""
         sha_a = "a" * 40
         sha_b = "b" * 40
         base_a: Dict[str, Any] = {
@@ -382,13 +382,8 @@ class TestIssueBundleConflictReconciliation(unittest.TestCase):
             "issue_bundle_issues": [900],
         }
         always_ok = lambda _item, _sha: True
-        all_files = lambda _sha, _run_git: {"shared.txt"}
-        noop_git = lambda _args: subprocess.CompletedProcess([], 0, "", "")
 
-        self.assertIsNone(find_same_issue_bundle_reconciler(
-            base_a, {"shared.txt"}, [base_a], noop_git,
-            has_verified_evidence_fn=always_ok, changed_files_fn=all_files,
-        ))
+        self.assertEqual(_same_issue_bundle_members(base_a, [base_a], always_ok), [])
         for bad_patch in (
             {"atomic_unit_id": "unit:solo:pr:601"},
             {"issue_bundle_id": "bad:900"},
@@ -397,10 +392,7 @@ class TestIssueBundleConflictReconciliation(unittest.TestCase):
             cur = {**base_a, **bad_patch}
             later = {**valid_b, **bad_patch}
             with self.subTest(bad_patch=bad_patch):
-                self.assertIsNone(find_same_issue_bundle_reconciler(
-                    cur, {"shared.txt"}, [later], noop_git,
-                    has_verified_evidence_fn=always_ok, changed_files_fn=all_files,
-                ))
+                self.assertEqual(_same_issue_bundle_members(cur, [later], always_ok), [])
 
     def test_missing_ancestor_never_reconciled_for_same_issue_bundle(self) -> None:
         """Negative: missing_ancestor=True short-circuits before same-issue reconciliation."""
@@ -502,7 +494,7 @@ class TestIssueBundleConflictReconciliation(unittest.TestCase):
             self.assertFalse((work / "from_a.txt").exists())
 
     def test_undigested_bundle_metadata_rejected_by_reconciler(self) -> None:
-        """P1-2: Missing or mismatched verified_pr_body_sha256 rejects bundle reconciliation."""
+        """P1-2: Missing or mismatched verified_pr_body_sha256 rejects bundle membership."""
         sha_a = "a" * 40
         sha_b = "b" * 40
         item_a = _make_verified_pr_item(sha_a, 821, 557)
@@ -511,12 +503,54 @@ class TestIssueBundleConflictReconciliation(unittest.TestCase):
         item_a["issue_bundle_id"] = item_b["issue_bundle_id"] = "issue:557"
         item_a["issue_bundle_issues"] = item_b["issue_bundle_issues"] = [557]
         item_b["review_evidence"]["verified_pr_body_sha256"] = "0" * 64
-        noop_git = lambda _args: subprocess.CompletedProcess([], 0, "", "")
-        self.assertIsNone(find_same_issue_bundle_reconciler(
-            item_a, {"shared.txt"}, [item_b], noop_git,
-            has_verified_evidence_fn=lambda _it, _s: True,
-            changed_files_fn=lambda _s, _rg: {"shared.txt"},
-        ))
+        self.assertEqual(_same_issue_bundle_members(item_a, [item_b], lambda _it, _s: True), [])
+
+    def test_combine_same_issue_bundle_preserves_governance_markers(self) -> None:
+        """P1: try_combine_same_issue_bundle_replay preserves supersedes and attestation markers."""
+        with tempfile.TemporaryDirectory(prefix="art-414-markers-") as td:
+            work, _ = _init_repo(Path(td))
+            _git_ok(work, "checkout", "-b", "release/2026-12-19")
+            superseded_sha = "1" * 40
+            (work / "shared.txt").write_text("pr-a-shared\n", encoding="utf-8")
+            (work / "dep.txt").write_text("a-base\n", encoding="utf-8")
+            _git_ok(work, "add", "shared.txt", "dep.txt")
+            _git_ok(
+                work, "commit", "-m",
+                f"feat: pr A (#831)\n\nAimba-Supersedes-Commit: {superseded_sha}\n",
+            )
+            sha_a = _git_ok(work, "rev-parse", "HEAD")
+
+            attestation = (
+                '<!-- aimba-retroactive-attestation: {"pr_number": 832, '
+                '"head_sha": "' + ("2" * 40) + '"} -->'
+            )
+            (work / "shared.txt").write_text("main-hotfix-shared\n", encoding="utf-8")
+            (work / "dep.txt").write_text("a-base\nb-on-top-of-a\n", encoding="utf-8")
+            _git_ok(work, "add", "shared.txt", "dep.txt")
+            _git_ok(
+                work, "commit", "-m",
+                f"fix: pr B (#832)\n\n{attestation}\nAimba-Supersedes-Commit: {superseded_sha}\n",
+            )
+            sha_b = _git_ok(work, "rev-parse", "HEAD")
+
+            _git_ok(work, "checkout", "main")
+            (work / "shared.txt").write_text("main-hotfix-shared\n", encoding="utf-8")
+            _git_ok(work, "add", "shared.txt")
+            _git_ok(work, "commit", "-m", "fix: main hotfix")
+            _git_ok(work, "checkout", "-b", "staging")
+
+            item_a = _make_verified_pr_item(sha_a, 831, 558)
+            item_b = _make_verified_pr_item(sha_b, 832, 558)
+            bundled, _ = build_unified_atomic_units([item_a, item_b], [], REPO)
+            replayed, ejected = replay_verified_commits(
+                bundled, lambda args: _git(work, *args), convergence_ref="release/2026-12-19",
+            )
+            self.assertEqual(ejected, [])
+            self.assertEqual([r["pr_number"] for r in replayed], [831, 832])
+            msg = _git_ok(work, "show", "-s", "--format=%B", "HEAD")
+            self.assertIn(f"Aimba-Supersedes-Commit: {superseded_sha}", msg)
+            self.assertEqual(msg.count(f"Aimba-Supersedes-Commit: {superseded_sha}"), 1)
+            self.assertIn(attestation, msg)
 
     def test_unclosed_supersedes_html_marker_fails_closed(self) -> None:
         """P2-2: collect_squash_preserved_markers fails closed on unclosed aimba-supersedes-commit."""
@@ -555,6 +589,11 @@ class TestIssueBundleConflictReconciliation(unittest.TestCase):
         ok, err = validate_supersedes_prompt_bindings(f"Review PR #123 for {REPO}", [victim], role="reviewer_1", sid="s1")
         self.assertFalse(ok)
         self.assertIn(victim, err)
+        ok_adj, err_adj = validate_supersedes_prompt_bindings(
+            f"Review PR #123 supersedes 0{victim} for {REPO}", [victim], role="reviewer_1", sid="s1",
+        )
+        self.assertFalse(ok_adj)
+        self.assertIn(victim, err_adj)
         ok2, _ = validate_supersedes_prompt_bindings(f"Review PR #123 supersedes {victim} for {REPO}", [victim], role="reviewer_1", sid="s1")
         self.assertTrue(ok2)
 

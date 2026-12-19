@@ -42,7 +42,7 @@ try:
     from scripts.ci._release_train_issue_bundle import try_fold_same_issue_bundle_after_conflict
     from scripts.ci._release_train_conflict_reconciliation import (_credit_shas_for, _has_verifiable_non_retroactive_evidence,
         _changed_files_for_commit, _extract_superseded_commit_refs,
-        _extract_verified_pr_body, _has_verifiable_non_retroactive_evidence,
+        _extract_verified_pr_body,
         _item_commit_sha,
         _matches_commit_sha,
         _path_exists_in_ref,
@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     from _release_train_issue_bundle import try_fold_same_issue_bundle_after_conflict  # type: ignore[no-redef]
     from _release_train_conflict_reconciliation import (_credit_shas_for, _has_verifiable_non_retroactive_evidence,  # type: ignore[no-redef]
         _changed_files_for_commit, _extract_superseded_commit_refs,
-        _extract_verified_pr_body, _has_verifiable_non_retroactive_evidence,
+        _extract_verified_pr_body,
         _item_commit_sha,
         _matches_commit_sha,
         _path_exists_in_ref,

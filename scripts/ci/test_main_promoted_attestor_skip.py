@@ -77,6 +77,11 @@ class TestMainPromotedAttestorSkip(unittest.TestCase):
         # Short / non-hex tokens fail closed.
         self.assertEqual(parse_supersedes_commit_refs("Aimba-Supersedes-Commit: 27cfd2cf2da0"), frozenset())
         self.assertEqual(parse_supersedes_commit_refs(f"Aimba-Supersedes-Commit: {sha1.upper()}"), frozenset())
+        # A malformed non-hex marker co-occurring with a valid marker must fail closed on the whole message.
+        mixed_trailer = f"Aimba-Supersedes-Commit: {sha1}\nAimba-Supersedes-Commit: not-a-sha\n"
+        self.assertEqual(parse_supersedes_commit_refs(mixed_trailer), frozenset())
+        mixed_html = f"<!-- aimba-supersedes-commit: {sha1} -->\n<!-- aimba-supersedes-commit: zzz-bad -->\n"
+        self.assertEqual(parse_supersedes_commit_refs(mixed_html), frozenset())
 
     def test_cycle2_cherry_picked_attestor_in_already_replayed_clears_bare_commit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
