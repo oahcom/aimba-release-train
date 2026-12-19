@@ -1,6 +1,7 @@
 """Cohesive integration-branch replay helpers for release_train_selection.py."""
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -553,12 +554,15 @@ def _audit_with_isolation_slot_budget(
         run_audit_fn, commit_shas, pending_auditable[len(commit_shas):] if partial_batch else (),
     )
     skipped_in_audit = len(verified) + len(unverified) < len(commit_shas)
-    do_scan = partial_batch and effective_max > 0 and len(verified) < effective_max and (
-        (isolate_unverified and unverified) or skipped_in_audit
-    )
+    only_excluded = bool(unverified) and all(isinstance(u, dict) and (u.get("structural_skip") or u.get("blocked_attestor")) for u in unverified)
+    do_scan = partial_batch and effective_max > 0 and len(verified) < effective_max and ((isolate_unverified and unverified) or skipped_in_audit or only_excluded)
     if do_scan:
         cursor = len(commit_shas)
-        max_scan = len(pending_auditable) if skipped_in_audit else min(len(pending_auditable), effective_max * 3)
+        default_scan_cap = max(effective_max * 20, 600)
+        raw_scan_cap = os.environ.get("RELEASE_TRAIN_MAX_ISOLATION_SCAN", "").strip()
+        parsed_cap = int(raw_scan_cap) if re.fullmatch(r"[0-9]+", raw_scan_cap) and int(raw_scan_cap) > 0 else default_scan_cap
+        scan_cap = max(effective_max, min(5000, parsed_cap))
+        max_scan = min(len(pending_auditable), scan_cap)
         while cursor < max_scan and len(verified) < effective_max:
             need = effective_max - len(verified)
             next_end = min(max_scan, cursor + need)
@@ -569,9 +573,9 @@ def _audit_with_isolation_slot_budget(
             verified, unverified = _invoke_run_audit_with_tail(
                 run_audit_fn, commit_shas, pending_auditable[len(commit_shas):],
             )
-            if len(verified) + len(unverified) < len(commit_shas):
-                max_scan = len(pending_auditable)
             cursor = len(commit_shas)
+            if not isolate_unverified and not all(isinstance(u, dict) and (u.get("structural_skip") or u.get("blocked_attestor")) for u in unverified):
+                break
 
         partial_batch = len(commit_shas) < len(pending_auditable)
         cut_sha = commit_shas[-1] if partial_batch else None
@@ -956,7 +960,9 @@ def _initialize_and_top_up_staging_branch(
     if merge_replay_cap_deferred(cap_deferred, replay_cap_deferred, replayed_integrated, batch_state):
         partial_batch, aligned_cut_ref = True, None
     has_deferred_units = bool((batch_state or {}).get("deferred_issue_bundle_commits"))
-    if effective_max > 0 and (replay_ejections or has_deferred_units) and len(replayed_integrated) < effective_max and not cap_deferred:
+    pending_cnt = sum(1 for s in raw_commit_shas if s not in already_replayed_shas and not (is_bridge is not None and is_bridge(s)))
+    has_slot_shortfall = commit_shas_count < pending_cnt and (len(replayed_integrated) < len(verified_integrated) or (isolate_unverified and len(replayed_integrated) < effective_max))
+    if effective_max > 0 and (replay_ejections or has_deferred_units or has_slot_shortfall) and len(replayed_integrated) < effective_max and not cap_deferred:
         if "convergence_ref" in init_kwargs:
             init_kwargs["convergence_ref"] = integration_ref
         new_head = _top_up_replayed_slots(

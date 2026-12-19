@@ -494,12 +494,12 @@ def audit_and_replay_integration_branch(
         ) is not None,
     )
     issue_verifier = make_github_issue_verifier(gh)
-    verify_integrated_pr = lambda meta: _verify_integrated_pr_evidence(
-        meta, gh=gh, repo=repo, tmpdir=tmpdir,
+    verify_integrated_pr = lambda meta: lookup_cache.verify_pr_evidence(meta, lambda m: _verify_integrated_pr_evidence(
+        m, gh=gh, repo=repo, tmpdir=tmpdir,
         verify_review_evidence_fn=verify_review_evidence_fn,
         integration_sess_verifier=integration_sess_verifier,
         issue_verifier=issue_verifier,
-    )
+    ))
     audit_kwargs = {
         "repo_dir": tmpdir,
         "fetch_commit": lambda sha: gh._git_remote(["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir),

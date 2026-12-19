@@ -197,6 +197,7 @@ class IntegrationLookupCache:
         self._resolved_pr: Dict[str, Optional[int]] = {}
         self._subjects: Dict[str, str] = {}
         self._zero_diff_bridge: Dict[str, bool] = {}
+        self._pr_evidence: Dict[Tuple[int, str], Tuple[bool, str]] = {}
 
     def get_pr_metadata(self, pr_number: int, fetcher: Callable[[int], Any]) -> Any:
         if not is_positive_int(pr_number):
@@ -239,6 +240,16 @@ class IntegrationLookupCache:
         if key not in self._zero_diff_bridge:
             self._zero_diff_bridge[key] = bool(checker(commit_sha))
         return self._zero_diff_bridge[key]
+
+    def verify_pr_evidence(self, meta: Any, verifier: Callable[[Any], Tuple[bool, str]]) -> Tuple[bool, str]:
+        pr_num = meta.get("number") if isinstance(meta, dict) else None
+        head_sha = str(meta.get("headRefOid") or "").strip().lower() if isinstance(meta, dict) else ""
+        if not (is_positive_int(pr_num) and head_sha):
+            return verifier(meta)
+        key = (int(pr_num), head_sha)
+        if key not in self._pr_evidence:
+            self._pr_evidence[key] = verifier(meta)
+        return self._pr_evidence[key]
 
 
 def enrich_prs_parallel(
