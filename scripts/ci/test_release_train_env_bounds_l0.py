@@ -311,6 +311,7 @@ class BoundedEnvParamsL0Test(unittest.TestCase):
             self.assertIsNotNone(proc2.poll())
             self._wait_pgid_and_pid_dead(proc2.pid, gc2)
             self.assertIn(sig_guard.ENV_SIGNAL_GUARD_SIGKILL_WAIT_SECONDS, stderr_buf.getvalue())
+            self.assertIn(sig_guard.ENV_SIGNAL_GUARD_PGID_REAP_SECONDS, stderr_buf.getvalue())
         finally:
             try:
                 os.killpg(proc2.pid, signal.SIGKILL)
@@ -320,6 +321,203 @@ class BoundedEnvParamsL0Test(unittest.TestCase):
                 proc2.wait(timeout=1.0)
             except subprocess.TimeoutExpired:
                 pass
+
+        # 3. ChildProcessRegistry.terminate_all with all three teardown env vars mutated to nan (no explicit overrides)
+        proc3 = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            process_group=0,
+        )
+        try:
+            registry3 = sig_guard.ChildProcessRegistry()
+            registry3.register(proc3, pgid=proc3.pid)
+            mutated_all = {
+                sig_guard.ENV_CHILD_TERMINATE_GRACE_SECONDS: "nan",
+                sig_guard.ENV_SIGNAL_GUARD_SIGKILL_WAIT_SECONDS: "nan",
+                sig_guard.ENV_SIGNAL_GUARD_PGID_REAP_SECONDS: "nan",
+            }
+            stderr_buf3 = io.StringIO()
+            with mock.patch.dict(os.environ, mutated_all, clear=False), contextlib.redirect_stderr(stderr_buf3):
+                terminated3 = registry3.terminate_all()
+            self.assertEqual(terminated3, 1)
+            self.assertEqual(registry3.active_pids(), set())
+            self.assertIsNotNone(proc3.poll())
+            self.assertFalse(sig_guard._pgid_is_alive(proc3.pid))
+            err3 = stderr_buf3.getvalue()
+            self.assertIn(sig_guard.ENV_CHILD_TERMINATE_GRACE_SECONDS, err3)
+            self.assertIn(sig_guard.ENV_SIGNAL_GUARD_SIGKILL_WAIT_SECONDS, err3)
+            self.assertIn(sig_guard.ENV_SIGNAL_GUARD_PGID_REAP_SECONDS, err3)
+        finally:
+            try:
+                os.killpg(proc3.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                proc3.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+
+    def _spawn_leader_exits_grandchild_survives(self, pid_file: Path) -> tuple[subprocess.Popen[str], int]:
+        child_code = (
+            "import pathlib, subprocess, sys\n"
+            "gc = subprocess.Popen([\n"
+            "    sys.executable, '-c',\n"
+            "    'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'\n"
+            "])\n"
+            "pathlib.Path(sys.argv[1]).write_text(str(gc.pid), encoding='utf-8')\n"
+            "sys.exit(0)\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", child_code, str(pid_file)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            process_group=0,
+        )
+        self.assertEqual(proc.wait(timeout=5.0), 0)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if pid_file.is_file():
+                raw = pid_file.read_text(encoding="utf-8").strip()
+                if raw.isdigit():
+                    return proc, int(raw)
+            time.sleep(0.02)
+        raise AssertionError("grandchild pid file was not written in time")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process groups required")
+    def test_terminate_all_reaps_multiple_groups_where_leader_exits_and_grandchild_survives(self) -> None:
+        spawned: list[tuple[subprocess.Popen[str], int]] = []
+        registry = sig_guard.ChildProcessRegistry()
+        try:
+            for idx in range(3):
+                proc, gc_pid = self._spawn_leader_exits_grandchild_survives(self.tmp / f"orphan_gc_{idx}.pid")
+                self.assertIsNotNone(proc.poll())
+                self.assertTrue(sig_guard._pgid_is_alive(proc.pid))
+                registry.register(proc, pgid=proc.pid)
+                spawned.append((proc, gc_pid))
+
+            terminated = registry.terminate_all(
+                grace_seconds=0.2,
+                sigkill_wait_seconds=0.5,
+                pgid_reap_seconds=0.5,
+            )
+            self.assertEqual(terminated, 3)
+            self.assertEqual(registry.active_pids(), set())
+            for proc, gc_pid in spawned:
+                self._wait_pgid_and_pid_dead(proc.pid, gc_pid)
+        finally:
+            for proc, _gc_pid in spawned:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process groups required")
+    def test_terminate_all_enforces_shared_deadline_across_multiple_groups(self) -> None:
+        class _UnkillableProc:
+            def __init__(self, pid: int) -> None:
+                self.pid = pid
+
+            def poll(self) -> None:
+                return None
+
+            def terminate(self) -> None:
+                pass
+
+            def kill(self) -> None:
+                pass
+
+            def wait(self, timeout: float | None = None) -> int:
+                sleep_for = 0.05 if timeout is None else max(0.0, timeout)
+                time.sleep(sleep_for)
+                raise subprocess.TimeoutExpired(cmd="stub", timeout=sleep_for)
+
+        registry = sig_guard.ChildProcessRegistry()
+        fake_pids = {900001, 900002, 900003, 900004}
+        for pid in sorted(fake_pids):
+            registry.register(_UnkillableProc(pid), pgid=pid)  # type: ignore[arg-type]
+
+        stderr_buf = io.StringIO()
+        t0 = time.monotonic()
+        with (
+            mock.patch.object(sig_guard, "_pgid_is_alive", return_value=True),
+            mock.patch.object(sig_guard, "_kill_pgid_best_effort"),
+            contextlib.redirect_stderr(stderr_buf),
+        ):
+            with self.assertRaises(sig_guard.UnreapedChildProcessError) as ctx:
+                registry.terminate_all(
+                    grace_seconds=0.2,
+                    sigkill_wait_seconds=0.4,
+                    pgid_reap_seconds=0.1,
+                )
+        elapsed = time.monotonic() - t0
+
+        # Shared budget is 0.2 (grace) + 0.5 (sigkill_wait + pgid_reap) = 0.7s,
+        # strictly less than sequential 4 * 0.4s = 1.6s.
+        self.assertGreaterEqual(elapsed, 0.45)
+        self.assertLess(elapsed, 1.3)
+        self.assertIsInstance(ctx.exception, RuntimeError)
+        self.assertEqual(registry.active_pids(), fake_pids)
+        err_text = stderr_buf.getvalue()
+        self.assertIn("4/4", err_text)
+        for pid in fake_pids:
+            self.assertIn(f"pid={pid}", err_text)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process groups required")
+    def test_terminate_all_keeps_unreaped_pgid_tracked_and_raises_while_reaping_clean_group(self) -> None:
+        proc_ok, gc_ok = self._spawn_real_pgid_with_grandchild(self.tmp / "ok_gc.pid")
+        proc_stuck, gc_stuck = self._spawn_real_pgid_with_grandchild(self.tmp / "stuck_gc.pid")
+        real_pgid_is_alive = sig_guard._pgid_is_alive
+
+        def _fake_pgid_is_alive(pgid: int) -> bool:
+            if pgid == proc_stuck.pid:
+                return True
+            return real_pgid_is_alive(pgid)
+
+        registry = sig_guard.ChildProcessRegistry()
+        registry.register(proc_ok, pgid=proc_ok.pid)
+        registry.register(proc_stuck, pgid=proc_stuck.pid)
+
+        stderr_buf = io.StringIO()
+        try:
+            with (
+                mock.patch.object(sig_guard, "_pgid_is_alive", side_effect=_fake_pgid_is_alive),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                with self.assertRaises(sig_guard.UnreapedChildProcessError):
+                    registry.terminate_all(
+                        grace_seconds=0.2,
+                        sigkill_wait_seconds=0.15,
+                        pgid_reap_seconds=0.1,
+                    )
+            self.assertEqual(registry.active_pids(), {proc_stuck.pid})
+            self.assertIsNotNone(proc_ok.poll())
+            self._wait_pgid_and_pid_dead(proc_ok.pid, gc_ok)
+            err_text = stderr_buf.getvalue()
+            self.assertIn(f"pid={proc_stuck.pid}", err_text)
+            self.assertIn("pgid_alive=True", err_text)
+        finally:
+            for proc, gc_pid in ((proc_ok, gc_ok), (proc_stuck, gc_stuck)):
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+                try:
+                    os.kill(gc_pid, signal.SIGKILL)
+                except OSError:
+                    pass
 
     def test_max_commits_per_batch_upper_bound_fail_closed(self) -> None:
         self.assertEqual(sel.resolve_max_commits(0), 0)
