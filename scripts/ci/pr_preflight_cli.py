@@ -17,7 +17,9 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -51,6 +53,7 @@ from scripts.ci.release_train_common import VALID_EVAL_PROVIDERS
 from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
 from scripts.ci.release_train_evidence import DEFAULT_SESSION_DB, _owner_prompt_matches
 from scripts.ci.release_train_receipt_ledger import receipts_db_path_for
+from scripts.ci._release_train_auto_merge_helpers import _resolve_bounded_int
 from scripts.ci.owner_gate_state import (
     PreDispatchBudgetExhaustedError,
     _DISPATCH_SESSION_RE,
@@ -61,6 +64,24 @@ from scripts.ci.owner_gate_state import (
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _UNSAFE_REF_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\s]")
 DEFAULT_EVAL_PROVIDER = "gemini_with_chatgpt_fallback"
+DEFAULT_PREFLIGHT_MAX_WORKERS = 4
+MAX_ALLOWED_PREFLIGHT_MAX_WORKERS = 16
+PREFLIGHT_MAX_WORKERS_ENV = "AIMBA_PREFLIGHT_MAX_WORKERS"
+
+
+def resolve_preflight_max_workers(
+    max_workers: int | None = None,
+    *,
+    env: Mapping[str, Any] | None = None,
+) -> int:
+    return _resolve_bounded_int(
+        max_workers,
+        env_var=PREFLIGHT_MAX_WORKERS_ENV,
+        default=DEFAULT_PREFLIGHT_MAX_WORKERS,
+        min_value=1,
+        max_value=MAX_ALLOWED_PREFLIGHT_MAX_WORKERS,
+        env=env,
+    )
 
 
 def _resolve_eval_provider(
@@ -627,6 +648,7 @@ def dispatch_preflight_prompts(
     clock_fn: Callable[[], float] = time.monotonic,
     shutdown_deadline_fn: Callable[[], float | None] | None = None,
     grace_seconds: float | None = None,
+    max_workers: int | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Optional live dispatch of preflight prompts via an external eval command (strictly read-only; never writes receipts)."""
     argv = shlex.split(eval_cmd)
@@ -651,9 +673,12 @@ def dispatch_preflight_prompts(
         proc_env["AIMBA_EXPECTED_MAIN_SHA"] = effective_main_sha
     proc_env["AIMBA_EVAL_PROVIDER"] = _resolve_eval_provider(provider, env=proc_env)
 
-    outputs: dict[str, dict[str, Any]] = {}
-    any_live_dispatched = False
-    for key, entry in (plan.get("prompts") or {}).items():
+    prompts_map = plan.get("prompts") or {}
+    prompt_keys = list(prompts_map.keys())
+    results_by_key: dict[str, dict[str, Any]] = {}
+    pending: list[tuple[str, Mapping[str, Any]]] = []
+    for key in prompt_keys:
+        entry = prompts_map[key]
         if stop_requested_fn is not None and stop_requested_fn():
             raise InterruptedError("stop requested before preflight dispatch")
         if "owner" in entry and isinstance(reusable_receipts, Mapping):
@@ -667,34 +692,44 @@ def dispatch_preflight_prompts(
                 and str(reused.get("verdict") or "").strip().upper() == "APPROVE"
                 and str(reused.get("session_id") or "").strip()
             ):
-                outputs[key] = {
-                    "returncode": 0,
-                    "stdout": "",
-                    "stderr": "",
+                results_by_key[key] = {
+                    "returncode": 0, "stdout": "", "stderr": "",
                     "verified_conversation_id": str(reused["session_id"]).strip(),
-                    "receipt_persisted": True,
-                    "receipt_status": "reused",
-                    "reused": True,
-                    "reused_via": str(reused.get("via") or "receipts"),
-                    "validation_ok": True,
-                    "validation_reason": "reused verified APPROVE receipt",
-                    "verdict": "APPROVE",
-                    "summary": "",
+                    "receipt_persisted": True, "receipt_status": "reused",
+                    "reused": True, "reused_via": str(reused.get("via") or "receipts"),
+                    "validation_ok": True, "validation_reason": "reused verified APPROVE receipt",
+                    "verdict": "APPROVE", "summary": "",
                 }
                 continue
+        pending.append((key, entry))
+
+    any_live_dispatched = threading.Event()
+    local_abort = threading.Event()
+
+    def _worker_stop_requested() -> bool:
+        if local_abort.is_set():
+            return True
+        if stop_requested_fn is not None and stop_requested_fn():
+            local_abort.set()
+            return True
+        return False
+
+    def _run_one(key: str, entry: Mapping[str, Any]) -> dict[str, Any]:
+        if _worker_stop_requested():
+            raise InterruptedError("stop requested before preflight dispatch")
         prompt_text = str(entry["prompt"])
         acquired = False
         try:
             if dispatch_semaphore is not None:
                 acquired = _acquire_semaphore_interruptible(
                     dispatch_semaphore,
-                    stop_requested_fn=stop_requested_fn,
+                    stop_requested_fn=_worker_stop_requested,
                     deadline_monotonic=deadline_monotonic,
                     clock_fn=clock_fn,
                 )
             if submit_stagger_fn is not None:
                 submit_stagger_fn()
-            if stop_requested_fn is not None and stop_requested_fn():
+            if _worker_stop_requested():
                 raise InterruptedError("stop requested before preflight dispatch")
             attempt_timeout: int | float = eff_timeout
             if deadline_monotonic is not None:
@@ -704,17 +739,15 @@ def dispatch_preflight_prompts(
                         f"cycle deadline budget exhausted before preflight dispatch ({remaining:.1f}s remaining)"
                     )
                 attempt_timeout = min(float(eff_timeout), remaining)
-            any_live_dispatched = True
+            any_live_dispatched.set()
             if stop_requested_fn is not None:
                 try:
                     from scripts.ci._release_train_turbo_helpers import run_interruptible_subprocess
                 except ImportError:
                     from _release_train_turbo_helpers import run_interruptible_subprocess  # type: ignore[no-redef]
                 run_kw: dict[str, Any] = {
-                    "input_text": prompt_text,
-                    "timeout_seconds": attempt_timeout,
-                    "env": proc_env,
-                    "stop_requested_fn": stop_requested_fn,
+                    "input_text": prompt_text, "timeout_seconds": attempt_timeout,
+                    "env": proc_env, "stop_requested_fn": _worker_stop_requested,
                 }
                 if shutdown_deadline_fn is not None:
                     run_kw["shutdown_deadline_fn"] = shutdown_deadline_fn
@@ -724,8 +757,12 @@ def dispatch_preflight_prompts(
             else:
                 proc = subprocess.run(argv, input=prompt_text, capture_output=True, text=True, timeout=attempt_timeout, check=False, env=proc_env)
         except PreDispatchBudgetExhaustedError as exc:
-            if any_live_dispatched:
+            local_abort.set()
+            if any_live_dispatched.is_set():
                 raise TimeoutError(str(exc)) from exc
+            raise
+        except BaseException:
+            local_abort.set()
             raise
         finally:
             if acquired:
@@ -733,26 +770,56 @@ def dispatch_preflight_prompts(
         m_sid = _DISPATCH_SESSION_RE.search(proc.stderr or "")
         sid = m_sid.group(1) if m_sid else None
         result: dict[str, Any] = {
-            "returncode": proc.returncode,
-            "stdout": proc.stdout,
-            "stderr": proc.stderr[:2000],
-            "verified_conversation_id": sid,
-            "receipt_persisted": False,
+            "returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr[:2000],
+            "verified_conversation_id": sid, "receipt_persisted": False,
         }
         if "owner" in entry:
             result.update(
                 _validate_owner_dispatch(
-                    entry=entry,
-                    prompt_text=prompt_text,
-                    head_sha=head_sha,
-                    chief_owner=chief_owner,
-                    returncode=proc.returncode,
-                    stdout=proc.stdout,
-                    session_id=sid,
+                    entry=entry, prompt_text=prompt_text, head_sha=head_sha,
+                    chief_owner=chief_owner, returncode=proc.returncode, stdout=proc.stdout, session_id=sid,
                 )
             )
-        outputs[key] = result
-    return outputs
+        return result
+
+    effective_workers = resolve_preflight_max_workers(max_workers, env=proc_env)
+    if len(pending) > 1 and effective_workers > 1:
+        workers = min(effective_workers, len(pending))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            fut_to_key = {pool.submit(_run_one, key, entry): key for key, entry in pending}
+            first_err: BaseException | None = None
+            all_futs = tuple(fut_to_key)
+            try:
+                for fut in as_completed(fut_to_key):
+                    if fut.cancelled():
+                        continue
+                    try:
+                        results_by_key[fut_to_key[fut]] = fut.result()
+                    except BaseException as exc:
+                        local_abort.set()
+                        if first_err is None or (
+                            isinstance(first_err, InterruptedError)
+                            and not isinstance(exc, InterruptedError)
+                            and not (stop_requested_fn is not None and stop_requested_fn())
+                        ):
+                            first_err = exc
+                        for f in all_futs:
+                            if f is not fut:
+                                f.cancel()
+            except BaseException:
+                local_abort.set()
+                for f in all_futs:
+                    f.cancel()
+                raise
+        if first_err is not None:
+            if isinstance(first_err, PreDispatchBudgetExhaustedError) and any_live_dispatched.is_set():
+                raise TimeoutError(str(first_err)) from first_err
+            raise first_err
+    else:
+        for key, entry in pending:
+            results_by_key[key] = _run_one(key, entry)
+
+    return {k: results_by_key[k] for k in prompt_keys if k in results_by_key}
 
 
 def _dispatch_succeeded(dispatch_results: Mapping[str, Mapping[str, Any]]) -> bool:
@@ -794,6 +861,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--session-db", default=_resolve_default_session_db(),
         help="Read-only path to so-mcp SQLite DB for checking reusable Stage 1 Owner receipts (never written)",
     )
+    parser.add_argument("--max-workers", type=int, default=None, help="Max concurrent preflight dispatch workers (default: AIMBA_PREFLIGHT_MAX_WORKERS or 4, cap 16)")
     parser.add_argument("--include-prompts", action="store_true", help="Include full prompt text in JSON output")
     args = parser.parse_args(argv)
     if args.strict_orphans and args.allow_orphan_paths:
@@ -846,6 +914,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             plan,
             eval_cmd=args.eval_cmd,
             provider=resolved_provider,
+            max_workers=args.max_workers,
         )
         dispatch_ok = _dispatch_succeeded(plan["dispatch_results"])
 

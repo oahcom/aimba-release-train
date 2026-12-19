@@ -57,7 +57,7 @@ from scripts.ci.owner_gate_state import (
     is_eligible_release_pr, is_transient_dispatch_result as _is_transient_dispatch_result,
     mark_attempt_outcome_with_lock, release_reserved_attempt_on_transient_error_with_lock,
     release_reserved_attempt_with_lock, resolve_max_concurrent_prs, resolve_max_in_flight_dispatches,
-    resolve_max_prs_per_cycle, resolve_owner_gate_dispatch_timeout, resolve_submit_stagger_seconds,
+    resolve_max_prs_per_cycle, resolve_owner_gate_dispatch_timeout, resolve_owner_max_workers, resolve_submit_stagger_seconds,
     resolve_time_budget_seconds, resolve_trusted_logins,
     run_github_write_with_retry as _run_github_write_with_retry, strip_markdown_non_prose,
     try_reserve_attempt_with_lock, verify_trusted_p0_hotfix_actor,
@@ -636,7 +636,7 @@ def collect_cmd_owner_approvals(
     pr_worker_sessions: Sequence[str], approval_diagnostics: List[Dict[str, Any]],
     verify_owner_session_fn: Callable[..., Tuple[bool, str]],
     find_verified_owner_session_fn: Callable[..., Optional[Any]],
-    owner_max_workers: int, owner_retry_attempts: int, owner_retry_delay_seconds: float,
+    owner_max_workers: int | None, owner_retry_attempts: int, owner_retry_delay_seconds: float,
     fallback_eval_cmd: Optional[str], sleep_fn: Callable[[float], None],
     dispatch_stage1_fn: Callable[..., Sequence[Tuple[str, Optional[Any], Optional[Dict[str, Any]]]]] = dispatch_stage1_module_owners,
     eval_owner_fn: Callable[..., Tuple[Optional[Any], Optional[Dict[str, Any]]]] = eval_owner_via_cmd,
@@ -673,7 +673,7 @@ def collect_cmd_owner_approvals(
         last_good_sha=ctx.last_good_sha, session_db=session_db, base_forbidden_sessions=list(pr_worker_sessions),
         verify_owner_session_fn=verify_owner_session_fn,
         find_verified_owner_session_fn=find_verified_owner_session_fn,
-        owner_max_workers=owner_max_workers, owner_retry_attempts=owner_retry_attempts,
+        owner_max_workers=resolve_owner_max_workers(owner_max_workers), owner_retry_attempts=owner_retry_attempts,
         owner_retry_delay_seconds=owner_retry_delay_seconds, fallback_eval_cmd=fallback_eval_cmd,
         sleep_fn=sleep_fn, use_canonical_receipt_reuse=use_canonical_receipt_reuse,
         base_sha=ctx.main_sha, domain_scope_fingerprints=stage1_scope_fps,
@@ -861,7 +861,7 @@ def run_owner_approval_gate(
     wait_for_checks_fn: Callable[..., Tuple[bool, List[str]]], ejected: List[Dict[str, Any]],
     verify_owner_session_fn: Callable[..., Tuple[bool, str]] = verify_owner_session_in_sqlite,
     find_verified_owner_session_fn: Callable[..., Optional[OwnerApproval]] = find_verified_owner_session_in_sqlite,
-    owner_max_workers: int = DEFAULT_OWNER_MAX_WORKERS, owner_retry_attempts: int = DEFAULT_OWNER_RETRY_ATTEMPTS,
+    owner_max_workers: int | None = None, owner_retry_attempts: int = DEFAULT_OWNER_RETRY_ATTEMPTS,
     owner_retry_delay_seconds: float = 2.0, fallback_eval_cmd: Optional[str] = None,
     sleep_fn: Callable[[float], None] = time.sleep, preserve_target_sha: bool = False, partial_batch: bool = False,
 ) -> Tuple[str, List[int], Optional[ApprovalGateDecision], List[Dict[str, Any]], List[str], str]:
@@ -917,7 +917,7 @@ def run_owner_approval_gate(
                 pr_worker_sessions=pr_worker_sessions, approval_diagnostics=approval_diagnostics,
                 verify_owner_session_fn=verify_owner_session_fn,
                 find_verified_owner_session_fn=find_verified_owner_session_fn,
-                owner_max_workers=owner_max_workers, owner_retry_attempts=owner_retry_attempts,
+                owner_max_workers=resolve_owner_max_workers(owner_max_workers), owner_retry_attempts=owner_retry_attempts,
                 owner_retry_delay_seconds=owner_retry_delay_seconds, fallback_eval_cmd=fallback_eval_cmd,
                 sleep_fn=sleep_fn,
                 use_canonical_receipt_reuse=(find_verified_owner_session_fn is find_verified_owner_session_in_sqlite),
@@ -1555,10 +1555,17 @@ def scan_release_prs_for_owner_gate(
     _ephemeral_dir = tempfile.TemporaryDirectory(prefix="owner_gate_ephemeral_") if attempt_state_path is None else None
     effective_attempt_state_path = Path(_ephemeral_dir.name) / "attempts.json" if _ephemeral_dir is not None else attempt_state_path
     try:
+        stagger_gate = _SubmitStaggerGate(stagger_sec, clock_fn=clock_fn) if stagger_sec > 0.0 else None
+        submit_stagger_fn = (
+            (lambda: stagger_gate.wait_turn(stop_requested_fn=_effective_stop_requested, deadline_monotonic=cycle_deadline, abort_event=abort_ctrl.event))
+            if stagger_gate is not None
+            else None
+        )
         common_eval_kw: dict[str, Any] = {
             "trusted_logins": trusted, "eval_cmd": eval_cmd, "repo_root": repo_root,
             "attempt_state_path": effective_attempt_state_path, "stop_requested_fn": _effective_stop_requested,
             "session_db": session_db, "dispatch_semaphore": dispatch_semaphore,
+            "submit_stagger_fn": submit_stagger_fn,
             "cycle_deadline": cycle_deadline, "min_dispatch_budget_seconds": min_dispatch_budget,
             "clock_fn": clock_fn, "shutdown_deadline_fn": abort_ctrl.shutdown_deadline,
             "abort_grace_seconds": abort_grace_seconds,
@@ -1651,12 +1658,6 @@ def scan_release_prs_for_owner_gate(
                     break
             return actions
 
-        stagger_gate = _SubmitStaggerGate(stagger_sec, clock_fn=clock_fn) if stagger_sec > 0.0 else None
-        submit_stagger_fn = (
-            (lambda: stagger_gate.wait_turn(stop_requested_fn=_effective_stop_requested, deadline_monotonic=cycle_deadline, abort_event=abort_ctrl.event))
-            if stagger_gate is not None
-            else None
-        )
         safe_post_comment = _prepare_github_write_fn(post_comment_fn, abort_event=abort_ctrl.event, serialize_custom=True)
         safe_remove_label = _prepare_github_write_fn(remove_retry_label_fn, abort_event=abort_ctrl.event, serialize_custom=True)
         safe_rerun_gate = _prepare_github_write_fn(rerun_pr_gate_fn, abort_event=abort_ctrl.event, serialize_custom=True)
@@ -1691,7 +1692,7 @@ def scan_release_prs_for_owner_gate(
                 act = evaluate_pr_owner_gate(
                     repo, pr, comments=comments, run_owner_review_fn=_counted_run_owner_review,
                     post_comment_fn=safe_post_comment, rerun_pr_gate_fn=safe_rerun_gate,
-                    remove_retry_label_fn=safe_remove_label, submit_stagger_fn=submit_stagger_fn, **common_eval_kw,
+                    remove_retry_label_fn=safe_remove_label, **common_eval_kw,
                 )
             except Exception as exc:
                 print(f"[owner-gate] WARNING: PR #{pr_number} unexpected error: {exc}", file=sys.stderr)

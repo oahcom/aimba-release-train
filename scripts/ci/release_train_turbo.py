@@ -667,7 +667,7 @@ class TurboSupervisor:
         if should_retry_immediately(outcome, has_tx_checkpoint=post_tx, remaining_eligible_prs=post_identity.eligible_prs):
             self._transient_streak = 0
             return "partial_batch_immediate", 0.0
-        if (outcome.summary.get("ejected_prs") or ()) and post_identity != identity and post_identity.eligible_prs:
+        if outcome.retry_class != "blocked_transient" and (outcome.summary.get("ejected_prs") or ()) and post_identity != identity and post_identity.eligible_prs:
             self._transient_streak = 0
             return "ejected_rescan_immediate", 0.0
         if outcome.retry_class == "blocked_transient":
