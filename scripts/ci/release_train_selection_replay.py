@@ -844,6 +844,10 @@ def _top_up_replayed_slots(
     return str(head.stdout).strip()
 
 
+def _log_staging_batch_summary(batch_state: Optional[Mapping[str, Any]], prepared: Sequence[Any], verified: Sequence[Any], cap_deferred: Sequence[Any], replayed_before_rb: int, replayed: Sequence[Any], replay_ejections: Sequence[Any], landed_shas: set[str]) -> None:
+    print(f"[release-train] event=staging_batch_summary prepared={len(prepared)} verified={len(verified)} cap_deferred={len(cap_deferred)} cap_starved={bool(batch_state.get('cap_starved')) if batch_state is not None else False} replayed={len(replayed)} rollback_unpaired={max(0, replayed_before_rb - len(replayed))} replay_ejections={len(replay_ejections)} landed_shas={len(landed_shas)}", file=sys.stderr, flush=True)
+
+
 def _initialize_and_top_up_staging_branch(
     gh: Any, tmpdir: str, main_sha: str, today_branch: str, staging_branch: str, integration_ref: str,
     *, cut_sha: Optional[str], partial_batch: bool, raw_commit_shas: Sequence[str], already_replayed_shas: set[str],
@@ -950,12 +954,14 @@ def _initialize_and_top_up_staging_branch(
     integration_base_sha, replayed_integrated, replay_ejections = initialize_staging_branch_fn(
         staging_branch, main_sha, verified_integrated, run_git, **init_kwargs,
     )
+    replayed_before_rb = len(replayed_integrated)
     integration_base_sha, replayed_integrated, replay_ejections = rollback_unpaired_replayed_commits(
         staging_branch, main_sha, integration_base_sha, replayed_integrated, replay_ejections,
         initialize_staging_branch_fn, run_git, init_kwargs,
         expected_units=expected_units, landed_shas=landed_shas if "landed_shas_out" in init_kwargs else None,
         original_verified=verified_integrated,
     )
+    _log_staging_batch_summary(batch_state, prepared_before_truncation, verified_integrated, cap_deferred, replayed_before_rb, replayed_integrated, replay_ejections, landed_shas)
     topped_up = False
     if merge_replay_cap_deferred(cap_deferred, replay_cap_deferred, replayed_integrated, batch_state):
         partial_batch, aligned_cut_ref = True, None
