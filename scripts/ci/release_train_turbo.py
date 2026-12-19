@@ -947,6 +947,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             allow_rollover_retarget=False,
             active_release_branch=active_branch,
             stop_requested_fn=lambda: sup._stop_requested,
+            gh_cli_factory=lambda repo, dry_run=False: sup._build_interruptible_gh_cli(dry_run=dry_run),
+            gh_run_fn=lambda argv, timeout=30: sup._run_interruptible_gh(argv, timeout_seconds=timeout),
         ),
     )
 
