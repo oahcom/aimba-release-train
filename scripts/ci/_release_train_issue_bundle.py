@@ -485,3 +485,55 @@ def collect_squash_preserved_markers(repo_dir: str, base_sha: str, head_sha: str
                     seen.add(text)
                     markers.append(text)
     return markers
+
+
+def _extract_bundle_issue_set(item: Mapping[str, Any]) -> frozenset[int]:
+    raw = item.get("issue_bundle_issues")
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
+        return frozenset()
+    return frozenset(int(n) for n in raw if is_positive_int(n))
+
+
+def find_same_issue_bundle_reconciler(
+    current_item: Mapping[str, Any],
+    unmerged_files: Collection[str],
+    later_items: Sequence[Mapping[str, Any]],
+    run_git: Callable[[Sequence[str]], Any],
+    *,
+    has_verified_evidence_fn: Callable[[Mapping[str, Any], str], bool],
+    changed_files_fn: Callable[[str, Callable[[Sequence[str]], Any]], set[str]],
+) -> Optional[Mapping[str, Any]]:
+    """Return a later verified same-Issue-Bundle PR commit that covers all conflicting paths (Fail-Closed)."""
+    if not isinstance(current_item, Mapping) or not unmerged_files or not later_items:
+        return None
+    a_sha = _item_sha(current_item)
+    a_unit_id = str(current_item.get("atomic_unit_id") or "").strip()
+    a_bundle_id = str(current_item.get("issue_bundle_id") or "").strip()
+    a_issues = _extract_bundle_issue_set(current_item)
+    if not (
+        a_sha
+        and a_unit_id.startswith("unit:issue:")
+        and a_bundle_id.startswith("issue:")
+        and a_issues
+    ):
+        return None
+    conflict_paths = {str(p).strip() for p in unmerged_files if str(p or "").strip()}
+    if not conflict_paths:
+        return None
+    for later in later_items:
+        if not isinstance(later, Mapping):
+            continue
+        b_sha = _item_sha(later)
+        if not b_sha or b_sha == a_sha or not is_positive_int(later.get("pr_number")):
+            continue
+        if (
+            str(later.get("atomic_unit_id") or "").strip() != a_unit_id
+            or str(later.get("issue_bundle_id") or "").strip() != a_bundle_id
+            or not (a_issues & _extract_bundle_issue_set(later))
+        ):
+            continue
+        if not has_verified_evidence_fn(later, b_sha):
+            continue
+        if conflict_paths.issubset(changed_files_fn(b_sha, run_git)):
+            return later
+    return None

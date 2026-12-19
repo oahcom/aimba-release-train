@@ -404,6 +404,7 @@ def _select_conflict_reconciliation_strategy(
     *,
     external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
     pulled_superseder_out: Optional[List[Mapping[str, Any]]] = None,
+    current_item: Optional[Mapping[str, Any]] = None,
 ) -> Optional[str]:
     return select_conflict_reconciliation_strategy(
         sha, unmerged_files, later_items, convergence_ref, run_git,
@@ -412,7 +413,7 @@ def _select_conflict_reconciliation_strategy(
         matches_commit_sha_fn=_matches_commit_sha,
         supersedes_credit_out=supersedes_credit_out,
         external_later_items_fn=external_later_items_fn,
-        pulled_superseder_out=pulled_superseder_out,
+        pulled_superseder_out=pulled_superseder_out, current_item=current_item,
     )
 
 
@@ -430,6 +431,7 @@ def _try_reconcile_cherry_pick_conflict(
     supersedes_credit_out: Optional[Dict[str, str]] = None,
     external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
     pulled_superseder_out: Optional[List[Mapping[str, Any]]] = None,
+    current_item: Optional[Mapping[str, Any]] = None,
 ) -> Optional[str]:
     """Reconcile a plain cherry-pick conflict; missing-ancestor conflicts are never reconciled."""
     # A missing-ancestor conflict means this commit depends on a release-only ancestor that is not
@@ -448,7 +450,7 @@ def _try_reconcile_cherry_pick_conflict(
         run_git,
         credit,
         external_later_items_fn=external_later_items_fn,
-        pulled_superseder_out=pulled_local,
+        pulled_superseder_out=pulled_local, current_item=current_item,
     )
     if strategy is None:
         return None
@@ -541,7 +543,7 @@ def _replay_one_commit(
             missing_ancestor=missing_ancestor,
             supersedes_credit_out=supersedes_credit,
             external_later_items_fn=external_later_items_fn,
-            pulled_superseder_out=pulled_superseder_out,
+            pulled_superseder_out=pulled_superseder_out, current_item=item,
         )
         if reconciled_status is not None:
             return reconciled_status, None
