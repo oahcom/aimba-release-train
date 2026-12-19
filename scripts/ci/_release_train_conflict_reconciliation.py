@@ -9,9 +9,11 @@ from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Seq
 
 try:
     from scripts.ci._release_train_attestation_helpers import _is_retroactively_promoted
+    from scripts.ci._release_train_issue_bundle import find_same_issue_bundle_reconciler
     from scripts.ci.release_train_common import is_hex40, is_positive_int
 except ImportError:  # pragma: no cover
     from _release_train_attestation_helpers import _is_retroactively_promoted  # type: ignore[no-redef]
+    from _release_train_issue_bundle import find_same_issue_bundle_reconciler  # type: ignore[no-redef]
     from release_train_common import is_hex40, is_positive_int  # type: ignore[no-redef]
 
 
@@ -69,6 +71,7 @@ def select_conflict_reconciliation_strategy(
     external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
     pulled_superseder_out: Optional[List[Mapping[str, Any]]] = None,
     head_ref: str = "HEAD",
+    current_item: Optional[Mapping[str, Any]] = None,
 ) -> Optional[str]:
     """Return ``"ours"`` only for a conflict covered by a verified supersedes claim.
 
@@ -117,6 +120,12 @@ def select_conflict_reconciliation_strategy(
                 known_shas=known_shas,
             )
         ), None)
+        if matching_later is None and current_item is not None:
+            matching_later = find_same_issue_bundle_reconciler(
+                current_item, unmerged_files, later_items, run_git,
+                has_verified_evidence_fn=_has_verifiable_non_retroactive_evidence,
+                changed_files_fn=_changed_files_for_commit,
+            )
     matched_external = False
     if matching_later is None and external_later_items_fn is not None:
         external_candidates = [
@@ -296,6 +305,7 @@ def reconcile_post_replay_merge_back_conflict(
         external_later_items_fn=external_later_items_fn,
         pulled_superseder_out=pulled_superseder_out,
         head_ref=prev_head,
+        # Deliberately omit current_item: merge-back hunk drops stay scoped to explicit supersedes.
     )
     if strategy != "ours":
         return "replayed"
