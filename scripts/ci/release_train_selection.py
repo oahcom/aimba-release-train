@@ -469,7 +469,7 @@ def audit_and_replay_integration_branch(
     already_replayed_shas = _find_already_replayed_shas(
         gh, tmpdir, main_sha, mb_target,
         candidate_shas=set(raw_commit_shas),
-        raw_commit_shas=raw_commit_shas,
+        raw_commit_shas=raw_commit_shas, repo=repo,
     )
     for sha in raw_commit_shas:
         if sha not in already_replayed_shas and _is_clean_main_convergence_merge(

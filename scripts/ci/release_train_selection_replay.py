@@ -48,10 +48,12 @@ except ImportError:  # pragma: no cover
 try:
     from scripts.ci._release_train_integrated_conflict_guard import invoke_eject_replay_failures
     from scripts.ci._release_train_integration_sync import _resolve_partial_batch_convergence_ref, bind_staging_init_kwargs, merge_replay_cap_deferred
+    from scripts.ci._release_train_promoted_ledger import _CHERRY_PICK_FOOTER_RE, lookup_verified_promoted_shas
     from scripts.ci._release_train_tree_prefix_skip import _compute_verbatim_patch_id, _find_tree_equivalent_squash_prefix_shas
 except ImportError:  # pragma: no cover
     from _release_train_integrated_conflict_guard import invoke_eject_replay_failures  # type: ignore[no-redef]
     from _release_train_integration_sync import _resolve_partial_batch_convergence_ref, bind_staging_init_kwargs, merge_replay_cap_deferred  # type: ignore[no-redef]
+    from _release_train_promoted_ledger import _CHERRY_PICK_FOOTER_RE, lookup_verified_promoted_shas  # type: ignore[no-redef]
     from _release_train_tree_prefix_skip import _compute_verbatim_patch_id, _find_tree_equivalent_squash_prefix_shas  # type: ignore[no-redef]
 try:
     from scripts.ci._release_train_issue_bundle import check_top_up_atomic_units, collect_expected_atomic_units, normalize_prior_ejection_nodes, partition_top_up_atomic_units
@@ -71,9 +73,6 @@ from release_train_integration import (
     _zero_diff_bridge_release_parent,
     extract_pr_numbers_from_commits,
 )
-
-_CHERRY_PICK_FOOTER_RE = re.compile(r"(?m)^\(cherry picked from commit ([0-9a-f]{40})\)$")
-
 
 class _ReleaseBaseResolver:
     """Cached ancestor verification and earlier-branch enumeration for release branches."""
@@ -211,17 +210,17 @@ def _find_already_replayed_shas(
     *,
     candidate_shas: Optional[set[str]] = None,
     raw_commit_shas: Optional[Sequence[str]] = None,
+    repo: str = "",
 ) -> set[str]:
     """Identify original commit SHAs already replayed verbatim or squash-covered onto main_sha."""
-    already_replayed_shas: set[str] = set()
-    if raw_commit_shas:
-        tree_prefix_shas = _find_tree_equivalent_squash_prefix_shas(
-            tmpdir, main_sha, raw_commit_shas,
-        )
-        if candidate_shas is not None:
-            already_replayed_shas.update(sha for sha in tree_prefix_shas if sha in candidate_shas)
-        else:
-            already_replayed_shas.update(tree_prefix_shas)
+    targets = candidate_shas if candidate_shas is not None else (raw_commit_shas or ())
+    already_replayed_shas = lookup_verified_promoted_shas(targets, main_sha, repo_dir=tmpdir, repo=repo)
+    remaining_raw = [sha for sha in (raw_commit_shas or ()) if sha not in already_replayed_shas]
+    if raw_commit_shas and not remaining_raw:
+        return already_replayed_shas
+    if remaining_raw:
+        tree_prefix_shas = _find_tree_equivalent_squash_prefix_shas(tmpdir, main_sha, remaining_raw)
+        already_replayed_shas.update(sha for sha in tree_prefix_shas if candidate_shas is None or sha in candidate_shas)
     merge_base = gh._run(["git", "merge-base", main_sha, mb_target], cwd=tmpdir).strip()
     if merge_base == main_sha:
         return already_replayed_shas
