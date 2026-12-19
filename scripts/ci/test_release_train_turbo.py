@@ -92,6 +92,7 @@ class TestReleaseTrainTurboSupervisor(unittest.TestCase):
     def test_04_partial_batch_with_remaining_eligible_prs_retries_immediately(self) -> None:
         payload = json.dumps({
             "status": "blocked", "promoted": False, "partial_batch": True,
+            "accepted_prs": [101],
             "main_before": "a" * 40, "main_after": "a" * 40,
             "retry_class": "progress", "retry_after_seconds": 0, "blocker_kind": "none",
         })
@@ -99,6 +100,48 @@ class TestReleaseTrainTurboSupervisor(unittest.TestCase):
         action, delay = sup.run_once()
         self.assertEqual(action, "partial_batch_immediate")
         self.assertEqual(delay, 0.0)
+
+    def test_04b_partial_batch_idle_zero_progress_backs_off(self) -> None:
+        payload = json.dumps({
+            "status": "idle", "promoted": False, "partial_batch": True,
+            "accepted_prs": [], "ejected_prs": [],
+            "main_before": "a" * 40, "main_after": "a" * 40,
+            "retry_class": "idle", "retry_after_seconds": 120, "blocker_kind": "none",
+        })
+        sup = self._make_sup(lambda _c, _d: (0, payload, ""), lambda _d: _id(prs=(4386, 4389)))
+        action, delay = sup.run_once()
+        self.assertEqual(action, "wait_idle")
+        self.assertGreater(delay, 0.0)
+        self.assertEqual(delay, 30.0)
+        self.assertEqual(sup.run_once(), ("wait_idle_unchanged", 30.0))
+
+    def test_04c_staging_batch_summary_emits_skipped_empty_and_deferred_counts(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+        import release_train_selection_replay as replay_mod
+
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            replay_mod._log_staging_batch_summary(
+                {"cap_starved": False},
+                prepared=[{"sha": "1"}, {"sha": "2"}, {"sha": "3"}],
+                verified=[{"sha": "1"}],
+                cap_deferred=["2", "3"],
+                replayed_before_rb=0,
+                replayed=[],
+                replay_ejections=[],
+                landed_shas={"a4fc157e2978b163ba596d1b8dbd264138d69326"},
+            )
+        out = buf.getvalue()
+        self.assertIn("event=staging_batch_summary", out)
+        self.assertIn("prepared=3", out)
+        self.assertIn("verified=1", out)
+        self.assertIn("cap_deferred=2", out)
+        self.assertIn("cap_starved=False", out)
+        self.assertIn("replayed=0", out)
+        self.assertIn("rollback_unpaired=0", out)
+        self.assertIn("replay_ejections=0", out)
+        self.assertIn("landed_shas=1", out)
 
     def test_05_partial_batch_with_zero_remaining_eligible_does_not_hotloop(self) -> None:
         payload = json.dumps({
@@ -1188,6 +1231,7 @@ class TestReleaseTrainTurboSupervisor(unittest.TestCase):
             "status": "blocked",
             "promoted": False,
             "partial_batch": True,
+            "accepted_prs": [101],
             "retry_class": "progress",
             "retry_after_seconds": 0,
             "blocker_kind": "none",
