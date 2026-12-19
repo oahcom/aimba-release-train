@@ -28,7 +28,10 @@ for _k in ("release_train_single_pr", "scripts.ci.release_train_single_pr"):
 
 from owner_gate_state import verify_trusted_p0_hotfix_actor
 from release_train_check_runs import check_run_recency_key
-from release_train_evidence import DEFAULT_SESSION_DB, parse_strict_final_verdict
+from release_train_evidence import (
+    DEFAULT_SESSION_DB, EVIDENCE_SCHEMA_V2,
+    make_sqlite_session_verifier, parse_strict_final_verdict, verify_review_evidence,
+)
 from release_train_receipt_ledger import (
     PR_REVIEW_RECEIPTS_TABLE,
     _check_receipts_trust_boundary,
@@ -47,7 +50,9 @@ from release_train_selection import BLOCKING_LABELS, sort_prs_with_p0_hotfix
 from release_train_signal_guard import (
     RunCancelledError,
     ShutdownSignalGuard,
+    current_invocation_id,
     get_active_signal_guard,
+    resolve_scripts_sha as _signal_resolve_scripts_sha,
 )
 from repo_profile import (
     DEFAULT_REPO_PROFILES_DIR,
@@ -62,6 +67,8 @@ _BLK_LBL = frozenset(lb.strip().lower() for lb in BLOCKING_LABELS)
 _MERGEABLE_POLL_MAX_RETRIES = 3
 _MERGEABLE_POLL_INTERVAL_SECONDS = 2.0
 _MERGEABLE_POLL_BUDGET_SECONDS = 20.0
+_BEHIND_UPDATE_TTL_SECONDS = 600.0
+_BEHIND_UPDATE_SENT: Dict[tuple[str, str, int, str], float] = {}
 _GTOK = {
     "**/": "(?:.*/)?",
     "/**": "(?:/.*)?",
@@ -260,6 +267,69 @@ def _verify_receipts(
     return False, f"insufficient_reviewer_slot_diversity:{qual}/{per_round}"
 
 
+def _emit_health_v1_cycle_ok(*, stream: Any = None) -> Dict[str, Any]:
+    sha = next(
+        (v for k in ("AIMBA_SCRIPTS_SHA", "AIMBA_RELEASE_TRAIN_SCRIPTS_SHA") if _HEX40.fullmatch(v := (os.environ.get(k) or "").strip().lower())),
+        _signal_resolve_scripts_sha(),
+    )
+    pl: Dict[str, Any] = {
+        "schema_version": 1, "scripts_sha": sha,
+        "state": "cycle_ok", "invocation_id": current_invocation_id(),
+    }
+    print(f"[aimba-health-v1] {json.dumps(pl, sort_keys=True)}", file=(sys.stdout if stream is None else stream), flush=True)
+    return pl
+
+
+def _chatgpt_fallback_allowed(rg: Any) -> bool:
+    return (
+        getattr(rg, "allow_chatgpt_fallback", False) is True
+        and str(getattr(rg, "eval_provider", "") or "").strip() == "gemini_with_chatgpt_fallback"
+    )
+
+
+def _verify_chatgpt_fallback_evidence(
+    gh: Any, repo: str, pr_num: int, sha: str, session_db: Optional[str],
+    *, prior_reason: str, verify_evidence_fn: Any = verify_review_evidence,
+) -> tuple[bool, str]:
+    if not session_db or not Path(session_db).is_file():
+        return False, f"{prior_reason};chatgpt_fallback:session_db_missing"
+    raw_c = gh._run_with_transient_retry(
+        ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/issues/{pr_num}/comments?per_page=100"]
+    )
+    comments = [str(x["body"]) for x in _flatten(raw_c) if isinstance(x.get("body"), str) and x["body"].strip()]
+    ok, reason = verify_evidence_fn(
+        comments, sha,
+        session_verifier=make_sqlite_session_verifier(Path(session_db), repo=repo),
+        pr_number=pr_num, repo=repo, min_schema_version=EVIDENCE_SCHEMA_V2,
+    )
+    return (True, "ok_chatgpt_fallback") if ok else (False, f"{prior_reason};chatgpt_fallback:{reason}")
+
+
+def _trigger_behind_update_branch(gh: Any, repo: str, pr: _Cand, *, scope_key: str) -> tuple[bool, str]:
+    from gh_transient_retry import RateLimitExceededError
+
+    if getattr(gh, "dry_run", False):
+        return False, "branch_behind_dry_run"
+    now = time.monotonic()
+    key = (scope_key, repo.strip().lower(), pr.number, pr.head_sha.lower())
+    sent_at = _BEHIND_UPDATE_SENT.get(key)
+    if sent_at is not None and (now - sent_at) < _BEHIND_UPDATE_TTL_SECONDS:
+        return False, "branch_behind_update_already_triggered"
+    try:
+        gh._run_with_transient_retry(
+            ["gh", "api", "-X", "PUT", f"repos/{repo}/pulls/{pr.number}/update-branch", "--input", "-"],
+            input_text=json.dumps({"expected_head_sha": pr.head_sha}),
+        )
+    except RateLimitExceededError:
+        raise
+    except Exception as exc:
+        return False, f"branch_behind_update_failed:{type(exc).__name__}:{exc}"
+    if len(_BEHIND_UPDATE_SENT) >= 512:
+        _BEHIND_UPDATE_SENT.clear()
+    _BEHIND_UPDATE_SENT[key] = now
+    return False, "branch_behind_update_triggered"
+
+
 def _write_cb(cb_path: str | Path, payload: Mapping[str, Any]) -> None:
     target = Path(cb_path)
     if os.path.islink(target) or os.path.islink(target.parent):
@@ -320,6 +390,8 @@ def _check_gates(
     mergeable_poll_max_retries: int = _MERGEABLE_POLL_MAX_RETRIES,
     mergeable_poll_interval_seconds: float = _MERGEABLE_POLL_INTERVAL_SECONDS,
     poll_budget: Optional[Dict[str, float]] = None,
+    behind_scope_key: str = "",
+    verify_evidence_fn: Any = verify_review_evidence,
 ) -> tuple[bool, str]:
     validate_single_pr_squash_profile(prof, enforce_active_review_gate=True)
     rg = prof.review_gate
@@ -332,6 +404,11 @@ def _check_gates(
         rg.gemini_hmac_key_path,
         verify_fn,
     )
+    if not ok_rec and _chatgpt_fallback_allowed(rg):
+        ok_rec, rec_reason = _verify_chatgpt_fallback_evidence(
+            gh, repo, pr.number, pr.head_sha, session_db,
+            prior_reason=rec_reason, verify_evidence_fn=verify_evidence_fn,
+        )
     if not ok_rec:
         return False, rec_reason
 
@@ -339,6 +416,7 @@ def _check_gates(
     if not ok_ci:
         return False, "ci_not_green:" + ",".join(ci_bad)
 
+    ms = pr.mergeable_state
     if not _is_mergeable(pr.mergeable, pr.mergeable_state):
         retries_left = max(0, int(mergeable_poll_max_retries))
         interval = max(0.0, float(mergeable_poll_interval_seconds))
@@ -407,6 +485,9 @@ def _check_gates(
         nb = len((diff_txt or "").encode("utf-8"))
         if nb > prof.merge_strategy.max_diff_bytes:
             return False, f"diff_too_large:{nb}>{prof.merge_strategy.max_diff_bytes}"
+
+    if prof.branch_protection.strict_status_checks and ms == "behind":
+        return _trigger_behind_update_branch(gh, repo, pr, scope_key=behind_scope_key)
 
     return True, "ok"
 
@@ -491,6 +572,7 @@ def _select_candidate_pr(
     session_db: Optional[str], fetch_events_fn: Optional[Callable[..., Any]], verify_receipt_fn: Any,
     sleep_fn: Callable[[float], None], mergeable_poll_max_retries: int, mergeable_poll_interval_seconds: float,
     mergeable_poll_budget_seconds: float,
+    behind_scope_key: str = "",
 ) -> tuple[Optional[_Cand], set[int], list[Dict[str, Any]]]:
     from gh_transient_retry import RateLimitExceededError
 
@@ -548,6 +630,7 @@ def _select_candidate_pr(
                 mergeable_poll_max_retries=mergeable_poll_max_retries,
                 mergeable_poll_interval_seconds=mergeable_poll_interval_seconds,
                 poll_budget=poll_budget,
+                behind_scope_key=behind_scope_key,
             )
         except Exception as exc:
             if isinstance(exc, RateLimitExceededError):
@@ -760,8 +843,10 @@ def run_single_pr_squash(
                 mergeable_poll_max_retries=mergeable_poll_max_retries,
                 mergeable_poll_interval_seconds=mergeable_poll_interval_seconds,
                 mergeable_poll_budget_seconds=mergeable_poll_budget_seconds,
+                behind_scope_key=str(lock_path),
             )
             if sel is None:
+                _emit_health_v1_cycle_ok()
                 return {
                     "mode": "single_pr_squash", "repo": repo, "status": "no_eligible_prs",
                     "promoted": False, "retry_class": "idle", "retry_after_seconds": 120,
@@ -770,6 +855,7 @@ def run_single_pr_squash(
 
             is_hf = sel.number in trusted_hf
             if dry_run:
+                _emit_health_v1_cycle_ok()
                 return {
                     "mode": "single_pr_squash", "repo": repo, "status": "dry_run_selected",
                     "promoted": False, "retry_class": "idle", "retry_after_seconds": 120,
@@ -783,9 +869,11 @@ def run_single_pr_squash(
             merged_sha, merge_exc, merge_fallback_exc, relock_exc = _unlock_merge_and_relock(
                 gh, repo, sel, prof, cb
             )
-            return _finalize_merge_and_deploy(
+            res = _finalize_merge_and_deploy(
                 repo, sel, prof, cb,
                 merged_sha=merged_sha, merge_exc=merge_exc,
                 merge_fallback_exc=merge_fallback_exc, relock_exc=relock_exc,
                 is_hf=is_hf, sk_out=sk_out, deploy_runner_fn=deploy_runner_fn,
             )
+            _emit_health_v1_cycle_ok()
+            return res
