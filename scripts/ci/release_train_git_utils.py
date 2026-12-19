@@ -717,7 +717,7 @@ def _isolate_convergence_conflicts(
                 convergence_ref=convergence_ref,
                 replayed_ancestors=replay_ancestors,
                 supersedes_credit=supersedes_credit,
-                landed_shas=landed_shas, base_conflict_set=base_conflict_set,
+                landed_shas=landed_shas, base_conflict_set=base_conflict_set, reconcile_merge_back=True,
             )
         if surviving:
             still_conflict, still_files = merge_tree_conflicts(convergence_ref, "HEAD", run_git)

@@ -261,6 +261,12 @@ def reconcile_post_replay_merge_back_conflict(
     """Reconcile incremental post-replay merge-back conflicts covered by verified supersedes."""
     if not convergence_ref or not prev_head or not cur_head or not sha:
         return "replayed"
+    extract_fn = extract_superseded_refs_fn or _extract_superseded_commit_refs
+    match_fn = matches_commit_sha_fn or _matches_commit_sha
+    if external_later_items_fn is None:
+        known = [s for s in (sha, convergence_ref, *(_item_commit_sha(x) or "" for x in later_items)) if s]
+        if not any(match_fn(sha, extract_fn(x, run_git=run_git), run_git=run_git, known_shas=known) for x in later_items):
+            return "replayed"
     mt_conflict, mt_files = merge_tree_conflicts_fn(convergence_ref, "HEAD", run_git)
     if mt_conflict is not True or not mt_files:
         return "replayed"
@@ -307,7 +313,9 @@ def reconcile_post_replay_merge_back_conflict(
         return "replayed"
 
     supersedes_sha = (supersedes_credit_out or {}).get(sha, "")
-    if not supersedes_sha or not target_paths.issubset(_changed_files_for_commit(supersedes_sha, run_git)):
+    sup_files = _changed_files_for_commit(supersedes_sha, run_git) if supersedes_sha else set()
+    victim_orig_files = _changed_files_for_commit(sha, run_git)
+    if not supersedes_sha or (not target_paths.issubset(sup_files) and bool(sup_files & victim_orig_files)):
         return _rollback(reset_git=False)
 
     def _cherry_pick_conflicts_on(target_ref: str) -> Optional[set[str]]:
