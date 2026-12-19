@@ -350,6 +350,49 @@ def normalize_prior_ejection_nodes(
     return nodes
 
 
+def partition_top_up_atomic_units(
+    more_verified: Sequence[Mapping[str, Any]],
+    more_unverified: Sequence[Any],
+    tail_shas: Sequence[str],
+    *,
+    need: int,
+    repo_name: str,
+    resolve_pr_num: Optional[Callable[[str], Optional[int]]],
+    get_pr_meta: Optional[Callable[[int], Any]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Partition top-up candidates into intact, non-poisoned atomic units within `need` and deferred units."""
+    target_repo = str(repo_name or "").strip()
+    if not (more_verified and target_repo):
+        return [dict(it) for it in more_verified], []
+    surviving, poisoned = build_unified_atomic_units(
+        more_verified, more_unverified, target_repo, get_pr_meta=get_pr_meta,
+    )
+    deferred: List[Dict[str, Any]] = [dict(it) for it in poisoned]
+    if not surviving:
+        return [], deferred
+    units_order: List[str] = []
+    units_map: Dict[str, List[Dict[str, Any]]] = {}
+    for item in surviving:
+        uid = str(item.get("atomic_unit_id") or "")
+        if uid not in units_map:
+            units_order.append(uid)
+            units_map[uid] = []
+        units_map[uid].append(item)
+    kept: List[Dict[str, Any]] = []
+    rem = max(0, int(need))
+    for uid in units_order:
+        u_items = units_map[uid]
+        tail_hits, blocked_tail = find_tail_same_issue_shas(
+            u_items, tail_shas, resolve_pr_num, get_pr_meta, target_repo,
+        )
+        if tail_hits or blocked_tail or len(u_items) > rem:
+            deferred.extend(u_items)
+            continue
+        kept.extend(u_items)
+        rem -= len(u_items)
+    return kept, deferred
+
+
 def check_top_up_atomic_units(
     more_verified: Sequence[Mapping[str, Any]],
     more_unverified: Sequence[Any],
