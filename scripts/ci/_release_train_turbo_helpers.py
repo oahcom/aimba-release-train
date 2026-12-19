@@ -1,7 +1,7 @@
 """Private stdlib-only helpers for release_train_turbo retry classification and cycle parsing."""
 from __future__ import annotations
 
-import codecs, datetime as dt, inspect, json, math, os, re, selectors, shutil, signal, subprocess, sys, threading, time
+import codecs, datetime as dt, hashlib, inspect, json, math, os, re, selectors, shutil, signal, subprocess, sys, threading, time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -349,6 +349,43 @@ def compute_transient_backoff(streak: int, base_seconds: float, max_seconds: flo
         return min(math.ldexp(base, exp), cap)
     except OverflowError:
         return cap
+
+
+STALL_BREAKER_THRESHOLD_ENV = "AIMBA_STALL_BREAKER_THRESHOLD"
+DEFAULT_STALL_BREAKER_THRESHOLD = 2
+STALL_BREAKER_EXEMPT_BLOCKERS = frozenset({"ci_timeout", "rate_limit", "lock_contention"})
+_STALL_NOISE_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?|\bpid\s*[:=]?\s*\d+\b|\b\d{10,13}\b", re.IGNORECASE)
+
+
+def compute_stall_fingerprint(main_sha: str, branch_sha: str, blocker_kind: str, blocking_reason: str = "") -> str:
+    """Return 16-hex SHA-256 stall fingerprint with volatile timestamp/PID noise stripped."""
+    norm_reason = " ".join(_STALL_NOISE_RE.sub("", str(blocking_reason or "")).split()).lower()
+    raw = "|".join((str(main_sha or "").strip().lower(), str(branch_sha or "").strip().lower(), str(blocker_kind or "").strip().lower(), norm_reason))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+class SameStateStallBreaker:
+    """Circuit breaker tripping after `threshold` consecutive identical blocked_transient states."""
+
+    def __init__(self, threshold: Optional[int] = None, *, env: Mapping[str, str] | None = None) -> None:
+        raw_val: Any = threshold
+        if raw_val is None:
+            raw_str = ((os.environ if env is None else env).get(STALL_BREAKER_THRESHOLD_ENV) or "").strip()
+            try:
+                raw_val = int(raw_str, 10) if raw_str else DEFAULT_STALL_BREAKER_THRESHOLD
+            except ValueError:
+                raw_val = DEFAULT_STALL_BREAKER_THRESHOLD
+        self.threshold = max(1, min(10, int(raw_val)))
+        self.last_fp, self.streak, self.tripped = None, 0, False
+
+    def record(self, fingerprint: str) -> bool:
+        self.streak = self.streak + 1 if fingerprint == self.last_fp else 1
+        self.last_fp = fingerprint
+        self.tripped = self.streak >= self.threshold
+        return self.tripped
+
+    def reset(self) -> None:
+        self.last_fp, self.streak, self.tripped = None, 0, False
 
 
 try:

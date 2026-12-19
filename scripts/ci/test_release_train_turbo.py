@@ -1100,5 +1100,46 @@ class TestReleaseTrainTurboSupervisor(unittest.TestCase):
         self.assertLess(elapsed, 3.0, f"expected <3s lock-free wakeup, took {elapsed:.2f}s")
         self.assertTrue(closed_file.exists(), "expected run_forever() finally to close self-pipe fds")
 
+    def test_38_same_state_stall_trips_after_two_rounds_skips_hook_and_subprocess(self) -> None:
+        calls = hook_calls = 0
+        reasons = iter(["2026-12-19T14:30:01Z pid=1111 #4388 merge_back_conflict", "2026-12-19T14:55:09Z pid=2222 #4388 merge_back_conflict"])
+        def run_fn(_c, _d):
+            nonlocal calls; calls += 1
+            return (2, json.dumps({"status": "blocked", "promoted": False, "retry_class": "blocked_transient", "retry_after_seconds": 120, "blocker_kind": "transient_replay_blocked", "blocking_reason": next(reasons)}), "")
+        def hook_fn(_o, _i):
+            nonlocal hook_calls; hook_calls += 1; return []
+        sup = self._make_sup(run_fn, lambda _d: _id(), convergence_hook_fn=hook_fn)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(sup.run_once(), ("backoff_transient:transient_replay_blocked", 60.0))
+            self.assertEqual(sup.run_once(), ("wait_blocked:same_state_stall", 60.0))
+            self.assertEqual(sup.run_once(), ("wait_blocked_unchanged", 60.0))
+        self.assertEqual((calls, hook_calls), (2, 1))
+        self.assertIn("event=same_state_stall_tripped", out.getvalue())
+        self.assertIn("[turbo] ALERT [STALL_CIRCUIT_OPEN]", err.getvalue())
+
+    def test_39_same_state_stall_resets_when_branch_sha_changes(self) -> None:
+        sha_box, calls = ["b" * 40], 0
+        payload = json.dumps({"status": "blocked", "promoted": False, "retry_class": "blocked_transient", "retry_after_seconds": 120, "blocker_kind": "transient_replay_blocked", "blocking_reason": "#4388 merge_back_conflict"})
+        def run_fn(_c, _d):
+            nonlocal calls; calls += 1; return (2, payload, "")
+        sup = self._make_sup(run_fn, lambda _d: _id(br_sha=sha_box[0]))
+        self.assertEqual(sup.run_once(), ("backoff_transient:transient_replay_blocked", 60.0))
+        sha_box[0] = "c" * 40
+        self.assertEqual(sup.run_once(), ("backoff_transient:transient_replay_blocked", 120.0))
+        self.assertFalse(sup._stall_breaker.tripped)
+        self.assertEqual(sup.run_once(), ("wait_blocked:same_state_stall", 60.0))
+        sha_box[0] = "d" * 40
+        self.assertEqual(sup.run_once(), ("backoff_transient:transient_replay_blocked", 240.0))
+        self.assertEqual(calls, 4)
+
+    def test_40_single_transient_failure_uses_backoff_without_tripping(self) -> None:
+        payload = json.dumps({"status": "blocked", "promoted": False, "retry_class": "blocked_transient", "retry_after_seconds": 120, "blocker_kind": "transient_replay_blocked", "blocking_reason": "transient replay conflict"})
+        sup = self._make_sup(lambda _c, _d: (2, payload, ""), lambda _d: _id())
+        self.assertEqual(sup.run_once(), ("backoff_transient:transient_replay_blocked", 60.0))
+        self.assertEqual(sup._stall_breaker.streak, 1)
+        self.assertFalse(sup._stall_breaker.tripped)
+        self.assertIsNone(sup._last_blocked_identity)
+
 if __name__ == "__main__":
     unittest.main()

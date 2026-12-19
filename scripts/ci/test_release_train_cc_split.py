@@ -1,6 +1,8 @@
-"""Regression tests for production file <1,000-line split and CC degradation (Issue #109)."""
+"""Regression tests for repo-level Net-Zero SLOC/complexity ratchet and CC degradation."""
 from __future__ import annotations
 
+import ast
+import json
 import subprocess
 import sys
 import tempfile
@@ -16,6 +18,30 @@ import pr_owner_gate as owner_gate
 import release_train_promotion_isolation as promo_iso
 import release_train_promotion_split as promo_split
 
+_CONTROL_NODES = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try)
+
+
+def _calc_cc(node: ast.AST) -> int:
+    cc = 1
+    for n in ast.walk(node):
+        if isinstance(n, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.ExceptHandler, ast.IfExp)):
+            cc += 1
+        elif isinstance(n, ast.BoolOp):
+            cc += len(n.values) - 1
+        elif isinstance(n, ast.comprehension):
+            cc += 1 + len(n.ifs)
+    return cc
+
+
+def _calc_depth(node: ast.AST, current: int = 0) -> int:
+    best = current
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        inc = 1 if isinstance(child, _CONTROL_NODES) else 0
+        best = max(best, _calc_depth(child, current + inc))
+    return best
+
 
 def _git(cwd: Path, *args: str) -> str:
     proc = subprocess.run(
@@ -29,18 +55,36 @@ def _git(cwd: Path, *args: str) -> str:
 
 
 class TestProductionLineBudgetsAndExports(unittest.TestCase):
-    """Verify <1,000-line production cap and backward-compatible re-exports."""
+    """Verify repo-level Net-Zero SLOC/file-count/CC ratchet and backward-compatible re-exports."""
 
-    def test_zero_production_files_at_or_above_1000_lines(self) -> None:
-        violations: List[Tuple[str, int]] = []
-        _WAVE1B_CONSOLIDATED = {"owner_verdict.py", "owner_gate_state.py", "pr_owner_gate.py"}
-        for py in sorted(_CI_DIR.glob("*.py")):
-            if py.name.startswith("test_") or py.name in _WAVE1B_CONSOLIDATED:
-                continue
-            line_count = len(py.read_text(encoding="utf-8").splitlines())
-            if line_count >= 1000:
-                violations.append((py.name, line_count))
-        self.assertEqual(violations, [], f"Production files >= 1000 lines: {violations}")
+    def test_repo_net_zero_sloc_file_count_and_cc_ratchet(self) -> None:
+        budget = json.loads((_CI_DIR / "config" / "complexity-budget.json").read_text(encoding="utf-8"))
+        prod_files = sorted(
+            p for p in _CI_DIR.glob("*.py")
+            if not p.name.startswith("test_") and not p.name.startswith("_test_")
+        )
+        self.assertLessEqual(len(prod_files), budget["prod_file_count"], f"Production file count {len(prod_files)} > {budget['prod_file_count']}")
+        total_sloc = 0
+        cc_violations: List[Tuple[str, int, int]] = []
+        depth_violations: List[Tuple[str, int, int]] = []
+        max_cc, max_depth = int(budget["max_function_cc"]), int(budget["max_function_depth"])
+        cc_ratchet, depth_ratchet = budget["function_cc_ratchet"], budget["function_depth_ratchet"]
+        for py in prod_files:
+            src = py.read_text(encoding="utf-8")
+            total_sloc += sum(1 for ln in src.splitlines() if (s := ln.strip()) and not s.startswith("#"))
+            for n in ast.walk(ast.parse(src, filename=str(py))):
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    key = f"{py.name}:{n.name}"
+                    cc, depth = _calc_cc(n), _calc_depth(n)
+                    cc_lim = int(cc_ratchet.get(key, max_cc))
+                    d_lim = int(depth_ratchet.get(key, max_depth))
+                    if cc > cc_lim:
+                        cc_violations.append((key, cc, cc_lim))
+                    if depth > d_lim:
+                        depth_violations.append((key, depth, d_lim))
+        self.assertLessEqual(total_sloc, budget["prod_total_sloc"], f"Production SLOC {total_sloc} > {budget['prod_total_sloc']}")
+        self.assertEqual(cc_violations, [], f"Function CC ratchet violations: {cc_violations}")
+        self.assertEqual(depth_violations, [], f"Function depth ratchet violations: {depth_violations}")
 
     def test_target_module_line_budgets(self) -> None:
         budgets = {
@@ -169,34 +213,9 @@ class TestOpsProductionComplexityAndLineBudgets(unittest.TestCase):
     """AST complexity, nesting depth, and line-budget gate for scripts/ops/ production modules."""
 
     def test_ops_production_modules_under_600_lines_cc20_depth3(self) -> None:
-        import ast
-
         ops_dir = _CI_DIR.parent / "ops"
         prod_files = sorted(p for p in ops_dir.glob("*.py") if not p.name.startswith("test_"))
         self.assertGreaterEqual(len(prod_files), 3, "Expected split scripts/ops/ production modules")
-
-        control_nodes = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try)
-
-        def calc_cc(node: ast.AST) -> int:
-            cc = 1
-            for n in ast.walk(node):
-                if isinstance(n, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.ExceptHandler, ast.IfExp)):
-                    cc += 1
-                elif isinstance(n, ast.BoolOp):
-                    cc += len(n.values) - 1
-                elif isinstance(n, ast.comprehension):
-                    cc += 1 + len(n.ifs)
-            return cc
-
-        def calc_depth(node: ast.AST, current: int = 0) -> int:
-            best = current
-            for child in ast.iter_child_nodes(node):
-                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    continue
-                inc = 1 if isinstance(child, control_nodes) else 0
-                best = max(best, calc_depth(child, current + inc))
-            return best
-
         line_violations: List[Tuple[str, int]] = []
         fn_violations: List[Tuple[str, str, int, int]] = []
         for py in prod_files:
@@ -207,8 +226,8 @@ class TestOpsProductionComplexityAndLineBudgets(unittest.TestCase):
             tree = ast.parse(src, filename=str(py))
             for n in ast.walk(tree):
                 if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    cc = calc_cc(n)
-                    depth = calc_depth(n)
+                    cc = _calc_cc(n)
+                    depth = _calc_depth(n)
                     if cc > 20 or depth > 3:
                         fn_violations.append((py.name, n.name, cc, depth))
 
