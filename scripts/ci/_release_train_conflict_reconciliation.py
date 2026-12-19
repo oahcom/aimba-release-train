@@ -68,6 +68,7 @@ def select_conflict_reconciliation_strategy(
     supersedes_credit_out: Optional[Dict[str, str]] = None,
     external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
     pulled_superseder_out: Optional[List[Mapping[str, Any]]] = None,
+    head_ref: str = "HEAD",
 ) -> Optional[str]:
     """Return ``"ours"`` only for a conflict covered by a verified supersedes claim.
 
@@ -90,7 +91,7 @@ def select_conflict_reconciliation_strategy(
     # run, so fail closed before any supersedes text can short-circuit it.
     if not convergence_ref:
         return None
-    mt_conflict, mt_files = merge_tree_conflicts_fn(convergence_ref, "HEAD", run_git)
+    mt_conflict, mt_files = merge_tree_conflicts_fn(convergence_ref, head_ref, run_git)
     if mt_conflict is None:
         return None
     cut_still_conflicts = bool(unmerged_files & set(mt_files))
@@ -98,7 +99,7 @@ def select_conflict_reconciliation_strategy(
         full_ref = getattr(external_later_items_fn, "full_convergence_ref", None)
         if external_later_items_fn is None or not full_ref or full_ref == convergence_ref:
             return None
-        full_mt_conflict, full_mt_files = merge_tree_conflicts_fn(full_ref, "HEAD", run_git)
+        full_mt_conflict, full_mt_files = merge_tree_conflicts_fn(full_ref, head_ref, run_git)
         if full_mt_conflict is None or (unmerged_files & set(full_mt_files)):
             return None
     norm_sha = str(sha or "").strip().lower()
@@ -147,7 +148,7 @@ def select_conflict_reconciliation_strategy(
     if not supersedes_sha:
         return None
     if cut_still_conflicts:
-        ext_mt_conflict, ext_mt_files = merge_tree_conflicts_fn(supersedes_sha, "HEAD", run_git)
+        ext_mt_conflict, ext_mt_files = merge_tree_conflicts_fn(supersedes_sha, head_ref, run_git)
         if ext_mt_conflict is None or (unmerged_files & set(ext_mt_files)):
             return None
     if supersedes_credit_out is not None:
@@ -239,6 +240,143 @@ def apply_conflict_reconciliation(
     emit_conflict_reconciliation_audit("conflict_reconciliation_drop", **drop_fields)
     return "replayed"
 
+
+
+def reconcile_post_replay_merge_back_conflict(
+    sha: str,
+    prev_head: str,
+    cur_head: str,
+    later_items: Sequence[Mapping[str, Any]],
+    convergence_ref: Optional[str],
+    run_git: Callable[[Sequence[str]], Any],
+    *,
+    merge_tree_conflicts_fn: Callable[[str, str, Callable[[Sequence[str]], Any]], Tuple[Optional[bool], list[str]]],
+    extract_superseded_refs_fn: Optional[Callable[..., Tuple[str, ...]]] = None,
+    matches_commit_sha_fn: Optional[Callable[..., bool]] = None,
+    supersedes_credit_out: Optional[Dict[str, str]] = None,
+    external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
+    pulled_superseder_out: Optional[List[Mapping[str, Any]]] = None,
+    base_conflict_set: Optional[Collection[str]] = None,
+) -> str:
+    """Reconcile incremental post-replay merge-back conflicts covered by verified supersedes."""
+    if not convergence_ref or not prev_head or not cur_head or not sha:
+        return "replayed"
+    mt_conflict, mt_files = merge_tree_conflicts_fn(convergence_ref, "HEAD", run_git)
+    if mt_conflict is not True or not mt_files:
+        return "replayed"
+    prev_conflict, prev_files = merge_tree_conflicts_fn(convergence_ref, prev_head, run_git)
+    if prev_conflict is None:
+        return "replayed"
+    base_set = set(base_conflict_set or ())
+    prev_set = set(prev_files or ())
+    new_conflict_files = {f for f in mt_files if f not in base_set and f not in prev_set}
+    if not new_conflict_files:
+        return "replayed"
+    target_paths = new_conflict_files & _changed_files_for_commit("HEAD", run_git)
+    if not target_paths:
+        return "replayed"
+    prev_credit = supersedes_credit_out.get(sha) if supersedes_credit_out is not None else None
+    prev_pulled_len = len(pulled_superseder_out) if pulled_superseder_out is not None else 0
+    strategy = select_conflict_reconciliation_strategy(
+        sha,
+        target_paths,
+        later_items,
+        convergence_ref,
+        run_git,
+        merge_tree_conflicts_fn=merge_tree_conflicts_fn,
+        extract_superseded_refs_fn=extract_superseded_refs_fn or _extract_superseded_commit_refs,
+        matches_commit_sha_fn=matches_commit_sha_fn or _matches_commit_sha,
+        supersedes_credit_out=supersedes_credit_out,
+        external_later_items_fn=external_later_items_fn,
+        pulled_superseder_out=pulled_superseder_out,
+        head_ref=prev_head,
+    )
+    if strategy != "ours":
+        return "replayed"
+
+    def _rollback(*, reset_git: bool = True) -> str:
+        if reset_git:
+            run_git(["reset", "--hard", cur_head])
+        if supersedes_credit_out is not None:
+            if prev_credit is None:
+                supersedes_credit_out.pop(sha, None)
+            else:
+                supersedes_credit_out[sha] = prev_credit
+        if pulled_superseder_out is not None:
+            del pulled_superseder_out[prev_pulled_len:]
+        return "replayed"
+
+    supersedes_sha = (supersedes_credit_out or {}).get(sha, "")
+    if not supersedes_sha or not target_paths.issubset(_changed_files_for_commit(supersedes_sha, run_git)):
+        return _rollback(reset_git=False)
+
+    def _cherry_pick_conflicts_on(target_ref: str) -> Optional[set[str]]:
+        probe = run_git([
+            "merge-tree", "--write-tree", "--name-only", "--no-messages",
+            f"--merge-base={supersedes_sha}^1", target_ref, supersedes_sha,
+        ])
+        rc = getattr(probe, "returncode", 1)
+        if rc == 0:
+            return set()
+        if rc != 1:
+            return None
+        lines = [ln.strip() for ln in str(getattr(probe, "stdout", "") or "").splitlines() if ln.strip()]
+        return set(lines[1:]) if len(lines) > 1 else set()
+
+    cur_cp_conflicts = _cherry_pick_conflicts_on(cur_head)
+    prev_cp_conflicts = _cherry_pick_conflicts_on(prev_head)
+    if (
+        cur_cp_conflicts is not None
+        and prev_cp_conflicts is not None
+        and not (target_paths & cur_cp_conflicts)
+        and bool(target_paths & prev_cp_conflicts)
+    ):
+        emit_conflict_reconciliation_audit(
+            "conflict_reconciliation_merge_back_defer_to_superseder",
+            commit_sha=sha,
+            strategy="keep_for_superseder",
+            conflict_paths=sorted(target_paths),
+            supersedes_commit=supersedes_sha,
+            trigger="verified_supersedes_merge_back",
+        )
+        return "replayed"
+    if not _restore_paths_from_ref(prev_head, sorted(target_paths), run_git):
+        return _rollback()
+    drop_fields: Dict[str, Any] = {
+        "commit_sha": sha,
+        "strategy": "ours",
+        "dropped_paths": sorted(target_paths),
+        "supersedes_commit": supersedes_sha or None,
+        "trigger": "verified_supersedes_merge_back",
+    }
+    cached = run_git(["diff", "--cached", "--quiet", prev_head])
+    if getattr(cached, "returncode", 1) == 0:
+        rst = run_git(["reset", "--hard", prev_head])
+        if getattr(rst, "returncode", 1) != 0:
+            return _rollback()
+        post_conflict, post_files = merge_tree_conflicts_fn(convergence_ref, "HEAD", run_git)
+        if post_conflict is None or bool(target_paths & set(post_files)):
+            return _rollback()
+        emit_conflict_reconciliation_audit(
+            "replay_skipped_empty",
+            reason="merge_back_reconciliation_empty",
+            **drop_fields,
+        )
+        return "skipped_empty"
+    if getattr(cached, "returncode", 1) != 1:
+        return _rollback()
+    amend = run_git([
+        "-c", "user.name=aimba-release-train",
+        "-c", "user.email=release-train@aimba.local",
+        "commit", "--amend", "--no-edit",
+    ])
+    if getattr(amend, "returncode", 1) != 0:
+        return _rollback()
+    post_conflict, post_files = merge_tree_conflicts_fn(convergence_ref, "HEAD", run_git)
+    if post_conflict is None or bool(target_paths & set(post_files)):
+        return _rollback()
+    emit_conflict_reconciliation_audit("conflict_reconciliation_drop", **drop_fields)
+    return "replayed"
 
 def eject_unbacked_supersedes_replays(
     replayed: list[Dict[str, Any]],
