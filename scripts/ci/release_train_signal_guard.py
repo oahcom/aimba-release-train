@@ -295,6 +295,8 @@ def terminate_process_group(
     *,
     pgid: Optional[int] = None,
     grace_seconds: Optional[float] = None,
+    sigkill_wait_seconds: Optional[float] = None,
+    pgid_reap_seconds: Optional[float] = None,
 ) -> None:
     """Terminate a child process and its entire process group (SIGTERM -> grace -> SIGKILL)."""
     target_pgid = pgid if pgid is not None else proc.pid
@@ -308,11 +310,13 @@ def terminate_process_group(
         resolve_signal_guard_sigkill_wait_seconds,
         ENV_SIGNAL_GUARD_SIGKILL_WAIT_SECONDS,
         DEFAULT_SIGNAL_GUARD_SIGKILL_WAIT_SECONDS,
+        sigkill_wait_seconds,
     )
     pgid_reap = _resolve_teardown_float_or_default(
         resolve_signal_guard_pgid_reap_seconds,
         ENV_SIGNAL_GUARD_PGID_REAP_SECONDS,
         DEFAULT_SIGNAL_GUARD_PGID_REAP_SECONDS,
+        pgid_reap_seconds,
     )
     if _IS_POSIX and target_pgid > 0:
         _kill_pgid_best_effort(target_pgid, signal.SIGTERM)
@@ -354,7 +358,21 @@ def terminate_process_group(
         kill_deadline = time.monotonic() + pgid_reap
         while time.monotonic() < kill_deadline and _pgid_is_alive(target_pgid):
             _kill_pgid_best_effort(target_pgid, signal.SIGKILL)
-            time.sleep(0.02)
+            rem_sleep = kill_deadline - time.monotonic()
+            if rem_sleep <= 0:
+                break
+            time.sleep(min(0.02, rem_sleep))
+
+    leader_reaped = proc.poll() is not None
+    pg_alive = target_pgid is not None and target_pgid > 0 and _pgid_is_alive(target_pgid)
+    if not leader_reaped or pg_alive:
+        msg = (
+            f"[signal-guard] ERROR: child process group pid={proc.pid}(pgid={target_pgid}, "
+            f"leader_reaped={leader_reaped}, pgid_alive={pg_alive}) remained alive after "
+            f"SIGKILL teardown (sigkill_wait={sigkill_wait:.2f}s, pgid_reap={pgid_reap:.2f}s)"
+        )
+        print(msg, file=sys.stderr)
+        raise UnreapedChildProcessError(msg)
 
 
 class ChildProcessRegistry:
@@ -363,12 +381,22 @@ class ChildProcessRegistry:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._active: Dict[int, Tuple[subprocess.Popen[Any], int]] = {}
+        self._terminating_depth = 0
+
+    @property
+    def _terminating(self) -> bool:
+        return self._terminating_depth > 0
 
     def register(self, proc: subprocess.Popen[Any], *, pgid: Optional[int] = None) -> None:
         if proc.pid <= 0:
             return
         resolved_pgid = pgid if pgid is not None else proc.pid
         with self._lock:
+            if self._terminating_depth > 0:
+                raise RunCancelledError(
+                    f"cannot register child pid={proc.pid} (pgid={resolved_pgid}): "
+                    "registry teardown in progress"
+                )
             self._active[proc.pid] = (proc, resolved_pgid)
 
     def unregister(self, proc: subprocess.Popen[Any]) -> None:
@@ -406,102 +434,107 @@ class ChildProcessRegistry:
             pgid_reap_seconds,
         )
         with self._lock:
+            self._terminating_depth += 1
             snapshot = list(self._active.values())
-        if not snapshot:
-            return 0
+        try:
+            if not snapshot:
+                return 0
 
-        for proc, pgid in snapshot:
-            if _IS_POSIX and pgid > 0:
-                _kill_pgid_best_effort(pgid, signal.SIGTERM)
-            else:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
-
-        grace_deadline = time.monotonic() + eff_grace
-        while True:
-            still_alive = False
             for proc, pgid in snapshot:
-                leader_done = proc.poll() is not None
-                pg_alive = _IS_POSIX and pgid > 0 and _pgid_is_alive(pgid)
-                if not leader_done or pg_alive:
-                    still_alive = True
-                    break
-            if not still_alive:
-                break
-            remaining = grace_deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            time.sleep(min(0.05, remaining))
+                if _IS_POSIX and pgid > 0:
+                    _kill_pgid_best_effort(pgid, signal.SIGTERM)
+                else:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
 
-        for proc, pgid in snapshot:
-            if _IS_POSIX and pgid > 0 and _pgid_is_alive(pgid):
-                _kill_pgid_best_effort(pgid, signal.SIGKILL)
-            if proc.poll() is None:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-
-        kill_budget = eff_sigkill_wait + eff_pgid_reap
-        kill_deadline = time.monotonic() + kill_budget
-        while True:
-            pending = [
-                (proc, pgid)
-                for proc, pgid in snapshot
-                if proc.poll() is None or (_IS_POSIX and pgid > 0 and _pgid_is_alive(pgid))
-            ]
-            if not pending:
-                break
-            remaining = kill_deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            waited = False
-            for proc, pgid in pending:
-                rem_now = kill_deadline - time.monotonic()
-                if rem_now <= 0:
+            grace_deadline = time.monotonic() + eff_grace
+            while True:
+                still_alive = False
+                for proc, pgid in snapshot:
+                    leader_done = proc.poll() is not None
+                    pg_alive = _IS_POSIX and pgid > 0 and _pgid_is_alive(pgid)
+                    if not leader_done or pg_alive:
+                        still_alive = True
+                        break
+                if not still_alive:
                     break
+                remaining = grace_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.05, remaining))
+
+            for proc, pgid in snapshot:
                 if _IS_POSIX and pgid > 0 and _pgid_is_alive(pgid):
                     _kill_pgid_best_effort(pgid, signal.SIGKILL)
                 if proc.poll() is None:
                     try:
-                        proc.wait(timeout=min(0.02, rem_now))
-                    except subprocess.TimeoutExpired:
-                        waited = True
-            if not waited:
-                rem_sleep = kill_deadline - time.monotonic()
-                if rem_sleep <= 0:
+                        proc.kill()
+                    except OSError:
+                        pass
+
+            kill_budget = eff_sigkill_wait + eff_pgid_reap
+            kill_deadline = time.monotonic() + kill_budget
+            while True:
+                pending = [
+                    (proc, pgid)
+                    for proc, pgid in snapshot
+                    if proc.poll() is None or (_IS_POSIX and pgid > 0 and _pgid_is_alive(pgid))
+                ]
+                if not pending:
                     break
-                time.sleep(min(0.02, rem_sleep))
+                remaining = kill_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                waited = False
+                for proc, pgid in pending:
+                    rem_now = kill_deadline - time.monotonic()
+                    if rem_now <= 0:
+                        break
+                    if _IS_POSIX and pgid > 0 and _pgid_is_alive(pgid):
+                        _kill_pgid_best_effort(pgid, signal.SIGKILL)
+                    if proc.poll() is None:
+                        try:
+                            proc.wait(timeout=min(0.02, rem_now))
+                        except subprocess.TimeoutExpired:
+                            waited = True
+                if not waited:
+                    rem_sleep = kill_deadline - time.monotonic()
+                    if rem_sleep <= 0:
+                        break
+                    time.sleep(min(0.02, rem_sleep))
 
-        reaped = []
-        survivors = []
-        for proc, pgid in snapshot:
-            leader_reaped = proc.poll() is not None
-            pg_alive = _IS_POSIX and pgid > 0 and _pgid_is_alive(pgid)
-            if leader_reaped and not pg_alive:
-                reaped.append((proc, pgid))
-            else:
-                survivors.append(
-                    f"pid={proc.pid}(pgid={pgid},leader_reaped={leader_reaped},pgid_alive={pg_alive})"
+            reaped = []
+            survivors = []
+            for proc, pgid in snapshot:
+                leader_reaped = proc.poll() is not None
+                pg_alive = _IS_POSIX and pgid > 0 and _pgid_is_alive(pgid)
+                if leader_reaped and not pg_alive:
+                    reaped.append((proc, pgid))
+                else:
+                    survivors.append(
+                        f"pid={proc.pid}(pgid={pgid},leader_reaped={leader_reaped},pgid_alive={pg_alive})"
+                    )
+
+            with self._lock:
+                for proc, pgid in reaped:
+                    if self._active.get(proc.pid) == (proc, pgid):
+                        self._active.pop(proc.pid, None)
+
+            if survivors:
+                msg = (
+                    f"[signal-guard] ERROR: {len(survivors)}/{len(snapshot)} registered child process group(s) "
+                    f"remained alive after shared SIGKILL deadline ({kill_budget:.2f}s): "
+                    + ", ".join(survivors)
                 )
+                print(msg, file=sys.stderr)
+                raise UnreapedChildProcessError(msg)
 
-        with self._lock:
-            for proc, pgid in reaped:
-                if self._active.get(proc.pid) == (proc, pgid):
-                    self._active.pop(proc.pid, None)
-
-        if survivors:
-            msg = (
-                f"[signal-guard] ERROR: {len(survivors)}/{len(snapshot)} registered child process group(s) "
-                f"remained alive after shared SIGKILL deadline ({kill_budget:.2f}s): "
-                + ", ".join(survivors)
-            )
-            print(msg, file=sys.stderr)
-            raise UnreapedChildProcessError(msg)
-
-        return len(reaped)
+            return len(reaped)
+        finally:
+            with self._lock:
+                self._terminating_depth = max(0, self._terminating_depth - 1)
 
 
 _GLOBAL_GUARD_LOCK = threading.Lock()
@@ -642,8 +675,8 @@ def run_cancellable_subprocess(
     """Run argv in its own process group (process_group=0 on POSIX) with cooperative cancellation."""
     eff_poll = resolve_signal_guard_poll_interval_seconds(poll_interval)
     eff_grace_default = resolve_subprocess_terminate_grace_seconds(grace_seconds)
-    resolve_signal_guard_sigkill_wait_seconds()
-    resolve_signal_guard_pgid_reap_seconds()
+    eff_sigkill_wait_default = resolve_signal_guard_sigkill_wait_seconds()
+    eff_pgid_reap_default = resolve_signal_guard_pgid_reap_seconds()
     if timeout is not None:
         if isinstance(timeout, bool):
             raise ValueError(f"invalid timeout={timeout!r}: must be a positive finite number")
@@ -678,12 +711,14 @@ def run_cancellable_subprocess(
 
     proc = subprocess.Popen(list(argv), **popen_kwargs)
     pgid = proc.pid
-    if active_guard is not None:
-        active_guard.registry.register(proc, pgid=pgid)
+    registered = False
 
     deadline = (time.monotonic() + timeout_val) if timeout_val is not None else None
     first = True
     try:
+        if active_guard is not None:
+            active_guard.registry.register(proc, pgid=pgid)
+            registered = True
         while True:
             if _is_cancelled(active_guard, cancel_event):
                 if not allow_during_cleanup:
@@ -709,22 +744,44 @@ def run_cancellable_subprocess(
                 first = False
     except BaseException:
         eff_grace = eff_grace_default
+        eff_sigkill_wait = eff_sigkill_wait_default
+        eff_pgid_reap = eff_pgid_reap_default
         if active_guard is not None:
-            eff_grace = min(eff_grace, active_guard.remaining_cleanup_budget(floor_seconds=0.1))
+            rem_budget = active_guard.remaining_cleanup_budget(floor_seconds=0.1)
+            eff_grace = min(eff_grace, rem_budget)
+            rem_after_grace = rem_budget - eff_grace
+            eff_sigkill_wait = min(
+                active_guard.sigkill_wait_seconds,
+                max(0.1, rem_after_grace),
+            )
+            eff_pgid_reap = min(
+                active_guard.pgid_reap_seconds,
+                max(0.05, rem_after_grace - eff_sigkill_wait),
+            )
         try:
-            terminate_process_group(proc, pgid=pgid, grace_seconds=eff_grace)
+            terminate_process_group(
+                proc,
+                pgid=pgid,
+                grace_seconds=eff_grace,
+                sigkill_wait_seconds=eff_sigkill_wait,
+                pgid_reap_seconds=eff_pgid_reap,
+            )
         except subprocess.TimeoutExpired:
             pass
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
         raise
     finally:
-        if active_guard is not None:
-            active_guard.registry.unregister(proc)
+        if active_guard is not None and registered:
+            leader_reaped = proc.poll() is not None
+            pg_alive = pgid is not None and pgid > 0 and _pgid_is_alive(pgid)
+            if leader_reaped and not pg_alive:
+                active_guard.registry.unregister(proc)
 
 
 def format_cancelled_run_payload(repo: str, *, dry_run: bool, reason: str) -> Dict[str, Any]:

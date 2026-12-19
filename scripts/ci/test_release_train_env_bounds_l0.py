@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -517,6 +518,205 @@ class BoundedEnvParamsL0Test(unittest.TestCase):
                 try:
                     os.kill(gc_pid, signal.SIGKILL)
                 except OSError:
+                    pass
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process groups required")
+    def test_terminate_process_group_raises_unreaped_and_run_cancellable_keeps_registered(self) -> None:
+        # (a1) Direct terminate_process_group raises UnreapedChildProcessError when PGID survives past kill_deadline
+        proc1, gc1 = self._spawn_real_pgid_with_grandchild(self.tmp / "tpg_stuck.pid")
+        stderr_buf1 = io.StringIO()
+        try:
+            with (
+                mock.patch.object(sig_guard, "_pgid_is_alive", return_value=True),
+                contextlib.redirect_stderr(stderr_buf1),
+            ):
+                with self.assertRaises(sig_guard.UnreapedChildProcessError):
+                    sig_guard.terminate_process_group(
+                        proc1,
+                        pgid=proc1.pid,
+                        grace_seconds=0.05,
+                        sigkill_wait_seconds=0.1,
+                        pgid_reap_seconds=0.05,
+                    )
+            err1 = stderr_buf1.getvalue()
+            self.assertIn(f"pid={proc1.pid}", err1)
+            self.assertIn("pgid_alive=True", err1)
+        finally:
+            try:
+                os.killpg(proc1.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                proc1.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+            try:
+                os.kill(gc1, signal.SIGKILL)
+            except OSError:
+                pass
+
+        # (a2) run_cancellable_subprocess retains proc in active_guard.registry when PGID remains alive
+        guard = sig_guard.ShutdownSignalGuard(install_handlers=False)
+        captured_procs: list[subprocess.Popen[str]] = []
+        real_popen = sig_guard.subprocess.Popen
+
+        def _spy_popen(*args, **kwargs):
+            p = real_popen(*args, **kwargs)
+            captured_procs.append(p)
+            return p
+
+        stderr_buf2 = io.StringIO()
+        try:
+            with (
+                mock.patch.object(sig_guard.subprocess, "Popen", side_effect=_spy_popen),
+                mock.patch.object(sig_guard, "_pgid_is_alive", return_value=True),
+                contextlib.redirect_stderr(stderr_buf2),
+            ):
+                with self.assertRaises(sig_guard.UnreapedChildProcessError):
+                    sig_guard.run_cancellable_subprocess(
+                        [sys.executable, "-c", "import time; time.sleep(60)"],
+                        timeout=0.05,
+                        guard=guard,
+                        grace_seconds=0.05,
+                        poll_interval=0.02,
+                    )
+            self.assertEqual(len(captured_procs), 1)
+            spawned_pid = captured_procs[0].pid
+            self.assertIn(spawned_pid, guard.registry.active_pids())
+            # Once real _pgid_is_alive is restored, terminate_all cleanly reaps & unregisters it
+            reaped = guard.registry.terminate_all(
+                grace_seconds=0.2,
+                sigkill_wait_seconds=0.5,
+                pgid_reap_seconds=0.2,
+            )
+            self.assertEqual(reaped, 1)
+            self.assertEqual(guard.registry.active_pids(), set())
+        finally:
+            for p in captured_procs:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    p.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process groups required")
+    def test_run_cancellable_subprocess_bounds_terminate_process_group_to_cleanup_budget(self) -> None:
+        env = {
+            sig_guard.ENV_SHUTDOWN_CLEANUP_BUDGET_SECONDS: "10.0",
+            sig_guard.ENV_SUBPROCESS_TERMINATE_GRACE_SECONDS: "5.0",
+            sig_guard.ENV_SIGNAL_GUARD_SIGKILL_WAIT_SECONDS: "8.0",
+            sig_guard.ENV_SIGNAL_GUARD_PGID_REAP_SECONDS: "4.0",
+        }
+        recorded_kwargs: list[dict[str, object]] = []
+        real_tpg = sig_guard.terminate_process_group
+
+        def _spy_tpg(proc, **kwargs):
+            recorded_kwargs.append(dict(kwargs))
+            return real_tpg(proc, **kwargs)
+
+        with mock.patch.dict(os.environ, env, clear=False):
+            guard = sig_guard.ShutdownSignalGuard(install_handlers=False)
+            # Simulate a tight remaining cleanup budget (0.35s left) during cancellation
+            guard.request_cancel(signal.SIGTERM)
+            guard._shutdown_deadline = time.monotonic() + 0.35
+            with mock.patch.object(sig_guard, "terminate_process_group", side_effect=_spy_tpg):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    sig_guard.run_cancellable_subprocess(
+                        [sys.executable, "-c", "import time; time.sleep(60)"],
+                        timeout=0.05,
+                        guard=guard,
+                        poll_interval=0.02,
+                        allow_during_cleanup=True,
+                    )
+
+        self.assertEqual(len(recorded_kwargs), 1)
+        call = recorded_kwargs[0]
+        eff_grace = float(call["grace_seconds"])  # type: ignore[arg-type]
+        eff_sigkill = float(call["sigkill_wait_seconds"])  # type: ignore[arg-type]
+        eff_pgid_reap = float(call["pgid_reap_seconds"])  # type: ignore[arg-type]
+        self.assertLessEqual(eff_grace, 0.35)
+        self.assertGreaterEqual(eff_grace, 0.1)
+        self.assertEqual(eff_sigkill, 0.1)
+        self.assertEqual(eff_pgid_reap, 0.05)
+        self.assertEqual(guard.registry.active_pids(), set())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process groups required")
+    def test_child_process_registry_rejects_concurrent_register_during_terminate_all(self) -> None:
+        proc_a = subprocess.Popen(
+            [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            process_group=0,
+        )
+        proc_late = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            process_group=0,
+        )
+        registry = sig_guard.ChildProcessRegistry()
+        registry.register(proc_a, pgid=proc_a.pid)
+
+        in_teardown = threading.Event()
+        allow_finish = threading.Event()
+        real_pgid_is_alive = sig_guard._pgid_is_alive
+
+        def _gated_pgid_is_alive(pgid: int) -> bool:
+            if pgid == proc_a.pid and not in_teardown.is_set():
+                in_teardown.set()
+                allow_finish.wait(timeout=2.0)
+            return real_pgid_is_alive(pgid)
+
+        term_result: list[int] = []
+        term_error: list[BaseException] = []
+
+        def _run_terminate() -> None:
+            try:
+                term_result.append(
+                    registry.terminate_all(
+                        grace_seconds=0.2,
+                        sigkill_wait_seconds=0.5,
+                        pgid_reap_seconds=0.2,
+                    )
+                )
+            except BaseException as exc:
+                term_error.append(exc)
+
+        try:
+            with mock.patch.object(sig_guard, "_pgid_is_alive", side_effect=_gated_pgid_is_alive):
+                t = threading.Thread(target=_run_terminate)
+                t.start()
+                self.assertTrue(in_teardown.wait(timeout=2.0))
+                with self.assertRaises(sig_guard.RunCancelledError):
+                    registry.register(proc_late, pgid=proc_late.pid)
+                self.assertNotIn(proc_late.pid, registry.active_pids())
+                allow_finish.set()
+                t.join(timeout=5.0)
+            self.assertEqual(term_error, [])
+            self.assertEqual(term_result, [1])
+            self.assertEqual(registry.active_pids(), set())
+            # After terminate_all completes, subsequent cleanup registration is permitted again
+            registry.register(proc_late, pgid=proc_late.pid)
+            self.assertEqual(registry.active_pids(), {proc_late.pid})
+            self.assertEqual(registry.terminate_all(grace_seconds=0.2), 1)
+            self.assertEqual(registry.active_pids(), set())
+        finally:
+            allow_finish.set()
+            for p in (proc_a, proc_late):
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    p.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
                     pass
 
     def test_max_commits_per_batch_upper_bound_fail_closed(self) -> None:
