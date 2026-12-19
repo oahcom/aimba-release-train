@@ -442,6 +442,8 @@ class ConvergenceRunnerTests(unittest.TestCase):
                 self.assertEqual(action, "backoff_transient:transient_replay_blocked")
                 self.assertGreater(delay, 0.0)
                 self.assertEqual(hook_calls, ["transient_replay_blocked"])
+                # Isolate single-cycle partial_batch=True backoff/hook check from SameStateStallBreaker.
+                sup._stall_breaker.reset()
                 outcome_pb = CycleOutcome(
                     exit_code=1,
                     summary={"status": "blocked", "promoted": False, "partial_batch": True},
