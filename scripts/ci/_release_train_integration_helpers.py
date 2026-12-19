@@ -21,7 +21,7 @@ try:
         _INLINE_CODE_RE, _RETROACTIVE_ATTESTATION_MARKER_RE, _RETROACTIVE_ATTESTATION_RE,
         _collect_verified_attestors, _has_hard_non_convergeable_label, _is_retroactively_promoted,
         _is_strict_git_ancestor, _match_verified_attestor, _promote_attested_blocked_records,
-        _read_git_commit_message, apply_retroactive_pr_attestations, parse_retroactive_attestation_commits,
+        _read_git_commit_message, apply_retroactive_pr_attestations, parse_retroactive_attestation_commits, skip_bare_commits_superseded_on_main,
     )
 except ImportError:  # pragma: no cover
     from release_train_common import (  # type: ignore[no-redef]
@@ -34,7 +34,7 @@ except ImportError:  # pragma: no cover
         _INLINE_CODE_RE, _RETROACTIVE_ATTESTATION_MARKER_RE, _RETROACTIVE_ATTESTATION_RE,
         _collect_verified_attestors, _has_hard_non_convergeable_label, _is_retroactively_promoted,
         _is_strict_git_ancestor, _match_verified_attestor, _promote_attested_blocked_records,
-        _read_git_commit_message, apply_retroactive_pr_attestations, parse_retroactive_attestation_commits,
+        _read_git_commit_message, apply_retroactive_pr_attestations, parse_retroactive_attestation_commits, skip_bare_commits_superseded_on_main,
     )
 
 

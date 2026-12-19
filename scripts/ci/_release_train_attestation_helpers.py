@@ -295,3 +295,187 @@ def apply_retroactive_pr_attestations(
         len(commit_order),
     ))
     return combined, remaining
+
+
+_SUPERSEDES_HTML_COMMIT_RE = re.compile(
+    r"<!--\s*aimba-supersedes-commit:\s*([0-9a-fA-F,\s]+?)\s*-->",
+    re.IGNORECASE,
+)
+_SUPERSEDES_TRAILER_COMMIT_RE = re.compile(
+    r"(?im)^Aimba-Supersedes-Commit:\s*([0-9a-fA-F,\s]+?)\s*$"
+)
+
+
+def parse_supersedes_commit_refs(carrier: Any) -> frozenset[str]:
+    """Parse strict 40-char lowercase hex commit SHAs from immutable supersedes markers."""
+    if not isinstance(carrier, str) or "aimba-supersedes-commit" not in carrier.lower():
+        return frozenset()
+    cleaned = _INLINE_CODE_RE.sub("", _FENCED_CODE_RE.sub("", carrier))
+    refs: set[str] = set()
+    for regex in (_SUPERSEDES_HTML_COMMIT_RE, _SUPERSEDES_TRAILER_COMMIT_RE):
+        for raw_group in regex.findall(cleaned):
+            for token in re.split(r"[,\s]+", raw_group.strip()):
+                if not token:
+                    continue
+                if not is_hex40(token):
+                    return frozenset()
+                refs.add(token)
+    return frozenset(refs)
+
+
+def _extract_main_verified_commit_refs(message: Optional[str]) -> frozenset[str]:
+    if not isinstance(message, str) or not message:
+        return frozenset()
+    return parse_retroactive_attestation_commits(message) | parse_supersedes_commit_refs(message)
+
+
+def _compute_git_patch_id(repo_dir: str, commit_sha: str) -> Optional[str]:
+    if not is_hex40(commit_sha):
+        return None
+    try:
+        show_proc = subprocess.run(
+            ["git", "show", "--no-color", commit_sha],
+            cwd=repo_dir, capture_output=True, text=True, check=False, timeout=60,
+        )
+        if show_proc.returncode != 0 or not show_proc.stdout:
+            return None
+        pid_proc = subprocess.run(
+            ["git", "patch-id", "--stable"],
+            input=show_proc.stdout, cwd=repo_dir, capture_output=True, text=True, check=False, timeout=60,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if pid_proc.returncode != 0 or not pid_proc.stdout.strip():
+        return None
+    first = pid_proc.stdout.strip().splitlines()[0].split()
+    return first[0].lower() if first and is_hex40(first[0].lower()) else None
+
+
+def _find_main_commits_mentioning_sha(repo_dir: str, main_sha: str, target_sha: str) -> List[str]:
+    if not (is_hex40(main_sha) and is_hex40(target_sha)):
+        return []
+    try:
+        proc = subprocess.run(
+            ["git", "log", "--format=%H", f"--grep={target_sha}", main_sha],
+            cwd=repo_dir, capture_output=True, text=True, check=False, timeout=60,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return []
+    if proc.returncode != 0:
+        return []
+    return [line.strip().lower() for line in proc.stdout.splitlines() if is_hex40(line.strip().lower())]
+
+
+def _matching_replayed_sources(
+    u_sha: str,
+    m_sha: str,
+    repo_dir: str,
+    replayed_pool: Sequence[str],
+    patch_cache: Dict[str, Optional[str]],
+) -> List[str]:
+    if _is_strict_git_ancestor(repo_dir, u_sha, m_sha):
+        return [m_sha]
+    if not replayed_pool:
+        return []
+    if m_sha not in patch_cache:
+        patch_cache[m_sha] = _compute_git_patch_id(repo_dir, m_sha)
+    m_pid = patch_cache[m_sha]
+    if not m_pid:
+        return []
+    matches: List[str] = []
+    for s_sha in replayed_pool:
+        if not _is_strict_git_ancestor(repo_dir, u_sha, s_sha):
+            continue
+        s_msg = _read_git_commit_message(repo_dir, s_sha)
+        if u_sha not in _extract_main_verified_commit_refs(s_msg):
+            continue
+        if s_sha not in patch_cache:
+            patch_cache[s_sha] = _compute_git_patch_id(repo_dir, s_sha)
+        if patch_cache[s_sha] == m_pid:
+            matches.append(s_sha)
+    return matches
+
+
+def _verify_promoted_source_pr(
+    s_sha: str,
+    repo_dir: str,
+    audit_commit_fn: Callable[[Dict[str, Any]], List[Dict[str, Any]]],
+) -> Optional[int]:
+    msg = _read_git_commit_message(repo_dir, s_sha)
+    subject = msg.splitlines()[0] if msg else ""
+    verified_rows = audit_commit_fn({"sha": s_sha, "subject": subject, "message": msg or ""})
+    for item in verified_rows:
+        if _is_retroactively_promoted(item):
+            continue
+        pr_num = item.get("pr_number")
+        meta = item.get("pr_meta")
+        commit = item.get("commit")
+        v_sha = str(commit.get("sha") or "").strip().lower() if isinstance(commit, Mapping) else ""
+        if not (is_positive_int(pr_num) and isinstance(meta, Mapping) and v_sha == s_sha):
+            continue
+        merge_obj = meta.get("mergeCommit")
+        merge_sha = str(merge_obj.get("oid") or "").strip().lower() if isinstance(merge_obj, Mapping) else ""
+        if str(meta.get("state") or "").upper() == "MERGED" and meta.get("mergedAt") and merge_sha == s_sha:
+            return pr_num
+    return None
+
+
+def skip_bare_commits_superseded_on_main(
+    unverified: Sequence[Dict[str, Any]],
+    *,
+    repo_dir: Optional[str],
+    main_sha: Optional[str],
+    already_replayed_shas: Sequence[str] | set[str] = (),
+    audit_commit_fn: Optional[Callable[[Dict[str, Any]], List[Dict[str, Any]]]] = None,
+) -> List[Dict[str, Any]]:
+    """Skip bare commits already superseded/attested by a verified PR promoted onto main.
+
+    Fail-Closed: matches either a direct ancestor commit on ``main_sha`` or a
+    ``patch-id --stable`` equivalent commit in ``already_replayed_shas`` whose
+    immutable commit message explicitly declares the bare commit SHA via
+    ``aimba-retroactive-attestation`` or ``Aimba-Supersedes-Commit`` and passes
+    ``audit_commit_fn`` provenance verification.
+    """
+    norm_main = str(main_sha or "").strip().lower()
+    if not (unverified and repo_dir and is_hex40(norm_main) and audit_commit_fn is not None):
+        return list(unverified)
+    replayed_pool = [
+        sha for raw in already_replayed_shas
+        if is_hex40(sha := str(raw or "").strip().lower())
+    ]
+    patch_cache: Dict[str, Optional[str]] = {}
+    remaining: List[Dict[str, Any]] = []
+    for rec in unverified:
+        if rec.get("metadata_validation_error") or rec.get("structural_skip"):
+            remaining.append(rec)
+            continue
+        if rec.get("pr_number") is not None or rec.get("confirmed_bare_commit") is not True:
+            remaining.append(rec)
+            continue
+        commit = rec.get("commit")
+        u_sha = str(commit.get("sha") or "").strip().lower() if isinstance(commit, Mapping) else ""
+        if not is_hex40(u_sha):
+            remaining.append(rec)
+            continue
+        matched: Optional[Tuple[int, str, str]] = None
+        for m_sha in _find_main_commits_mentioning_sha(repo_dir, norm_main, u_sha):
+            m_msg = _read_git_commit_message(repo_dir, m_sha)
+            if u_sha not in _extract_main_verified_commit_refs(m_msg):
+                continue
+            for s_sha in _matching_replayed_sources(u_sha, m_sha, repo_dir, replayed_pool, patch_cache):
+                pr_num = _verify_promoted_source_pr(s_sha, repo_dir, audit_commit_fn)
+                if pr_num is not None:
+                    matched = (pr_num, s_sha, m_sha)
+                    break
+            if matched is not None:
+                break
+        if matched is None:
+            remaining.append(rec)
+            continue
+        pr_num, s_sha, m_sha = matched
+        print(
+            f"INFO: skipping bare commit {u_sha[:12]} already superseded/attested on main "
+            f"by verified PR #{pr_num} ({s_sha[:12]} -> {m_sha[:12]})",
+            file=sys.stderr,
+        )
+    return remaining
