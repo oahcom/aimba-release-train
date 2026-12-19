@@ -1,7 +1,6 @@
 """Linear orchestration stages for release_train.py (Issue #10 Stage 1)."""
 from __future__ import annotations
 
-import inspect
 import os
 import sys
 from dataclasses import dataclass, field
@@ -57,8 +56,9 @@ class PromotionStageResult:
 
 
 class BranchUnlockGuard:
-    def __init__(self, gh: Any, lp: Path, br: str, dt: date, dry: bool, rt: Any) -> None:
+    def __init__(self, gh: Any, lp: Path, br: str, dt: date, dry: bool, rt: Any, *, repo: str = "", profile: Any = None) -> None:
         self._gh, self._lp, self._br, self._dt, self._dry, self._rt = gh, lp, br, dt, dry, rt
+        self.repo, self.profile = repo, profile
         self.promoted = self.promotion_started = self.unlocked = False
         self.active_required: Optional[Sequence[str]] = None
 
@@ -71,7 +71,10 @@ class BranchUnlockGuard:
         if self._rt._tx_checkpoint_path(self._lp).exists() or not self._rt._may_unlock_unpromoted_release(self._dt):
             return
         try:
-            req = self.active_required if self.active_required is not None else self._rt.load_required_checks()
+            if self.active_required is not None:
+                req = self.active_required
+            else:
+                req = self._rt.load_required_checks(profile=self.profile, repo=self.repo or None)
             try:
                 self._gh.reconcile_integration_release_protection(self._br, req, locked=False, allow_during_cleanup=True)
             except TypeError as type_exc:
@@ -124,25 +127,35 @@ def _resolve_session_verifier(cfg: TrainRunConfig, rt: Any) -> Optional[Callable
 def stage_preflight_and_branch(
     cfg: TrainRunConfig, *, release_date: Optional[date], train_status: Any, release_guard: Any, rt: Any,
 ) -> Tuple[PreflightContext, BranchUnlockGuard]:
+    from release_train_locking import resolve_optional_repo_profile, resolve_repo_trusted_logins
     gh = rt.GitHubCLI(cfg.repo, dry_run=cfg.dry_run)
     sv = _resolve_session_verifier(cfg, rt)
-    rt.run_startup_preflight(
-        dict(os.environ), dry_run=cfg.dry_run, chatgpt_eval_cmd=cfg.chatgpt_eval_cmd,
+    prof = resolve_optional_repo_profile(cfg.repo)
+    pf_kwargs: Dict[str, Any] = dict(
+        dry_run=cfg.dry_run, chatgpt_eval_cmd=cfg.chatgpt_eval_cmd,
         verify_baseline_fn=rt._verify_baseline_digest, resolve_baseline_path_fn=rt._resolve_baseline_digest_path,
     )
+    pf_env = dict(os.environ)
+    if prof is not None:
+        pf_kwargs["baseline_mode"] = prof.review_gate.baseline_mode
+        if prof.review_gate.baseline_mode is None:
+            pf_env.pop("AIMBA_BASELINE_MODE", None)
+        else:
+            pf_env["AIMBA_BASELINE_MODE"] = prof.review_gate.baseline_mode
+    rt.run_startup_preflight(pf_env, **pf_kwargs)
     sel = rt.resolve_target_release_branch(gh, release_date=release_date, now=rt.datetime.now(rt.CST), daily_release_branches_fn=rt.daily_release_branches)
     td = sel.target_date
     tnow = rt.datetime.combine(td, rt.datetime.min.time(), tzinfo=rt.CST)
     tb, nb = sel.today_branch, sel.next_branch
     train_status.mark_running(today_branch=tb, next_branch=nb)
-    ug = BranchUnlockGuard(gh, cfg.lock_path, tb, td, cfg.dry_run, rt)
+    ug = BranchUnlockGuard(gh, cfg.lock_path, tb, td, cfg.dry_run, rt, repo=cfg.repo, profile=prof)
     isv = sv
     if sel.today_branch_exists:
         if not _has_db(cfg.session_db):
             raise RuntimeError("Auditing pre-integrated release commits requires --session-db; the strict 2/2 evidence gate cannot be bypassed")
         isv = rt.make_sqlite_session_verifier(Path(str(cfg.session_db)), repo=cfg.repo)
         if not cfg.dry_run:
-            ug.active_required = rt.load_required_checks()
+            ug.active_required = rt.load_required_checks(profile=prof, repo=cfg.repo)
             release_guard.callback(ug.unlock_if_unpromoted)
     if sel.today_branch_exists and sel.selection_status == "today_branch" and not cfg.dry_run:
         retarget_rollover_fn = getattr(rt, "retarget_rollover_open_prs", None)
@@ -160,20 +173,9 @@ def stage_preflight_and_branch(
                 raise RuntimeError(
                     f"rollover_retarget_failed branch={tb} status={rr_res.get('status')}"
                 )
-    if sel.today_branch_exists:
-        try:
-            _list_params = inspect.signature(gh.list_ready_prs).parameters
-        except (TypeError, ValueError):
-            _list_params = {}
-        if "include_main" in _list_params:
-            prs = gh.list_ready_prs(today_branch=tb, include_main=False)
-        else:
-            prs = gh.list_ready_prs(today_branch=tb)
-    else:
-        prs = []
+    prs = gh.list_ready_prs(today_branch=tb, include_main=False) if sel.today_branch_exists else []
     from owner_gate_state import P0_HOTFIX_LABEL, verify_trusted_p0_hotfix_actor
-    from release_train_locking import resolve_optional_repo_profile, resolve_repo_trusted_logins
-    prof, thf = resolve_optional_repo_profile(cfg.repo), set()
+    thf = set()
     en, lbl, to = (prof.hotfix_priority.enabled, prof.hotfix_priority.label, prof.hotfix_priority.trusted_only) if prof else (True, P0_HOTFIX_LABEL, True)
     tl = resolve_repo_trusted_logins(cfg.repo, profile=prof)
     evf = (lambda r, n, p: gh._run_with_transient_retry(["gh", "api", f"repos/{r}/issues/{n}/events?per_page=100&page={p}"])) if hasattr(gh, "_run_with_transient_retry") else None
@@ -211,6 +213,7 @@ def build_dry_run_result(pf: PreflightContext, *, rt: Any) -> Dict[str, Any]:
 def prepare_staging_workspace(
     pf: PreflightContext, *, tmpdir: str, unlock_guard: BranchUnlockGuard, staging_guard: Any, rt: Any,
 ) -> Tuple[str, Sequence[str], str, StagingBranchGuard]:
+    from release_train_locking import resolve_optional_repo_profile
     gh = pf.gh
     args = ["clone", "--no-tags", "--single-branch", "--branch", "main"]
     ref = os.environ.get("AIMBA_GIT_REFERENCE_REPO", "").strip()
@@ -219,7 +222,8 @@ def prepare_staging_workspace(
     gh._git_remote([*args, f"https://github.com/{pf.config.repo}.git", tmpdir])
     gh._run(["git", "config", "user.name", "aimba-release-train"], cwd=tmpdir)
     gh._run(["git", "config", "user.email", "release-train@aimba.local"], cwd=tmpdir)
-    req = rt.load_required_checks(Path(tmpdir))
+    prof = resolve_optional_repo_profile(pf.config.repo)
+    req = rt.load_required_checks(Path(tmpdir), profile=prof, repo=pf.config.repo)
     unlock_guard.active_required = req
     gh.reconcile_main_protection(req, locked=True)
     main_sha = gh._run(["git", "rev-parse", "HEAD"], cwd=tmpdir).strip()

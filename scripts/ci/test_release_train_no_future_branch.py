@@ -199,6 +199,7 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
                     "reconcile_integration_release_protection",
                     side_effect=lambda br, _checks, *, locked=False: protection_calls.append((br, locked)),
                 ),
+                mock.patch.object(rt, "retarget_rollover_open_prs", return_value=None),
             ):
                 result = rt.run_release_train(
                     "oahcom/AiMemoryBrainArchitecture",
@@ -278,6 +279,7 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
                     "reconcile_integration_release_protection",
                     side_effect=lambda br, _checks, *, locked=False: protection_calls.append((br, locked)),
                 ),
+                mock.patch.object(rt, "retarget_rollover_open_prs", return_value=None),
             ):
                 result = rt.run_release_train(
                     "oahcom/AiMemoryBrainArchitecture",
@@ -291,7 +293,7 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
             self.assertEqual(result["approval_status"], "missing_owner_approval")
             self.assertEqual(result["main_after"], main_sha)
             self.assertEqual(ensure_calls, [])
-            self.assertNotIn(nxt, [br for br, _ in protection_calls])
+            self.assertEqual({br for br, _ in protection_calls}, {today})
 
     def test_promoted_true_creates_and_protects_next_branch(self) -> None:
         today, nxt = "release/2026-12-08", "release/2026-12-09"
@@ -372,6 +374,7 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
                     "reconcile_integration_release_protection",
                     side_effect=lambda br, _checks, *, locked=False: protection_calls.append((br, locked)),
                 ),
+                mock.patch.object(rt, "retarget_rollover_open_prs", return_value=None),
             ):
                 result = rt.run_release_train(
                     "oahcom/AiMemoryBrainArchitecture",

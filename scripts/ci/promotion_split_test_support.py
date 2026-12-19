@@ -97,8 +97,8 @@ class _FakeGitHub:
     def branch_exists(self, _branch: str) -> bool:
         return False
 
-    def list_ready_prs(self, *, today_branch: str | None = None) -> List[Any]:
-        _ = today_branch
+    def list_ready_prs(self, *, today_branch: str | None = None, include_main: bool = True) -> List[Any]:
+        _ = (today_branch, include_main)
         return list(getattr(self, "ready_prs", []))
 
     def get_check_runs(self, _sha: str) -> List[dict[str, Any]]:

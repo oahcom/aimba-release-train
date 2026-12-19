@@ -156,6 +156,17 @@ def _resolve_baseline_digest_path(env: dict[str, str]) -> Path:
 
 
 def _verify_baseline_digest(env: dict[str, str], *, require_expected_sha: bool = True) -> int:
+    try:
+        from repo_profile import validate_baseline_mode
+    except ImportError:
+        from scripts.ci.repo_profile import validate_baseline_mode  # type: ignore[no-redef]
+    try:
+        mode = validate_baseline_mode(env.get("AIMBA_BASELINE_MODE"), source="AIMBA_BASELINE_MODE")
+    except ValueError as exc:
+        print(f"chatgpt_eval_dispatch: Fail-Closed {exc}", file=sys.stderr)
+        return 6
+    if mode is not None and mode != "aimba_digest":
+        return 0
     digest_path = _resolve_baseline_digest_path(env)
     raw_max_age = (env.get("AIMBA_BASELINE_MAX_AGE_SECONDS") or "3600").strip()
     try:

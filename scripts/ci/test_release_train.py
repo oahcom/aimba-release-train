@@ -508,7 +508,7 @@ class ReleaseTrainTests(unittest.TestCase):
                         approval_issue=999,
                         session_db=str(db),
                     )
-                list_ready_prs_mock.assert_called_once_with(today_branch=today_branch_test)
+                list_ready_prs_mock.assert_called_once_with(today_branch=today_branch_test, include_main=False)
                 return result
 
             def _mk_block(owner: str, sha: str, sid: str, verdict: str = "APPROVE", rej: str = "none") -> str:

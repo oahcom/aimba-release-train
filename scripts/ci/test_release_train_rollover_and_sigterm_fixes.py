@@ -207,7 +207,8 @@ class MidnightRolloverRetargetTests(unittest.TestCase):
                 self.repo = repo
                 self.dry_run = dry_run
 
-            def list_ready_prs(self, *, today_branch: str | None = None):
+            def list_ready_prs(self, *, today_branch: str | None = None, include_main: bool = True):
+                _ = include_main
                 call_order.append(f"list_ready_prs:{today_branch}")
                 return []
 
@@ -239,7 +240,7 @@ class MidnightRolloverRetargetTests(unittest.TestCase):
                     today_branch_exists=True,
                     selection_status="today_branch",
                 ),
-                load_required_checks=lambda: ["CI"],
+                load_required_checks=lambda *_a, **_kw: ["CI"],
                 retarget_rollover_open_prs=lambda _gh, tb, *, dry_run=False: call_order.append(
                     f"retarget:{tb}:{dry_run}"
                 ),
@@ -322,7 +323,8 @@ class MidnightRolloverRetargetTests(unittest.TestCase):
             def compare_branches(self, _base: str, _head: str) -> dict:
                 raise RuntimeError("transient compare_branches failure")
 
-            def list_ready_prs(self, *, today_branch: str | None = None):
+            def list_ready_prs(self, *, today_branch: str | None = None, include_main: bool = True):
+                _ = include_main
                 call_order.append(f"list_ready_prs:{today_branch}")
                 return []
 
@@ -354,7 +356,7 @@ class MidnightRolloverRetargetTests(unittest.TestCase):
                     today_branch_exists=True,
                     selection_status="today_branch",
                 ),
-                load_required_checks=lambda: ["CI"],
+                load_required_checks=lambda *_a, **_kw: ["CI"],
                 retarget_rollover_open_prs=retarget_rollover_open_prs,
                 select_eligible_prs=lambda *_a, **_kw: ([], []),
             )

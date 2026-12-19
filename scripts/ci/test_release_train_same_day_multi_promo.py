@@ -526,7 +526,7 @@ class SameDayMultiPromotionTests(unittest.TestCase):
                     pending_tx,
                     Path(td) / "train.lock",
                     train_status,
-                    load_required_checks_fn=lambda: ("required-check",),
+                    load_required_checks_fn=lambda *_a, **_kw: ("required-check",),
                     run_phase2_promotion_fn=lambda *_a, **_kw: "v2026.12.08",
                 )
                 self.assertEqual(res["mode"], "recovered_phase2")

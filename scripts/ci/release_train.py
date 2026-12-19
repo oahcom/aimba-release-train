@@ -113,7 +113,7 @@ from release_train_stages import (
     build_dry_run_result, prepare_staging_workspace, stage_preflight_and_branch, stage_promotion_and_rotation,
 )
 from release_train_signal_guard import RunCancelledError, format_cancelled_run_payload
-from _release_train_promotion_split_helpers import CleanupWAL, enter_cycle_signal_guard_and_gc, resolve_pending_cleanup_dir, resolve_promotion_batch_size; from repo_profile import FORBIDDEN_AUTO_MERGE_REPOS
+from _release_train_promotion_split_helpers import CleanupWAL, enter_cycle_signal_guard_and_gc, resolve_pending_cleanup_dir, resolve_promotion_batch_size; from repo_profile import FORBIDDEN_AUTO_MERGE_REPOS, is_forbidden_auto_merge_repo
 
 def _get_release_train_status() -> Any:
     """Lazy singleton import of release_train_status to avoid circular imports during module load."""
@@ -172,7 +172,7 @@ def run_release_train(
     release_date: Optional[date] = None,
     max_commits: Optional[int] = None,
 ) -> Dict[str, Any]:
-    if repo.strip().lower() in FORBIDDEN_AUTO_MERGE_REPOS: raise RuntimeError(f"forbidden repo: {repo}")
+    if is_forbidden_auto_merge_repo(repo, forbidden_repos=FORBIDDEN_AUTO_MERGE_REPOS): raise RuntimeError(f"forbidden repo: {repo}")
     if release_date is not None and release_date > datetime.now(CST).date():
         raise ValueError("release_date cannot be in the future (CST)")
     prof = resolve_optional_repo_profile(repo)
@@ -487,7 +487,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--approval-issue", type=int, default=None, help="GitHub Issue number containing AIMBA_RELEASE_APPROVAL comments")
     parser.add_argument("--session-db", default=DEFAULT_SESSION_DB, help="Read-only path to so-mcp work-items.sqlite3 (mandatory in strict mode)")
     args = parser.parse_args(argv)
-    if args.repo.strip().lower() in FORBIDDEN_AUTO_MERGE_REPOS: print(json.dumps({"error": f"forbidden repo: {args.repo}"}), file=sys.stderr); return 1
+    if is_forbidden_auto_merge_repo(args.repo, forbidden_repos=FORBIDDEN_AUTO_MERGE_REPOS): print(json.dumps({"error": f"forbidden repo: {args.repo}"}), file=sys.stderr); return 1
     if args.ensure_locks:
         raw_argv = sys.argv[1:] if argv is None else list(argv)
         prof = None if any(a == "--lock-file" or a.startswith("--lock-file=") for a in raw_argv) else resolve_optional_repo_profile(args.repo)

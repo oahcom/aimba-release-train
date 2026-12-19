@@ -1,11 +1,9 @@
 """Release train candidate PR selection, check evaluation, release notes, bisect, and integration replay."""
 from __future__ import annotations
 
-import inspect
 import json
 import os
 import re
-import subprocess
 import sys
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -17,41 +15,27 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 from release_train_common import (
-    IntegrationLookupCache,
-    REQUIRED_CHECKS_REL_PATH,
-    extract_pr_comment_bodies,
-    parse_required_checks_json,
-    read_origin_main_required_checks_raw,
+    IntegrationLookupCache, REQUIRED_CHECKS_REL_PATH,
+    parse_required_checks_json, read_origin_main_required_checks_raw, resolve_profile_required_checks,
 )
 from release_train_check_runs import check_run_recency_key
 from release_train_evidence import resolve_selection_commit_timestamp, verify_review_evidence
 from release_train_issue_close import make_github_issue_verifier, verify_pr_issue_binding
 from release_train_integration import (
-    IntegrationAuditBlockedError,
-    _is_clean_main_convergence_merge,
-    _zero_diff_bridge_release_parent,
+    IntegrationAuditBlockedError, _is_clean_main_convergence_merge,
+    _zero_diff_bridge_release_parent, extract_pr_numbers_from_commits,
 )
-from release_train_integration import extract_pr_numbers_from_commits
 from release_train_selection_replay import (
-    _ReleaseBaseResolver,
-    _build_replayed_candidate_prs,
-    _collect_raw_integration_commits,
-    _find_already_replayed_shas,
-    _initialize_and_top_up_staging_branch,
-    _resolve_unverified_isolation,
-    _audit_with_isolation_slot_budget,
-    _slice_and_verify_batch_prefix,
-    _top_up_replayed_slots,
-    _verify_integrated_pr_evidence,
-    _verify_partial_batch_boundary,
+    _ReleaseBaseResolver, _build_replayed_candidate_prs, _collect_raw_integration_commits,
+    _find_already_replayed_shas, _initialize_and_top_up_staging_branch, _resolve_unverified_isolation,
+    _audit_with_isolation_slot_budget, _slice_and_verify_batch_prefix, _top_up_replayed_slots,
+    _verify_integrated_pr_evidence, _verify_partial_batch_boundary,
     filter_remaining_isolated, prepare_staging_attested_batch, resolve_staging_integration_ref,
     rollback_unpaired_replayed_commits, split_blocked_attestor_ledger, split_structural_skips,
 )
 from _release_train_attested_replay import _eject_isolated_unverified_prs
-from _release_train_integrated_conflict_guard import invoke_eject_replay_failures
 
 REQUIRED_CHECKS: Tuple[str, ...] = ("BMCP conformance suite (hard gate)", "GOV-DOC-001 structural checks", "Test reachability")
-
 READY_LABEL = "ready-for-release"
 EJECTED_LABEL = "release-ejected"
 BLOCKING_LABELS = (EJECTED_LABEL, "release-train-ejected", "do-not-merge", "needs-owner-triage", "owner-reject", "owner-rejected")
@@ -69,8 +53,10 @@ def resolve_max_commits(max_commits: Optional[int] = None, *, env_value: Optiona
         return max_commits
     raw = os.environ.get(MAX_COMMITS_ENV_VAR, "") if env_value is None else env_value
     text = str(raw).strip()
-    if not text: return 0
-    if not re.fullmatch(r"\d+", text): raise ValueError(f"{MAX_COMMITS_ENV_VAR} must be a non-negative integer, got {raw!r}")
+    if not text:
+        return 0
+    if not re.fullmatch(r"\d+", text):
+        raise ValueError(f"{MAX_COMMITS_ENV_VAR} must be a non-negative integer, got {raw!r}")
     return int(text)
 
 
@@ -78,8 +64,12 @@ def may_unlock_release_date(target_date: date, now: Optional[datetime] = None) -
     """Return True only while current CST date has not passed target_date."""
     return target_date >= (now or datetime.now(CST)).astimezone(CST).date()
 
-def load_required_checks(repo_root: Optional[Path] = None) -> Tuple[str, ...]:
-    """Load authoritative required check contexts from origin/main (falling back to working tree / local config), Fail-Closed on corrupt JSON."""
+
+def load_required_checks(repo_root: Optional[Path] = None, *, profile: Any = None, repo: Optional[str] = None) -> Tuple[str, ...]:
+    """Load authoritative required check contexts for the target repo without leaking AIMBA defaults."""
+    scoped = resolve_profile_required_checks(repo_root, profile=profile, repo=repo)
+    if scoped is not None:
+        return scoped
     if repo_root is not None:
         origin_raw = read_origin_main_required_checks_raw(repo_root)
         if origin_raw is not None:

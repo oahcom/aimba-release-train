@@ -98,7 +98,8 @@ class _LocalBareGitHubCLI:
         self.unlocks.append((branch, allow_force_push))
         yield
 
-    def list_ready_prs(self, *, today_branch: Any = None) -> List[CandidatePR]:
+    def list_ready_prs(self, *, today_branch: Any = None, include_main: bool = True) -> List[CandidatePR]:
+        _ = include_main
         return list(self.open_prs)
 
     def list_open_prs_for_diagnostics(self) -> List[Dict[str, Any]]:

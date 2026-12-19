@@ -173,8 +173,8 @@ class _RealBareGitTrainGH:
             return list(self.open_prs)
         return [p for p in self.open_prs if p.base_branch == base_branch]
 
-    def list_ready_prs(self, *, today_branch: Optional[str] = None) -> List[rt.CandidatePR]:
-        _ = today_branch
+    def list_ready_prs(self, *, today_branch: Optional[str] = None, include_main: bool = True) -> List[rt.CandidatePR]:
+        _ = (today_branch, include_main)
         return list(self.open_prs)
 
     def list_open_prs_for_diagnostics(self) -> List[Dict[str, Any]]:

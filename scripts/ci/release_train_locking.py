@@ -38,9 +38,9 @@ except ImportError:
     )
 
 try:
-    from scripts.ci.repo_profile import DEFAULT_REPO_PROFILES_DIR, FORBIDDEN_AUTO_MERGE_REPOS, RepoProfile, load_all_repo_profiles
+    from scripts.ci.repo_profile import DEFAULT_REPO_PROFILES_DIR, FORBIDDEN_AUTO_MERGE_REPOS, RepoProfile, is_forbidden_auto_merge_repo, load_all_repo_profiles
 except ImportError:
-    from repo_profile import DEFAULT_REPO_PROFILES_DIR, FORBIDDEN_AUTO_MERGE_REPOS, RepoProfile, load_all_repo_profiles  # type: ignore[no-redef]
+    from repo_profile import DEFAULT_REPO_PROFILES_DIR, FORBIDDEN_AUTO_MERGE_REPOS, RepoProfile, is_forbidden_auto_merge_repo, load_all_repo_profiles  # type: ignore[no-redef]
 
 MAX_LOCK_HOLD_SECONDS = 12600
 DEFAULT_LOCK_FILE = "/var/lib/aimba-release-train/release-train.lock"
@@ -207,7 +207,8 @@ def recover_phase2_checkpoint(
         gh._git_remote([*clone_args, repo_url, rdir])
         gh._git_remote(["fetch", "origin", pending_tx["target_sha"]], cwd=rdir)
         rec_tag = run_phase2_promotion_fn(
-            gh, rdir, pending_tx, lock_path, load_required_checks_fn(),
+            gh, rdir, pending_tx, lock_path,
+            load_required_checks_fn(profile=resolve_optional_repo_profile(repo), repo=repo),
             write_tx_checkpoint_fn, clear_tx_checkpoint_fn, retarget_open_prs_fn,
         )
         train_status.mark_finished(
@@ -391,7 +392,7 @@ def _ensure_branch_locks_impl(
     validate_checkpoint_fn: Callable[[Dict[str, Any], str], str] = _validate_checkpoint_for_watchdog,
 ) -> Dict[str, Any]:
     """Declarative reconciler with shared flock mutex and Fail-Loud error reporting."""
-    if repo.strip().lower() in FORBIDDEN_AUTO_MERGE_REPOS:
+    if is_forbidden_auto_merge_repo(repo, forbidden_repos=FORBIDDEN_AUTO_MERGE_REPOS):
         raise RuntimeError(f"Refusing --ensure-locks for {repo.strip().lower()}")
     rp = resolve_optional_repo_profile(repo, profile=profile, profiles_dir=profiles_dir)
     if rp is not None and not rp.branch_protection.watchdog_enabled:
@@ -412,7 +413,7 @@ def _ensure_branch_locks_impl(
             required_checks: Sequence[str] = [c.context for c in rp.required_ci.checks]
         else:
             check_specs = None
-            required_checks = load_required_checks_fn()
+            required_checks = load_required_checks_fn(profile=rp, repo=repo)
         locked: List[str] = []
         errors: List[str] = []
         sync_results: List[Dict[str, Any]] = []
@@ -503,8 +504,7 @@ def _emergency_revert_tag_impl(
     wait_for_required_checks_fn: Callable[..., Any],
 ) -> Dict[str, Any]:
     """Forward-revert a released tag without rewriting main history."""
-    from repo_profile import FORBIDDEN_AUTO_MERGE_REPOS
-    if repo.strip().lower() in FORBIDDEN_AUTO_MERGE_REPOS: raise RuntimeError(f"forbidden repo: {repo}")
+    if is_forbidden_auto_merge_repo(repo, forbidden_repos=FORBIDDEN_AUTO_MERGE_REPOS): raise RuntimeError(f"forbidden repo: {repo}")
     lock_path = Path(lock_file)
     lock_fd = _open_lock_file(lock_path)
     with os.fdopen(lock_fd, "r+", encoding="utf-8") as lf:
@@ -518,7 +518,7 @@ def _emergency_revert_tag_impl(
             gh._git_remote(["clone", "--branch", "main", repo_url, tmpdir])
             gh._run(["git", "config", "user.name", "aimba-release-train"], cwd=tmpdir)
             gh._run(["git", "config", "user.email", "release-train@aimba.local"], cwd=tmpdir)
-            active_required = load_required_checks_fn(Path(tmpdir))
+            active_required = load_required_checks_fn(Path(tmpdir), profile=resolve_optional_repo_profile(repo), repo=repo)
             gh._git_remote(["fetch", "origin", "tag", tag], cwd=tmpdir)
             main_before = gh._run(["git", "rev-parse", "HEAD"], cwd=tmpdir).strip()
             target_sha = gh._run(["git", "rev-parse", f"{tag}^{{commit}}"], cwd=tmpdir).strip()

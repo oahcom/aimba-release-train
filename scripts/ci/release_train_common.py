@@ -382,8 +382,10 @@ def parse_required_checks_json(raw: str, source_label: str) -> Tuple[str, ...]:
     return tuple(str(c) for c in chosen["contexts"])
 
 
-def read_origin_main_required_checks_raw(repo_root: Path) -> Optional[str]:
-    """Read main-required-contexts.json from origin/main when repo_root is a git repo with origin/main.
+def read_origin_main_required_checks_raw(
+    repo_root: Path, *, rel_path: str = REQUIRED_CHECKS_REL_PATH
+) -> Optional[str]:
+    """Read required-checks JSON from origin/main when repo_root is a git repo with origin/main.
 
     Returns None only when repo_root is not a git repository or refs/remotes/origin/main
     is absent in a healthy git repository. Any git timeout, OSError, repository/ownership
@@ -414,25 +416,59 @@ def read_origin_main_required_checks_raw(repo_root: Path) -> Optional[str]:
         )
     try:
         show = subprocess.run(
-            ["git", "-C", str(repo_root), "show", f"origin/main:{REQUIRED_CHECKS_REL_PATH}"],
+            ["git", "-C", str(repo_root), "show", f"origin/main:{rel_path}"],
             capture_output=True, text=True, timeout=15, check=False,
         )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(
-            f"Failed to read origin/main:{REQUIRED_CHECKS_REL_PATH} in {repo_root}: "
+            f"Failed to read origin/main:{rel_path} in {repo_root}: "
             f"git show timed out after {exc.timeout}s"
         ) from exc
     except OSError as exc:
         raise RuntimeError(
-            f"Failed to read origin/main:{REQUIRED_CHECKS_REL_PATH} in {repo_root}: {exc}"
+            f"Failed to read origin/main:{rel_path} in {repo_root}: {exc}"
         ) from exc
     if show.returncode != 0:
         detail = (show.stderr or show.stdout or "").strip() or f"exit_code={show.returncode}"
         raise RuntimeError(
-            f"Failed to read origin/main:{REQUIRED_CHECKS_REL_PATH} in {repo_root} "
+            f"Failed to read origin/main:{rel_path} in {repo_root} "
             f"(rc={show.returncode}): {detail}"
         )
     return show.stdout
+
+
+def resolve_profile_required_checks(
+    repo_root: Optional[Path],
+    *,
+    profile: Any = None,
+    repo: Optional[str] = None,
+) -> Optional[Tuple[str, ...]]:
+    """Resolve required CI check contexts from repo profile or Fail-Closed for non-AIMBA repos."""
+    eff_repo = (repo or (getattr(profile, "repo", None) if profile is not None else None) or "").strip()
+    if profile is not None:
+        rci = profile.required_ci
+        if rci.source == "inline_checks":
+            checks = tuple(str(c.context) for c in (rci.checks or ()))
+            if not checks:
+                raise RuntimeError(f"Empty inline required_ci.checks for repo {eff_repo or '<unknown>'}")
+            return checks
+        rel_path = rci.file_path or REQUIRED_CHECKS_REL_PATH
+        if repo_root is not None:
+            raw = read_origin_main_required_checks_raw(repo_root, rel_path=rel_path)
+            if raw is not None:
+                return parse_required_checks_json(raw, f"{repo_root} (origin/main:{rel_path})")
+            cfg = repo_root / rel_path
+            if cfg.is_file():
+                return parse_required_checks_json(cfg.read_text(encoding="utf-8"), str(cfg))
+        if repo_root is None and eff_repo.lower() == "oahcom/aimemorybrainarchitecture":
+            return None
+        raise RuntimeError(
+            f"Missing required_ci file {rel_path!r} for repo {eff_repo or '<unknown>'} "
+            "(no fallback to AIMBA defaults)"
+        )
+    if eff_repo and eff_repo.lower() != "oahcom/aimemorybrainarchitecture":
+        raise RuntimeError(f"Repo profile required to load required CI checks for non-AIMBA repo {eff_repo!r}")
+    return None
 
 
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$", re.I)

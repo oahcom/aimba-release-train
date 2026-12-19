@@ -590,7 +590,11 @@ def sync_main_to_active_release(
                     detail="all main commits ahead of release are verbatim cherry-picks from this release branch",
                 )
 
-            req_checks = list(required_checks) if required_checks is not None else list(load_required_checks(repo_path))
+            if required_checks is not None:
+                req_checks = list(required_checks)
+            else:
+                from scripts.ci.release_train_locking import resolve_optional_repo_profile
+                req_checks = list(load_required_checks(repo_path, profile=resolve_optional_repo_profile(repo), repo=repo))
             open_pr = (
                 find_open_sync_pr_fn(repo, sync_branch, active_release_branch, trusted_logins=trusted, gh_run_fn=gh_run_fn)
                 if find_open_sync_pr_fn is _default_find_open_sync_pr
