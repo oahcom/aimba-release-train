@@ -147,14 +147,13 @@ class TestS01ReleaseProtectionDedup(unittest.TestCase):
             self.assertEqual(r_err["status"], "error")
             self.assertEqual(len(helpers._RELEASE_PROTECTION_CACHE), 0)
 
-    def test_e_ttl_env_zero_disables_cache_plus_invalid_fallback_and_clamp(self) -> None:
-        for bad in ("abc", "nan", "inf", "-inf", ""):
+    def test_e_ttl_env_zero_disables_cache_plus_invalid_fail_closed(self) -> None:
+        with mock.patch.dict(os.environ, {"AIMBA_RELEASE_PROTECTION_TTL_SECONDS": ""}, clear=False):
+            self.assertEqual(helpers._resolve_release_protection_ttl_seconds(), 300.0)
+        for bad in ("abc", "nan", "inf", "-inf", "99999", "-10"):
             with mock.patch.dict(os.environ, {"AIMBA_RELEASE_PROTECTION_TTL_SECONDS": bad}, clear=False):
-                self.assertEqual(helpers._resolve_release_protection_ttl_seconds(), 300.0)
-        with mock.patch.dict(os.environ, {"AIMBA_RELEASE_PROTECTION_TTL_SECONDS": "99999"}, clear=False):
-            self.assertEqual(helpers._resolve_release_protection_ttl_seconds(), 3600.0)
-        with mock.patch.dict(os.environ, {"AIMBA_RELEASE_PROTECTION_TTL_SECONDS": "-10"}, clear=False):
-            self.assertEqual(helpers._resolve_release_protection_ttl_seconds(), 0.0)
+                with self.assertRaises(ValueError, msg=f"expected fail-closed ValueError for {bad!r}"):
+                    helpers._resolve_release_protection_ttl_seconds()
 
         with mock.patch.dict(os.environ, {"AIMBA_RELEASE_PROTECTION_TTL_SECONDS": "0"}, clear=False), \
              mock.patch.object(GitHubCLI, "branch_exists", return_value=True), \

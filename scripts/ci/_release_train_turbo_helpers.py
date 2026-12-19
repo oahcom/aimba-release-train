@@ -377,6 +377,8 @@ try:
         TURBO_MAX_CAPTURED_STDOUT_BYTES_ENV,
         TURBO_POLL_INTERVAL_SECONDS_ENV,
         TURBO_SIGKILL_REAP_TIMEOUT_SECONDS_ENV,
+        TURBO_RATE_LIMIT_MAX_SECONDS_ENV,
+        TURBO_RATE_LIMIT_MIN_SECONDS_ENV,
         TURBO_STOP_GRACE_SECONDS_ENV,
         TURBO_SUBPROCESS_GRACE_SECONDS_ENV,
         RunCancelledError,
@@ -394,12 +396,20 @@ try:
         resolve_digest_wait_timeout_seconds,
         resolve_git_clone_timeout_seconds,
         resolve_git_cmd_timeout_seconds,
+        resolve_gh_query_timeout_seconds,
         resolve_health_probe_timeout_seconds,
+        resolve_idle_poll_seconds,
         resolve_max_captured_stdout_bytes,
+        resolve_max_cycles,
+        resolve_permanent_poll_seconds,
         resolve_poll_interval_seconds,
+        resolve_rate_limit_max_seconds,
+        resolve_rate_limit_min_seconds,
         resolve_sigkill_reap_timeout_seconds,
         resolve_stop_grace_seconds,
         resolve_subprocess_grace_seconds,
+        resolve_transient_base_seconds,
+        resolve_transient_max_seconds,
         run_cycle_streaming,
         run_interruptible_subprocess,
         signal_process_graceful,
@@ -431,6 +441,8 @@ except ImportError:  # pragma: no cover
         TURBO_MAX_CAPTURED_STDOUT_BYTES_ENV,
         TURBO_POLL_INTERVAL_SECONDS_ENV,
         TURBO_SIGKILL_REAP_TIMEOUT_SECONDS_ENV,
+        TURBO_RATE_LIMIT_MAX_SECONDS_ENV,
+        TURBO_RATE_LIMIT_MIN_SECONDS_ENV,
         TURBO_STOP_GRACE_SECONDS_ENV,
         TURBO_SUBPROCESS_GRACE_SECONDS_ENV,
         RunCancelledError,
@@ -448,12 +460,20 @@ except ImportError:  # pragma: no cover
         resolve_digest_wait_timeout_seconds,
         resolve_git_clone_timeout_seconds,
         resolve_git_cmd_timeout_seconds,
+        resolve_gh_query_timeout_seconds,
         resolve_health_probe_timeout_seconds,
+        resolve_idle_poll_seconds,
         resolve_max_captured_stdout_bytes,
+        resolve_max_cycles,
+        resolve_permanent_poll_seconds,
         resolve_poll_interval_seconds,
+        resolve_rate_limit_max_seconds,
+        resolve_rate_limit_min_seconds,
         resolve_sigkill_reap_timeout_seconds,
         resolve_stop_grace_seconds,
         resolve_subprocess_grace_seconds,
+        resolve_transient_base_seconds,
+        resolve_transient_max_seconds,
         run_cycle_streaming,
         run_interruptible_subprocess,
         signal_process_graceful,
@@ -570,14 +590,13 @@ def _clear_release_protection_cache() -> None:
 
 
 def _resolve_release_protection_ttl_seconds() -> float:
-    raw = (os.environ.get(_RELEASE_PROTECTION_TTL_ENV) or "").strip()
-    if not raw:
-        return _DEFAULT_RELEASE_PROTECTION_TTL_SECONDS
-    try:
-        val = float(raw)
-    except ValueError:
-        return _DEFAULT_RELEASE_PROTECTION_TTL_SECONDS
-    return min(_MAX_RELEASE_PROTECTION_TTL_SECONDS, max(0.0, val)) if math.isfinite(val) else _DEFAULT_RELEASE_PROTECTION_TTL_SECONDS
+    return parse_bounded_float_env(
+        _RELEASE_PROTECTION_TTL_ENV,
+        _DEFAULT_RELEASE_PROTECTION_TTL_SECONDS,
+        min_value=0.0,
+        max_value=_MAX_RELEASE_PROTECTION_TTL_SECONDS,
+        strict_min=False,
+    )
 
 
 def _handle_release_protection_error(active_release_branch: str, exc: BaseException) -> dict[str, Any]:
@@ -598,13 +617,13 @@ def _reconcile_active_release_protection(
     """Reconcile release/* branch protection (strict=False, unlocked) before owner_gate/auto_merge."""
     if dry_run:
         return {"branch": active_release_branch, "status": "dry_run"}
+    ttl = _resolve_release_protection_ttl_seconds()
     try:
         from scripts.ci.release_train_github import GitHubCLI
         from scripts.ci.release_train_selection import load_required_checks
 
         req_checks = load_required_checks(repo_dir)
         checks_key = tuple(req_checks)
-        ttl = _resolve_release_protection_ttl_seconds()
         cache_key = (repo.lower(), active_release_branch)
         if ttl > 0.0:
             now = time.monotonic()

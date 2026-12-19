@@ -4,6 +4,7 @@ from __future__ import annotations
 import codecs
 import math
 import os
+import re
 import selectors
 import signal
 import subprocess
@@ -63,6 +64,23 @@ DEFAULT_TURBO_GIT_CMD_TIMEOUT_SECONDS = 15.0
 TURBO_GIT_CMD_TIMEOUT_SECONDS_ENV = "AIMBA_TURBO_GIT_CMD_TIMEOUT_SECONDS"
 DEFAULT_TURBO_GIT_CLONE_TIMEOUT_SECONDS = 300.0
 TURBO_GIT_CLONE_TIMEOUT_SECONDS_ENV = "AIMBA_TURBO_GIT_CLONE_TIMEOUT_SECONDS"
+DEFAULT_TURBO_IDLE_POLL_SECONDS = 30.0
+TURBO_IDLE_POLL_SECONDS_ENV = "AIMBA_TURBO_IDLE_POLL_SECONDS"
+DEFAULT_TURBO_TRANSIENT_BASE_SECONDS = 60.0
+TURBO_TRANSIENT_BASE_SECONDS_ENV = "AIMBA_TURBO_TRANSIENT_BASE_SECONDS"
+DEFAULT_TURBO_TRANSIENT_MAX_SECONDS = 600.0
+TURBO_TRANSIENT_MAX_SECONDS_ENV = "AIMBA_TURBO_TRANSIENT_MAX_SECONDS"
+DEFAULT_TURBO_PERMANENT_POLL_SECONDS = 60.0
+TURBO_PERMANENT_POLL_SECONDS_ENV = "AIMBA_TURBO_PERMANENT_POLL_SECONDS"
+DEFAULT_TURBO_GH_QUERY_TIMEOUT_SECONDS = 20.0
+TURBO_GH_QUERY_TIMEOUT_SECONDS_ENV = "AIMBA_TURBO_GH_QUERY_TIMEOUT_SECONDS"
+DEFAULT_TURBO_RATE_LIMIT_MIN_SECONDS = 30.0
+TURBO_RATE_LIMIT_MIN_SECONDS_ENV = "AIMBA_TURBO_RATE_LIMIT_MIN_SECONDS"
+DEFAULT_TURBO_RATE_LIMIT_MAX_SECONDS = 3600.0
+TURBO_RATE_LIMIT_MAX_SECONDS_ENV = "AIMBA_TURBO_RATE_LIMIT_MAX_SECONDS"
+MAX_TURBO_CYCLES_UPPER_BOUND = 100000
+MAX_COMMITS_PER_BATCH_ENV = "AIMBA_MAX_COMMITS_PER_BATCH"
+MAX_COMMITS_PER_BATCH_UPPER_BOUND = 500
 
 
 class UnreapedChildProcessError(RuntimeError):
@@ -365,6 +383,156 @@ def resolve_git_clone_timeout_seconds(
         explicit=explicit,
         env=env,
     )
+
+
+def resolve_idle_poll_seconds(
+    explicit: Optional[float] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> float:
+    """Resolve idle poll interval: env enforces [1.0, 3600.0]; explicit allows (0.0, 3600.0]."""
+    return parse_bounded_float_env(
+        TURBO_IDLE_POLL_SECONDS_ENV,
+        DEFAULT_TURBO_IDLE_POLL_SECONDS,
+        min_value=0.0 if explicit is not None else 1.0,
+        max_value=3600.0,
+        strict_min=(explicit is not None),
+        explicit=explicit,
+        env=env,
+    )
+
+
+def resolve_transient_base_seconds(
+    explicit: Optional[float] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> float:
+    """Resolve transient base backoff: env enforces [1.0, 3600.0]; explicit allows (0.0, 3600.0]."""
+    return parse_bounded_float_env(
+        TURBO_TRANSIENT_BASE_SECONDS_ENV,
+        DEFAULT_TURBO_TRANSIENT_BASE_SECONDS,
+        min_value=0.0 if explicit is not None else 1.0,
+        max_value=3600.0,
+        strict_min=(explicit is not None),
+        explicit=explicit,
+        env=env,
+    )
+
+
+def resolve_transient_max_seconds(
+    explicit: Optional[float] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> float:
+    """Resolve transient max backoff: env enforces [1.0, 86400.0]; explicit allows (0.0, 86400.0]."""
+    return parse_bounded_float_env(
+        TURBO_TRANSIENT_MAX_SECONDS_ENV,
+        DEFAULT_TURBO_TRANSIENT_MAX_SECONDS,
+        min_value=0.0 if explicit is not None else 1.0,
+        max_value=86400.0,
+        strict_min=(explicit is not None),
+        explicit=explicit,
+        env=env,
+    )
+
+
+def resolve_permanent_poll_seconds(
+    explicit: Optional[float] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> float:
+    """Resolve permanent blocker poll interval: env enforces [1.0, 3600.0]; explicit allows (0.0, 3600.0]."""
+    return parse_bounded_float_env(
+        TURBO_PERMANENT_POLL_SECONDS_ENV,
+        DEFAULT_TURBO_PERMANENT_POLL_SECONDS,
+        min_value=0.0 if explicit is not None else 1.0,
+        max_value=3600.0,
+        strict_min=(explicit is not None),
+        explicit=explicit,
+        env=env,
+    )
+
+
+def resolve_gh_query_timeout_seconds(
+    explicit: Optional[float] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> float:
+    """Resolve gh query timeout: env enforces [0.1, 300.0]; explicit allows (0.0, 300.0]."""
+    return parse_bounded_float_env(
+        TURBO_GH_QUERY_TIMEOUT_SECONDS_ENV,
+        DEFAULT_TURBO_GH_QUERY_TIMEOUT_SECONDS,
+        min_value=0.0 if explicit is not None else 0.1,
+        max_value=300.0,
+        strict_min=(explicit is not None),
+        explicit=explicit,
+        env=env,
+    )
+
+
+def resolve_rate_limit_min_seconds(
+    explicit: Optional[float] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> float:
+    """Resolve rate-limit lower clamp: env enforces [1.0, 3600.0]; explicit allows (0.0, 3600.0]."""
+    return parse_bounded_float_env(
+        TURBO_RATE_LIMIT_MIN_SECONDS_ENV,
+        DEFAULT_TURBO_RATE_LIMIT_MIN_SECONDS,
+        min_value=0.0 if explicit is not None else 1.0,
+        max_value=3600.0,
+        strict_min=(explicit is not None),
+        explicit=explicit,
+        env=env,
+    )
+
+
+def resolve_rate_limit_max_seconds(
+    explicit: Optional[float] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> float:
+    """Resolve rate-limit upper clamp: env enforces [1.0, 86400.0]; explicit allows (0.0, 86400.0]."""
+    return parse_bounded_float_env(
+        TURBO_RATE_LIMIT_MAX_SECONDS_ENV,
+        DEFAULT_TURBO_RATE_LIMIT_MAX_SECONDS,
+        min_value=0.0 if explicit is not None else 1.0,
+        max_value=86400.0,
+        strict_min=(explicit is not None),
+        explicit=explicit,
+        env=env,
+    )
+
+
+def resolve_max_cycles(
+    max_cycles: Optional[int] = None,
+    *,
+    max_value: int = MAX_TURBO_CYCLES_UPPER_BOUND,
+) -> Optional[int]:
+    """Validate optional --max-cycles bound: None (unlimited) or integer in [1, max_value]."""
+    if max_cycles is None:
+        return None
+    if isinstance(max_cycles, bool) or not isinstance(max_cycles, int) or max_cycles < 1 or max_cycles > max_value:
+        raise ValueError(f"invalid max_cycles={max_cycles!r}: must be an integer in [1, {max_value}]")
+    return max_cycles
+
+
+def resolve_max_commits_per_batch(
+    max_commits: Optional[int] = None,
+    *,
+    env_value: Optional[str] = None,
+    max_value: int = MAX_COMMITS_PER_BATCH_UPPER_BOUND,
+) -> int:
+    """Resolve bounded non-negative batch commit limit (0 = unlimited; upper bound max_value)."""
+    if max_commits is not None:
+        if isinstance(max_commits, bool) or not isinstance(max_commits, int) or max_commits < 0:
+            raise ValueError(f"max_commits must be a non-negative integer, got {max_commits!r}")
+        if max_commits > max_value:
+            raise ValueError(f"max_commits must be <= {max_value}, got {max_commits!r}")
+        return max_commits
+    raw = os.environ.get(MAX_COMMITS_PER_BATCH_ENV, "") if env_value is None else env_value
+    text = str(raw).strip()
+    if not text:
+        return 0
+    if not re.fullmatch(r"\d+", text):
+        raise ValueError(f"{MAX_COMMITS_PER_BATCH_ENV} must be a non-negative integer, got {raw!r}")
+    val = int(text)
+    if val > max_value:
+        raise ValueError(f"{MAX_COMMITS_PER_BATCH_ENV} must be <= {max_value}, got {val}")
+    return val
 
 
 def drain_wakeup_pipe(rfd: int) -> None:

@@ -111,6 +111,8 @@ DIGEST_POLL_INTERVAL_SECONDS_ENV = _turbo_helpers.TURBO_DIGEST_POLL_INTERVAL_SEC
 HEALTH_PROBE_TIMEOUT_SECONDS_ENV = _turbo_helpers.TURBO_HEALTH_PROBE_TIMEOUT_SECONDS_ENV
 GIT_CMD_TIMEOUT_SECONDS_ENV = _turbo_helpers.TURBO_GIT_CMD_TIMEOUT_SECONDS_ENV
 GIT_CLONE_TIMEOUT_SECONDS_ENV = _turbo_helpers.TURBO_GIT_CLONE_TIMEOUT_SECONDS_ENV
+RATE_LIMIT_MIN_SECONDS_ENV = _turbo_helpers.TURBO_RATE_LIMIT_MIN_SECONDS_ENV
+RATE_LIMIT_MAX_SECONDS_ENV = _turbo_helpers.TURBO_RATE_LIMIT_MAX_SECONDS_ENV
 BASELINE_DIGEST_MAX_AGE_SECONDS = _turbo_helpers.BASELINE_DIGEST_MAX_AGE_SECONDS
 DigestCheckResult = _turbo_helpers.DigestCheckResult
 HealthCheckResult = _turbo_helpers.HealthCheckResult
@@ -243,6 +245,8 @@ class TurboSupervisor:
         max_captured_stdout_bytes: Optional[int] = None,
         bg_join_timeout_seconds: Optional[float] = None,
         sigkill_reap_timeout_seconds: Optional[float] = None,
+        rate_limit_min_seconds: Optional[float] = None,
+        rate_limit_max_seconds: Optional[float] = None,
         bridge_urls: Sequence[str] = (),
         so_mcp_url: str = "",
         run_cycle_fn: Optional[Callable[[Sequence[str], str], tuple[int, str, str]]] = None,
@@ -259,23 +263,15 @@ class TurboSupervisor:
         self.release_train_cmd = tuple(release_train_cmd)
         self.lock_file = lock_file
         self.baseline_digest_path = baseline_digest_path
-        self.idle_poll_seconds = _turbo_helpers.parse_bounded_float_env(
-            IDLE_POLL_SECONDS_ENV, 30.0, min_value=0.0, max_value=3600.0, explicit=idle_poll_seconds,
-        )
-        self.transient_base_seconds = _turbo_helpers.parse_bounded_float_env(
-            TRANSIENT_BASE_SECONDS_ENV, 60.0, min_value=0.0, max_value=3600.0, explicit=transient_base_seconds,
-        )
-        self.transient_max_seconds = _turbo_helpers.parse_bounded_float_env(
-            TRANSIENT_MAX_SECONDS_ENV, 600.0, min_value=0.0, max_value=86400.0, explicit=transient_max_seconds,
-        )
+        self.idle_poll_seconds = _turbo_helpers.resolve_idle_poll_seconds(idle_poll_seconds)
+        self.transient_base_seconds = _turbo_helpers.resolve_transient_base_seconds(transient_base_seconds)
+        self.transient_max_seconds = _turbo_helpers.resolve_transient_max_seconds(transient_max_seconds)
         if self.transient_base_seconds > self.transient_max_seconds:
             raise ValueError(
                 f"invalid backoff bounds: {TRANSIENT_BASE_SECONDS_ENV}={self.transient_base_seconds!r} "
                 f"> {TRANSIENT_MAX_SECONDS_ENV}={self.transient_max_seconds!r}"
             )
-        self.permanent_poll_seconds = _turbo_helpers.parse_bounded_float_env(
-            PERMANENT_POLL_SECONDS_ENV, 60.0, min_value=0.0, max_value=3600.0, explicit=permanent_poll_seconds,
-        )
+        self.permanent_poll_seconds = _turbo_helpers.resolve_permanent_poll_seconds(permanent_poll_seconds)
         self.digest_wait_timeout_seconds = _turbo_helpers.parse_bounded_int_env(
             DIGEST_WAIT_TIMEOUT_SECONDS_ENV, 180, min_value=1, max_value=3600, explicit=digest_wait_timeout_seconds,
         )
@@ -283,12 +279,18 @@ class TurboSupervisor:
             MAX_CONSECUTIVE_RECOVERY_FAILURES_ENV, 3, min_value=1, max_value=100,
             explicit=max_consecutive_recovery_failures,
         )
-        self.gh_query_timeout_seconds = _turbo_helpers.parse_bounded_float_env(
-            GH_QUERY_TIMEOUT_SECONDS_ENV, 20.0, min_value=0.0, max_value=300.0, explicit=gh_query_timeout_seconds,
-        )
+        self.gh_query_timeout_seconds = _turbo_helpers.resolve_gh_query_timeout_seconds(gh_query_timeout_seconds)
         self.gh_pr_list_limit = _turbo_helpers.parse_bounded_int_env(
             GH_PR_LIST_LIMIT_ENV, 200, min_value=1, max_value=1000, explicit=gh_pr_list_limit,
         )
+        self.rate_limit_min_seconds = _turbo_helpers.resolve_rate_limit_min_seconds(rate_limit_min_seconds)
+        self.rate_limit_max_seconds = _turbo_helpers.resolve_rate_limit_max_seconds(rate_limit_max_seconds)
+        if self.rate_limit_min_seconds > self.rate_limit_max_seconds:
+            raise ValueError(
+                f"invalid rate_limit backoff bounds: {RATE_LIMIT_MIN_SECONDS_ENV}={self.rate_limit_min_seconds!r} "
+                f"> {RATE_LIMIT_MAX_SECONDS_ENV}={self.rate_limit_max_seconds!r}"
+            )
+        _turbo_helpers._resolve_release_protection_ttl_seconds()
         self.cycle_timeout_seconds = _turbo_helpers.resolve_cycle_timeout_seconds(cycle_timeout_seconds)
         self.max_captured_stdout_bytes = _turbo_helpers.resolve_max_captured_stdout_bytes(max_captured_stdout_bytes)
         self.bg_join_timeout_seconds = _turbo_helpers.resolve_bg_join_timeout_seconds(bg_join_timeout_seconds)
@@ -699,7 +701,7 @@ class TurboSupervisor:
                     )
             delay = self._next_transient_delay()
             if outcome.blocker_kind == "rate_limit":
-                delay = float(max(30, min(outcome.retry_after_seconds, 3600)))
+                delay = float(max(self.rate_limit_min_seconds, min(float(outcome.retry_after_seconds), self.rate_limit_max_seconds)))
             return f"backoff_transient:{outcome.blocker_kind}", delay
         self._transient_streak = 0
         if outcome.retry_class == "blocked_permanent":
@@ -818,6 +820,7 @@ class TurboSupervisor:
         self._owner_gate_thread.start()
 
     def run_forever(self, *, max_cycles: Optional[int] = None, close_on_exit: bool = True) -> int:
+        max_cycles = _turbo_helpers.resolve_max_cycles(max_cycles)
         cycles = 0
         exit_code = 0
         exit_action = "stop_requested"
@@ -897,6 +900,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--session-db", default=None)
     parser.add_argument("--chatgpt-eval-cmd", default=None)
     args = parser.parse_args(argv)
+    max_cycles = _turbo_helpers.resolve_max_cycles(args.max_cycles)
 
     script_path = str(Path(__file__).resolve().parent / "release_train.py")
     cmd = [sys.executable, script_path, "--repo", args.repo, "--lock-file", args.lock_file]
@@ -956,7 +960,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     prev_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
     prev_sigint = signal.signal(signal.SIGINT, _handle_signal)
     try:
-        return sup.run_forever(max_cycles=args.max_cycles, close_on_exit=False)
+        return sup.run_forever(max_cycles=max_cycles, close_on_exit=False)
     finally:
         signal.signal(signal.SIGTERM, prev_sigterm)
         signal.signal(signal.SIGINT, prev_sigint)

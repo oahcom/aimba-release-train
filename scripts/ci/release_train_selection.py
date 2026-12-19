@@ -49,6 +49,7 @@ from release_train_selection_replay import (
 )
 from _release_train_attested_replay import _eject_isolated_unverified_prs
 from _release_train_integrated_conflict_guard import invoke_eject_replay_failures
+from _release_train_turbo_runtime import MAX_COMMITS_PER_BATCH_UPPER_BOUND, resolve_max_commits_per_batch
 
 REQUIRED_CHECKS: Tuple[str, ...] = ("BMCP conformance suite (hard gate)", "GOV-DOC-001 structural checks", "Test reachability")
 
@@ -61,23 +62,9 @@ CST = timezone(timedelta(hours=8))
 MAX_COMMITS_ENV_VAR = "AIMBA_MAX_COMMITS_PER_BATCH"
 
 
-def resolve_max_commits(
-    max_commits: Optional[int] = None,
-    *,
-    env_value: Optional[str] = None,
-) -> int:
-    """Resolve non-negative batch commit limit from CLI override or environment (0 = unlimited)."""
-    if max_commits is not None:
-        if isinstance(max_commits, bool) or not isinstance(max_commits, int) or max_commits < 0:
-            raise ValueError(f"max_commits must be a non-negative integer, got {max_commits!r}")
-        return max_commits
-    raw = os.environ.get(MAX_COMMITS_ENV_VAR, "") if env_value is None else env_value
-    text = str(raw).strip()
-    if not text:
-        return 0
-    if not re.fullmatch(r"\d+", text):
-        raise ValueError(f"{MAX_COMMITS_ENV_VAR} must be a non-negative integer, got {raw!r}")
-    return int(text)
+def resolve_max_commits(max_commits: Optional[int] = None, *, env_value: Optional[str] = None) -> int:
+    """Resolve bounded non-negative batch commit limit from CLI override or environment (0 = unlimited)."""
+    return resolve_max_commits_per_batch(max_commits, env_value=env_value)
 
 
 def may_unlock_release_date(target_date: date, now: Optional[datetime] = None) -> bool:

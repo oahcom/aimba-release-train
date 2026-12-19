@@ -148,9 +148,9 @@ def build_turbo_test_env(
     else:
         existing = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = f"{repo_root}:{existing}".rstrip(":")
-    env["AIMBA_TURBO_IDLE_POLL_SECONDS"] = "0.1"
-    env["AIMBA_TURBO_PERMANENT_POLL_SECONDS"] = "0.1"
-    env["AIMBA_TURBO_TRANSIENT_BASE_SECONDS"] = "0.1"
+    env["AIMBA_TURBO_IDLE_POLL_SECONDS"] = "1.0"
+    env["AIMBA_TURBO_PERMANENT_POLL_SECONDS"] = "1.0"
+    env["AIMBA_TURBO_TRANSIENT_BASE_SECONDS"] = "1.0"
     env["AIMBA_TURBO_TRANSIENT_MAX_SECONDS"] = "1.0"
     if extra:
         env.update(extra)

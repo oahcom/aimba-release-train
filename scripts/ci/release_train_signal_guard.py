@@ -31,6 +31,152 @@ _IS_POSIX = os.name == "posix"
 _HEX40_PATH_RE = re.compile(r"^[0-9a-f]{40}$")
 _CACHED_SCRIPTS_SHA: Optional[str] = None
 
+ENV_SHUTDOWN_CLEANUP_BUDGET_SECONDS = "AIMBA_SHUTDOWN_CLEANUP_BUDGET_SECONDS"
+DEFAULT_CLEANUP_BUDGET_SECONDS = 24.0
+ENV_CHILD_TERMINATE_GRACE_SECONDS = "AIMBA_CHILD_TERMINATE_GRACE_SECONDS"
+DEFAULT_CHILD_TERMINATE_GRACE_SECONDS = 3.0
+ENV_SUBPROCESS_TERMINATE_GRACE_SECONDS = "AIMBA_SUBPROCESS_TERMINATE_GRACE_SECONDS"
+DEFAULT_SUBPROCESS_TERMINATE_GRACE_SECONDS = 2.0
+ENV_SIGNAL_GUARD_SIGKILL_WAIT_SECONDS = "AIMBA_SIGNAL_GUARD_SIGKILL_WAIT_SECONDS"
+DEFAULT_SIGNAL_GUARD_SIGKILL_WAIT_SECONDS = 5.0
+ENV_SIGNAL_GUARD_PGID_REAP_SECONDS = "AIMBA_SIGNAL_GUARD_PGID_REAP_SECONDS"
+DEFAULT_SIGNAL_GUARD_PGID_REAP_SECONDS = 1.0
+ENV_SIGNAL_GUARD_POLL_INTERVAL_SECONDS = "AIMBA_SIGNAL_GUARD_POLL_INTERVAL_SECONDS"
+DEFAULT_SIGNAL_GUARD_POLL_INTERVAL_SECONDS = 0.1
+
+
+def _parse_bounded_float_env(
+    env_name: str,
+    default: float,
+    *,
+    min_value: float,
+    max_value: float,
+    strict_min: bool = False,
+    explicit: Optional[float] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> float:
+    if explicit is not None:
+        if isinstance(explicit, bool):
+            raise ValueError(f"invalid {env_name}={explicit!r}: must be a finite number")
+        try:
+            val = float(explicit)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid {env_name}={explicit!r}: must be a finite number") from exc
+    else:
+        em = os.environ if env is None else env
+        raw = (em.get(env_name) or "").strip()
+        if not raw:
+            val = float(default)
+        else:
+            try:
+                val = float(raw)
+            except ValueError as exc:
+                raise ValueError(f"invalid {env_name}={raw!r}: must be a finite number") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"invalid {env_name}={val!r}: must be finite")
+    if (val <= min_value) if strict_min else (val < min_value):
+        op = ">" if strict_min else ">="
+        raise ValueError(f"invalid {env_name}={val!r}: must be {op} {min_value}")
+    if val > max_value:
+        raise ValueError(f"invalid {env_name}={val!r}: must be <= {max_value}")
+    return val
+
+
+def resolve_cleanup_budget_seconds(
+    explicit: Optional[float] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> float:
+    """Resolve cleanup budget: env enforces [3.0, 90.0]; explicit allows [1.0, 90.0]."""
+    return _parse_bounded_float_env(
+        ENV_SHUTDOWN_CLEANUP_BUDGET_SECONDS,
+        DEFAULT_CLEANUP_BUDGET_SECONDS,
+        min_value=1.0 if explicit is not None else 3.0,
+        max_value=90.0,
+        explicit=explicit,
+        env=env,
+    )
+
+
+def resolve_child_terminate_grace_seconds(
+    explicit: Optional[float] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> float:
+    """Resolve child terminate grace: enforces [0.2, 60.0]."""
+    return _parse_bounded_float_env(
+        ENV_CHILD_TERMINATE_GRACE_SECONDS,
+        DEFAULT_CHILD_TERMINATE_GRACE_SECONDS,
+        min_value=0.2,
+        max_value=60.0,
+        explicit=explicit,
+        env=env,
+    )
+
+
+def resolve_subprocess_terminate_grace_seconds(
+    explicit: Optional[float] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> float:
+    """Resolve subprocess terminate grace: env enforces [0.2, 60.0]; explicit allows [0.05, 60.0]."""
+    return _parse_bounded_float_env(
+        ENV_SUBPROCESS_TERMINATE_GRACE_SECONDS,
+        DEFAULT_SUBPROCESS_TERMINATE_GRACE_SECONDS,
+        min_value=0.05 if explicit is not None else 0.2,
+        max_value=60.0,
+        explicit=explicit,
+        env=env,
+    )
+
+
+def resolve_signal_guard_sigkill_wait_seconds(
+    explicit: Optional[float] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> float:
+    """Resolve post-SIGKILL wait timeout: env enforces [0.5, 30.0]; explicit allows [0.1, 30.0]."""
+    return _parse_bounded_float_env(
+        ENV_SIGNAL_GUARD_SIGKILL_WAIT_SECONDS,
+        DEFAULT_SIGNAL_GUARD_SIGKILL_WAIT_SECONDS,
+        min_value=0.1 if explicit is not None else 0.5,
+        max_value=30.0,
+        explicit=explicit,
+        env=env,
+    )
+
+
+def resolve_signal_guard_pgid_reap_seconds(
+    explicit: Optional[float] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> float:
+    """Resolve post-SIGKILL pgid reap timeout: env enforces [0.1, 30.0]; explicit allows [0.05, 30.0]."""
+    return _parse_bounded_float_env(
+        ENV_SIGNAL_GUARD_PGID_REAP_SECONDS,
+        DEFAULT_SIGNAL_GUARD_PGID_REAP_SECONDS,
+        min_value=0.05 if explicit is not None else 0.1,
+        max_value=30.0,
+        explicit=explicit,
+        env=env,
+    )
+
+
+def resolve_signal_guard_poll_interval_seconds(
+    explicit: Optional[float] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> float:
+    """Resolve cancellable subprocess poll interval: enforces [0.02, 5.0]."""
+    return _parse_bounded_float_env(
+        ENV_SIGNAL_GUARD_POLL_INTERVAL_SECONDS,
+        DEFAULT_SIGNAL_GUARD_POLL_INTERVAL_SECONDS,
+        min_value=0.02,
+        max_value=5.0,
+        explicit=explicit,
+        env=env,
+    )
+
 
 class RunCancelledError(BaseException):
     """Raised when an active release-train run is cancelled by SIGTERM/SIGINT or circuit-breaker."""
@@ -127,10 +273,13 @@ def terminate_process_group(
     proc: subprocess.Popen[Any],
     *,
     pgid: Optional[int] = None,
-    grace_seconds: float = 2.0,
+    grace_seconds: Optional[float] = None,
 ) -> None:
     """Terminate a child process and its entire process group (SIGTERM -> grace -> SIGKILL)."""
     target_pgid = pgid if pgid is not None else proc.pid
+    eff_grace = resolve_subprocess_terminate_grace_seconds(grace_seconds)
+    sigkill_wait = resolve_signal_guard_sigkill_wait_seconds()
+    pgid_reap = resolve_signal_guard_pgid_reap_seconds()
     if _IS_POSIX and target_pgid > 0:
         _kill_pgid_best_effort(target_pgid, signal.SIGTERM)
     else:
@@ -139,7 +288,7 @@ def terminate_process_group(
         except OSError:
             pass
 
-    deadline = time.monotonic() + max(0.05, float(grace_seconds))
+    deadline = time.monotonic() + eff_grace
     while time.monotonic() < deadline:
         proc_done = proc.poll() is not None
         pg_alive = _pgid_is_alive(target_pgid) if _IS_POSIX else (not proc_done)
@@ -164,11 +313,11 @@ def terminate_process_group(
         except OSError:
             pass
     try:
-        proc.wait(timeout=5.0)
+        proc.wait(timeout=sigkill_wait)
     except subprocess.TimeoutExpired:
         pass
     if _IS_POSIX and target_pgid > 0:
-        kill_deadline = time.monotonic() + 1.0
+        kill_deadline = time.monotonic() + pgid_reap
         while time.monotonic() < kill_deadline and _pgid_is_alive(target_pgid):
             _kill_pgid_best_effort(target_pgid, signal.SIGKILL)
             time.sleep(0.02)
@@ -196,8 +345,10 @@ class ChildProcessRegistry:
         with self._lock:
             return set(self._active.keys())
 
-    def terminate_all(self, *, grace_seconds: float = 2.5) -> int:
+    def terminate_all(self, *, grace_seconds: Optional[float] = None) -> int:
         """Send SIGTERM to all registered process groups, wait up to grace, then SIGKILL."""
+        eff_grace = resolve_child_terminate_grace_seconds(grace_seconds)
+        sigkill_wait = resolve_signal_guard_sigkill_wait_seconds()
         with self._lock:
             snapshot = list(self._active.values())
         if not snapshot:
@@ -212,7 +363,7 @@ class ChildProcessRegistry:
                 except OSError:
                     pass
 
-        deadline = time.monotonic() + max(0.05, float(grace_seconds))
+        deadline = time.monotonic() + eff_grace
         while time.monotonic() < deadline:
             still_alive = False
             for proc, pgid in snapshot:
@@ -232,7 +383,7 @@ class ChildProcessRegistry:
                 except OSError:
                     pass
             try:
-                proc.wait(timeout=2.0)
+                proc.wait(timeout=sigkill_wait)
             except subprocess.TimeoutExpired:
                 pass
             if _IS_POSIX and pgid > 0:
@@ -259,12 +410,12 @@ class ShutdownSignalGuard:
     def __init__(
         self,
         *,
-        cleanup_budget_seconds: float = 24.0,
-        child_terminate_grace_seconds: float = 3.0,
+        cleanup_budget_seconds: Optional[float] = None,
+        child_terminate_grace_seconds: Optional[float] = None,
         install_handlers: bool = True,
     ) -> None:
-        self.cleanup_budget_seconds = max(1.0, float(cleanup_budget_seconds))
-        self.child_terminate_grace_seconds = max(0.2, float(child_terminate_grace_seconds))
+        self.cleanup_budget_seconds = resolve_cleanup_budget_seconds(cleanup_budget_seconds)
+        self.child_terminate_grace_seconds = resolve_child_terminate_grace_seconds(child_terminate_grace_seconds)
         self.install_handlers = bool(install_handlers)
         self.cancel_event = threading.Event()
         self.registry = ChildProcessRegistry()
@@ -359,11 +510,13 @@ def run_cancellable_subprocess(
     timeout: Optional[float] = 120.0,
     guard: Optional[ShutdownSignalGuard] = None,
     cancel_event: Optional[threading.Event] = None,
-    poll_interval: float = 0.1,
-    grace_seconds: float = 2.0,
+    poll_interval: Optional[float] = None,
+    grace_seconds: Optional[float] = None,
     allow_during_cleanup: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Run argv in its own process group (process_group=0 on POSIX) with cooperative cancellation."""
+    eff_poll = resolve_signal_guard_poll_interval_seconds(poll_interval)
+    eff_grace_default = resolve_subprocess_terminate_grace_seconds(grace_seconds)
     if timeout is not None:
         if isinstance(timeout, bool):
             raise ValueError(f"invalid timeout={timeout!r}: must be a positive finite number")
@@ -416,7 +569,7 @@ def run_cancellable_subprocess(
                         )
                     budget_deadline = time.monotonic() + rem_budget
                     deadline = min(deadline, budget_deadline) if deadline is not None else budget_deadline
-            wait_step = max(0.02, float(poll_interval))
+            wait_step = eff_poll
             if deadline is not None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -428,7 +581,7 @@ def run_cancellable_subprocess(
             except subprocess.TimeoutExpired:
                 first = False
     except BaseException:
-        eff_grace = float(grace_seconds)
+        eff_grace = eff_grace_default
         if active_guard is not None:
             eff_grace = min(eff_grace, active_guard.remaining_cleanup_budget(floor_seconds=0.1))
         try:
