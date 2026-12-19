@@ -32,13 +32,13 @@ class _Leg:
 
 def test_ensure_locks_multi_repo_and_fail_closed(tmp_path):
     fn = rl._ensure_branch_locks_impl
-    kw = dict(github_cli_cls=_GH, load_required_checks_fn=lambda: (_ for _ in ()).throw(AssertionError()), daily_release_branches_fn=_B, daily_release_tag_fn=_T)
+    kw = dict(github_cli_cls=_GH, load_required_checks_fn=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError()), daily_release_branches_fn=_B, daily_release_tag_fn=_T)
     r1 = fn(CSO, lock_file=str(tmp_path / "c"), **kw); c = _GH.last.m[0]
     assert r1["status"] == "reconciled" and r1["locked_branches"] == ["main"] and len(r1["reconciled_main_checks"]) == 9 and not _GH.last.r
     assert [c[k] for k in ("locked", "strict", "enforce_admins", "allow_force_pushes", "allow_deletions", "required_linear_history", "required_conversation_resolution")] == [True, False, True, False, False, False, False] and len(c["check_specs"]) == 9 and all(i == 15368 for _, i in c["check_specs"])
     r2 = fn(ART, lock_file=str(tmp_path / "a"), **kw); a = _GH.last.m[0]
     assert r2["locked_branches"] == ["main"] and r2["reconciled_main_checks"] == ["pytest"] and not _GH.last.r and a["strict"] and a["required_linear_history"] and a["check_specs"] == [("pytest", 15368)]
-    res = fn(AMBA, now=datetime(2026, 12, 15, 12, tzinfo=CST), lock_file=str(tmp_path / "m"), sync_active_branches=False, github_cli_cls=_Leg, load_required_checks_fn=lambda: ["a"], daily_release_branches_fn=_B, daily_release_tag_fn=_T, should_keep_locked_fn=lambda *a, **kw: False)
+    res = fn(AMBA, now=datetime(2026, 12, 15, 12, tzinfo=CST), lock_file=str(tmp_path / "m"), sync_active_branches=False, github_cli_cls=_Leg, load_required_checks_fn=lambda *_a, **_kw: ["a"], daily_release_branches_fn=_B, daily_release_tag_fn=_T, should_keep_locked_fn=lambda *a, **kw: False)
     assert res["status"] == "reconciled" and _Leg.last.m == [(["a"], True)] and _Leg.last.t == ["v2026.12.15"]
     for r in ("oahcom/vm43-ops", "OAHCOM/VM43-OPS"):
         with pytest.raises(RuntimeError, match="vm43-ops"): fn(r, **kw)

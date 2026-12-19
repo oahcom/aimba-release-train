@@ -231,6 +231,7 @@ class TurboSupervisor:
         release_train_cmd: Sequence[str],
         lock_file: str = DEFAULT_LOCK_FILE,
         baseline_digest_path: Path = Path(DEFAULT_BASELINE_DIGEST_PATH),
+        baseline_mode: Optional[str] = None,
         idle_poll_seconds: Optional[float] = None,
         transient_base_seconds: Optional[float] = None,
         transient_max_seconds: Optional[float] = None,
@@ -259,6 +260,21 @@ class TurboSupervisor:
         self.release_train_cmd = tuple(release_train_cmd)
         self.lock_file = lock_file
         self.baseline_digest_path = baseline_digest_path
+        try:
+            from repo_profile import validate_baseline_mode
+        except ImportError:
+            from scripts.ci.repo_profile import validate_baseline_mode  # type: ignore[no-redef]
+        if baseline_mode is not None:
+            self.baseline_mode: Optional[str] = validate_baseline_mode(baseline_mode, source="baseline_mode")
+        else:
+            from scripts.ci.release_train_locking import resolve_optional_repo_profile
+            _prof = resolve_optional_repo_profile(repo)
+            if _prof is not None:
+                self.baseline_mode = validate_baseline_mode(_prof.review_gate.baseline_mode, source="baseline_mode")
+            elif repo.strip().lower() == "oahcom/aimemorybrainarchitecture":
+                self.baseline_mode = "aimba_digest"
+            else:
+                self.baseline_mode = None
         self.idle_poll_seconds = _turbo_helpers.parse_bounded_float_env(
             IDLE_POLL_SECONDS_ENV, 30.0, min_value=0.0, max_value=3600.0, explicit=idle_poll_seconds,
         )
@@ -646,7 +662,12 @@ class TurboSupervisor:
         main_after = str(outcome.summary.get("main_after") or "")
         if main_before and main_after and main_after != main_before:
             self._transient_streak = 0
-            self._digest_wait_fn(main_after)
+            try:
+                from repo_profile import validate_baseline_mode
+            except ImportError:
+                from scripts.ci.repo_profile import validate_baseline_mode  # type: ignore[no-redef]
+            if validate_baseline_mode(self.baseline_mode, source="baseline_mode") == "aimba_digest":
+                self._digest_wait_fn(main_after)
             return "progress_immediate", 0.0
         try:
             post_identity = self._fetch_work_identity_fn(current_cst_date(self._now_utc_fn()))

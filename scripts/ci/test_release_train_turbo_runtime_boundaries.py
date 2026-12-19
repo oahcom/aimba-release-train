@@ -204,6 +204,17 @@ def test_pre_cycle_gh_commands_abort_on_real_sigterm(
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
     monkeypatch.setenv("AIMBA_TURBO_POLL_INTERVAL_SECONDS", "0.01")
     monkeypatch.setenv("AIMBA_TURBO_SUBPROCESS_GRACE_SECONDS", "0.05")
+    from types import SimpleNamespace
+    from scripts.ci import release_train_locking as locking
+    from scripts.ci.repo_profile import RequiredCheck, RequiredCI
+
+    e2e_profile = SimpleNamespace(
+        repo="oahcom/e2e-repo",
+        required_ci=RequiredCI(source="inline_checks", file_path=None, checks=(RequiredCheck("pytest", 15368),)),
+        review_gate=SimpleNamespace(baseline_mode="repo_baseline", trusted_logins=()),
+    )
+    monkeypatch.setattr(locking, "resolve_optional_repo_profile", lambda repo, *a, **kw: e2e_profile if repo == "oahcom/e2e-repo" else None)
+
     sup = TurboSupervisor(
         repo="oahcom/e2e-repo",
         release_train_cmd=("true",),

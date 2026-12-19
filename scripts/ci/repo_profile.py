@@ -27,10 +27,33 @@ REPO_PATTERN = re.compile(r"^(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?$)[A-Za-z0-9_.-]+
 DEPLOY_SERVICE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@-]*$")
 FORBIDDEN_AUTO_MERGE_REPOS = frozenset({"oahcom/vm43-ops"})
 
+
+def is_forbidden_auto_merge_repo(repo: str, *, forbidden_repos: frozenset[str] = FORBIDDEN_AUTO_MERGE_REPOS) -> bool:
+    """Return True if repo is blocked from unattended auto-merge/watchdog/revert.
+
+    Note: `oahcom/vm43-ops` stays forbidden by default across all entrypoints until
+    explicitly removed from `FORBIDDEN_AUTO_MERGE_REPOS` in a dedicated safety review.
+    """
+    return repo.strip().lower() in forbidden_repos
+
 MERGE_MODES = frozenset({"daily_batch_ff", "single_pr_squash"})
 REVIEW_PROVIDERS = frozenset({"owner_gate_and_review_evidence", "gemini_receipts"})
 BASELINE_MODES = frozenset({"repo_baseline", "aimba_digest"})
 REQUIRED_CI_SOURCES = frozenset({"repo_origin_main_file", "inline_checks"})
+
+
+def validate_baseline_mode(value: Any, *, source: str = "baseline_mode") -> str | None:
+    """Validate baseline_mode strictly against BASELINE_MODES; allow None/empty, reject typos/unknowns."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"Invalid {source}: expected str or None, got {type(value).__name__}")
+    norm = value.strip()
+    if not norm:
+        return None
+    if norm not in BASELINE_MODES:
+        raise ValueError(f"Invalid {source}={value!r}: expected one of {sorted(BASELINE_MODES)} or None")
+    return norm
 
 
 class RepoProfileError(ValueError):
@@ -258,7 +281,7 @@ def validate_repo_profile_dict(
     if not REPO_PATTERN.fullmatch(repo) or any(seg in {".", ".."} for seg in repo.split("/")):
         raise RepoProfileError(f"{source}.repo: invalid owner/repo format: {repo!r}")
     enabled = _bool(root["enabled"], f"{source}.enabled")
-    if repo.lower() in FORBIDDEN_AUTO_MERGE_REPOS and enabled:
+    if is_forbidden_auto_merge_repo(repo, forbidden_repos=FORBIDDEN_AUTO_MERGE_REPOS) and enabled:
         raise RepoProfileError(f"{source}: security invariant violation: {repo!r} cannot set enabled=true")
 
     p = f"{source}.merge_strategy"
@@ -308,7 +331,7 @@ def validate_repo_profile_dict(
     p_bp = f"{source}.branch_protection"
     bp = _obj(root["branch_protection"], _BP_KEYS, p_bp)
     branch_protection = BranchProtection(**{k: _bool(bp[k], f"{p_bp}.{k}") for k in _BP_KEYS})
-    if repo.lower() in FORBIDDEN_AUTO_MERGE_REPOS and branch_protection.watchdog_enabled:
+    if is_forbidden_auto_merge_repo(repo, forbidden_repos=FORBIDDEN_AUTO_MERGE_REPOS) and branch_protection.watchdog_enabled:
         raise RepoProfileError(
             f"{source}: security invariant violation: {repo!r} cannot set watchdog_enabled=true"
         )

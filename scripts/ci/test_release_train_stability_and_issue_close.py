@@ -817,7 +817,7 @@ class TestPhase2RecoveryAndExecutePropagation(unittest.TestCase):
                 pending,
                 lock_path,
                 status_mock,
-                load_required_checks_fn=lambda: ["pytest"],
+                load_required_checks_fn=lambda *_a, **_kw: ["pytest"],
                 run_phase2_promotion_fn=lambda gh_, rdir, ptx, lp, req, wcp, ccp, ret: run_phase2_promotion(
                     gh_, rdir, ptx, lp, req, wcp, ccp, ret,
                     now=datetime(2026, 12, 12, 22, 5, tzinfo=CST),

@@ -77,7 +77,7 @@ class ReleaseTrainLockLifecycleTests(unittest.TestCase):
 
             self.assertEqual(result["mode"], "dry_run")
             gh.branch_exists.assert_called_once_with(today)
-            gh.list_ready_prs.assert_called_once_with(today_branch=today)
+            gh.list_ready_prs.assert_called_once_with(today_branch=today, include_main=False)
             gh.reconcile_integration_release_protection.assert_not_called()
 
     def test_noop_rerun_keeps_already_released_today_branch_locked(self) -> None:
@@ -136,6 +136,7 @@ class ReleaseTrainLockLifecycleTests(unittest.TestCase):
                 mock.patch.object(rt.GitHubCLI, "reconcile_main_protection", return_value=None),
                 mock.patch.object(rt.GitHubCLI, "reconcile_integration_release_protection", side_effect=record_protection),
                 mock.patch.object(rt.GitHubCLI, "ensure_branch", return_value=None) as ensure_branch_mock,
+                mock.patch.object(rt, "retarget_rollover_open_prs", return_value=None),
             ):
                 result = rt.run_release_train(
                     "oahcom/AiMemoryBrainArchitecture",

@@ -48,6 +48,7 @@ from scripts.ci.owner_scope_roster import (
     find_orphan_paths,
     load_release_owners,
     resolve_impacted_owners,
+    resolve_repo_owners_config_path,
 )
 from scripts.ci.release_train_common import VALID_EVAL_PROVIDERS
 from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
@@ -381,10 +382,15 @@ def build_preflight_plan(
 ) -> dict[str, Any]:
     """Build exact Layer 1 and/or Layer 2 slim prompts aligned 100% with release-train reuse."""
     _remaining_git_timeout(None, deadline_monotonic, clock_fn=clock_fn, context="build_preflight_plan")
-    cfg = dict(config) if config is not None else load_release_owners(DEFAULT_CONFIG_PATH)
     norm_repo = normalize_repo_id(repo)
     if norm_repo is None:
         raise ValueError(f"Invalid repository identifier: {repo!r}")
+    if config is not None:
+        cfg = dict(config)
+    else:
+        from scripts.ci.release_train_locking import resolve_optional_repo_profile
+        prof = resolve_optional_repo_profile(norm_repo)
+        cfg = load_release_owners(resolve_repo_owners_config_path(norm_repo, profile=prof, repo_root=repo_root))
     files = list(changed_files)
     norm_base = base_sha.strip().lower()
     norm_head = head_sha.strip().lower()
@@ -847,7 +853,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--title", default="", help="Optional PR title")
     parser.add_argument("--changed-file", action="append", default=[], help="Explicit changed file (repeatable)")
     parser.add_argument("--layer", choices=("1", "2", "both"), default="both")
-    parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
+    parser.add_argument(
+        "--config", default=None,
+        help="Optional path to release-owners.json (default: resolved per repo profile via resolve_repo_owners_config_path)",
+    )
     parser.add_argument("--trusted-ref", default=None, help="Trusted Git ref for baseline prompts (default: --base)")
     parser.add_argument("--strict-orphans", action="store_true", help="Fail closed on unmapped paths instead of safe fallback to Chief Owner A")
     parser.add_argument("--allow-orphan-paths", action="store_true", help="Deprecated no-op (safe fallback to Chief Owner A is now the default)")
@@ -886,7 +895,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
-    cfg = load_release_owners(Path(args.config))
+    cfg = load_release_owners(Path(args.config)) if args.config else None
 
     plan = build_preflight_plan(
         repo=args.repo,

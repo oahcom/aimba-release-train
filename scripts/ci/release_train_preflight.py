@@ -159,13 +159,19 @@ def run_startup_preflight(
     resolve_baseline_path_fn: Callable[[Mapping[str, str]], Path] | None = None,
     disk_usage_fn: Callable[[str], Any] = shutil.disk_usage,
     readyz_opener: Callable[..., Any] | None = None, required_vars: Sequence[str] = (),
+    baseline_mode: str | None = "aimba_digest",
 ) -> PreflightReport:
+    try:
+        from repo_profile import validate_baseline_mode
+    except ImportError:
+        from scripts.ci.repo_profile import validate_baseline_mode  # type: ignore[no-redef]
+    norm_mode = validate_baseline_mode(baseline_mode, source="baseline_mode")
     checked = validate_required_env_vars(env, required_vars=required_vars)
     if dry_run:
         return PreflightReport("", 0, DEFAULT_TMP_MIN_FREE_MB, False, False, "", checked)
     td, free_mb, min_mb = check_tmp_free_space(env=env, disk_usage_fn=disk_usage_fn)
     base_ok = False
-    if chatgpt_eval_cmd and verify_baseline_fn is not None:
+    if norm_mode == "aimba_digest" and chatgpt_eval_cmd and verify_baseline_fn is not None:
         base_ok, ec = True, dict(env)
         rc = verify_baseline_fn(ec, require_expected_sha=False)
         if rc != 0:

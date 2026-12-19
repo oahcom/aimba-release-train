@@ -121,6 +121,57 @@ def _read_repo_file(
 def load_release_owners(config_path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
     return _validate_release_owners_config(json.loads(Path(config_path).read_text(encoding="utf-8")), str(config_path))
 
+def resolve_repo_owners_config_path(
+    repo: Optional[str],
+    config_path: Optional[Path] = None,
+    *,
+    profile: Any = None,
+    repo_root: Optional[Path] = None,
+) -> Path:
+    """Resolve release-owners.json path, failing closed for non-AIMBA repos without an isolated config."""
+    if config_path is not None:
+        return Path(config_path)
+    eff_repo = (repo or (getattr(profile, "repo", None) if profile is not None else None) or "").strip()
+    is_aimba = eff_repo.lower() == "oahcom/aimemorybrainarchitecture"
+    if profile is not None:
+        owners_rel = getattr(getattr(profile, "review_gate", None), "owners_config_path", None)
+        if not owners_rel:
+            raise FileNotFoundError(f"Repo profile {eff_repo or '<unknown>'} has no owners_config_path configured")
+        p = Path(owners_rel)
+        if p.is_absolute():
+            if not p.is_file():
+                raise FileNotFoundError(f"Missing isolated release-owners config for {eff_repo or '<unknown>'}: {p}")
+            return p
+        if ".." in p.parts:
+            raise ValueError(
+                f"Path traversal not allowed in owners_config_path for {eff_repo or '<unknown>'}: {owners_rel!r}"
+            )
+        candidates: List[Tuple[Path, Path]] = []
+        if repo_root is not None:
+            candidates.append((repo_root, repo_root / p))
+        if is_aimba:
+            candidates.append((_CONTROL_PLANE_ROOT, _CONTROL_PLANE_ROOT / p))
+        elif repo_root is None:
+            raise FileNotFoundError(
+                f"Relative owners_config_path {owners_rel!r} for {eff_repo or '<unknown>'} requires repo_root"
+            )
+        for base, cand in candidates:
+            base_resolved = base.resolve()
+            cand_resolved = cand.resolve()
+            if not cand_resolved.is_relative_to(base_resolved):
+                raise ValueError(
+                    f"owners_config_path escapes root {base} for {eff_repo or '<unknown>'}: {owners_rel!r}"
+                )
+            if cand_resolved.is_file():
+                return cand
+        missing = candidates[0][1] if candidates else (_CONTROL_PLANE_ROOT / p)
+        raise FileNotFoundError(f"Missing isolated release-owners config for {eff_repo or '<unknown>'}: {missing}")
+    if eff_repo and not is_aimba:
+        raise FileNotFoundError(
+            f"Refusing silent fallback to AIMBA release-owners.json for non-AIMBA repo {eff_repo!r}"
+        )
+    return DEFAULT_CONFIG_PATH
+
 def load_release_owners_from_git(
     repo_root: Path, ref: str, rel_path: str = "scripts/ci/config/release-owners.json",
     *, deadline_monotonic: float | None = None, clock_fn: Callable[[], float] = time.monotonic,

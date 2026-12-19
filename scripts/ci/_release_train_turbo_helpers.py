@@ -484,7 +484,9 @@ def ensure_managed_target_repo(
     elif (em.get("AIMBA_SYNC_REPO_DIR") or "").strip():
         dest = Path(em["AIMBA_SYNC_REPO_DIR"].strip())
     else:
-        dest = Path((em.get("AIMBA_STATE_DIR") or "/var/lib/aimba-release-train").strip() or "/var/lib/aimba-release-train") / "aimba-sync-repo"
+        state_dir = Path((em.get("AIMBA_STATE_DIR") or "/var/lib/aimba-release-train").strip() or "/var/lib/aimba-release-train")
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "__", repo_slug.strip()).strip("_") or "default"
+        dest = state_dir / ("aimba-sync-repo" if slug.lower() == "oahcom__aimemorybrainarchitecture" else f"sync-repo-{slug}")
     url = (remote_url or "").strip() or f"https://github.com/{repo_slug.strip()}.git"
 
     with managed_repo_lock(dest):
@@ -600,9 +602,10 @@ def _reconcile_active_release_protection(
         return {"branch": active_release_branch, "status": "dry_run"}
     try:
         from scripts.ci.release_train_github import GitHubCLI
+        from scripts.ci.release_train_locking import resolve_optional_repo_profile
         from scripts.ci.release_train_selection import load_required_checks
 
-        req_checks = load_required_checks(repo_dir)
+        req_checks = load_required_checks(repo_dir, profile=resolve_optional_repo_profile(repo), repo=repo)
         checks_key = tuple(req_checks)
         ttl = _resolve_release_protection_ttl_seconds()
         cache_key = (repo.lower(), active_release_branch)

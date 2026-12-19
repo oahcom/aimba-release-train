@@ -54,6 +54,7 @@ from repo_profile import (
     FORBIDDEN_AUTO_MERGE_REPOS,
     RepoProfileError,
     get_repo_profile,
+    is_forbidden_auto_merge_repo,
     validate_single_pr_squash_profile,
 )
 
@@ -706,7 +707,7 @@ def run_single_pr_squash(
     mergeable_poll_interval_seconds: float = _MERGEABLE_POLL_INTERVAL_SECONDS,
     mergeable_poll_budget_seconds: float = _MERGEABLE_POLL_BUDGET_SECONDS,
 ) -> Dict[str, Any]:
-    if repo.strip().lower() in FORBIDDEN_AUTO_MERGE_REPOS:
+    if is_forbidden_auto_merge_repo(repo, forbidden_repos=FORBIDDEN_AUTO_MERGE_REPOS):
         raise RuntimeError(f"forbidden repo: {repo}")
     prof = get_repo_profile(
         repo,
