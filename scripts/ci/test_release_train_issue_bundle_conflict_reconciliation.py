@@ -1,0 +1,274 @@
+"""Real-Git regression tests for Tier-1 Issue-Bundle conflict reconciliation (Mechanism 2)."""
+from __future__ import annotations
+
+import hashlib
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List, Sequence, Tuple
+
+_CI_DIR = str(Path(__file__).resolve().parent)
+if _CI_DIR not in sys.path:
+    sys.path.insert(0, _CI_DIR)
+
+from _release_train_issue_bundle import (
+    build_unified_atomic_units,
+    collect_expected_atomic_units,
+)
+from release_train_convergence import enforce_replayed_pair_atomicity
+from release_train_git_utils import replay_verified_commits
+
+REPO = "oahcom/AiMemoryBrainArchitecture"
+
+
+def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _git_ok(cwd: Path, *args: str) -> str:
+    proc = _git(cwd, *args)
+    if proc.returncode != 0:
+        raise AssertionError(f"git {' '.join(args)} failed: {proc.stderr or proc.stdout}")
+    return proc.stdout.strip()
+
+
+def _init_repo(root: Path) -> Tuple[Path, str]:
+    _git_ok(root, "init", "-b", "main")
+    _git_ok(root, "config", "user.name", "tester")
+    _git_ok(root, "config", "user.email", "tester@example.com")
+    (root / "shared.txt").write_text("base-shared\n", encoding="utf-8")
+    (root / "other.txt").write_text("base-other\n", encoding="utf-8")
+    _git_ok(root, "add", "shared.txt", "other.txt")
+    _git_ok(root, "commit", "-m", "chore: base")
+    return root, _git_ok(root, "rev-parse", "HEAD")
+
+
+def _make_verified_pr_item(
+    sha: str,
+    pr_number: int,
+    issue_number: int,
+    *,
+    title: str = "",
+    body: str = "",
+    with_valid_evidence: bool = True,
+) -> Dict[str, Any]:
+    pr_title = title or f"fix: PR #{pr_number} (Refs #{issue_number})"
+    pr_body = body or f"Remediates issue work.\n\nRefs #{issue_number}\n"
+    item: Dict[str, Any] = {
+        "commit": {"sha": sha},
+        "pr_number": pr_number,
+        "pr_meta": {
+            "number": pr_number,
+            "title": pr_title,
+            "body": pr_body,
+            "headRefOid": sha,
+            "mergeCommit": {"oid": sha},
+            "labels": [],
+            "closingIssuesReferences": [
+                {
+                    "number": issue_number,
+                    "repository": {"nameWithOwner": REPO},
+                }
+            ],
+        },
+    }
+    if with_valid_evidence:
+        item["review_evidence"] = {
+            "verified_head_sha": sha,
+            "verified_pr_body_sha256": hashlib.sha256(pr_body.encode("utf-8")).hexdigest(),
+        }
+    return item
+
+
+class TestIssueBundleConflictReconciliation(unittest.TestCase):
+    def test_same_issue_bundle_later_patch_reconciles_conflict_without_supersedes_trailer(self) -> None:
+        """Case 1: Same-issue later verified patch B (no Aimba-Supersedes-Commit) reconciles A's conflict."""
+        with tempfile.TemporaryDirectory(prefix="art-mech2-case1-") as td:
+            work, _ = _init_repo(Path(td))
+            _git_ok(work, "checkout", "-b", "release/2026-12-19")
+
+            # PR A (Issue #500): edits shared.txt (will conflict with main) + adds from_a.txt
+            (work / "shared.txt").write_text("pr-a-shared\n", encoding="utf-8")
+            (work / "from_a.txt").write_text("from-a\n", encoding="utf-8")
+            _git_ok(work, "add", "shared.txt", "from_a.txt")
+            _git_ok(work, "commit", "-m", "feat: pr A (#101)")
+            sha_a = _git_ok(work, "rev-parse", "HEAD")
+
+            # PR B (Issue #500, NO Aimba-Supersedes-Commit): reconciles shared.txt to main's value + adds from_b.txt
+            (work / "shared.txt").write_text("main-hotfix-shared\n", encoding="utf-8")
+            (work / "from_b.txt").write_text("from-b\n", encoding="utf-8")
+            _git_ok(work, "add", "shared.txt", "from_b.txt")
+            _git_ok(work, "commit", "-m", "fix: pr B follow-up (#102)")
+            sha_b = _git_ok(work, "rev-parse", "HEAD")
+
+            # Advance main with hotfix on shared.txt so cherry-picking A directly conflicts
+            _git_ok(work, "checkout", "main")
+            (work / "shared.txt").write_text("main-hotfix-shared\n", encoding="utf-8")
+            _git_ok(work, "add", "shared.txt")
+            _git_ok(work, "commit", "-m", "fix: main hotfix on shared.txt")
+            _git_ok(work, "checkout", "-b", "staging")
+
+            item_a = _make_verified_pr_item(sha_a, 101, 500)
+            item_b = _make_verified_pr_item(
+                sha_b, 102, 500, body="Remediates: #101\n\nRefs #500\n",
+            )
+            bundled, deferred = build_unified_atomic_units([item_a, item_b], [], REPO)
+            self.assertEqual(deferred, [])
+            self.assertEqual(len(bundled), 2)
+            self.assertEqual(bundled[0]["atomic_unit_id"], "unit:issue:500")
+            self.assertEqual(bundled[1]["atomic_unit_id"], "unit:issue:500")
+
+            run_git = lambda args: _git(work, *args)
+            replayed, ejected = replay_verified_commits(
+                bundled,
+                run_git,
+                convergence_ref="release/2026-12-19",
+            )
+
+            self.assertEqual(ejected, [])
+            self.assertEqual([r["pr_number"] for r in replayed], [101, 102])
+            self.assertEqual((work / "shared.txt").read_text(encoding="utf-8"), "main-hotfix-shared\n")
+            self.assertEqual((work / "from_a.txt").read_text(encoding="utf-8"), "from-a\n")
+            self.assertEqual((work / "from_b.txt").read_text(encoding="utf-8"), "from-b\n")
+
+    def test_same_issue_bundle_later_patch_failure_atomically_rolls_back_earlier_commit(self) -> None:
+        """Case 2: If same-issue later patch B fails/is ejected, A and earlier bundle siblings roll back atomically."""
+        with tempfile.TemporaryDirectory(prefix="art-mech2-case2-") as td:
+            work, _ = _init_repo(Path(td))
+            _git_ok(work, "checkout", "-b", "release/2026-12-19")
+
+            # PR A0 (Issue #600): clean earlier sibling in the same bundle
+            (work / "from_a0.txt").write_text("from-a0\n", encoding="utf-8")
+            _git_ok(work, "add", "from_a0.txt")
+            _git_ok(work, "commit", "-m", "feat: pr A0 (#200)")
+            sha_a0 = _git_ok(work, "rev-parse", "HEAD")
+
+            # PR A (Issue #600): conflicts on shared.txt + adds from_a.txt
+            (work / "shared.txt").write_text("pr-a-shared\n", encoding="utf-8")
+            (work / "from_a.txt").write_text("from-a\n", encoding="utf-8")
+            _git_ok(work, "add", "shared.txt", "from_a.txt")
+            _git_ok(work, "commit", "-m", "feat: pr A (#201)")
+            sha_a = _git_ok(work, "rev-parse", "HEAD")
+
+            # PR B (Issue #600): aligns shared.txt to main, but conflicts on other.txt -> will fail replay
+            (work / "shared.txt").write_text("main-hotfix-shared\n", encoding="utf-8")
+            (work / "other.txt").write_text("pr-b-other-conflict\n", encoding="utf-8")
+            _git_ok(work, "add", "shared.txt", "other.txt")
+            _git_ok(work, "commit", "-m", "fix: pr B (#202)")
+            sha_b = _git_ok(work, "rev-parse", "HEAD")
+
+            # PR C (unrelated Issue #700): clean commit that must still survive
+            (work / "clean_c.txt").write_text("clean-c\n", encoding="utf-8")
+            _git_ok(work, "add", "clean_c.txt")
+            _git_ok(work, "commit", "-m", "feat: pr C (#203)")
+            sha_c = _git_ok(work, "rev-parse", "HEAD")
+
+            # Advance main on BOTH shared.txt and other.txt
+            _git_ok(work, "checkout", "main")
+            (work / "shared.txt").write_text("main-hotfix-shared\n", encoding="utf-8")
+            (work / "other.txt").write_text("main-hotfix-other\n", encoding="utf-8")
+            _git_ok(work, "add", "shared.txt", "other.txt")
+            _git_ok(work, "commit", "-m", "fix: main hotfixes")
+            _git_ok(work, "checkout", "-b", "staging")
+
+            items = [
+                _make_verified_pr_item(sha_a0, 200, 600),
+                _make_verified_pr_item(sha_a, 201, 600),
+                _make_verified_pr_item(sha_b, 202, 600),
+                _make_verified_pr_item(sha_c, 203, 700),
+            ]
+            bundled, deferred = build_unified_atomic_units(items, [], REPO)
+            self.assertEqual(deferred, [])
+            expected_units = collect_expected_atomic_units(bundled)
+            self.assertIn("unit:issue:600", expected_units)
+
+            run_git = lambda args: _git(work, *args)
+            replayed, ejected = replay_verified_commits(
+                bundled,
+                run_git,
+                convergence_ref="release/2026-12-19",
+            )
+
+            # A was reconciled via B, B failed on other.txt -> A must be rolled back (supersedes_commit_not_replayed)
+            replayed_prs = [r["pr_number"] for r in replayed]
+            self.assertNotIn(201, replayed_prs)
+            self.assertNotIn(202, replayed_prs)
+            self.assertIn(203, replayed_prs)
+            self.assertFalse((work / "from_a.txt").exists())
+            self.assertEqual((work / "shared.txt").read_text(encoding="utf-8"), "main-hotfix-shared\n")
+            self.assertEqual((work / "other.txt").read_text(encoding="utf-8"), "main-hotfix-other\n")
+            ejected_by_pr = {e["number"]: e["reason"] for e in ejected}
+            self.assertEqual(ejected_by_pr.get(201), "supersedes_commit_not_replayed")
+            self.assertEqual(ejected_by_pr.get(202), "cherry_pick_conflict_after_main_hotfix")
+
+            # Tier-1 atomic unit rollback must also roll back A0 (PR #200) via atomic_unit_sibling_failed_rollback
+            final_replayed, extra_ejections, changed = enforce_replayed_pair_atomicity(
+                replayed,
+                ejected,
+                expected_units=expected_units,
+            )
+            self.assertTrue(changed)
+            self.assertEqual([r["pr_number"] for r in final_replayed], [203])
+            self.assertEqual(
+                [(e["number"], e["reason"]) for e in extra_ejections],
+                [(200, "atomic_unit_sibling_failed_rollback:unit:issue:600")],
+            )
+
+    def test_different_issue_bundle_later_commit_cannot_reconcile_conflict(self) -> None:
+        """Case 3: An unrelated later commit from a different issue cannot reconcile A's conflict."""
+        with tempfile.TemporaryDirectory(prefix="art-mech2-case3-") as td:
+            work, _ = _init_repo(Path(td))
+            _git_ok(work, "checkout", "-b", "release/2026-12-19")
+
+            # PR A (Issue #500): conflicts on shared.txt + adds from_a.txt
+            (work / "shared.txt").write_text("pr-a-shared\n", encoding="utf-8")
+            (work / "from_a.txt").write_text("from-a\n", encoding="utf-8")
+            _git_ok(work, "add", "shared.txt", "from_a.txt")
+            _git_ok(work, "commit", "-m", "feat: pr A (#301)")
+            sha_a = _git_ok(work, "rev-parse", "HEAD")
+
+            # PR B (DIFFERENT Issue #999, no Aimba-Supersedes-Commit): touches shared.txt + adds from_b.txt
+            (work / "shared.txt").write_text("main-hotfix-shared\n", encoding="utf-8")
+            (work / "from_b.txt").write_text("from-b\n", encoding="utf-8")
+            _git_ok(work, "add", "shared.txt", "from_b.txt")
+            _git_ok(work, "commit", "-m", "fix: unrelated pr B (#302)")
+            sha_b = _git_ok(work, "rev-parse", "HEAD")
+
+            _git_ok(work, "checkout", "main")
+            (work / "shared.txt").write_text("main-hotfix-shared\n", encoding="utf-8")
+            _git_ok(work, "add", "shared.txt")
+            _git_ok(work, "commit", "-m", "fix: main hotfix")
+            _git_ok(work, "checkout", "-b", "staging")
+
+            item_a = _make_verified_pr_item(sha_a, 301, 500)
+            item_b = _make_verified_pr_item(sha_b, 302, 999)
+            bundled, deferred = build_unified_atomic_units([item_a, item_b], [], REPO)
+            self.assertEqual(deferred, [])
+            self.assertEqual(bundled[0]["atomic_unit_id"], "unit:issue:500")
+            self.assertEqual(bundled[1]["atomic_unit_id"], "unit:issue:999")
+
+            run_git = lambda args: _git(work, *args)
+            replayed, ejected = replay_verified_commits(
+                bundled,
+                run_git,
+                convergence_ref="release/2026-12-19",
+            )
+
+            self.assertEqual([r["pr_number"] for r in replayed], [302])
+            self.assertEqual(len(ejected), 1)
+            self.assertEqual(ejected[0]["number"], 301)
+            self.assertEqual(ejected[0]["reason"], "cherry_pick_conflict_after_main_hotfix")
+            self.assertFalse((work / "from_a.txt").exists())
+            self.assertEqual((work / "from_b.txt").read_text(encoding="utf-8"), "from-b\n")
+
+
+if __name__ == "__main__":
+    unittest.main()
