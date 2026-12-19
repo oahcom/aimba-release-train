@@ -209,7 +209,7 @@ def should_retry_immediately(
     has_tx_checkpoint: bool,
     remaining_eligible_prs: Sequence[int] = (),
 ) -> bool:
-    """Immediate retry ONLY on tx checkpoint, main advancement, or partial_batch with remaining eligible work."""
+    """Immediate retry ONLY on tx checkpoint, main advancement, or partial_batch with real progress."""
     if has_tx_checkpoint or outcome.retry_class == "recovery_required":
         return True
     if outcome.retry_class in ("blocked_transient", "blocked_permanent"):
@@ -219,9 +219,8 @@ def should_retry_immediately(
     main_after = str(s.get("main_after") or "")
     if main_before and main_after and main_after != main_before:
         return True
-    if bool(s.get("partial_batch")) and len(remaining_eligible_prs) > 0:
-        return True
-    return False
+    has_progress = bool(s.get("promoted")) or bool(s.get("accepted_prs"))
+    return bool(s.get("partial_batch")) and bool(remaining_eligible_prs) and has_progress
 
 
 class TurboSupervisor:
