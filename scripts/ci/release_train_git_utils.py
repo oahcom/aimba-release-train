@@ -53,6 +53,7 @@ try:
         clear_replay_transient_state,
         eject_unbacked_supersedes_replays,
         emit_conflict_reconciliation_audit,
+        is_verified_for_sync_reconcile,
         partition_convergence_conflicts,
         select_conflict_reconciliation_strategy,
     )
@@ -71,6 +72,7 @@ except ImportError:  # pragma: no cover
         clear_replay_transient_state,
         eject_unbacked_supersedes_replays,
         emit_conflict_reconciliation_audit,
+        is_verified_for_sync_reconcile,
         partition_convergence_conflicts,
         select_conflict_reconciliation_strategy,
     )
@@ -399,24 +401,23 @@ def cherry_pick_replay_commits(
 
 
 def _select_conflict_reconciliation_strategy(
-    sha: str,
-    unmerged_files: set[str],
-    later_items: Sequence[Mapping[str, Any]],
-    convergence_ref: Optional[str],
-    run_git: Callable[[Sequence[str]], Any],
+    sha: str, unmerged_files: set[str], later_items: Sequence[Mapping[str, Any]],
+    convergence_ref: Optional[str], run_git: Callable[[Sequence[str]], Any],
     supersedes_credit_out: Optional[Dict[str, str]] = None,
     *,
     external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
     pulled_superseder_out: Optional[List[Mapping[str, Any]]] = None,
+    item: Optional[Mapping[str, Any]] = None, base_head: Optional[str] = None,
+    batch_allowed_shas: Optional[Collection[str]] = None, sync_reconcile_out: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
     return select_conflict_reconciliation_strategy(
         sha, unmerged_files, later_items, convergence_ref, run_git,
         merge_tree_conflicts_fn=merge_tree_conflicts,
         extract_superseded_refs_fn=_extract_superseded_commit_refs,
         matches_commit_sha_fn=_matches_commit_sha,
-        supersedes_credit_out=supersedes_credit_out,
-        external_later_items_fn=external_later_items_fn,
-        pulled_superseder_out=pulled_superseder_out,
+        supersedes_credit_out=supersedes_credit_out, external_later_items_fn=external_later_items_fn,
+        pulled_superseder_out=pulled_superseder_out, item=item, base_head=base_head,
+        batch_allowed_shas=batch_allowed_shas, sync_reconcile_out=sync_reconcile_out,
     )
 
 
@@ -424,16 +425,15 @@ _apply_conflict_reconciliation = apply_conflict_reconciliation
 
 
 def _try_reconcile_cherry_pick_conflict(
-    sha: str,
-    unmerged_files: set[str],
-    later_items: Sequence[Mapping[str, Any]],
-    convergence_ref: Optional[str],
-    run_git: Callable[[Sequence[str]], Any],
+    sha: str, unmerged_files: set[str], later_items: Sequence[Mapping[str, Any]],
+    convergence_ref: Optional[str], run_git: Callable[[Sequence[str]], Any],
     *,
     missing_ancestor: bool,
     supersedes_credit_out: Optional[Dict[str, str]] = None,
     external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
     pulled_superseder_out: Optional[List[Mapping[str, Any]]] = None,
+    item: Optional[Mapping[str, Any]] = None, base_head: Optional[str] = None,
+    batch_allowed_shas: Optional[Collection[str]] = None, sync_reconcile_deps_out: Optional[Dict[str, set[str]]] = None,
 ) -> Optional[str]:
     """Reconcile a plain cherry-pick conflict; missing-ancestor conflicts are never reconciled."""
     # A missing-ancestor conflict means this commit depends on a release-only ancestor that is not
@@ -444,25 +444,18 @@ def _try_reconcile_cherry_pick_conflict(
         return None
     credit: Dict[str, str] = {}
     pulled_local: List[Mapping[str, Any]] = []
+    sync_local: Dict[str, Any] = {}
     strategy = _select_conflict_reconciliation_strategy(
-        sha,
-        unmerged_files,
-        later_items,
-        convergence_ref,
-        run_git,
-        credit,
-        external_later_items_fn=external_later_items_fn,
-        pulled_superseder_out=pulled_local,
+        sha, unmerged_files, later_items, convergence_ref, run_git, credit,
+        external_later_items_fn=external_later_items_fn, pulled_superseder_out=pulled_local,
+        item=item, base_head=base_head, batch_allowed_shas=batch_allowed_shas, sync_reconcile_out=sync_local,
     )
     if strategy is None:
         return None
     supersedes_sha = credit.get(sha, "")
     reconciled_status = _apply_conflict_reconciliation(
-        sha,
-        unmerged_files,
-        strategy,
-        run_git,
-        supersedes_sha=supersedes_sha,
+        sha, unmerged_files, strategy, run_git,
+        supersedes_sha=supersedes_sha, sync_ref=str(sync_local.get("sync_ref") or ""),
     )
     if reconciled_status is not None:
         if supersedes_sha and supersedes_credit_out is not None:
@@ -471,19 +464,22 @@ def _try_reconcile_cherry_pick_conflict(
             supersedes_credit_out[sha] = supersedes_sha
         if pulled_local and pulled_superseder_out is not None:
             pulled_superseder_out.extend(pulled_local)
+        if strategy == "sync_ref" and sync_reconcile_deps_out is not None:
+            req = sync_local.get("required_later_shas")
+            if req:
+                sync_reconcile_deps_out[sha] = set(req)
     return reconciled_status
 
 
 def _replay_one_commit(
-    item: Mapping[str, Any],
-    run_git: Callable[[Sequence[str]], Any],
+    item: Mapping[str, Any], run_git: Callable[[Sequence[str]], Any],
     *,
-    later_items: Sequence[Mapping[str, Any]] = (),
-    convergence_ref: Optional[str] = None,
-    replayed_ancestors: Optional[set[str]] = None,
-    supersedes_credit: Optional[Dict[str, str]] = None,
+    later_items: Sequence[Mapping[str, Any]] = (), convergence_ref: Optional[str] = None,
+    replayed_ancestors: Optional[set[str]] = None, supersedes_credit: Optional[Dict[str, str]] = None,
     external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
     pulled_superseder_out: Optional[List[Mapping[str, Any]]] = None,
+    base_head: Optional[str] = None, batch_allowed_shas: Optional[Collection[str]] = None,
+    sync_reconcile_deps: Optional[Dict[str, set[str]]] = None,
 ) -> Tuple[str, Optional[Dict[str, Any]]]:
     """Cherry-pick one commit; returns ('replayed'|'skipped_empty'|'failed', err)."""
     commit = item.get("commit")
@@ -537,15 +533,13 @@ def _replay_one_commit(
             missing_ancestor = False
     if unmerged_ok and unmerged_files:
         reconciled_status = _try_reconcile_cherry_pick_conflict(
-            sha,
-            unmerged_files,
-            later_items,
-            convergence_ref,
-            run_git,
+            sha, unmerged_files, later_items, convergence_ref, run_git,
             missing_ancestor=missing_ancestor,
             supersedes_credit_out=supersedes_credit,
             external_later_items_fn=external_later_items_fn,
             pulled_superseder_out=pulled_superseder_out,
+            item=item, base_head=base_head, batch_allowed_shas=batch_allowed_shas,
+            sync_reconcile_deps_out=sync_reconcile_deps,
         )
         if reconciled_status is not None:
             return reconciled_status, None
@@ -576,30 +570,24 @@ def _replay_one_commit(
 
 
 def _replay_commit_into(
-    item: Mapping[str, Any],
-    run_git: Callable[[Sequence[str]], Any],
-    target_list: List[Dict[str, Any]],
-    ejected: List[Dict[str, Any]],
+    item: Mapping[str, Any], run_git: Callable[[Sequence[str]], Any],
+    target_list: List[Dict[str, Any]], ejected: List[Dict[str, Any]],
     *,
-    later_items: Sequence[Mapping[str, Any]] = (),
-    convergence_ref: Optional[str] = None,
-    replayed_ancestors: Optional[set[str]] = None,
-    supersedes_credit: Optional[Dict[str, str]] = None,
+    later_items: Sequence[Mapping[str, Any]] = (), convergence_ref: Optional[str] = None,
+    replayed_ancestors: Optional[set[str]] = None, supersedes_credit: Optional[Dict[str, str]] = None,
     landed_shas: Optional[set[str]] = None,
     external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
     pulled_superseder_out: Optional[List[Mapping[str, Any]]] = None,
+    base_head: Optional[str] = None, batch_allowed_shas: Optional[Collection[str]] = None,
+    sync_reconcile_deps: Optional[Dict[str, set[str]]] = None,
 ) -> Optional[str]:
     """Replay one item and append to target_list only when HEAD actually advances."""
     prev_head = _read_head_hex40(run_git)
     status, err = _replay_one_commit(
-        item,
-        run_git,
-        later_items=later_items,
-        convergence_ref=convergence_ref,
-        replayed_ancestors=replayed_ancestors,
-        supersedes_credit=supersedes_credit,
-        external_later_items_fn=external_later_items_fn,
-        pulled_superseder_out=pulled_superseder_out,
+        item, run_git, later_items=later_items, convergence_ref=convergence_ref,
+        replayed_ancestors=replayed_ancestors, supersedes_credit=supersedes_credit,
+        external_later_items_fn=external_later_items_fn, pulled_superseder_out=pulled_superseder_out,
+        base_head=base_head, batch_allowed_shas=batch_allowed_shas, sync_reconcile_deps=sync_reconcile_deps,
     )
     if status == "replayed":
         cur_sha = _read_head_hex40(run_git)
@@ -666,6 +654,8 @@ def _isolate_convergence_conflicts(
     verified: Sequence[Mapping[str, Any]] = (),
     supersedes_credit: Optional[Dict[str, str]] = None,
     landed_shas: Optional[set[str]] = None,
+    batch_allowed_shas: Optional[Collection[str]] = None,
+    sync_reconcile_deps: Optional[Dict[str, set[str]]] = None,
     max_replayed: int = 0,
 ) -> Optional[List[Dict[str, Any]]]:
     batch_conflict, conflict_files = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
@@ -692,7 +682,7 @@ def _isolate_convergence_conflicts(
         return None
     prev_landed = set(landed_shas) if landed_shas else set()
     conflicting_lower = {_item_commit_sha(item).lower() for item in conflicting_items}
-    clear_replay_transient_state(landed_shas, supersedes_credit)
+    clear_replay_transient_state(landed_shas, supersedes_credit, sync_reconcile_deps)
     surviving: List[Dict[str, Any]] = []
     later_by_sha: Dict[str, Sequence[Mapping[str, Any]]] = {
         _item_commit_sha(v): verified[i + 1 :] for i, v in enumerate(verified) if _item_commit_sha(v)
@@ -719,27 +709,28 @@ def _isolate_convergence_conflicts(
                 convergence_ref=convergence_ref,
                 replayed_ancestors=replay_ancestors,
                 supersedes_credit=supersedes_credit,
-                landed_shas=landed_shas,
+                landed_shas=landed_shas, base_head=base_head,
+                batch_allowed_shas=batch_allowed_shas, sync_reconcile_deps=sync_reconcile_deps,
             )
         if surviving:
             still_conflict, still_files = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
             if still_conflict is None:
                 run_git(["reset", "--hard", base_head])
-                clear_replay_transient_state(landed_shas, supersedes_credit)
+                clear_replay_transient_state(landed_shas, supersedes_credit, sync_reconcile_deps)
                 return None
             still_new = [f for f in still_files if f not in base_conflict_set]
             if still_conflict and (bool(still_new) if base_had_conflict else True):
                 reset_proc = run_git(["reset", "--hard", base_head])
                 if getattr(reset_proc, "returncode", 1) != 0:
                     return None
-                clear_replay_transient_state(landed_shas, supersedes_credit)
+                clear_replay_transient_state(landed_shas, supersedes_credit, sync_reconcile_deps)
                 conflicting_items.extend(surviving)
                 surviving = []
     except BaseException:
         # Fail-Closed: restore the pre-replay base so the caller never inherits a partially
         # isolated HEAD or a mutated ejection ledger.
         run_git(["reset", "--hard", base_head])
-        clear_replay_transient_state(landed_shas, supersedes_credit)
+        clear_replay_transient_state(landed_shas, supersedes_credit, sync_reconcile_deps)
         raise
     ejected[:] = ejected_entries
     for item in conflicting_items:
@@ -783,6 +774,7 @@ def replay_verified_commits(
         base_head = _read_head_hex40(run_git)
     eligible_verified: List[Mapping[str, Any]] = []
     supersedes_credit: Dict[str, str] = {}
+    sync_reconcile_deps: Dict[str, set[str]] = {}
     landed_shas: set[str] = set()
     for item in verified:
         attested_by = item.get("attested_by_pr")
@@ -812,6 +804,7 @@ def replay_verified_commits(
             if getattr(reset_proc, "returncode", 1) != 0:
                 raise RuntimeError("Fail-Closed: could not reset to base after supersedes ejection")
             supersedes_credit.clear()
+            sync_reconcile_deps.clear()
             landed_shas.clear()
             replayed = []
             ejected = [dict(entry) for entry in seed_ejections]
@@ -822,6 +815,10 @@ def replay_verified_commits(
         )
         queued_shas: set[str] = {
             _item_commit_sha(it).lower() for it in items_to_replay if _item_commit_sha(it)
+        }
+        batch_allowed_shas: set[str] = {
+            _item_commit_sha(it).lower() for it in items_to_replay
+            if _item_commit_sha(it) and is_verified_for_sync_reconcile(it)
         }
         required_superseder_shas: set[str] = set()
         attempt_cap_deferred: List[str] = []
@@ -867,20 +864,19 @@ def replay_verified_commits(
                         continue
             pulled_superseders: List[Mapping[str, Any]] = []
             _replay_commit_into(
-                item,
-                run_git,
-                replayed,
-                ejected,
-                later_items=items_to_replay[idx + 1 :],
-                convergence_ref=convergence_ref,
-                supersedes_credit=supersedes_credit,
-                landed_shas=landed_shas,
+                item, run_git, replayed, ejected,
+                later_items=items_to_replay[idx + 1 :], convergence_ref=convergence_ref,
+                supersedes_credit=supersedes_credit, landed_shas=landed_shas,
                 external_later_items_fn=_filtered_external_later if external_later_items_fn is not None else None,
                 pulled_superseder_out=pulled_superseders,
+                base_head=base_head, batch_allowed_shas=batch_allowed_shas,
+                sync_reconcile_deps=sync_reconcile_deps,
             )
             credited_sup = supersedes_credit.get(raw_sha)
             if credited_sup:
                 required_superseder_shas.add(str(credited_sup).strip().lower())
+            for dep_sha in sync_reconcile_deps.get(raw_sha, ()):
+                required_superseder_shas.add(str(dep_sha).strip().lower())
             append_pulled_superseders_ordered(
                 items_to_replay, idx, raw_sha, pulled_superseders, queued_shas, order_map,
             )
@@ -890,6 +886,7 @@ def replay_verified_commits(
                 convergence_ref, base_head, base_had_conflict, base_conflict_set, replayed, ejected, run_git,
                 verified=items_to_replay,
                 supersedes_credit=supersedes_credit, landed_shas=landed_shas,
+                batch_allowed_shas=batch_allowed_shas, sync_reconcile_deps=sync_reconcile_deps,
                 max_replayed=max_replayed,
             )
             if isolated is None:
@@ -902,6 +899,7 @@ def replay_verified_commits(
         }
         removed = eject_unbacked_supersedes_replays(
             replayed, ejected, supersedes_credit, landed_shas, items_by_sha=items_by_sha,
+            sync_reconcile_deps=sync_reconcile_deps,
         )
         if not removed:
             if landed_shas_out is not None:
@@ -915,7 +913,7 @@ def replay_verified_commits(
         carried = {str(entry.get("commit") or "").lower() for entry in seed_ejections}
         seed_ejections.extend(
             dict(entry) for entry in ejected
-            if entry.get("reason") == "supersedes_commit_not_replayed"
+            if entry.get("reason") in ("supersedes_commit_not_replayed", "sync_reconcile_dep_not_replayed")
             and str(entry.get("commit") or "").lower() in excluded
             and str(entry.get("commit") or "").lower() not in carried
         )

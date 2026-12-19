@@ -55,6 +55,89 @@ def _restore_paths_from_ref(
     return True
 
 
+
+def is_verified_for_sync_reconcile(item: Optional[Mapping[str, Any]]) -> bool:
+    """Fail-Closed check: only verified/PR-attributed commits may use sync-merge reconciliation."""
+    if not isinstance(item, Mapping) or item.get("unverified"):
+        return False
+    has_pr = is_positive_int(item.get("pr_number")) or is_positive_int(item.get("attested_by_pr"))
+    if not has_pr:
+        return False
+    review_evidence = item.get("review_evidence")
+    if isinstance(review_evidence, Mapping) and review_evidence.get("valid") is False:
+        return False
+    return True
+
+
+def _is_git_ancestor(ancestor_ref: str, descendant_ref: str, run_git: Callable[[Sequence[str]], Any]) -> bool:
+    proc = run_git(["merge-base", "--is-ancestor", ancestor_ref, descendant_ref])
+    return getattr(proc, "returncode", 1) == 0
+
+
+def _select_sync_merge_reconciliation(
+    sha: str,
+    unmerged_files: set[str],
+    later_items: Sequence[Mapping[str, Any]],
+    convergence_ref: Optional[str],
+    run_git: Callable[[Sequence[str]], Any],
+    *,
+    merge_tree_conflicts_fn: Callable[[str, str, Callable[[Sequence[str]], Any]], Tuple[Optional[bool], list[str]]],
+    cut_still_conflicts: bool,
+    item: Optional[Mapping[str, Any]],
+    base_head: Optional[str],
+    batch_allowed_shas: Optional[Collection[str]],
+    sync_reconcile_out: Optional[Dict[str, Any]],
+) -> Optional[str]:
+    """Fail-Closed sync-merge conflict reconciliation when convergence_ref already merged base_head.
+
+    Allows resolving a cherry-pick conflict from ``convergence_ref`` (never reaching past a
+    partial-batch cut) only when:
+    1. ``item`` itself is verified/PR-attributed and in ``batch_allowed_shas``;
+    2. ``convergence_ref`` is a true descendant of both ``base_head`` (main) and ``sha``;
+    3. ``merge-tree(convergence_ref, HEAD)`` has zero conflicts (and none on ``unmerged_files``);
+    4. For every path in ``unmerged_files``, every non-merge commit in
+       ``--full-history base_head..convergence_ref -- <path>`` belongs to ``batch_allowed_shas``
+       (preventing unverified or out-of-batch changes from leaking).
+    Any other in-batch commits touching ``unmerged_files`` are recorded in
+    ``sync_reconcile_out["required_later_shas"]`` so the caller enforces they also land.
+    """
+    if cut_still_conflicts or not convergence_ref:
+        return None
+    norm_sha = str(sha or "").strip().lower()
+    norm_base = str(base_head or "").strip().lower()
+    if not (is_hex40(norm_sha) and is_hex40(norm_base) and unmerged_files):
+        return None
+    if not is_verified_for_sync_reconcile(item):
+        return None
+    if not batch_allowed_shas:
+        return None
+    allowed = {str(s).strip().lower() for s in batch_allowed_shas if is_hex40(str(s).strip().lower())}
+    if norm_sha not in allowed:
+        return None
+    if not _is_git_ancestor(norm_base, convergence_ref, run_git):
+        return None
+    if not _is_git_ancestor(norm_sha, convergence_ref, run_git):
+        return None
+    mt_conflict, mt_files = merge_tree_conflicts_fn(convergence_ref, "HEAD", run_git)
+    if mt_conflict is not False or (unmerged_files & set(mt_files)):
+        return None
+    required_deps: set[str] = set()
+    for rel_path in sorted(unmerged_files):
+        rev = run_git(["rev-list", "--full-history", "--no-merges", f"{norm_base}..{convergence_ref}", "--", rel_path])
+        if getattr(rev, "returncode", 1) != 0:
+            return None
+        touching = [ln.strip().lower() for ln in str(getattr(rev, "stdout", "") or "").splitlines() if ln.strip()]
+        if not touching or any(not is_hex40(c) or c not in allowed for c in touching):
+            return None
+        for c in touching:
+            if c != norm_sha:
+                required_deps.add(c)
+    if sync_reconcile_out is not None:
+        sync_reconcile_out["sync_ref"] = convergence_ref
+        sync_reconcile_out["required_later_shas"] = required_deps
+    return "sync_ref"
+
+
 def select_conflict_reconciliation_strategy(
     sha: str,
     unmerged_files: set[str],
@@ -68,6 +151,10 @@ def select_conflict_reconciliation_strategy(
     supersedes_credit_out: Optional[Dict[str, str]] = None,
     external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
     pulled_superseder_out: Optional[List[Mapping[str, Any]]] = None,
+    item: Optional[Mapping[str, Any]] = None,
+    base_head: Optional[str] = None,
+    batch_allowed_shas: Optional[Collection[str]] = None,
+    sync_reconcile_out: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
     """Return ``"ours"`` only for a conflict covered by a verified supersedes claim.
 
@@ -94,8 +181,8 @@ def select_conflict_reconciliation_strategy(
     if mt_conflict is None:
         return None
     cut_still_conflicts = bool(unmerged_files & set(mt_files))
+    full_ref = getattr(external_later_items_fn, "full_convergence_ref", None)
     if cut_still_conflicts:
-        full_ref = getattr(external_later_items_fn, "full_convergence_ref", None)
         if external_later_items_fn is None or not full_ref or full_ref == convergence_ref:
             return None
         full_mt_conflict, full_mt_files = merge_tree_conflicts_fn(full_ref, "HEAD", run_git)
@@ -142,7 +229,19 @@ def select_conflict_reconciliation_strategy(
             if matching_later is not None:
                 matched_external = True
     if matching_later is None:
-        return None
+        return _select_sync_merge_reconciliation(
+            sha,
+            unmerged_files,
+            later_items,
+            convergence_ref,
+            run_git,
+            merge_tree_conflicts_fn=merge_tree_conflicts_fn,
+            cut_still_conflicts=cut_still_conflicts,
+            item=item,
+            base_head=base_head,
+            batch_allowed_shas=batch_allowed_shas,
+            sync_reconcile_out=sync_reconcile_out,
+        )
     supersedes_sha = _item_commit_sha(matching_later)
     if not supersedes_sha:
         return None
@@ -195,27 +294,42 @@ def apply_conflict_reconciliation(
     run_git: Callable[[Sequence[str]], Any],
     *,
     supersedes_sha: str = "",
+    sync_ref: str = "",
 ) -> Optional[str]:
-    """Apply an ``"ours"`` reconciliation: keep HEAD content, drop this commit's conflicting hunks.
+    """Apply an ``"ours"`` or ``"sync_ref"`` reconciliation with full audit logging.
 
-    Every automatic drop is audited. Any unreadable index read fails closed instead of silently
-    replaying a partially reported commit.
+    Every automatic reconciliation is audited. Any unreadable index read fails closed instead of
+    silently replaying a partially reported commit.
     """
-    # "theirs" no longer exists: the incoming commit is never a trusted source for a whole file.
-    if strategy != "ours" or not unmerged_files:
+    if not unmerged_files:
         return None
-    if not _restore_paths_from_ref("HEAD", sorted(unmerged_files), run_git):
+    if strategy == "ours":
+        source_ref = "HEAD"
+        audit_event = "conflict_reconciliation_drop"
+        audit_fields: Dict[str, Any] = {
+            "commit_sha": sha,
+            "strategy": "ours",
+            "dropped_paths": sorted(unmerged_files),
+            "supersedes_commit": supersedes_sha or None,
+            "trigger": "verified_supersedes",
+        }
+    elif strategy == "sync_ref" and sync_ref:
+        source_ref = sync_ref
+        audit_event = "conflict_reconciliation_sync_merge"
+        audit_fields = {
+            "commit_sha": sha,
+            "strategy": "sync_ref",
+            "reconciled_paths": sorted(unmerged_files),
+            "sync_ref": sync_ref,
+            "trigger": "sync_merge_reconciliation",
+        }
+    else:
+        return None
+    if not _restore_paths_from_ref(source_ref, sorted(unmerged_files), run_git):
         return None
     rem = run_git(["diff", "--name-only", "--diff-filter=U"])
     if getattr(rem, "returncode", 1) != 0 or str(getattr(rem, "stdout", "") or "").strip():
         return None
-    drop_fields: Dict[str, Any] = {
-        "commit_sha": sha,
-        "strategy": "ours",
-        "dropped_paths": sorted(unmerged_files),
-        "supersedes_commit": supersedes_sha or None,
-        "trigger": "verified_supersedes",
-    }
     cached = run_git(["diff", "--cached", "--quiet"])
     if getattr(cached, "returncode", 1) == 0:
         skip = run_git(["cherry-pick", "--skip"])
@@ -224,7 +338,7 @@ def apply_conflict_reconciliation(
         emit_conflict_reconciliation_audit(
             "replay_skipped_empty",
             reason="reconciliation_empty",
-            **drop_fields,
+            **audit_fields,
         )
         return "skipped_empty"
     if getattr(cached, "returncode", 1) != 1:
@@ -236,7 +350,7 @@ def apply_conflict_reconciliation(
     ])
     if getattr(commit_proc, "returncode", 1) != 0:
         return None
-    emit_conflict_reconciliation_audit("conflict_reconciliation_drop", **drop_fields)
+    emit_conflict_reconciliation_audit(audit_event, **audit_fields)
     return "replayed"
 
 
@@ -247,6 +361,7 @@ def eject_unbacked_supersedes_replays(
     landed_shas: Collection[str],
     *,
     items_by_sha: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    sync_reconcile_deps: Optional[Mapping[str, Collection[str]]] = None,
 ) -> set[str]:
     """Fail-Closed: a supersedes drop only stands when its superseding commit actually landed.
 
@@ -259,7 +374,7 @@ def eject_unbacked_supersedes_replays(
     landed superseder, so the caller can rebuild staging from ``base_head`` and keep issue-bundle
     membership atomic.
     """
-    if not supersedes_credit:
+    if not supersedes_credit and not sync_reconcile_deps:
         return set()
     credit = {
         str(sha).strip().lower(): str(superseder).strip().lower()
@@ -268,7 +383,20 @@ def eject_unbacked_supersedes_replays(
     landed = {str(sha).strip().lower() for sha in landed_shas}
     replayed_shas = {_item_commit_sha(item).lower() for item in replayed}
     ejected_shas = {str(entry.get("commit") or "").strip().lower() for entry in ejected}
-    unbacked = {sha: superseder for sha, superseder in credit.items() if superseder not in landed}
+    unbacked: Dict[str, Tuple[str, str]] = {
+        sha: (superseder, "supersedes_commit_not_replayed")
+        for sha, superseder in credit.items()
+        if superseder not in landed
+    }
+    if sync_reconcile_deps:
+        for sha, deps in sync_reconcile_deps.items():
+            norm_s = str(sha).strip().lower()
+            missing = sorted(
+                str(d).strip().lower() for d in deps
+                if str(d).strip() and str(d).strip().lower() not in landed
+            )
+            if missing and norm_s not in unbacked:
+                unbacked[norm_s] = (missing[0], "sync_reconcile_dep_not_replayed")
     if not unbacked:
         return set()
     kept: list[Dict[str, Any]] = []
@@ -279,10 +407,11 @@ def eject_unbacked_supersedes_replays(
             kept.append(item)
             continue
         removed.add(sha)
+        missing_dep, eject_reason = unbacked[sha]
         err: Dict[str, Any] = {
             "number": item.get("pr_number"),
             "commit": _item_commit_sha(item),
-            "reason": "supersedes_commit_not_replayed",
+            "reason": eject_reason,
             "transient": True,
         }
         attested_by_pr = item.get("attested_by_pr")
@@ -292,8 +421,8 @@ def eject_unbacked_supersedes_replays(
         emit_conflict_reconciliation_audit(
             "conflict_reconciliation_supersedes_unbacked",
             commit_sha=_item_commit_sha(item),
-            supersedes_commit=unbacked[sha],
-            reason="superseding_commit_not_replayed",
+            supersedes_commit=missing_dep,
+            reason=eject_reason,
         )
     replayed[:] = kept
     norm_items_by_sha: Dict[str, Mapping[str, Any]] = (
@@ -301,7 +430,7 @@ def eject_unbacked_supersedes_replays(
         if items_by_sha
         else {}
     )
-    for sha, superseder in unbacked.items():
+    for sha, (missing_dep, eject_reason) in unbacked.items():
         if sha in replayed_shas or sha in ejected_shas:
             continue
         # The dropped commit ended as skipped_empty, so it never entered the replayed ledger, yet
@@ -313,7 +442,7 @@ def eject_unbacked_supersedes_replays(
         err: Dict[str, Any] = {
             "number": orig_item.get("pr_number") if orig_item is not None else None,
             "commit": orig_sha or sha,
-            "reason": "supersedes_commit_not_replayed",
+            "reason": eject_reason,
             "transient": True,
         }
         attested_by_pr = orig_item.get("attested_by_pr") if orig_item is not None else None
@@ -323,8 +452,8 @@ def eject_unbacked_supersedes_replays(
         emit_conflict_reconciliation_audit(
             "conflict_reconciliation_supersedes_unbacked",
             commit_sha=orig_sha or sha,
-            supersedes_commit=superseder,
-            reason="superseding_commit_not_replayed",
+            supersedes_commit=missing_dep,
+            reason=eject_reason,
         )
     return removed
 
@@ -332,12 +461,15 @@ def eject_unbacked_supersedes_replays(
 def clear_replay_transient_state(
     landed_shas: Optional[set[str]],
     supersedes_credit: Optional[Dict[str, str]],
+    sync_reconcile_deps: Optional[Dict[str, set[str]]] = None,
 ) -> None:
     """Clear per-pass replay caches after resetting the staging branch."""
     if landed_shas is not None:
         landed_shas.clear()
     if supersedes_credit is not None:
         supersedes_credit.clear()
+    if sync_reconcile_deps is not None:
+        sync_reconcile_deps.clear()
 
 
 def partition_convergence_conflicts(
