@@ -11,31 +11,11 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 _RELEASE_BRANCH_DATE_RE = re.compile(r"release/([0-9]{4}-[0-9]{2}-[0-9]{2})")
 try:
-    from scripts.ci.release_train_common import (
-        _LOWER_HEX40_RE, _OWNER_REJECT_ISOLATION_MARKER,
-        extract_pr_label_names as _extract_pr_label_names, extract_pr_metadata_entries,
-        is_positive_int, owner_reject_isolation_comment_state as _owner_reject_isolation_comment_state,
-    )
-    from scripts.ci._release_train_attestation_helpers import (
-        _ALLOWED_ATTESTATION_KEYS, _FENCED_CODE_RE, _HARD_NON_CONVERGEABLE_LABELS,
-        _INLINE_CODE_RE, _RETROACTIVE_ATTESTATION_MARKER_RE, _RETROACTIVE_ATTESTATION_RE,
-        _collect_verified_attestors, _has_hard_non_convergeable_label, _is_retroactively_promoted,
-        _is_strict_git_ancestor, _match_verified_attestor, _promote_attested_blocked_records,
-        _read_git_commit_message, apply_retroactive_pr_attestations, parse_retroactive_attestation_commits,
-    )
+    from scripts.ci.release_train_common import _LOWER_HEX40_RE, _OWNER_REJECT_ISOLATION_MARKER, extract_pr_label_names as _extract_pr_label_names, extract_pr_metadata_entries, is_positive_int, owner_reject_isolation_comment_state as _owner_reject_isolation_comment_state
+    from scripts.ci._release_train_attestation_helpers import _ALLOWED_ATTESTATION_KEYS, _FENCED_CODE_RE, _HARD_NON_CONVERGEABLE_LABELS, _INLINE_CODE_RE, _RETROACTIVE_ATTESTATION_MARKER_RE, _RETROACTIVE_ATTESTATION_RE, _collect_verified_attestors, _has_hard_non_convergeable_label, _is_retroactively_promoted, _is_strict_git_ancestor, _match_verified_attestor, _promote_attested_blocked_records, _read_git_commit_message, apply_retroactive_pr_attestations, parse_retroactive_attestation_commits, skip_bare_commits_superseded_on_main
 except ImportError:  # pragma: no cover
-    from release_train_common import (  # type: ignore[no-redef]
-        _LOWER_HEX40_RE, _OWNER_REJECT_ISOLATION_MARKER,
-        extract_pr_label_names as _extract_pr_label_names, extract_pr_metadata_entries,
-        is_positive_int, owner_reject_isolation_comment_state as _owner_reject_isolation_comment_state,
-    )
-    from _release_train_attestation_helpers import (  # type: ignore[no-redef]
-        _ALLOWED_ATTESTATION_KEYS, _FENCED_CODE_RE, _HARD_NON_CONVERGEABLE_LABELS,
-        _INLINE_CODE_RE, _RETROACTIVE_ATTESTATION_MARKER_RE, _RETROACTIVE_ATTESTATION_RE,
-        _collect_verified_attestors, _has_hard_non_convergeable_label, _is_retroactively_promoted,
-        _is_strict_git_ancestor, _match_verified_attestor, _promote_attested_blocked_records,
-        _read_git_commit_message, apply_retroactive_pr_attestations, parse_retroactive_attestation_commits,
-    )
+    from release_train_common import _LOWER_HEX40_RE, _OWNER_REJECT_ISOLATION_MARKER, extract_pr_label_names as _extract_pr_label_names, extract_pr_metadata_entries, is_positive_int, owner_reject_isolation_comment_state as _owner_reject_isolation_comment_state  # type: ignore[no-redef]
+    from _release_train_attestation_helpers import _ALLOWED_ATTESTATION_KEYS, _FENCED_CODE_RE, _HARD_NON_CONVERGEABLE_LABELS, _INLINE_CODE_RE, _RETROACTIVE_ATTESTATION_MARKER_RE, _RETROACTIVE_ATTESTATION_RE, _collect_verified_attestors, _has_hard_non_convergeable_label, _is_retroactively_promoted, _is_strict_git_ancestor, _match_verified_attestor, _promote_attested_blocked_records, _read_git_commit_message, apply_retroactive_pr_attestations, parse_retroactive_attestation_commits, skip_bare_commits_superseded_on_main  # type: ignore[no-redef]
 
 
 def _is_strict_int(value: Any) -> bool:

@@ -506,7 +506,7 @@ def audit_and_replay_integration_branch(
         "resolve_pr_number": resolve_pr_num,
         "integration_branch": today_branch,
         "verify_ancestor_release_base": base_resolver.verify_ancestor_release_base,
-        "main_sha": main_sha,
+        "main_sha": main_sha, "already_replayed_shas": already_replayed_shas,
         "list_earlier_release_bases": base_resolver.list_earlier_release_bases,
     }
     effective_max = resolve_max_commits(max_commits)
