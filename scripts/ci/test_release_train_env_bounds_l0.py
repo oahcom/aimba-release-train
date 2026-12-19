@@ -21,7 +21,9 @@ for _p in (_CI_DIR, _REPO_ROOT):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from scripts.ci import _release_train_diff_fingerprint as diff_fp
 from scripts.ci import _release_train_turbo_helpers as helpers
+from scripts.ci import _release_train_turbo_runtime as turbo_runtime
 from scripts.ci import release_train_selection as sel
 from scripts.ci import release_train_signal_guard as sig_guard
 from scripts.ci import release_train_turbo as turbo
@@ -736,6 +738,147 @@ class BoundedEnvParamsL0Test(unittest.TestCase):
                 with mock.patch.dict(os.environ, {sel.MAX_COMMITS_ENV_VAR: bad_env}, clear=False):
                     with self.assertRaises(ValueError):
                         sel.resolve_max_commits()
+
+    def test_unreaped_child_process_error_unified_identity_and_propagation(self) -> None:
+        self.assertIs(sig_guard.UnreapedChildProcessError, turbo_runtime.UnreapedChildProcessError)
+        self.assertIs(sig_guard.UnreapedChildProcessError, helpers.UnreapedChildProcessError)
+
+        e_msg = sig_guard.UnreapedChildProcessError("stuck pgid")
+        self.assertIsNone(e_msg.pid)
+        self.assertIsNone(e_msg.timeout_seconds)
+        self.assertEqual(str(e_msg), "stuck pgid")
+
+        e_pid = sig_guard.UnreapedChildProcessError(4242, 2.5)
+        self.assertEqual(e_pid.pid, 4242)
+        self.assertEqual(e_pid.timeout_seconds, 2.5)
+        self.assertIn("pid=4242", str(e_pid))
+
+        class _BoomGH:
+            def __init__(self, _repo: str, *, dry_run: bool = False) -> None:
+                pass
+
+            def branch_exists(self, _branch: str) -> bool:
+                raise sig_guard.UnreapedChildProcessError("unreaped child during gh check")
+
+        with mock.patch.object(sel, "load_required_checks", return_value=["ci"]):
+            with self.assertRaises(sig_guard.UnreapedChildProcessError):
+                helpers._reconcile_active_release_protection(
+                    "oahcom/AiMemoryBrainArchitecture",
+                    "release/2026-12-19",
+                    self.tmp,
+                    dry_run=False,
+                    gh_cli_factory=_BoomGH,
+                )
+
+        sup = self._make_sup(
+            run_cycle_fn=lambda _cmd, _d: (_ for _ in ()).throw(
+                sig_guard.UnreapedChildProcessError("unreaped without pid")
+            ),
+            fetch_work_identity_fn=lambda d: turbo.WorkIdentity(d, "a" * 40, f"release/{d}", "b" * 40, (1,)),
+            health_check_fn=lambda: turbo.HealthCheckResult(True, "ok"),
+        )
+        stdout_buf = io.StringIO()
+        with contextlib.redirect_stdout(stdout_buf):
+            rc = sup.run_forever(max_cycles=1)
+        self.assertEqual(rc, 1)
+        self.assertIn("event=unreaped_child_process_fatal pid=unknown timeout_seconds=unknown", stdout_buf.getvalue())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process groups required")
+    def test_run_binary_cancellable_git_register_cancel_and_unreaped_pgid(self) -> None:
+        # (a) Concurrent register() raising RunCancelledError cleans up spawned proc & closes streams
+        guard_a = sig_guard.ShutdownSignalGuard(install_handlers=False)
+        spawned_a: list[subprocess.Popen[bytes]] = []
+        real_popen = diff_fp.subprocess.Popen
+
+        def _spy_popen_a(*args, **kwargs):
+            p = real_popen(*args, **kwargs)
+            spawned_a.append(p)
+            return p
+
+        unregister_mock = mock.Mock()
+        try:
+            with (
+                mock.patch.object(diff_fp.subprocess, "Popen", side_effect=_spy_popen_a),
+                mock.patch.object(guard_a.registry, "register", side_effect=sig_guard.RunCancelledError("teardown")),
+                mock.patch.object(guard_a.registry, "unregister", unregister_mock),
+            ):
+                with self.assertRaises(sig_guard.RunCancelledError):
+                    diff_fp._run_binary_cancellable_git(
+                        [sys.executable, "-c", "import time; time.sleep(60)"],
+                        timeout=5.0,
+                        env=None,
+                        guard=guard_a,
+                    )
+            self.assertEqual(len(spawned_a), 1)
+            self.assertIsNotNone(spawned_a[0].poll())
+            self.assertTrue(spawned_a[0].stdout is None or spawned_a[0].stdout.closed)
+            self.assertTrue(spawned_a[0].stderr is None or spawned_a[0].stderr.closed)
+            unregister_mock.assert_not_called()
+        finally:
+            for p in spawned_a:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    p.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+
+        # (b) Budget-bounded terminate_process_group + retains unreaped PGID in registry on UnreapedChildProcessError
+        guard_b = sig_guard.ShutdownSignalGuard(install_handlers=False)
+        guard_b.request_cancel(signal.SIGTERM)
+        guard_b._shutdown_deadline = time.monotonic() + 0.35
+        spawned_b: list[subprocess.Popen[bytes]] = []
+        tpg_kwargs: list[dict[str, object]] = []
+        real_tpg = sig_guard.terminate_process_group
+
+        def _spy_popen_b(*args, **kwargs):
+            p = real_popen(*args, **kwargs)
+            spawned_b.append(p)
+            return p
+
+        def _spy_tpg(proc, **kwargs):
+            tpg_kwargs.append(dict(kwargs))
+            return real_tpg(proc, **kwargs)
+
+        stderr_buf = io.StringIO()
+        try:
+            with (
+                mock.patch.object(diff_fp.subprocess, "Popen", side_effect=_spy_popen_b),
+                mock.patch.object(diff_fp, "terminate_process_group", side_effect=_spy_tpg),
+                mock.patch.object(sig_guard, "_pgid_is_alive", return_value=True),
+                mock.patch.object(diff_fp, "_pgid_is_alive", return_value=True),
+                mock.patch.object(guard_b, "is_cancelled", side_effect=[False, True]),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                with self.assertRaises(sig_guard.UnreapedChildProcessError):
+                    diff_fp._run_binary_cancellable_git(
+                        [sys.executable, "-c", "import time; time.sleep(60)"],
+                        timeout=5.0,
+                        env=None,
+                        guard=guard_b,
+                    )
+            self.assertEqual(len(spawned_b), 1)
+            self.assertEqual(len(tpg_kwargs), 1)
+            self.assertLessEqual(float(tpg_kwargs[0]["grace_seconds"]), 0.35)  # type: ignore[arg-type]
+            self.assertEqual(float(tpg_kwargs[0]["sigkill_wait_seconds"]), 0.1)  # type: ignore[arg-type]
+            self.assertEqual(float(tpg_kwargs[0]["pgid_reap_seconds"]), 0.05)  # type: ignore[arg-type]
+            self.assertTrue(spawned_b[0].stdout is None or spawned_b[0].stdout.closed)
+            self.assertTrue(spawned_b[0].stderr is None or spawned_b[0].stderr.closed)
+            self.assertIn(spawned_b[0].pid, guard_b.registry.active_pids())
+            self.assertEqual(guard_b.registry.terminate_all(grace_seconds=0.2, sigkill_wait_seconds=0.5, pgid_reap_seconds=0.2), 1)
+            self.assertEqual(guard_b.registry.active_pids(), set())
+        finally:
+            for p in spawned_b:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    p.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
 
 
 if __name__ == "__main__":

@@ -858,8 +858,8 @@ class TurboSupervisor:
             exit_code = 1
             _turbo_helpers.log_turbo_event(
                 "unreaped_child_process_fatal",
-                pid=exc.pid,
-                timeout_seconds=exc.timeout_seconds,
+                pid=exc.pid if exc.pid is not None else "unknown",
+                timeout_seconds=exc.timeout_seconds if exc.timeout_seconds is not None else "unknown",
                 cycles=cycles,
             )
             _turbo_helpers.emit_aimba_health_v1(

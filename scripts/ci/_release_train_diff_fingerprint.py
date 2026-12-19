@@ -25,14 +25,22 @@ except ImportError:  # pragma: no cover
 
 try:
     from scripts.ci.release_train_signal_guard import (
+        DEFAULT_SIGNAL_GUARD_PGID_REAP_SECONDS,
+        DEFAULT_SIGNAL_GUARD_SIGKILL_WAIT_SECONDS,
+        DEFAULT_SUBPROCESS_TERMINATE_GRACE_SECONDS,
         RunCancelledError,
+        _pgid_is_alive,
         get_active_signal_guard,
         run_cancellable_subprocess,
         terminate_process_group,
     )
 except ImportError:  # pragma: no cover
     from release_train_signal_guard import (  # type: ignore[no-redef]
+        DEFAULT_SIGNAL_GUARD_PGID_REAP_SECONDS,
+        DEFAULT_SIGNAL_GUARD_SIGKILL_WAIT_SECONDS,
+        DEFAULT_SUBPROCESS_TERMINATE_GRACE_SECONDS,
         RunCancelledError,
+        _pgid_is_alive,
         get_active_signal_guard,
         run_cancellable_subprocess,
         terminate_process_group,
@@ -92,9 +100,11 @@ def _run_binary_cancellable_git(
         popen_kwargs["process_group"] = 0
     proc = subprocess.Popen(list(argv), **popen_kwargs)
     pgid = proc.pid
-    guard.registry.register(proc, pgid=pgid)
+    registered = False
     deadline = time.monotonic() + float(timeout)
     try:
+        guard.registry.register(proc, pgid=pgid)
+        registered = True
         while True:
             if guard.is_cancelled():
                 raise RunCancelledError(f"cancelled during subprocess: {argv[0]}")
@@ -107,17 +117,42 @@ def _run_binary_cancellable_git(
             except subprocess.TimeoutExpired:
                 pass
     except BaseException:
-        eff_grace = min(2.0, guard.remaining_cleanup_budget(floor_seconds=0.1))
-        terminate_process_group(proc, pgid=pgid, grace_seconds=eff_grace)
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
+        rem_budget = guard.remaining_cleanup_budget(floor_seconds=0.1)
+        eff_grace = min(
+            getattr(guard, "subprocess_terminate_grace_seconds", DEFAULT_SUBPROCESS_TERMINATE_GRACE_SECONDS),
+            rem_budget,
+        )
+        rem_after_grace = rem_budget - eff_grace
+        eff_sigkill_wait = min(
+            getattr(guard, "sigkill_wait_seconds", DEFAULT_SIGNAL_GUARD_SIGKILL_WAIT_SECONDS),
+            max(0.1, rem_after_grace),
+        )
+        eff_pgid_reap = min(
+            getattr(guard, "pgid_reap_seconds", DEFAULT_SIGNAL_GUARD_PGID_REAP_SECONDS),
+            max(0.05, rem_after_grace - eff_sigkill_wait),
+        )
+        try:
+            terminate_process_group(
+                proc,
+                pgid=pgid,
+                grace_seconds=eff_grace,
+                sigkill_wait_seconds=eff_sigkill_wait,
+                pgid_reap_seconds=eff_pgid_reap,
+            )
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
         raise
     finally:
-        guard.registry.unregister(proc)
+        if registered:
+            leader_reaped = proc.poll() is not None
+            pg_alive = pgid is not None and pgid > 0 and _pgid_is_alive(pgid)
+            if leader_reaped and not pg_alive:
+                guard.registry.unregister(proc)
 
 
 def _run_git_cmd(

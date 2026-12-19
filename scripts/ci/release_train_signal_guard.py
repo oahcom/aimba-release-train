@@ -200,7 +200,35 @@ class RunCancelledError(BaseException):
 
 
 class UnreapedChildProcessError(RuntimeError):
-    """Raised when one or more registered child process groups survive SIGKILL teardown."""
+    """Fail-closed error raised when one or more child processes/groups survive SIGKILL teardown."""
+
+    def __init__(
+        self,
+        pid_or_message: int | str | None = None,
+        timeout_seconds: Optional[float] = None,
+        message: Optional[str] = None,
+        *,
+        pid: Optional[int] = None,
+    ) -> None:
+        if isinstance(pid_or_message, str):
+            resolved_pid: Optional[int] = pid
+            resolved_timeout: Optional[float] = timeout_seconds
+            resolved_msg: str = pid_or_message
+        else:
+            resolved_pid = pid if pid is not None else pid_or_message
+            resolved_timeout = timeout_seconds
+            if message is not None:
+                resolved_msg = message
+            elif resolved_pid is not None and resolved_timeout is not None:
+                resolved_msg = (
+                    f"child process pid={resolved_pid} did not exit within {resolved_timeout:.2f}s "
+                    "after SIGKILL; refusing to drop active tracking or continue"
+                )
+            else:
+                resolved_msg = "child process group remained alive after SIGKILL teardown"
+        self.pid: Optional[int] = resolved_pid
+        self.timeout_seconds: Optional[float] = resolved_timeout
+        super().__init__(resolved_msg)
 
 
 def current_invocation_id() -> str:
@@ -372,7 +400,11 @@ def terminate_process_group(
             f"SIGKILL teardown (sigkill_wait={sigkill_wait:.2f}s, pgid_reap={pgid_reap:.2f}s)"
         )
         print(msg, file=sys.stderr)
-        raise UnreapedChildProcessError(msg)
+        raise UnreapedChildProcessError(
+            msg,
+            pid=proc.pid,
+            timeout_seconds=sigkill_wait + pgid_reap,
+        )
 
 
 class ChildProcessRegistry:
@@ -529,7 +561,7 @@ class ChildProcessRegistry:
                     + ", ".join(survivors)
                 )
                 print(msg, file=sys.stderr)
-                raise UnreapedChildProcessError(msg)
+                raise UnreapedChildProcessError(msg, timeout_seconds=kill_budget)
 
             return len(reaped)
         finally:

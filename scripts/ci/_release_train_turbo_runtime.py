@@ -24,6 +24,7 @@ sys.modules.setdefault("scripts.ci._release_train_turbo_runtime", sys.modules[__
 try:
     from scripts.ci.release_train_signal_guard import (
         RunCancelledError,
+        UnreapedChildProcessError,
         current_invocation_id,
         resolve_scripts_sha as _signal_resolve_scripts_sha,
         signal_process_graceful,
@@ -31,6 +32,7 @@ try:
 except ImportError:  # pragma: no cover
     from release_train_signal_guard import (  # type: ignore[no-redef]
         RunCancelledError,
+        UnreapedChildProcessError,
         current_invocation_id,
         resolve_scripts_sha as _signal_resolve_scripts_sha,
         signal_process_graceful,
@@ -81,21 +83,6 @@ TURBO_RATE_LIMIT_MAX_SECONDS_ENV = "AIMBA_TURBO_RATE_LIMIT_MAX_SECONDS"
 MAX_TURBO_CYCLES_UPPER_BOUND = 100000
 MAX_COMMITS_PER_BATCH_ENV = "AIMBA_MAX_COMMITS_PER_BATCH"
 MAX_COMMITS_PER_BATCH_UPPER_BOUND = 500
-
-
-class UnreapedChildProcessError(RuntimeError):
-    """Fail-closed error raised when a child process is not reaped after SIGKILL."""
-
-    def __init__(self, pid: int, timeout_seconds: float, message: Optional[str] = None) -> None:
-        self.pid = pid
-        self.timeout_seconds = timeout_seconds
-        super().__init__(
-            message
-            or (
-                f"child process pid={pid} did not exit within {timeout_seconds:.2f}s "
-                "after SIGKILL; refusing to drop active tracking or continue"
-            )
-        )
 
 
 def parse_bounded_float_env(
