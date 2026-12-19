@@ -118,6 +118,9 @@ check_baseline_digest = _turbo_helpers.check_baseline_digest
 wait_for_baseline_digest = _turbo_helpers.wait_for_baseline_digest
 probe_endpoint_health = _turbo_helpers.probe_endpoint_health
 check_eval_backends_health = _turbo_helpers.check_eval_backends_health
+STALL_BREAKER_THRESHOLD_ENV = _turbo_helpers.STALL_BREAKER_THRESHOLD_ENV
+compute_stall_fingerprint = _turbo_helpers.compute_stall_fingerprint
+SameStateStallBreaker = _turbo_helpers.SameStateStallBreaker
 
 
 @dataclass(frozen=True)
@@ -354,6 +357,7 @@ class TurboSupervisor:
         self._owner_gate_thread: Optional[threading.Thread] = None
         self._transient_streak = 0
         self._recovery_streak = 0
+        self._stall_breaker = SameStateStallBreaker()
         self._last_blocked_identity: Optional[WorkIdentity] = None
         self._last_idle_identity: Optional[WorkIdentity] = None
 
@@ -635,9 +639,28 @@ class TurboSupervisor:
             return None, ("wait_blocked_unchanged", self.permanent_poll_seconds)
         if self._last_idle_identity is not None and identity == self._last_idle_identity:
             return None, ("wait_idle_unchanged", self.idle_poll_seconds)
+        if self._last_blocked_identity is not None:
+            self._stall_breaker.reset()
         self._last_blocked_identity = None
         self._last_idle_identity = None
         return identity, None
+
+    def _check_same_state_stall(self, outcome: CycleOutcome, post_identity: WorkIdentity) -> Optional[tuple[str, float]]:
+        if bool(outcome.summary.get("promoted")):
+            self._stall_breaker.reset()
+            return None
+        if outcome.blocker_kind in _turbo_helpers.STALL_BREAKER_EXEMPT_BLOCKERS:
+            return None
+        fp = compute_stall_fingerprint(post_identity.main_sha, post_identity.today_branch_sha, outcome.blocker_kind, str(outcome.summary.get("blocking_reason") or ""))
+        if not self._stall_breaker.record(fp):
+            return None
+        self._last_blocked_identity = post_identity
+        _turbo_helpers.log_turbo_event(
+            "same_state_stall_tripped", fingerprint=fp, streak=self._stall_breaker.streak,
+            blocker_kind=outcome.blocker_kind, main_sha=post_identity.main_sha, branch_sha=post_identity.today_branch_sha,
+        )
+        print(f"[turbo] ALERT [STALL_CIRCUIT_OPEN] fingerprint={fp} streak={self._stall_breaker.streak} blocker_kind={outcome.blocker_kind} main_sha={post_identity.main_sha} branch_sha={post_identity.today_branch_sha}", file=sys.stderr)
+        return "wait_blocked:same_state_stall", self.permanent_poll_seconds
 
     def _decide_post_cycle(
         self, outcome: CycleOutcome, identity: WorkIdentity, post_tx: bool,
@@ -646,6 +669,7 @@ class TurboSupervisor:
         main_after = str(outcome.summary.get("main_after") or "")
         if main_before and main_after and main_after != main_before:
             self._transient_streak = 0
+            self._stall_breaker.reset()
             self._digest_wait_fn(main_after)
             return "progress_immediate", 0.0
         try:
@@ -666,11 +690,16 @@ class TurboSupervisor:
             return "stop_requested", 0.0
         if should_retry_immediately(outcome, has_tx_checkpoint=post_tx, remaining_eligible_prs=post_identity.eligible_prs):
             self._transient_streak = 0
+            self._stall_breaker.reset()
             return "partial_batch_immediate", 0.0
         if outcome.retry_class != "blocked_transient" and (outcome.summary.get("ejected_prs") or ()) and post_identity != identity and post_identity.eligible_prs:
             self._transient_streak = 0
+            self._stall_breaker.reset()
             return "ejected_rescan_immediate", 0.0
         if outcome.retry_class == "blocked_transient":
+            stalled = self._check_same_state_stall(outcome, post_identity)
+            if stalled is not None:
+                return stalled
             if (
                 outcome.blocker_kind == "transient_replay_blocked"
                 and self._convergence_hook_fn is not None
@@ -702,6 +731,7 @@ class TurboSupervisor:
                 delay = float(max(30, min(outcome.retry_after_seconds, 3600)))
             return f"backoff_transient:{outcome.blocker_kind}", delay
         self._transient_streak = 0
+        self._stall_breaker.reset()
         if outcome.retry_class == "blocked_permanent":
             self._last_blocked_identity = post_identity
             return f"wait_blocked:{outcome.blocker_kind}", self.permanent_poll_seconds
