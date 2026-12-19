@@ -494,12 +494,27 @@ def audit_and_replay_integration_branch(
         ) is not None,
     )
     issue_verifier = make_github_issue_verifier(gh)
-    verify_integrated_pr = lambda meta: _verify_integrated_pr_evidence(
-        meta, gh=gh, repo=repo, tmpdir=tmpdir,
-        verify_review_evidence_fn=verify_review_evidence_fn,
-        integration_sess_verifier=integration_sess_verifier,
-        issue_verifier=issue_verifier,
-    )
+    verified_pr_cache: Dict[Tuple[int, str], Tuple[bool, str]] = {}
+
+    def verify_integrated_pr(meta: Any) -> Tuple[bool, str]:
+        pr_num = meta.get("number") if isinstance(meta, dict) else None
+        head_sha = str(meta.get("headRefOid") or "").strip() if isinstance(meta, dict) else ""
+        if isinstance(pr_num, int) and not isinstance(pr_num, bool) and head_sha:
+            key = (pr_num, head_sha)
+            if key not in verified_pr_cache:
+                verified_pr_cache[key] = _verify_integrated_pr_evidence(
+                    meta, gh=gh, repo=repo, tmpdir=tmpdir,
+                    verify_review_evidence_fn=verify_review_evidence_fn,
+                    integration_sess_verifier=integration_sess_verifier,
+                    issue_verifier=issue_verifier,
+                )
+            return verified_pr_cache[key]
+        return _verify_integrated_pr_evidence(
+            meta, gh=gh, repo=repo, tmpdir=tmpdir,
+            verify_review_evidence_fn=verify_review_evidence_fn,
+            integration_sess_verifier=integration_sess_verifier,
+            issue_verifier=issue_verifier,
+        )
     audit_kwargs = {
         "repo_dir": tmpdir,
         "fetch_commit": lambda sha: gh._git_remote(["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir),

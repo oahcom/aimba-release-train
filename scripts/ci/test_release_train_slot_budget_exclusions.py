@@ -493,5 +493,119 @@ class TestSlotBudgetExclusions(unittest.TestCase):
             for tail_sha in shas[4:]:
                 self.assertTrue(all(tail_sha not in b for b in audited_batches))
 
+    def test_non_isolated_scan_breaks_on_real_unverified_after_skipped_in_audit(self) -> None:
+        """With isolate_unverified=False, an earlier skipped_in_audit commit must not suppress early-stop."""
+        with tempfile.TemporaryDirectory(prefix="art-slot-mixed-skip-") as td:
+            work, main_sha = _init_repo(Path(td))
+            _git(work, "checkout", "-b", "release/2026-12-19")
+            shas: List[str] = []
+            for idx in range(1, 9):
+                (work / f"m{idx}.txt").write_text(f"{idx}\n", encoding="utf-8")
+                _git(work, "add", f"m{idx}.txt")
+                _git(work, "commit", "-m", f"feat: m{idx} (#{600 + idx})")
+                shas.append(_git(work, "rev-parse", "HEAD"))
+
+            # Window 1 (shas[0:2]): shas[0] skipped in audit, shas[1] blocked_attestor.
+            # Window 2 (shas[2:4]): shas[2] valid, shas[3] real unverified -> MUST break immediately.
+            # Tail (shas[4:8]): must NOT be scanned after early-stop.
+            skipped = {shas[0]}
+            blocked = {shas[1]}
+            real_unverified = {shas[3]}
+            audited_batches: List[List[str]] = []
+
+            def run_audit(
+                batch: Sequence[str], *, tail_shas: Sequence[str] = ()
+            ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+                _ = tail_shas
+                audited_batches.append(list(batch))
+                v: List[Dict[str, Any]] = []
+                u: List[Dict[str, Any]] = []
+                for s in batch:
+                    pr_num = 600 + shas.index(s) + 1
+                    if s in skipped:
+                        continue
+                    if s in blocked:
+                        u.append({"commit": {"sha": s}, "pr_number": pr_num, "blocked_attestor": True, "reason": "blocked_attestor"})
+                    elif s in real_unverified:
+                        u.append({"commit": {"sha": s}, "pr_number": pr_num, "reason": "evidence: missing review"})
+                    else:
+                        v.append({"commit": {"sha": s}, "pr_number": pr_num})
+                return v, u
+
+            batch_state: Dict[str, Any] = {}
+            selected, partial, cut_sha, verified, unverified = rtsr._audit_with_isolation_slot_budget(
+                _FakeGH(),
+                str(work),
+                main_sha,
+                shas,
+                set(),
+                effective_max=2,
+                bridge_expanded=False,
+                isolate_unverified=False,
+                get_subject=lambda s: _git(work, "show", "-s", "--format=%s", s),
+                get_pr_meta=lambda n: {},
+                resolve_pr_num=lambda s: 600 + shas.index(s) + 1,
+                is_bridge=lambda _s: False,
+                batch_state=batch_state,
+                run_audit_fn=run_audit,
+            )
+
+            self.assertEqual(audited_batches, [shas[:2], shas[:4]])
+            self.assertEqual(selected, shas[:4])
+            self.assertTrue(partial)
+            self.assertEqual(cut_sha, shas[3])
+            self.assertEqual([v["commit"]["sha"] for v in verified], [shas[2]])
+            self.assertEqual(len(unverified), 2)
+            for tail_sha in shas[4:]:
+                self.assertTrue(all(tail_sha not in b for b in audited_batches))
+
+    def test_scan_bounded_by_safety_cap_on_large_excluded_prefix(self) -> None:
+        """Unbounded excluded prefixes must still stop at max(effective_max * 10, 200)."""
+        with tempfile.TemporaryDirectory(prefix="art-slot-cap-") as td:
+            work, main_sha = _init_repo(Path(td))
+            _git(work, "checkout", "-b", "release/2026-12-19")
+            shas: List[str] = []
+            for idx in range(1, 215):
+                (work / f"c{idx:03d}.txt").write_text(f"{idx}\n", encoding="utf-8")
+                _git(work, "add", f"c{idx:03d}.txt")
+                _git(work, "commit", "-m", f"feat: c{idx} (#{700 + idx})")
+                shas.append(_git(work, "rev-parse", "HEAD"))
+
+            max_seen = 0
+
+            def run_audit(
+                batch: Sequence[str], *, tail_shas: Sequence[str] = ()
+            ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+                nonlocal max_seen
+                _ = tail_shas
+                max_seen = max(max_seen, len(batch))
+                u = [{"commit": {"sha": s}, "pr_number": 700 + shas.index(s) + 1, "reason": "evidence"} for s in batch]
+                return [], u
+
+            batch_state: Dict[str, Any] = {}
+            selected, partial, cut_sha, verified, unverified = rtsr._audit_with_isolation_slot_budget(
+                _FakeGH(),
+                str(work),
+                main_sha,
+                shas,
+                set(),
+                effective_max=10,
+                bridge_expanded=False,
+                isolate_unverified=True,
+                get_subject=lambda s: _git(work, "show", "-s", "--format=%s", s),
+                get_pr_meta=lambda n: {},
+                resolve_pr_num=lambda s: 700 + shas.index(s) + 1,
+                is_bridge=lambda _s: False,
+                batch_state=batch_state,
+                run_audit_fn=run_audit,
+            )
+
+            self.assertEqual(max_seen, 200)
+            self.assertEqual(len(selected), 200)
+            self.assertTrue(partial)
+            self.assertEqual(cut_sha, shas[199])
+            self.assertEqual(verified, [])
+            self.assertEqual(len(unverified), 200)
+
 if __name__ == "__main__":
     unittest.main()

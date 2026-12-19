@@ -557,7 +557,7 @@ def _audit_with_isolation_slot_budget(
     do_scan = partial_batch and effective_max > 0 and len(verified) < effective_max and ((isolate_unverified and unverified) or skipped_in_audit or only_excluded)
     if do_scan:
         cursor = len(commit_shas)
-        max_scan = len(pending_auditable)
+        max_scan = min(len(pending_auditable), max(effective_max * 10, 200))
         while cursor < max_scan and len(verified) < effective_max:
             need = effective_max - len(verified)
             next_end = min(max_scan, cursor + need)
@@ -569,9 +569,8 @@ def _audit_with_isolation_slot_budget(
                 run_audit_fn, commit_shas, pending_auditable[len(commit_shas):],
             )
             cursor = len(commit_shas)
-            if not isolate_unverified and not (len(verified) + len(unverified) < len(commit_shas)):
-                if not all(isinstance(u, dict) and (u.get("structural_skip") or u.get("blocked_attestor")) for u in unverified):
-                    break
+            if not isolate_unverified and not all(isinstance(u, dict) and (u.get("structural_skip") or u.get("blocked_attestor")) for u in unverified):
+                break
 
         partial_batch = len(commit_shas) < len(pending_auditable)
         cut_sha = commit_shas[-1] if partial_batch else None
