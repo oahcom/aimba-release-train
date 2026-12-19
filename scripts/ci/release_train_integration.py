@@ -608,6 +608,7 @@ def audit_integrated_commits(
     list_earlier_release_bases: Optional[Callable[[], Sequence[str]]] = None,
     tail_commit_shas: Sequence[str] = (),
     tail_blocked_attestor_ledger: Optional[List[Dict[str, Any]]] = None,
+    already_replayed_shas: Sequence[str] | set[str] = (),
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Fail-closed audit of one squash PR per integrated commit.
 
@@ -712,6 +713,11 @@ def audit_integrated_commits(
                     blocked_attestors=blocked_attestors,
                     extra_attestor_verified=tail_verified,
                 )
+    def _audit_promoted_main_source(cand: Dict[str, Any]) -> List[Dict[str, Any]]:
+        pv: List[Dict[str, Any]] = []
+        _audit_single_integrated_commit(cand, fetch_pr_meta, verify_evidence, repo_dir=repo_dir, fetch_prs_for_commit=fetch_prs_for_commit, resolve_pr_number=resolve_pr_number, integration_branch=integration_branch, verify_ancestor_release_base=verify_ancestor_release_base, main_sha=main_sha, list_earlier_release_bases=list_earlier_release_bases, verified=pv, unverified=[], blocked_attestors=[])
+        return pv
+    unverified = _int_helpers.skip_bare_commits_superseded_on_main(unverified, repo_dir=repo_dir, main_sha=main_sha, already_replayed_shas=already_replayed_shas, audit_commit_fn=_audit_promoted_main_source)
     # Only the audited batch's own blocked attestors belong in this batch's ledger. Tail-scan rows
     # describe commits outside ``commits``; counting them here would make
     # len(verified) + len(unverified) exceed the audited commit count.
