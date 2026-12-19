@@ -1,10 +1,12 @@
 """Regression tests: excluded/empty-replayed commits must never consume max_commits promotion slots."""
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 from typing import Any, Dict, List, Sequence, Tuple
 
@@ -560,7 +562,7 @@ class TestSlotBudgetExclusions(unittest.TestCase):
                 self.assertTrue(all(tail_sha not in b for b in audited_batches))
 
     def test_scan_bounded_by_safety_cap_on_large_excluded_prefix(self) -> None:
-        """Unbounded excluded prefixes must still stop at max(effective_max * 10, 200)."""
+        """RELEASE_TRAIN_MAX_ISOLATION_SCAN bounds large excluded prefixes cleanly."""
         with tempfile.TemporaryDirectory(prefix="art-slot-cap-") as td:
             work, main_sha = _init_repo(Path(td))
             _git(work, "checkout", "-b", "release/2026-12-19")
@@ -583,22 +585,23 @@ class TestSlotBudgetExclusions(unittest.TestCase):
                 return [], u
 
             batch_state: Dict[str, Any] = {}
-            selected, partial, cut_sha, verified, unverified = rtsr._audit_with_isolation_slot_budget(
-                _FakeGH(),
-                str(work),
-                main_sha,
-                shas,
-                set(),
-                effective_max=10,
-                bridge_expanded=False,
-                isolate_unverified=True,
-                get_subject=lambda s: _git(work, "show", "-s", "--format=%s", s),
-                get_pr_meta=lambda n: {},
-                resolve_pr_num=lambda s: 700 + shas.index(s) + 1,
-                is_bridge=lambda _s: False,
-                batch_state=batch_state,
-                run_audit_fn=run_audit,
-            )
+            with mock.patch.dict(os.environ, {"RELEASE_TRAIN_MAX_ISOLATION_SCAN": "200"}, clear=False):
+                selected, partial, cut_sha, verified, unverified = rtsr._audit_with_isolation_slot_budget(
+                    _FakeGH(),
+                    str(work),
+                    main_sha,
+                    shas,
+                    set(),
+                    effective_max=10,
+                    bridge_expanded=False,
+                    isolate_unverified=True,
+                    get_subject=lambda s: _git(work, "show", "-s", "--format=%s", s),
+                    get_pr_meta=lambda n: {},
+                    resolve_pr_num=lambda s: 700 + shas.index(s) + 1,
+                    is_bridge=lambda _s: False,
+                    batch_state=batch_state,
+                    run_audit_fn=run_audit,
+                )
 
             self.assertEqual(max_seen, 200)
             self.assertEqual(len(selected), 200)
@@ -606,6 +609,75 @@ class TestSlotBudgetExclusions(unittest.TestCase):
             self.assertEqual(cut_sha, shas[199])
             self.assertEqual(verified, [])
             self.assertEqual(len(unverified), 200)
+
+    def test_max_isolation_scan_env_caps_prefix_expansion_and_handles_invalid_values(self) -> None:
+        """RELEASE_TRAIN_MAX_ISOLATION_SCAN caps scan window; invalid/non-positive values fall back safely."""
+        with tempfile.TemporaryDirectory(prefix="art-slot-scan-cap-") as td:
+            work, main_sha = _init_repo(Path(td))
+            _git(work, "checkout", "-b", "release/2026-12-19")
+            shas: List[str] = []
+            for idx in range(1, 13):  # 9 unverified + 3 valid
+                (work / f"c{idx}.txt").write_text(f"{idx}\n", encoding="utf-8")
+                _git(work, "add", f"c{idx}.txt")
+                _git(work, "commit", "-m", f"feat: c{idx} (#{800 + idx})")
+                shas.append(_git(work, "rev-parse", "HEAD"))
+
+            bad = set(shas[:9])
+
+            def _run(env_val: str) -> Tuple[List[str], bool, Any, List[Dict[str, Any]], List[Dict[str, Any]], List[List[str]]]:
+                audited_batches: List[List[str]] = []
+
+                def run_audit(
+                    batch: Sequence[str], *, tail_shas: Sequence[str] = ()
+                ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+                    _ = tail_shas
+                    audited_batches.append(list(batch))
+                    v = [{"commit": {"sha": s}, "pr_number": 800 + shas.index(s) + 1} for s in batch if s not in bad]
+                    u = [{"commit": {"sha": s}, "pr_number": 800 + shas.index(s) + 1, "reason": "evidence"} for s in batch if s in bad]
+                    return v, u
+
+                with mock.patch.dict(os.environ, {"RELEASE_TRAIN_MAX_ISOLATION_SCAN": env_val}, clear=False):
+                    selected, partial, cut_sha, verified, unverified = rtsr._audit_with_isolation_slot_budget(
+                        _FakeGH(),
+                        str(work),
+                        main_sha,
+                        shas,
+                        set(),
+                        effective_max=2,
+                        bridge_expanded=False,
+                        isolate_unverified=True,
+                        get_subject=lambda s: _git(work, "show", "-s", "--format=%s", s),
+                        get_pr_meta=lambda n: {},
+                        resolve_pr_num=lambda s: 800 + shas.index(s) + 1,
+                        is_bridge=lambda _s: False,
+                        batch_state={},
+                        run_audit_fn=run_audit,
+                    )
+                return selected, partial, cut_sha, verified, unverified, audited_batches
+
+            # 1) Explicit cap=5 stops scanning at 5 commits
+            selected, partial, cut_sha, verified, unverified, batches = _run("5")
+            self.assertEqual(selected, shas[:5])
+            self.assertTrue(partial)
+            self.assertEqual(cut_sha, shas[4])
+            self.assertEqual(verified, [])
+            self.assertEqual(len(unverified), 5)
+            self.assertTrue(all(len(b) <= 5 for b in batches))
+
+            # 2) Below-effective_max cap=1 is clamped to effective_max=2
+            selected_low, partial_low, _, _, _, batches_low = _run("1")
+            self.assertEqual(selected_low, shas[:2])
+            self.assertTrue(partial_low)
+            self.assertEqual(len(batches_low), 1)
+
+            # 3) Invalid / non-positive values fall back safely to default max(effective_max*20, 600)
+            for invalid in ("0", "-7", "not-a-number"):
+                selected_fb, partial_fb, cut_fb, verified_fb, unverified_fb, _ = _run(invalid)
+                self.assertEqual([v["commit"]["sha"] for v in verified_fb], shas[9:11])
+                self.assertEqual(selected_fb, shas[:11])
+                self.assertTrue(partial_fb)
+                self.assertEqual(cut_fb, shas[10])
+                self.assertEqual(len(unverified_fb), 9)
 
 if __name__ == "__main__":
     unittest.main()

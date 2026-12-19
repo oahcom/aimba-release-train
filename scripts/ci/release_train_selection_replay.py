@@ -1,6 +1,7 @@
 """Cohesive integration-branch replay helpers for release_train_selection.py."""
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -557,7 +558,11 @@ def _audit_with_isolation_slot_budget(
     do_scan = partial_batch and effective_max > 0 and len(verified) < effective_max and ((isolate_unverified and unverified) or skipped_in_audit or only_excluded)
     if do_scan:
         cursor = len(commit_shas)
-        max_scan = min(len(pending_auditable), max(effective_max * 10, 200))
+        default_scan_cap = max(effective_max * 20, 600)
+        raw_scan_cap = os.environ.get("RELEASE_TRAIN_MAX_ISOLATION_SCAN", "").strip()
+        parsed_cap = int(raw_scan_cap) if re.fullmatch(r"[0-9]+", raw_scan_cap) and int(raw_scan_cap) > 0 else default_scan_cap
+        scan_cap = max(effective_max, min(5000, parsed_cap))
+        max_scan = min(len(pending_auditable), scan_cap)
         while cursor < max_scan and len(verified) < effective_max:
             need = effective_max - len(verified)
             next_end = min(max_scan, cursor + need)
