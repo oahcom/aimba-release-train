@@ -33,6 +33,7 @@ from scripts.ci._release_train_auto_merge_helpers import (
     MAX_UNKNOWN_BACKOFF_SECONDS,
     MAX_UNKNOWN_RETRIES,
     _compute_locked_probe_timeout,
+    _fetch_pr_with_locked_unknown_retry,
     _invoke_locked_probe,
     _locked_remaining_timeout,
     _is_aborted,
@@ -422,17 +423,28 @@ def _fetch_and_validate_pr_snapshot(
     expected_merge_body: str | None = None,
     prepare_body: bool = True,
     command: tuple[str, ...] = (),
+    stop_requested_fn: Callable[[], bool] | None = None,
+    abort_event: threading.Event | None = None,
+    cycle_deadline: float | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    env: Mapping[str, Any] | None = None,
 ) -> tuple[Mapping[str, Any] | None, str, str, str | None, AutoMergeResult | None]:
     """Fetch and validate PR state, optional drift checks, and %B attestation preservation."""
     is_locked = locked_timeout is not None
     stage = "pre-merge locked PR refresh" if is_locked else "live PR refresh"
     prefix = "pre-merge locked recheck failed: " if is_locked else ""
     try:
-        fetched = (
-            _invoke_locked_probe(get_pr_fn, repo, pr_number, timeout=locked_timeout)
-            if is_locked
-            else get_pr_fn(repo, pr_number)
-        )
+        if is_locked:
+            fetched, abort_reason = _fetch_pr_with_locked_unknown_retry(
+                get_pr_fn, repo, pr_number, expected_head_sha=head_sha, locked_timeout=locked_timeout,
+                env=env, stop_requested_fn=stop_requested_fn, abort_event=abort_event,
+                cycle_deadline=cycle_deadline, clock_fn=clock_fn, sleep_fn=sleep_fn,
+            )
+            if abort_reason is not None:
+                return None, "", "", None, AutoMergeResult(pr_number, head_sha, "aborted", False, abort_reason, command)
+        else:
+            fetched = get_pr_fn(repo, pr_number)
     except Exception as exc:
         status = "transient_error" if _is_transient_error(exc) else "error"
         print(f"[owner-gate] WARNING: PR #{pr_number} {stage} failed ({status}): {exc}", file=sys.stderr)
@@ -827,6 +839,8 @@ def maybe_auto_squash_merge(
                 get_pr_fn=get_pr_fn, body_builder_fn=body_builder_fn, locked_timeout=pr_probe_timeout,
                 expected_title=raw_title, expected_body=live_body, expected_merge_body=merge_body,
                 prepare_body=True, command=cmd,
+                stop_requested_fn=stop_requested_fn, abort_event=abort_event,
+                cycle_deadline=cycle_deadline, clock_fn=clock_fn, sleep_fn=sleep_fn, env=env,
             )
             if locked_pr_err is not None or locked_pr is None or locked_merge_body is None:
                 return locked_pr_err or _refuse(pr_number, head_sha, "pre-merge locked PR refresh failed")
