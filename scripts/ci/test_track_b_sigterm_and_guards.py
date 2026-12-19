@@ -27,6 +27,22 @@ def _write_executable(path: Path, content: str) -> None:
 
 def _pid_alive(pid: int) -> bool:
     try:
+        os.waitpid(pid, os.WNOHANG)
+    except (ChildProcessError, OSError):
+        pass
+    try:
+        stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        rparen = stat_text.rfind(")")
+        if rparen >= 0:
+            fields = stat_text[rparen + 2 :].split()
+            if fields and fields[0] in ("Z", "X", "x"):
+                return False
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass
+    try:
         os.kill(pid, 0)
         return True
     except ProcessLookupError:
