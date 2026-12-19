@@ -53,9 +53,9 @@ except ImportError:  # pragma: no cover
     from _release_train_integration_sync import _resolve_partial_batch_convergence_ref, bind_staging_init_kwargs, merge_replay_cap_deferred  # type: ignore[no-redef]
     from _release_train_tree_prefix_skip import _compute_verbatim_patch_id, _find_tree_equivalent_squash_prefix_shas  # type: ignore[no-redef]
 try:
-    from scripts.ci._release_train_issue_bundle import check_top_up_atomic_units, collect_expected_atomic_units, normalize_prior_ejection_nodes
+    from scripts.ci._release_train_issue_bundle import check_top_up_atomic_units, collect_expected_atomic_units, normalize_prior_ejection_nodes, partition_top_up_atomic_units
 except ImportError:  # pragma: no cover
-    from _release_train_issue_bundle import check_top_up_atomic_units, collect_expected_atomic_units, normalize_prior_ejection_nodes  # type: ignore[no-redef]
+    from _release_train_issue_bundle import check_top_up_atomic_units, collect_expected_atomic_units, normalize_prior_ejection_nodes, partition_top_up_atomic_units  # type: ignore[no-redef]
 
 from release_train_common import IntegrationLookupCache, extract_pr_comment_bodies
 from release_train_evidence import normalize_timestamp_field
@@ -742,8 +742,8 @@ def _top_up_replayed_slots(
     blocking_pool: List[Any] = list(prior_blocking_pool or ())
     batch_verified: Optional[List[Dict[str, Any]]] = list(original_verified) if original_verified is not None else None
     cursor = initial_cursor
-    added_any = False
-    isolated_any = False
+    added_any, isolated_any = False, False
+    deferred_any = bool((batch_state or {}).get("deferred_issue_bundle_commits") or (batch_state or {}).get("deferred_attested_commits"))
     while cursor < len(pending) and len(replayed) < effective_max:
         need = effective_max - len(replayed)
         next_end = min(len(pending), cursor + need)
@@ -772,14 +772,14 @@ def _top_up_replayed_slots(
                 break
             pool_shas = {str((it.get("commit") or {}).get("sha") or "").strip().lower() for it in blocking_pool if isinstance(it, Mapping)}
             prior_ej = normalize_prior_ejection_nodes((*replay_ejections, *(ejected or ())), resolve_pr_num, exclude_shas=pool_shas)
-            ok_unit, tagged_more = check_top_up_atomic_units(
+            kept_more, deferred_more = partition_top_up_atomic_units(
                 more_verified, [*more_unverified, *blocking_pool, *prior_ej], pending[cursor:],
                 need=need, repo_name=repo_name, resolve_pr_num=resolve_pr_num, get_pr_meta=get_pr_meta,
             )
-            if not ok_unit:
-                cursor -= len(raw_chunk)
-                break
-            more_verified = tagged_more
+            if deferred_more:
+                deferred_any = True
+                blocking_pool.extend(deferred_more)
+            more_verified = kept_more
             if batch_verified is not None:
                 batch_verified.extend(more_verified)
             if expected_units is not None:
@@ -829,7 +829,7 @@ def _top_up_replayed_slots(
     _update_top_up_batch_state(
         batch_state,
         replayed_count=len(replayed),
-        has_remaining=cursor < len(pending),
+        has_remaining=cursor < len(pending) or deferred_any,
         has_isolated=bool(replay_ejections or isolated_any),
     )
     if not added_any:
@@ -955,7 +955,8 @@ def _initialize_and_top_up_staging_branch(
     topped_up = False
     if merge_replay_cap_deferred(cap_deferred, replay_cap_deferred, replayed_integrated, batch_state):
         partial_batch, aligned_cut_ref = True, None
-    if effective_max > 0 and replay_ejections and len(replayed_integrated) < effective_max and not cap_deferred:
+    has_deferred_units = bool((batch_state or {}).get("deferred_issue_bundle_commits"))
+    if effective_max > 0 and (replay_ejections or has_deferred_units) and len(replayed_integrated) < effective_max and not cap_deferred:
         if "convergence_ref" in init_kwargs:
             init_kwargs["convergence_ref"] = integration_ref
         new_head = _top_up_replayed_slots(

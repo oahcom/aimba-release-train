@@ -936,5 +936,127 @@ class OrderedCoalescingTests(unittest.TestCase):
         self.assertEqual(len(ej_commits), len(set(ej_commits)))
 
 
+    # 23. [P0 HoL] Top-up skips poisoned atomic unit and replays later independent PR while preserving partial_batch
+    def test_23_top_up_skips_poisoned_unit_and_replays_later_independent_pr(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-hol-23-") as tmp:
+            repo, _base_sha = _init_repo(Path(tmp))
+            _ok(repo, "checkout", "-b", "release/2026-12-19")
+            c_iso = _commit(repo, {"iso.txt": "iso\n"}, "feat: issue 910 poisoned (#901)")
+            c_conf = _commit(repo, {"shared.txt": "rel\n"}, "feat: conflict (#902)")
+            c_sib = _commit(repo, {"sib.txt": "sib\n"}, "feat: issue 910 sibling (#903)")
+            c_clean = _commit(repo, {"clean.txt": "ok\n"}, "feat: independent issue 999 (#904)")
+            _ok(repo, "checkout", "main")
+            main_sha = _commit(repo, {"shared.txt": "main\n"}, "fix: main conflict")
+
+            u_iso = _pr_item(901, c_iso, [910])
+            v_conf = _pr_item(902, c_conf, [911])
+            v_sib = _pr_item(903, c_sib, [910])
+            v_clean = _pr_item(904, c_clean, [999])
+            meta_map = {901: u_iso["pr_meta"], 902: v_conf["pr_meta"], 903: v_sib["pr_meta"], 904: v_clean["pr_meta"]}
+            sha_to_pr = {c_iso: 901, c_conf: 902, c_sib: 903, c_clean: 904}
+
+            def _audit(shas: Sequence[str]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+                out = []
+                for s, it in ((c_sib, v_sib), (c_clean, v_clean)):
+                    if s in shas:
+                        out.append(dict(it))
+                return out, []
+
+            batch_state: Dict[str, Any] = {}
+            ejected: List[Dict[str, Any]] = []
+            _base, replayed, _replay_ej = _initialize_and_top_up_staging_branch(
+                None, str(repo), main_sha, "release/2026-12-19", "release-staging/hol23", "release/2026-12-19",
+                cut_sha=None, partial_batch=True, raw_commit_shas=[c_iso, c_conf, c_sib, c_clean],
+                already_replayed_shas=set(), commit_shas=[c_iso, c_conf], commit_shas_count=2,
+                verified_integrated=[v_conf], unverified_integrated=[u_iso], isolated_unverified=[u_iso],
+                effective_max=1, isolate_unverified=True, ejected=ejected, batch_state=batch_state,
+                run_audit_fn=_audit, initialize_staging_branch_fn=initialize_staging_branch,
+                eject_replay_failures_fn=lambda *_a, **_k: None,
+                repo_name=REPO, get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
+            )
+            self.assertEqual([it["pr_number"] for it in replayed], [904])
+            self.assertTrue(batch_state.get("partial_batch"))
+            staged_files = set(_ok(repo, "ls-tree", "-r", "--name-only", "HEAD").splitlines())
+            self.assertIn("clean.txt", staged_files)
+            self.assertNotIn("sib.txt", staged_files)
+
+    # 24. [P0 HoL] Wave-1 deferred_issue_bundle_commits with zero replay_ejections still triggers top-up
+    def test_24_top_up_triggers_when_wave1_deferred_without_replay_ejections(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-hol-24-") as tmp:
+            repo, main_sha = _init_repo(Path(tmp))
+            _ok(repo, "checkout", "-b", "release/2026-12-19")
+            c_iso = _commit(repo, {"iso.txt": "iso\n"}, "feat: issue 920 poisoned (#921)")
+            c_sib = _commit(repo, {"sib.txt": "sib\n"}, "feat: issue 920 sibling (#922)")
+            c_clean = _commit(repo, {"clean.txt": "ok\n"}, "feat: independent issue 925 (#923)")
+
+            u_iso = _pr_item(921, c_iso, [920])
+            v_sib = _pr_item(922, c_sib, [920])
+            v_clean = _pr_item(923, c_clean, [925])
+            meta_map = {921: u_iso["pr_meta"], 922: v_sib["pr_meta"], 923: v_clean["pr_meta"]}
+            sha_to_pr = {c_iso: 921, c_sib: 922, c_clean: 923}
+
+            batch_state: Dict[str, Any] = {}
+            ejected: List[Dict[str, Any]] = []
+            _base, replayed, replay_ej = _initialize_and_top_up_staging_branch(
+                None, str(repo), main_sha, "release/2026-12-19", "release-staging/hol24", "release/2026-12-19",
+                cut_sha=None, partial_batch=True, raw_commit_shas=[c_iso, c_sib, c_clean],
+                already_replayed_shas=set(), commit_shas=[c_iso, c_sib], commit_shas_count=2,
+                verified_integrated=[v_sib], unverified_integrated=[u_iso], isolated_unverified=[u_iso],
+                effective_max=1, isolate_unverified=True, ejected=ejected, batch_state=batch_state,
+                run_audit_fn=lambda shas: ([dict(v_clean)] if c_clean in shas else [], []),
+                initialize_staging_branch_fn=initialize_staging_branch,
+                eject_replay_failures_fn=lambda *_a, **_k: None,
+                repo_name=REPO, get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
+            )
+            self.assertEqual(replay_ej, [])
+            self.assertEqual([it["pr_number"] for it in replayed], [923])
+            self.assertTrue(batch_state.get("partial_batch"))
+            staged_files = set(_ok(repo, "ls-tree", "-r", "--name-only", "HEAD").splitlines())
+            self.assertIn("clean.txt", staged_files)
+            self.assertNotIn("sib.txt", staged_files)
+
+    # 25. [P0 HoL] Mixed top-up chunk defers unclosed tail-issue unit intact while replaying independent clean PR
+    def test_25_top_up_mixed_chunk_keeps_clean_unit_without_splitting_tail_issue(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-hol-25-") as tmp:
+            repo, main_sha = _init_repo(Path(tmp))
+            _ok(repo, "checkout", "-b", "release/2026-12-19")
+            c0 = _commit(repo, {"c0.txt": "0\n"}, "feat: initial (#950)")
+            c1 = _commit(repo, {"i1.txt": "1\n"}, "feat: issue 960 part 1 (#951)")
+            c_clean = _commit(repo, {"clean.txt": "ok\n"}, "feat: independent issue 961 (#952)")
+            c2 = _commit(repo, {"i2.txt": "2\n"}, "feat: issue 960 part 2 (#953)")
+
+            _ok(repo, "checkout", "-B", "release-staging/hol25", main_sha)
+            v1 = _pr_item(951, c1, [960])
+            v_clean = _pr_item(952, c_clean, [961])
+            v2 = _pr_item(953, c2, [960])
+            v0 = _pr_item(950, c0, [9500])
+            meta_map = {950: v0["pr_meta"], 951: v1["pr_meta"], 952: v_clean["pr_meta"], 953: v2["pr_meta"]}
+            sha_to_pr = {c1: 951, c_clean: 952, c2: 953}
+
+            def _audit(shas: Sequence[str]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+                out = []
+                for s, it in ((c1, v1), (c_clean, v_clean), (c2, v2)):
+                    if s in shas:
+                        out.append(dict(it))
+                return out, []
+
+            replayed: List[Dict[str, Any]] = []
+            replay_ej: List[Dict[str, Any]] = [{"number": 950, "commit": c0, "reason": "conflict"}]
+            batch_state: Dict[str, Any] = {}
+            head = _top_up_replayed_slots(
+                None, str(repo), [c0, c1, c_clean, c2], set(), 1, replayed, replay_ej,
+                effective_max=2, convergence_ref="release/2026-12-19",
+                run_audit_fn=_audit, run_git=lambda args: _run_git(repo, args),
+                batch_state=batch_state, isolate_unverified=True,
+                repo_name=REPO, get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
+            )
+            self.assertIsNotNone(head)
+            self.assertEqual([it["pr_number"] for it in replayed], [952])
+            self.assertTrue(batch_state.get("partial_batch"))
+            staged_files = set(_ok(repo, "ls-tree", "-r", "--name-only", "HEAD").splitlines())
+            self.assertIn("clean.txt", staged_files)
+            self.assertNotIn("i1.txt", staged_files)
+            self.assertNotIn("i2.txt", staged_files)
+
 if __name__ == "__main__":
     unittest.main()
