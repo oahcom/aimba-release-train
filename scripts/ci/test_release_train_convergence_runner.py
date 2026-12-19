@@ -477,6 +477,26 @@ class ConvergenceRunnerTests(unittest.TestCase):
                     remaining_eligible_prs=(101,),
                 )
             )
+        # accepted_prs alone without promoted=True or main advancement must NOT trigger immediate retry.
+        self.assertFalse(
+            should_retry_immediately(
+                CycleOutcome(
+                    exit_code=0,
+                    summary={
+                        "partial_batch": True,
+                        "accepted_prs": [101],
+                        "promoted": False,
+                        "main_before": "a" * 40,
+                        "main_after": "a" * 40,
+                    },
+                    retry_class="none",
+                    retry_after_seconds=0,
+                    blocker_kind="",
+                ),
+                has_tx_checkpoint=False,
+                remaining_eligible_prs=(102,),
+            )
+        )
 
         with tempfile.TemporaryDirectory() as td:
             repo = _TestRepo(Path(td))

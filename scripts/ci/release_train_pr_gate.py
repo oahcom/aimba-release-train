@@ -198,10 +198,6 @@ def _validate_evidence_sessions_and_digests(obj: dict[str, Any]) -> tuple[str, s
     return worker, reviewer1, reviewer2
 
 
-def _attach_supersedes_and_body_sha(obj: dict[str, Any], payload: dict[str, str | int | list[str]]) -> None:
-    _attach_supersedes_and_body_sha(obj, payload)
-
-
 def _extract_evidence(comments: list[str], head_sha: str,
                       number: int) -> dict[str, str | int]:
     matching: list[dict[str, Any]] = []

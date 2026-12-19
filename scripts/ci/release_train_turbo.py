@@ -219,7 +219,7 @@ def should_retry_immediately(
     main_after = str(s.get("main_after") or "")
     if main_before and main_after and main_after != main_before:
         return True
-    has_progress = bool(s.get("promoted")) or bool(s.get("accepted_prs"))
+    has_progress = bool(s.get("promoted"))
     return bool(s.get("partial_batch")) and bool(remaining_eligible_prs) and has_progress
 
 
