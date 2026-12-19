@@ -104,6 +104,8 @@ CYCLE_TIMEOUT_SECONDS_ENV = _turbo_helpers.TURBO_CYCLE_TIMEOUT_SECONDS_ENV
 MAX_CAPTURED_STDOUT_BYTES_ENV = _turbo_helpers.TURBO_MAX_CAPTURED_STDOUT_BYTES_ENV
 BG_JOIN_TIMEOUT_SECONDS_ENV = _turbo_helpers.TURBO_BG_JOIN_TIMEOUT_SECONDS_ENV
 SIGKILL_REAP_TIMEOUT_SECONDS_ENV = _turbo_helpers.TURBO_SIGKILL_REAP_TIMEOUT_SECONDS_ENV
+STOP_GRACE_SECONDS_ENV = _turbo_helpers.TURBO_STOP_GRACE_SECONDS_ENV
+POST_EXIT_PIPE_DRAIN_SECONDS_ENV = _turbo_helpers.TURBO_POST_EXIT_PIPE_DRAIN_SECONDS_ENV
 POLL_INTERVAL_SECONDS_ENV = _turbo_helpers.TURBO_POLL_INTERVAL_SECONDS_ENV
 SUBPROCESS_GRACE_SECONDS_ENV = _turbo_helpers.TURBO_SUBPROCESS_GRACE_SECONDS_ENV
 BASELINE_DIGEST_MAX_AGE_SECONDS_ENV = _turbo_helpers.TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS_ENV
@@ -297,6 +299,8 @@ class TurboSupervisor:
         self.sigkill_reap_timeout_seconds = _turbo_helpers.resolve_sigkill_reap_timeout_seconds(
             sigkill_reap_timeout_seconds
         )
+        self.stop_grace_seconds = _turbo_helpers.resolve_stop_grace_seconds()
+        self.post_exit_pipe_drain_seconds = _turbo_helpers.resolve_post_exit_pipe_drain_seconds()
         self.poll_interval_seconds = _turbo_helpers.resolve_poll_interval_seconds()
         self.subprocess_grace_seconds = _turbo_helpers.resolve_subprocess_grace_seconds()
         self.baseline_digest_max_age_seconds = _turbo_helpers.resolve_baseline_digest_max_age_seconds()
@@ -438,12 +442,14 @@ class TurboSupervisor:
             list(cmd),
             set_active_proc=_set_proc,
             is_stop_requested=lambda: self._stop_requested,
+            stop_grace_seconds=self.stop_grace_seconds,
             poll_interval_seconds=self.poll_interval_seconds,
             wakeup_rfd=self._wakeup_rfd,
             get_stop_signum=lambda: self._stop_signum,
             cycle_timeout_seconds=self.cycle_timeout_seconds,
             max_captured_stdout_bytes=self.max_captured_stdout_bytes,
             sigkill_reap_timeout_seconds=self.sigkill_reap_timeout_seconds,
+            post_exit_pipe_drain_seconds=self.post_exit_pipe_drain_seconds,
         )
 
     def _run_interruptible_gh(

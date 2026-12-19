@@ -22,7 +22,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Set, Tuple
 
 sys.modules.setdefault("release_train_signal_guard", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_signal_guard", sys.modules[__name__])
@@ -178,6 +178,23 @@ def resolve_signal_guard_poll_interval_seconds(
     )
 
 
+def _resolve_teardown_float_or_default(
+    resolver: Callable[[Optional[float]], float],
+    env_name: str,
+    default: float,
+    explicit: Optional[float] = None,
+) -> float:
+    try:
+        return resolver(explicit)
+    except ValueError as exc:
+        print(
+            f"[signal-guard] WARNING: invalid teardown param {env_name} ({exc}); "
+            f"falling back to default {default}s to preserve process-group cleanup",
+            file=sys.stderr,
+        )
+        return float(default)
+
+
 class RunCancelledError(BaseException):
     """Raised when an active release-train run is cancelled by SIGTERM/SIGINT or circuit-breaker."""
 
@@ -277,9 +294,22 @@ def terminate_process_group(
 ) -> None:
     """Terminate a child process and its entire process group (SIGTERM -> grace -> SIGKILL)."""
     target_pgid = pgid if pgid is not None else proc.pid
-    eff_grace = resolve_subprocess_terminate_grace_seconds(grace_seconds)
-    sigkill_wait = resolve_signal_guard_sigkill_wait_seconds()
-    pgid_reap = resolve_signal_guard_pgid_reap_seconds()
+    eff_grace = _resolve_teardown_float_or_default(
+        resolve_subprocess_terminate_grace_seconds,
+        ENV_SUBPROCESS_TERMINATE_GRACE_SECONDS,
+        DEFAULT_SUBPROCESS_TERMINATE_GRACE_SECONDS,
+        grace_seconds,
+    )
+    sigkill_wait = _resolve_teardown_float_or_default(
+        resolve_signal_guard_sigkill_wait_seconds,
+        ENV_SIGNAL_GUARD_SIGKILL_WAIT_SECONDS,
+        DEFAULT_SIGNAL_GUARD_SIGKILL_WAIT_SECONDS,
+    )
+    pgid_reap = _resolve_teardown_float_or_default(
+        resolve_signal_guard_pgid_reap_seconds,
+        ENV_SIGNAL_GUARD_PGID_REAP_SECONDS,
+        DEFAULT_SIGNAL_GUARD_PGID_REAP_SECONDS,
+    )
     if _IS_POSIX and target_pgid > 0:
         _kill_pgid_best_effort(target_pgid, signal.SIGTERM)
     else:
@@ -347,8 +377,17 @@ class ChildProcessRegistry:
 
     def terminate_all(self, *, grace_seconds: Optional[float] = None) -> int:
         """Send SIGTERM to all registered process groups, wait up to grace, then SIGKILL."""
-        eff_grace = resolve_child_terminate_grace_seconds(grace_seconds)
-        sigkill_wait = resolve_signal_guard_sigkill_wait_seconds()
+        eff_grace = _resolve_teardown_float_or_default(
+            resolve_child_terminate_grace_seconds,
+            ENV_CHILD_TERMINATE_GRACE_SECONDS,
+            DEFAULT_CHILD_TERMINATE_GRACE_SECONDS,
+            grace_seconds,
+        )
+        sigkill_wait = _resolve_teardown_float_or_default(
+            resolve_signal_guard_sigkill_wait_seconds,
+            ENV_SIGNAL_GUARD_SIGKILL_WAIT_SECONDS,
+            DEFAULT_SIGNAL_GUARD_SIGKILL_WAIT_SECONDS,
+        )
         with self._lock:
             snapshot = list(self._active.values())
         if not snapshot:
@@ -416,6 +455,10 @@ class ShutdownSignalGuard:
     ) -> None:
         self.cleanup_budget_seconds = resolve_cleanup_budget_seconds(cleanup_budget_seconds)
         self.child_terminate_grace_seconds = resolve_child_terminate_grace_seconds(child_terminate_grace_seconds)
+        self.subprocess_terminate_grace_seconds = resolve_subprocess_terminate_grace_seconds()
+        self.sigkill_wait_seconds = resolve_signal_guard_sigkill_wait_seconds()
+        self.pgid_reap_seconds = resolve_signal_guard_pgid_reap_seconds()
+        self.poll_interval_seconds = resolve_signal_guard_poll_interval_seconds()
         self.install_handlers = bool(install_handlers)
         self.cancel_event = threading.Event()
         self.registry = ChildProcessRegistry()
@@ -517,6 +560,8 @@ def run_cancellable_subprocess(
     """Run argv in its own process group (process_group=0 on POSIX) with cooperative cancellation."""
     eff_poll = resolve_signal_guard_poll_interval_seconds(poll_interval)
     eff_grace_default = resolve_subprocess_terminate_grace_seconds(grace_seconds)
+    resolve_signal_guard_sigkill_wait_seconds()
+    resolve_signal_guard_pgid_reap_seconds()
     if timeout is not None:
         if isinstance(timeout, bool):
             raise ValueError(f"invalid timeout={timeout!r}: must be a positive finite number")

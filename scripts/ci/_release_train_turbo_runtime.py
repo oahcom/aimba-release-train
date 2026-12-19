@@ -527,7 +527,7 @@ def resolve_max_commits_per_batch(
     text = str(raw).strip()
     if not text:
         return 0
-    if not re.fullmatch(r"\d+", text):
+    if not re.fullmatch(r"[0-9]+", text):
         raise ValueError(f"{MAX_COMMITS_PER_BATCH_ENV} must be a non-negative integer, got {raw!r}")
     val = int(text)
     if val > max_value:

@@ -49,7 +49,7 @@ from release_train_selection_replay import (
 )
 from _release_train_attested_replay import _eject_isolated_unverified_prs
 from _release_train_integrated_conflict_guard import invoke_eject_replay_failures
-from _release_train_turbo_runtime import MAX_COMMITS_PER_BATCH_UPPER_BOUND, resolve_max_commits_per_batch
+from _release_train_turbo_runtime import resolve_max_commits_per_batch
 
 REQUIRED_CHECKS: Tuple[str, ...] = ("BMCP conformance suite (hard gate)", "GOV-DOC-001 structural checks", "Test reachability")
 
