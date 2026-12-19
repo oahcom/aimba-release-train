@@ -1,6 +1,7 @@
 """Linear orchestration stages for release_train.py (Issue #10 Stage 1)."""
 from __future__ import annotations
 
+import inspect
 import os
 import sys
 from dataclasses import dataclass, field
@@ -159,7 +160,17 @@ def stage_preflight_and_branch(
                 raise RuntimeError(
                     f"rollover_retarget_failed branch={tb} status={rr_res.get('status')}"
                 )
-    prs = gh.list_ready_prs(today_branch=tb if sel.today_branch_exists else None)
+    if sel.today_branch_exists:
+        try:
+            _list_params = inspect.signature(gh.list_ready_prs).parameters
+        except (TypeError, ValueError):
+            _list_params = {}
+        if "include_main" in _list_params:
+            prs = gh.list_ready_prs(today_branch=tb, include_main=False)
+        else:
+            prs = gh.list_ready_prs(today_branch=tb)
+    else:
+        prs = []
     from owner_gate_state import P0_HOTFIX_LABEL, verify_trusted_p0_hotfix_actor
     from release_train_locking import resolve_optional_repo_profile, resolve_repo_trusted_logins
     prof, thf = resolve_optional_repo_profile(cfg.repo), set()
@@ -176,6 +187,7 @@ def stage_preflight_and_branch(
         issue_verifier=make_github_issue_verifier(gh),
         repo_name=cfg.repo,
         trusted_hotfix_prs=frozenset(thf),
+        allowed_base_branches=(tb,) if sel.today_branch_exists else (),
     )
     return PreflightContext(cfg, gh, sel, td, tnow, tb, nb, rt.daily_release_tag(tnow), sel.today_branch_exists, sv, isv, tuple(elig), tuple(skip)), ug
 
@@ -190,7 +202,7 @@ def build_dry_run_result(pf: PreflightContext, *, rt: Any) -> Dict[str, Any]:
         "mode": "dry_run", "repo": cfg.repo, "today_branch": pf.today_branch, "next_branch": pf.next_branch,
         "branch_selection_status": pf.branch_sel.selection_status, "carryover_from": pf.branch_sel.carryover_from,
         "tag": pf.tag_base, "batch_size": cfg.batch_size, "max_commits": cfg.effective_max_commits,
-        "require_review_evidence": cfg.require_review_evidence, "scanned_bases": ["main", pf.today_branch],
+        "require_review_evidence": cfg.require_review_evidence, "scanned_bases": [pf.today_branch] if pf.today_branch_exists else [],
         "eligible_prs": [{"number": p.number, "base": p.base_branch, "title": p.title} for p in pf.eligible],
         "skipped_prs": [{"number": n, "reason": r} for n, r in pf.skipped], "review_evidence_warnings": warns,
     }
