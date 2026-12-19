@@ -57,6 +57,7 @@ class ReviewGate:
     gemini_hmac_key_path: str | None
     baseline_mode: str | None
     trusted_logins: tuple[str, ...]
+    allow_chatgpt_fallback: bool = False
 
 
 @dataclass(frozen=True)
@@ -129,7 +130,8 @@ def _keys(cls: type, exclude: frozenset[str] = frozenset()) -> frozenset[str]:
 
 _TOP_KEYS = _keys(RepoProfile, frozenset({"source_path"}))
 _MERGE_KEYS = _keys(MergeStrategy)
-_REVIEW_KEYS = _keys(ReviewGate)
+_REVIEW_OPT_KEYS = frozenset({"allow_chatgpt_fallback"})
+_REVIEW_KEYS = _keys(ReviewGate, _REVIEW_OPT_KEYS)
 _CI_KEYS = _keys(RequiredCI)
 _CHECK_KEYS = _keys(RequiredCheck)
 _BP_KEYS = _keys(BranchProtection)
@@ -148,10 +150,10 @@ def _reject_symlink(path: Path, label: str) -> os.stat_result:
     return st
 
 
-def _obj(val: Any, keys: frozenset[str], ctx: str) -> dict[str, Any]:
+def _obj(val: Any, keys: frozenset[str], ctx: str, *, opt_keys: frozenset[str] = frozenset()) -> dict[str, Any]:
     if not isinstance(val, dict):
         raise RepoProfileError(f"{ctx}: expected object")
-    extra = sorted(set(val) - keys)
+    extra = sorted(set(val) - (keys | opt_keys))
     if extra:
         raise RepoProfileError(f"{ctx}: unknown properties: {', '.join(extra)}")
     missing = sorted(keys - set(val))
@@ -235,6 +237,10 @@ def validate_single_pr_squash_profile(
         raise RepoProfileError(
             f"{src}.review_gate.provider: single_pr_squash requires provider='gemini_receipts', got {rg.provider!r}"
         )
+    if rg.allow_chatgpt_fallback and rg.eval_provider != "gemini_with_chatgpt_fallback":
+        raise RepoProfileError(
+            f"{src}.review_gate.eval_provider: allow_chatgpt_fallback=true requires eval_provider='gemini_with_chatgpt_fallback', got {rg.eval_provider!r}"
+        )
     if profile.enabled or enforce_active_review_gate:
         if not rg.require_review_evidence:
             raise RepoProfileError(
@@ -277,7 +283,7 @@ def validate_repo_profile_dict(
     )
 
     p = f"{source}.review_gate"
-    rg = _obj(root["review_gate"], _REVIEW_KEYS, p)
+    rg = _obj(root["review_gate"], _REVIEW_KEYS, p, opt_keys=_REVIEW_OPT_KEYS)
     bm = rg["baseline_mode"]
     review_gate = ReviewGate(
         provider=_enum(rg["provider"], REVIEW_PROVIDERS, f"{p}.provider"),
@@ -289,6 +295,11 @@ def validate_repo_profile_dict(
         gemini_hmac_key_path=_opt_str(rg["gemini_hmac_key_path"], f"{p}.gemini_hmac_key_path"),
         baseline_mode=None if bm is None else _enum(bm, BASELINE_MODES, f"{p}.baseline_mode"),
         trusted_logins=_str_list(rg["trusted_logins"], f"{p}.trusted_logins", 1),
+        allow_chatgpt_fallback=(
+            _bool(rg["allow_chatgpt_fallback"], f"{p}.allow_chatgpt_fallback")
+            if "allow_chatgpt_fallback" in rg
+            else False
+        ),
     )
 
     p = f"{source}.required_ci"

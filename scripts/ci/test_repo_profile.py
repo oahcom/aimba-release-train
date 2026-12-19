@@ -273,3 +273,27 @@ def test_rejects_invalid_state_isolation_paths(field: str, bad_path: str) -> Non
     payload["state_isolation"][field] = bad_path
     with pytest.raises(RepoProfileError, match="absolute path"):
         validate_repo_profile_dict(payload)
+
+
+def test_allow_chatgpt_fallback_defaults_false_and_enforces_eval_provider() -> None:
+    base = _sample("oahcom/repo-fallback-default", enabled=True)
+    prof_default = validate_repo_profile_dict(base)
+    assert prof_default.review_gate.allow_chatgpt_fallback is False
+
+    bad_type = _sample("oahcom/repo-fallback-type", enabled=True)
+    bad_type["review_gate"]["allow_chatgpt_fallback"] = "true"
+    with pytest.raises(RepoProfileError, match="expected boolean"):
+        validate_repo_profile_dict(bad_type)
+
+    bad_ep = _sample("oahcom/repo-fallback-bad-ep", enabled=True)
+    bad_ep["review_gate"]["allow_chatgpt_fallback"] = True
+    bad_ep["review_gate"]["eval_provider"] = "gemini_receipts"
+    with pytest.raises(RepoProfileError, match="eval_provider='gemini_with_chatgpt_fallback'"):
+        validate_repo_profile_dict(bad_ep)
+
+    ok = _sample("oahcom/repo-fallback-ok", enabled=True)
+    ok["review_gate"]["allow_chatgpt_fallback"] = True
+    ok["review_gate"]["eval_provider"] = "gemini_with_chatgpt_fallback"
+    prof_ok = validate_repo_profile_dict(ok)
+    assert prof_ok.review_gate.allow_chatgpt_fallback is True
+    assert prof_ok.review_gate.eval_provider == "gemini_with_chatgpt_fallback"

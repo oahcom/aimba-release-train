@@ -1110,3 +1110,156 @@ def test_eval_checks_queued_rerun_without_created_at_overrides_older_success():
     no_id_second = {"name": "ci-check", "app": {"id": 15368}, "status": "completed", "conclusion": "success"}
     ok_idx, bad_idx = sp._eval_checks([no_id_first, no_id_second], req)
     assert ok_idx is False and bad_idx == ["ci-check:completed/failure"]
+
+
+def _pd_custom(t: Path, k: Path, cb: Path, lk: Path, *, strict: bool = False, allow_fb: bool = False, eval_provider: str = "gemini_receipts") -> Path:
+    r = json.loads((PDIR / "oahcom__chatgpt-session-ops.json").read_text("utf-8"))
+    r["review_gate"]["gemini_hmac_key_path"] = str(k)
+    r["review_gate"]["eval_provider"] = eval_provider
+    if allow_fb:
+        r["review_gate"]["allow_chatgpt_fallback"] = True
+    r["branch_protection"]["strict_status_checks"] = strict
+    r["post_merge_deploy"]["circuit_breaker_path"] = str(cb)
+    r["post_merge_deploy"]["deploy_service"] = None
+    r["state_isolation"]["lock_file"] = str(lk)
+    d = t / f"p-{cb.stem}-{int(strict)}-{int(allow_fb)}"
+    d.mkdir(exist_ok=True)
+    (d / "oahcom__chatgpt-session-ops.json").write_text(json.dumps(r), "utf-8")
+    return d
+
+
+def test_phase2a_strict_behind_triggers_update_branch_and_idempotency(tmp_path):
+    sha = "a" * 40
+    db, k = _rec(tmp_path, 42, sha, 4)
+    pd_strict = _pd_custom(tmp_path, k, tmp_path / "cb1.json", tmp_path / "lk1", strict=True)
+    updates: list[tuple[list[str], dict]] = []
+    fail_upd = {"on": False}
+    base_gh, st = _gh([_list_pr(42, sha, "2026-12-19T00:00:00Z")], get_pr={42: {"head": {"sha": sha}, "mergeable": True, "mergeable_state": "behind"}})
+
+    class GHBehind(base_gh):
+        def _run_with_transient_retry(self, args, *, input_text=None, **kw):
+            if "-X" in args and "PUT" in args and any("/update-branch" in a for a in args):
+                updates.append((list(args), json.loads(input_text or "{}")))
+                if fail_upd["on"]:
+                    raise RuntimeError("422 update-branch rejected")
+                return json.dumps({"message": "Updating pull request branch."})
+            return super()._run_with_transient_retry(args, input_text=input_text, **kw)
+
+    # 1) Failure is explicitly recorded and does not poison idempotency cache
+    fail_upd["on"] = True
+    r_fail = sp.run_single_pr_squash(CSO, dry_run=False, profiles_dir=pd_strict, session_db=str(db), github_cli_cls=GHBehind)
+    assert r_fail["status"] == "no_eligible_prs" and not st["locks"] and not st["merges"]
+    assert r_fail["skipped_prs"] == [{"number": 42, "reason": "branch_behind_update_failed:RuntimeError:422 update-branch rejected"}]
+
+    # 2) Success triggers PUT update-branch with expected_head_sha, does not unlock main
+    fail_upd["on"] = False
+    r_ok = sp.run_single_pr_squash(CSO, dry_run=False, profiles_dir=pd_strict, session_db=str(db), github_cli_cls=GHBehind)
+    assert r_ok["status"] == "no_eligible_prs" and not st["locks"] and not st["merges"]
+    assert r_ok["skipped_prs"] == [{"number": 42, "reason": "branch_behind_update_triggered"}]
+    assert len(updates) == 2 and updates[-1][1] == {"expected_head_sha": sha}
+
+    # 3) Repeat call for same (lock, repo, pr, sha) is idempotent (no duplicate PUT)
+    r_dup = sp.run_single_pr_squash(CSO, dry_run=False, profiles_dir=pd_strict, session_db=str(db), github_cli_cls=GHBehind)
+    assert r_dup["skipped_prs"] == [{"number": 42, "reason": "branch_behind_update_already_triggered"}]
+    assert len(updates) == 2
+
+    # 4) Non-behind (clean) with strict=true merges without calling update-branch
+    pd_clean = _pd_custom(tmp_path, k, tmp_path / "cb2.json", tmp_path / "lk2", strict=True)
+    gh_clean, st_clean = _gh([_pr(42, sha, "2026-12-19T00:00:00Z")])
+    r_clean = sp.run_single_pr_squash(CSO, dry_run=False, profiles_dir=pd_clean, session_db=str(db), github_cli_cls=gh_clean)
+    assert r_clean["status"] == "merged" and st_clean["locks"] == [False, True]
+
+    # 5) strict=false (CSO default) with behind does NOT call update-branch
+    pd_nonstrict = _pd_custom(tmp_path, k, tmp_path / "cb3.json", tmp_path / "lk3", strict=False)
+    pr_behind = {**_pr(42, sha, "2026-12-19T00:00:00Z"), "mergeable_state": "behind"}
+    gh_ns, st_ns = _gh([pr_behind])
+    r_ns = sp.run_single_pr_squash(CSO, dry_run=False, profiles_dir=pd_nonstrict, session_db=str(db), github_cli_cls=gh_ns)
+    assert r_ns["status"] == "merged" and not any("/update-branch" in " ".join(c) for c in st_ns["calls"])
+
+
+def test_phase2a_health_v1_cycle_ok_output_format(tmp_path, monkeypatch, capsys):
+    sha, ssha = "b" * 40, "1" * 40
+    monkeypatch.setenv("AIMBA_SCRIPTS_SHA", ssha)
+    monkeypatch.setenv("INVOCATION_ID", "inv-phase2a")
+    db, k = _rec(tmp_path, 7, sha, 4)
+    pd = _pd_custom(tmp_path, k, tmp_path / "cbh.json", tmp_path / "lkh", strict=False)
+
+    # Idle cycle emits cycle_ok
+    gh_idle, _ = _gh([])
+    assert sp.run_single_pr_squash(CSO, dry_run=False, profiles_dir=pd, session_db=str(db), github_cli_cls=gh_idle)["status"] == "no_eligible_prs"
+    lines_idle = [ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("[aimba-health-v1] ")]
+    assert len(lines_idle) == 1
+    assert json.loads(lines_idle[0].split(" ", 1)[1]) == {"schema_version": 1, "scripts_sha": ssha, "state": "cycle_ok", "invocation_id": "inv-phase2a"}
+
+    # Merged cycle emits cycle_ok
+    gh_ok, _ = _gh([_pr(7, sha, "2026-12-19T00:00:00Z")])
+    assert sp.run_single_pr_squash(CSO, dry_run=False, profiles_dir=pd, session_db=str(db), github_cli_cls=gh_ok)["status"] == "merged"
+    lines_m = [ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("[aimba-health-v1] ")]
+    assert len(lines_m) == 1 and json.loads(lines_m[0].split(" ", 1)[1])["state"] == "cycle_ok"
+
+    # Abnormal abort (merge failure) does NOT emit cycle_ok
+    gh_fail, _ = _gh([_pr(7, sha, "2026-12-19T00:00:00Z")], fail_m=True)
+    with pytest.raises(RuntimeError, match="409 merge failed"):
+        sp.run_single_pr_squash(CSO, dry_run=False, profiles_dir=pd, session_db=str(db), github_cli_cls=gh_fail)
+    assert "[aimba-health-v1]" not in capsys.readouterr().out
+
+
+def test_phase2a_chatgpt_fallback_fail_closed_and_provenance(tmp_path):
+    import hashlib
+    sha, old_sha = "c" * 40, "d" * 40
+    k = tmp_path / "hmac.key"; k.write_bytes(b"0123456789abcdef0123456789abcdef\n"); os.chmod(k, 0o600)
+    db = tmp_path / "work-items.sqlite3"
+    w_id, r1_id, r2_id = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333"
+    r1_txt, r2_txt = "Independent audit 1.\nFINAL VERDICT: APPROVE\n", "Independent audit 2.\nFINAL VERDICT: APPROVE\n"
+    p1_txt, p2_txt = f"Audit {CSO} PR #99 head {sha} slot reviewer_1", f"Audit {CSO} PR #99 head {sha} slot reviewer_2"
+    p1_sha, p2_sha = hashlib.sha256(p1_txt.encode()).hexdigest(), hashlib.sha256(p2_txt.encode()).hexdigest()
+    r1_sha, r2_sha = hashlib.sha256(r1_txt.encode()).hexdigest(), hashlib.sha256(r2_txt.encode()).hexdigest()
+
+    con = sqlite3.connect(str(db))
+    con.execute("CREATE TABLE chatgpt_jobs (conversation_id TEXT, operation TEXT, status TEXT, arguments_json TEXT, result_json TEXT)")
+    con.execute("INSERT INTO chatgpt_jobs VALUES (?, 'session.send', 'succeeded', '{}', '{}')", (w_id,))
+    for sid, ptxt, rsha in ((r1_id, p1_txt, r1_sha), (r2_id, p2_txt, r2_sha)):
+        con.execute("INSERT INTO chatgpt_jobs VALUES (?, 'session.create', 'succeeded', '{}', '{}')", (sid,))
+        con.execute("INSERT INTO chatgpt_jobs VALUES (?, 'session.send', 'succeeded', ?, ?)", (sid, json.dumps({"prompt": ptxt}), json.dumps({"reply_state": "captured", "receipt_durable": True, "reply_sha256": rsha})))
+    con.commit(); con.close(); os.chmod(db, 0o600)
+
+    def _mk_comment(h_sha: str, r1: str = r1_id) -> str:
+        ev = {
+            "schema_version": 2, "head_sha": h_sha, "worker_session": w_id,
+            "reviewer_1": r1, "reviewer_2": r2_id, "verdict": "APPROVE_2X",
+            "review_provider": "chatgpt", "reviewer_1_prompt_sha256": p1_sha,
+            "reviewer_2_prompt_sha256": p2_sha, "reviewer_1_reply": r1_txt, "reviewer_2_reply": r2_txt,
+        }
+        return f"<!-- AIMBA_REVIEW_EVIDENCE: {json.dumps(ev)} -->"
+
+    def _gh_with_comments(comments: list[str]):
+        base_gh, st = _gh([_pr(99, sha, "2026-12-19T00:00:00Z")])
+        class GHComments(base_gh):
+            def _run_with_transient_retry(self, args, *, input_text=None, **kw):
+                if any("/issues/99/comments" in a for a in args):
+                    st["calls"].append(list(args))
+                    return json.dumps([[{"body": c} for c in comments]])
+                return super()._run_with_transient_retry(args, input_text=input_text, **kw)
+        return GHComments, st
+
+    # 1) CSO default (allow_chatgpt_fallback=False) rejects non-HMAC evidence without fetching comments
+    pd_cso = _pd_custom(tmp_path, k, tmp_path / "cbcso.json", tmp_path / "lkcso", allow_fb=False, eval_provider="gemini_receipts")
+    gh_cso, st_cso = _gh_with_comments([_mk_comment(sha)])
+    r_cso = sp.run_single_pr_squash(CSO, dry_run=True, profiles_dir=pd_cso, session_db=str(db), github_cli_cls=gh_cso)
+    assert r_cso["status"] == "no_eligible_prs" and not any("/comments" in " ".join(c) for c in st_cso["calls"])
+
+    # 2) Fallback enabled: valid SQLite provenance + exact head_sha passes
+    pd_fb = _pd_custom(tmp_path, k, tmp_path / "cbfb.json", tmp_path / "lkfb", allow_fb=True, eval_provider="gemini_with_chatgpt_fallback")
+    gh_ok, _ = _gh_with_comments([_mk_comment(sha)])
+    r_ok = sp.run_single_pr_squash(CSO, dry_run=True, profiles_dir=pd_fb, session_db=str(db), github_cli_cls=gh_ok)
+    assert r_ok["status"] == "dry_run_selected" and r_ok["pr_number"] == 99
+
+    # 3) Fallback enabled: forged provenance (unrecorded session_id) stays Fail-Closed
+    gh_fake, _ = _gh_with_comments([_mk_comment(sha, r1="99999999-9999-4999-8999-999999999999")])
+    r_fake = sp.run_single_pr_squash(CSO, dry_run=True, profiles_dir=pd_fb, session_db=str(db), github_cli_cls=gh_fake)
+    assert r_fake["status"] == "no_eligible_prs" and "chatgpt_fallback:provenance failed" in r_fake["skipped_prs"][0]["reason"]
+
+    # 4) Fallback enabled: stale/mismatched head_sha stays Fail-Closed
+    gh_stale, _ = _gh_with_comments([_mk_comment(old_sha)])
+    r_stale = sp.run_single_pr_squash(CSO, dry_run=True, profiles_dir=pd_fb, session_db=str(db), github_cli_cls=gh_stale)
+    assert r_stale["status"] == "no_eligible_prs" and "chatgpt_fallback:missing valid AIMBA_REVIEW_EVIDENCE" in r_stale["skipped_prs"][0]["reason"]
