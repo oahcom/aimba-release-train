@@ -28,6 +28,10 @@ from release_train_issue_close import (
     fetch_pr_closing_issues,
 )
 from release_train_selection import CST, daily_release_branches, may_unlock_release_date
+try:
+    from scripts.ci._release_train_promoted_ledger import record_promoted_commits_after_main_push
+except ImportError:  # pragma: no cover
+    from _release_train_promoted_ledger import record_promoted_commits_after_main_push  # type: ignore[no-redef]
 
 
 class TodayBranchSnapshotDriftError(RuntimeError):
@@ -460,6 +464,13 @@ def run_phase2_promotion(
             )
     if "main_pushed" not in completed:
         finish("main_pushed")
+        record_promoted_commits_after_main_push(
+            cwd,
+            main_before=main_before,
+            target_sha=target_sha,
+            explicit_mappings=tx.get("promoted_commit_mappings") or (),
+            repo=str(tx.get("repo") or ""),
+        )
 
     if not today_locked_in_precheck:
         gh.ensure_branch(today_branch, main_before)
