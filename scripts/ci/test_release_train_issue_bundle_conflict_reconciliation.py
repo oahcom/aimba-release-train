@@ -142,6 +142,9 @@ class TestIssueBundleConflictReconciliation(unittest.TestCase):
             self.assertEqual((work / "shared.txt").read_text(encoding="utf-8"), "main-hotfix-shared\n")
             self.assertEqual((work / "from_a.txt").read_text(encoding="utf-8"), "from-a\n")
             self.assertEqual((work / "from_b.txt").read_text(encoding="utf-8"), "from-b\n")
+            combined_log = _git_ok(work, "rev-list", "main..staging").splitlines()
+            self.assertEqual(len(combined_log), 1)
+            self.assertTrue(all(r.get("combined_bundle_replay") for r in replayed))
 
     def test_same_issue_bundle_later_patch_failure_atomically_rolls_back_earlier_commit(self) -> None:
         """Case 2: If same-issue later patch B fails/is ejected, A and earlier bundle siblings roll back atomically."""
@@ -210,7 +213,7 @@ class TestIssueBundleConflictReconciliation(unittest.TestCase):
             self.assertEqual((work / "shared.txt").read_text(encoding="utf-8"), "main-hotfix-shared\n")
             self.assertEqual((work / "other.txt").read_text(encoding="utf-8"), "main-hotfix-other\n")
             ejected_by_pr = {e["number"]: e["reason"] for e in ejected}
-            self.assertEqual(ejected_by_pr.get(201), "supersedes_commit_not_replayed")
+            self.assertEqual(ejected_by_pr.get(201), "cherry_pick_conflict_after_main_hotfix")
             self.assertEqual(ejected_by_pr.get(202), "cherry_pick_conflict_after_main_hotfix")
 
             # Tier-1 atomic unit rollback must also roll back A0 (PR #200) via atomic_unit_sibling_failed_rollback
@@ -420,6 +423,140 @@ class TestIssueBundleConflictReconciliation(unittest.TestCase):
         self.assertIsNone(res)
         self.assertEqual(calls, [])
 
+
+    def test_dependent_patch_b_preserves_a_hunk_in_combined_net_diff(self) -> None:
+        """Issue #412 / #407: B depends on A's new file; combined A+B preserves both hunks on main."""
+        with tempfile.TemporaryDirectory(prefix="art-412-dep-") as td:
+            work, _ = _init_repo(Path(td))
+            _git_ok(work, "checkout", "-b", "release/2026-12-19")
+            (work / "shared.txt").write_text("pr-a-shared\n", encoding="utf-8")
+            (work / "dep.txt").write_text("a-base\n", encoding="utf-8")
+            _git_ok(work, "add", "shared.txt", "dep.txt")
+            _git_ok(work, "commit", "-m", "feat: pr A (#801)")
+            sha_a = _git_ok(work, "rev-parse", "HEAD")
+
+            (work / "shared.txt").write_text("main-hotfix-shared\n", encoding="utf-8")
+            (work / "dep.txt").write_text("a-base\nb-on-top-of-a\n", encoding="utf-8")
+            _git_ok(work, "add", "shared.txt", "dep.txt")
+            _git_ok(work, "commit", "-m", "fix: pr B depends on A (#802)")
+            sha_b = _git_ok(work, "rev-parse", "HEAD")
+
+            _git_ok(work, "checkout", "main")
+            (work / "shared.txt").write_text("main-hotfix-shared\n", encoding="utf-8")
+            _git_ok(work, "add", "shared.txt")
+            _git_ok(work, "commit", "-m", "fix: main hotfix")
+            _git_ok(work, "checkout", "-b", "staging")
+
+            item_a = _make_verified_pr_item(sha_a, 801, 555)
+            item_b = _make_verified_pr_item(sha_b, 802, 555)
+            bundled, _ = build_unified_atomic_units([item_a, item_b], [], REPO)
+            replayed, ejected = replay_verified_commits(
+                bundled, lambda args: _git(work, *args), convergence_ref="release/2026-12-19",
+            )
+            self.assertEqual(ejected, [])
+            self.assertEqual([r["pr_number"] for r in replayed], [801, 802])
+            self.assertEqual((work / "shared.txt").read_text(encoding="utf-8"), "main-hotfix-shared\n")
+            self.assertEqual((work / "dep.txt").read_text(encoding="utf-8"), "a-base\nb-on-top-of-a\n")
+
+    def test_one_line_unrelated_edit_b_cannot_drop_a_conflicting_hunk(self) -> None:
+        """P1-2: 1-line edit B touching the same file must NOT silently drop A's conflicting hunk via 'ours'."""
+        with tempfile.TemporaryDirectory(prefix="art-412-1line-") as td:
+            work, _ = _init_repo(Path(td))
+            initial = "\n".join(f"line-{i}" for i in range(1, 21)) + "\n"
+            (work / "shared.txt").write_text(initial, encoding="utf-8")
+            _git_ok(work, "add", "shared.txt")
+            _git_ok(work, "commit", "-m", "chore: seed multi-line shared.txt")
+            _git_ok(work, "checkout", "-b", "release/2026-12-19")
+
+            a_lines = initial.splitlines()
+            a_lines[0] = "pr-a-line-1"
+            (work / "shared.txt").write_text("\n".join(a_lines) + "\n", encoding="utf-8")
+            (work / "from_a.txt").write_text("from-a\n", encoding="utf-8")
+            _git_ok(work, "add", "shared.txt", "from_a.txt")
+            _git_ok(work, "commit", "-m", "feat: pr A (#811)")
+            sha_a = _git_ok(work, "rev-parse", "HEAD")
+
+            b_lines = list(a_lines)
+            b_lines[19] = "pr-b-line-20"
+            (work / "shared.txt").write_text("\n".join(b_lines) + "\n", encoding="utf-8")
+            _git_ok(work, "add", "shared.txt")
+            _git_ok(work, "commit", "-m", "fix: 1-line edit B (#812)")
+            sha_b = _git_ok(work, "rev-parse", "HEAD")
+
+            _git_ok(work, "checkout", "main")
+            m_lines = initial.splitlines()
+            m_lines[0] = "main-line-1"
+            (work / "shared.txt").write_text("\n".join(m_lines) + "\n", encoding="utf-8")
+            _git_ok(work, "add", "shared.txt")
+            _git_ok(work, "commit", "-m", "fix: main line 1")
+            _git_ok(work, "checkout", "-b", "staging")
+
+            item_a = _make_verified_pr_item(sha_a, 811, 556)
+            item_b = _make_verified_pr_item(sha_b, 812, 556)
+            bundled, _ = build_unified_atomic_units([item_a, item_b], [], REPO)
+            replayed, ejected = replay_verified_commits(
+                bundled, lambda args: _git(work, *args), convergence_ref="release/2026-12-19",
+            )
+            self.assertNotIn(811, [r["pr_number"] for r in replayed])
+            self.assertEqual({e["number"]: e["reason"] for e in ejected}.get(811), "cherry_pick_conflict_after_main_hotfix")
+            self.assertFalse((work / "from_a.txt").exists())
+
+    def test_undigested_bundle_metadata_rejected_by_reconciler(self) -> None:
+        """P1-2: Missing or mismatched verified_pr_body_sha256 rejects bundle reconciliation."""
+        sha_a = "a" * 40
+        sha_b = "b" * 40
+        item_a = _make_verified_pr_item(sha_a, 821, 557)
+        item_b = _make_verified_pr_item(sha_b, 822, 557)
+        item_a["atomic_unit_id"] = item_b["atomic_unit_id"] = "unit:issue:557"
+        item_a["issue_bundle_id"] = item_b["issue_bundle_id"] = "issue:557"
+        item_a["issue_bundle_issues"] = item_b["issue_bundle_issues"] = [557]
+        item_b["review_evidence"]["verified_pr_body_sha256"] = "0" * 64
+        noop_git = lambda _args: subprocess.CompletedProcess([], 0, "", "")
+        self.assertIsNone(find_same_issue_bundle_reconciler(
+            item_a, {"shared.txt"}, [item_b], noop_git,
+            has_verified_evidence_fn=lambda _it, _s: True,
+            changed_files_fn=lambda _s, _rg: {"shared.txt"},
+        ))
+
+    def test_unclosed_supersedes_html_marker_fails_closed(self) -> None:
+        """P2-2: collect_squash_preserved_markers fails closed on unclosed aimba-supersedes-commit."""
+        from scripts.ci._release_train_issue_bundle import collect_squash_preserved_markers
+        with tempfile.TemporaryDirectory(prefix="art-p22-") as td:
+            work, _ = _init_repo(Path(td))
+            base = _git_ok(work, "rev-parse", "HEAD")
+            (work / "a.txt").write_text("x\n", encoding="utf-8")
+            _git_ok(work, "add", "a.txt")
+            _git_ok(work, "commit", "-m", "fix: bad\n\n<!-- aimba-supersedes-commit: abcdef123456")
+            head = _git_ok(work, "rev-parse", "HEAD")
+            with self.assertRaisesRegex(RuntimeError, "unclosed aimba-supersedes-commit"):
+                collect_squash_preserved_markers(str(work), base, head)
+
+    def test_multi_superseder_credit_requires_all_superseders_to_land(self) -> None:
+        """P2-1: If victim A is credited to B1 and B2, eject_unbacked_supersedes_replays ejects A if either is missing."""
+        from scripts.ci._release_train_conflict_reconciliation import (
+            _record_supersedes_credit,
+            eject_unbacked_supersedes_replays,
+        )
+        sha_a, sha_b1, sha_b2 = "1" * 40, "2" * 40, "3" * 40
+        credit: Dict[str, Any] = {}
+        _record_supersedes_credit(credit, sha_a, sha_b1)
+        _record_supersedes_credit(credit, sha_a, sha_b2)
+        self.assertEqual(credit[sha_a], {sha_b1, sha_b2})
+        replayed = [{"pr_number": 901, "commit": {"sha": sha_a}}, {"pr_number": 902, "commit": {"sha": sha_b1}}]
+        ejected: List[Dict[str, Any]] = []
+        removed = eject_unbacked_supersedes_replays(replayed, ejected, credit, {sha_a, sha_b1})
+        self.assertEqual(removed, {sha_a})
+        self.assertEqual([r["pr_number"] for r in replayed], [902])
+
+    def test_supersedes_prompt_binding_rejects_unbound_claim(self) -> None:
+        """P0: validate_supersedes_prompt_bindings rejects claims absent from the verified reviewer prompt."""
+        from scripts.ci.release_train_receipt_ledger import validate_supersedes_prompt_bindings
+        victim = "deadbeef" * 5
+        ok, err = validate_supersedes_prompt_bindings(f"Review PR #123 for {REPO}", [victim], role="reviewer_1", sid="s1")
+        self.assertFalse(ok)
+        self.assertIn(victim, err)
+        ok2, _ = validate_supersedes_prompt_bindings(f"Review PR #123 supersedes {victim} for {REPO}", [victim], role="reviewer_1", sid="s1")
+        self.assertTrue(ok2)
 
 if __name__ == "__main__":
     unittest.main()

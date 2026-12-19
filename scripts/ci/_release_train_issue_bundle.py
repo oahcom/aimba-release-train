@@ -32,6 +32,7 @@ _ATTESTATION_OPEN_RE = re.compile(
     re.IGNORECASE,
 )
 _SUPERSEDES_HTML_RE = re.compile(r"<!--\s*aimba-supersedes-commit\s*:[\s\S]*?-->", re.IGNORECASE)
+_SUPERSEDES_HTML_OPEN_RE = re.compile(r"<!--\s*aimba-supersedes-commit\b", re.IGNORECASE)
 _SUPERSEDES_TRAILER_RE = re.compile(r"(?im)^(?:Aimba-)?Supersedes-Commit:\s*\S.*$")
 
 
@@ -473,6 +474,8 @@ def collect_squash_preserved_markers(repo_dir: str, base_sha: str, head_sha: str
         code_stripped = _strip_markdown_code(body)
         if _ATTESTATION_OPEN_RE.search(_ATTESTATION_MARKER_RE.sub(" ", code_stripped)):
             raise RuntimeError(f"Fail-Closed: unclosed aimba-retroactive-attestation marker in commit {sha[:12]}")
+        if _SUPERSEDES_HTML_OPEN_RE.search(_SUPERSEDES_HTML_RE.sub(" ", code_stripped)):
+            raise RuntimeError(f"Fail-Closed: unclosed aimba-supersedes-commit marker in commit {sha[:12]}")
         prose = _strip_markdown_non_prose(body)
         for pat, source in (
             (_ATTESTATION_MARKER_RE, code_stripped),
@@ -510,12 +513,7 @@ def find_same_issue_bundle_reconciler(
     a_unit_id = str(current_item.get("atomic_unit_id") or "").strip()
     a_bundle_id = str(current_item.get("issue_bundle_id") or "").strip()
     a_issues = _extract_bundle_issue_set(current_item)
-    if not (
-        a_sha
-        and a_unit_id.startswith("unit:issue:")
-        and a_bundle_id.startswith("issue:")
-        and a_issues
-    ):
+    if not (a_sha and a_unit_id.startswith("unit:issue:") and a_bundle_id.startswith("issue:") and a_issues and _has_verified_pr_body_digest(current_item, a_sha)):
         return None
     conflict_paths = {str(p).strip() for p in unmerged_files if str(p or "").strip()}
     if not conflict_paths:
@@ -534,6 +532,219 @@ def find_same_issue_bundle_reconciler(
             continue
         if not has_verified_evidence_fn(later, b_sha):
             continue
+        if not _has_verified_pr_body_digest(later, b_sha):
+            continue
         if conflict_paths.issubset(changed_files_fn(b_sha, run_git)):
             return later
     return None
+
+
+def _has_verified_pr_body_digest(item: Mapping[str, Any], item_sha: str) -> bool:
+    """Verify pr_meta.body matches review_evidence.verified_pr_body_sha256 bound to item_sha."""
+    pr_meta = item.get("pr_meta")
+    rev_ev = item.get("review_evidence")
+    if not isinstance(pr_meta, Mapping) or not isinstance(rev_ev, Mapping):
+        return False
+    body = str(pr_meta.get("body") or "")
+    digest = str(rev_ev.get("verified_pr_body_sha256") or "").strip().lower()
+    if not body or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return False
+    import hashlib
+    if hashlib.sha256(body.encode("utf-8")).hexdigest().lower() != digest:
+        return False
+    verified_head = str(rev_ev.get("verified_head_sha") or "").strip().lower()
+    head_ref = str(pr_meta.get("headRefOid") or "").strip().lower()
+    norm_sha = str(item_sha or "").strip().lower()
+    if not (verified_head and head_ref and norm_sha):
+        return False
+    if verified_head != head_ref:
+        verified_for = str(rev_ev.get("verified_for_head_ref_oid") or "").strip().lower()
+        if not verified_for or verified_for != head_ref:
+            return False
+    merge_commit = pr_meta.get("mergeCommit")
+    if isinstance(merge_commit, Mapping) and merge_commit.get("oid") is not None:
+        return str(merge_commit.get("oid") or "").strip().lower() == norm_sha
+    return head_ref == norm_sha
+
+
+def _same_issue_bundle_members(
+    current_item: Mapping[str, Any],
+    later_items: Sequence[Mapping[str, Any]],
+    has_verified_evidence_fn: Callable[[Mapping[str, Any], str], bool],
+) -> List[Mapping[str, Any]]:
+    """Return later verified same-Issue-Bundle members whose bundle metadata is digest-bound."""
+    a_sha = _item_sha(current_item)
+    a_unit_id = str(current_item.get("atomic_unit_id") or "").strip()
+    a_bundle_id = str(current_item.get("issue_bundle_id") or "").strip()
+    a_issues = _extract_bundle_issue_set(current_item)
+    if not (
+        a_sha
+        and a_unit_id.startswith("unit:issue:")
+        and a_bundle_id.startswith("issue:")
+        and a_issues
+        and _has_verified_pr_body_digest(current_item, a_sha)
+    ):
+        return []
+    members: List[Mapping[str, Any]] = []
+    seen: set[str] = {a_sha.lower()}
+    for later in later_items:
+        if not isinstance(later, Mapping):
+            continue
+        b_sha = _item_sha(later)
+        if not b_sha or b_sha.lower() in seen or not is_positive_int(later.get("pr_number")):
+            continue
+        if (
+            str(later.get("atomic_unit_id") or "").strip() != a_unit_id
+            or str(later.get("issue_bundle_id") or "").strip() != a_bundle_id
+            or not (a_issues & _extract_bundle_issue_set(later))
+        ):
+            continue
+        if not has_verified_evidence_fn(later, b_sha):
+            continue
+        if not _has_verified_pr_body_digest(later, b_sha):
+            continue
+        seen.add(b_sha.lower())
+        members.append(later)
+    return members
+
+
+def _first_tree_oid(proc: Any) -> Optional[str]:
+    if getattr(proc, "returncode", 1) != 0:
+        return None
+    lines = [ln.strip() for ln in str(getattr(proc, "stdout", "") or "").splitlines() if ln.strip()]
+    return lines[0] if lines else None
+
+
+def _build_combined_bundle_tree(
+    base_parent: str,
+    first_sha: str,
+    member_shas: Sequence[str],
+    run_git: Callable[[Sequence[str]], Any],
+) -> Optional[str]:
+    """Build a synthetic tree containing strictly first_sha + member_shas (no interleaved commits)."""
+    cur_tree_proc = run_git(["rev-parse", "--verify", f"{first_sha}^{{tree}}"])
+    cur_tree = _first_tree_oid(cur_tree_proc)
+    if not cur_tree:
+        return None
+    prev_sha = first_sha
+    for msha in member_shas:
+        mparent_proc = run_git(["rev-parse", "--verify", f"{msha}^1"])
+        mparent = _first_tree_oid(mparent_proc)
+        if not mparent:
+            return None
+        if mparent.lower() == prev_sha.lower():
+            # Strictly consecutive commit: its tree already equals previous + msha.
+            mtree = _first_tree_oid(run_git(["rev-parse", "--verify", f"{msha}^{{tree}}"]))
+            if not mtree:
+                return None
+            cur_tree = mtree
+            prev_sha = msha
+            continue
+        # Non-consecutive: cherry-pick msha's diff onto cur_tree via merge-tree (no working tree mutation).
+        cur_commit = _first_tree_oid(run_git(["commit-tree", cur_tree, "-p", base_parent, "-m", "tmp"]))
+        if not cur_commit:
+            return None
+        mt = run_git(["merge-tree", "--write-tree", f"--merge-base={mparent}", cur_commit, msha])
+        merged_tree = _first_tree_oid(mt)
+        if not merged_tree:
+            return None
+        cur_tree = merged_tree
+        prev_sha = msha
+    return cur_tree
+
+
+def try_combine_same_issue_bundle_replay(
+    current_item: Mapping[str, Any],
+    later_items: Sequence[Mapping[str, Any]],
+    run_git: Callable[[Sequence[str]], Any],
+    *,
+    has_verified_evidence_fn: Callable[[Mapping[str, Any], str], bool],
+) -> Optional[List[Mapping[str, Any]]]:
+    """Combine same-Issue bundle commits (A + B...) into one net-diff commit against HEAD (Fail-Closed).
+
+    Never drops A's conflicting hunk via "ours". Instead computes the exact net diff of A + B...
+    and 3-way merges that combined tree onto HEAD. Any remaining conflict fails closed (returns None).
+    Returns the list of later member items folded into the commit on success.
+    """
+    if not isinstance(current_item, Mapping) or not later_items:
+        return None
+    a_sha = _item_sha(current_item)
+    if not a_sha:
+        return None
+    members = _same_issue_bundle_members(current_item, later_items, has_verified_evidence_fn)
+    if not members:
+        return None
+    base_parent = _first_tree_oid(run_git(["rev-parse", "--verify", f"{a_sha}^1"]))
+    head_sha = _first_tree_oid(run_git(["rev-parse", "--verify", "HEAD"]))
+    if not base_parent or not head_sha:
+        return None
+    member_shas = [_item_sha(m) for m in members]
+    combined_tree = _build_combined_bundle_tree(base_parent, a_sha, member_shas, run_git)
+    if not combined_tree:
+        return None
+    combined_commit = _first_tree_oid(
+        run_git(["commit-tree", combined_tree, "-p", base_parent, "-m", "bundle-net-diff"])
+    )
+    if not combined_commit:
+        return None
+    mt = run_git(["merge-tree", "--write-tree", f"--merge-base={base_parent}", head_sha, combined_commit])
+    final_tree = _first_tree_oid(mt)
+    if not final_tree:
+        return None
+    unit_id = str(current_item.get("atomic_unit_id") or "")
+    all_items = [current_item, *members]
+    pr_list = ", ".join(f"#{it.get('pr_number')}" for it in all_items if is_positive_int(it.get("pr_number")))
+    sha_lines = "\n".join(f"(cherry picked from commit {_item_sha(it)})" for it in all_items)
+    msg = f"feat(bundle): combine {unit_id} net diff ({pr_list})\n\n{sha_lines}\n"
+    new_commit = _first_tree_oid(
+        run_git([
+            "-c", "user.name=aimba-release-train",
+            "-c", "user.email=release-train@aimba.local",
+            "commit-tree", final_tree, "-p", head_sha, "-m", msg,
+        ])
+    )
+    if not new_commit:
+        return None
+    if getattr(run_git(["reset", "--hard", new_commit]), "returncode", 1) != 0:
+        return None
+    return members
+
+
+def try_fold_same_issue_bundle_after_conflict(
+    item: Mapping[str, Any],
+    items_to_replay: Sequence[Mapping[str, Any]],
+    idx: int,
+    run_git: Callable[[Sequence[str]], Any],
+    replayed: List[Dict[str, Any]],
+    ejected: List[Dict[str, Any]],
+    landed_shas: set[str],
+    folded_shas: set[str],
+    *,
+    has_verified_evidence_fn: Callable[[Mapping[str, Any], str], bool],
+) -> bool:
+    """When item just failed with cherry_pick_conflict_after_main_hotfix, try A+B net-diff combine."""
+    if not ejected or ejected[-1].get("reason") != "cherry_pick_conflict_after_main_hotfix":
+        return False
+    a_sha = _item_sha(item).lower()
+    if not a_sha or str(ejected[-1].get("commit") or "").strip().lower() != a_sha:
+        return False
+    later_candidates = [it for it in items_to_replay[idx + 1 :] if _item_sha(it).lower() not in folded_shas]
+    members = try_combine_same_issue_bundle_replay(
+        item, later_candidates, run_git, has_verified_evidence_fn=has_verified_evidence_fn,
+    )
+    if not members:
+        return False
+    ejected.pop()
+    cur_sha = _first_tree_oid(run_git(["rev-parse", "--verify", "HEAD"])) or ""
+    for member in (item, *members):
+        rec = dict(member)
+        if cur_sha:
+            rec["replayed_sha"] = cur_sha
+        rec["combined_bundle_replay"] = True
+        replayed.append(rec)
+        msha = _item_sha(member).lower()
+        if msha:
+            landed_shas.add(msha)
+            if member is not item:
+                folded_shas.add(msha)
+    return True

@@ -39,7 +39,8 @@ try:
 except ImportError:  # pragma: no cover
     from release_train_common import _LOWER_HEX40_RE as _HEX40_RE, is_hex40, is_positive_int  # type: ignore[no-redef]
 try:
-    from scripts.ci._release_train_conflict_reconciliation import (
+    from scripts.ci._release_train_issue_bundle import try_fold_same_issue_bundle_after_conflict
+    from scripts.ci._release_train_conflict_reconciliation import (_credit_shas_for, _has_verifiable_non_retroactive_evidence,
         _changed_files_for_commit, _extract_superseded_commit_refs,
         _extract_verified_pr_body, _has_verifiable_non_retroactive_evidence,
         _item_commit_sha,
@@ -55,7 +56,8 @@ try:
         reconcile_post_replay_merge_back_conflict, select_conflict_reconciliation_strategy,
     )
 except ImportError:  # pragma: no cover
-    from _release_train_conflict_reconciliation import (  # type: ignore[no-redef]
+    from _release_train_issue_bundle import try_fold_same_issue_bundle_after_conflict  # type: ignore[no-redef]
+    from _release_train_conflict_reconciliation import (_credit_shas_for, _has_verifiable_non_retroactive_evidence,  # type: ignore[no-redef]
         _changed_files_for_commit, _extract_superseded_commit_refs,
         _extract_verified_pr_body, _has_verifiable_non_retroactive_evidence,
         _item_commit_sha,
@@ -88,10 +90,8 @@ except ImportError:  # pragma: no cover
     from _release_train_issue_bundle import collect_squash_preserved_markers  # type: ignore[no-redef]
 _THREAD_HELD_REPO_LOCKS = threading.local()
 
-
 def _lock_key(repo_dir: Path) -> str:
     return str(Path(f"{repo_dir}.lock").resolve())
-
 
 def is_managed_repo_lock_held(repo_dir: Path) -> bool:
     """Return True if the current thread currently holds `managed_repo_lock(repo_dir)`."""
@@ -100,13 +100,11 @@ def is_managed_repo_lock_held(repo_dir: Path) -> bool:
         return False
     return int(held.get(_lock_key(repo_dir), 0)) > 0
 
-
 def _require_hex40(value: str, label: str) -> str:
     clean = str(value or "").strip().lower()
     if not is_hex40(clean):
         raise RuntimeError(f"Fail-Closed: invalid {label}: {value!r}")
     return clean
-
 
 def _run_git(
     repo_dir: str,
@@ -134,7 +132,6 @@ def _run_git(
         timeout=timeout,
     )
 
-
 def _is_git_ancestor(repo_dir: str, anc: str, desc: str) -> Optional[bool]:
     proc = _run_git(repo_dir, ["merge-base", "--is-ancestor", anc, desc])
     if proc.returncode == 0:
@@ -142,7 +139,6 @@ def _is_git_ancestor(repo_dir: str, anc: str, desc: str) -> Optional[bool]:
     if proc.returncode == 1:
         return False
     return None
-
 
 def has_synced_main_trailer(
     repo_dir: str,
@@ -168,7 +164,6 @@ def has_synced_main_trailer(
         if is_hex40(commit_sha) and verify_commit_trusted_fn(commit_sha):
             return True
     return False
-
 
 @contextlib.contextmanager
 def managed_repo_lock(repo_dir: Path, *, timeout_seconds: float = 60.0) -> Iterator[None]:
@@ -201,7 +196,6 @@ def managed_repo_lock(repo_dir: Path, *, timeout_seconds: float = 60.0) -> Itera
                 held[key] = remaining
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
-
 def _collect_exclude_refs(
     repo_dir: str,
     exclude_refs: Sequence[str],
@@ -225,7 +219,6 @@ def _collect_exclude_refs(
         if tb_ref not in cand_refs:
             cand_refs.append(tb_ref)
     return cand_refs, None
-
 
 def _select_closest_merge_base(
     repo_dir: str,
@@ -252,7 +245,6 @@ def _select_closest_merge_base(
         return "", [], f"diverged_pr_merge_base: PR #{pr_number} has incomparable merge-bases ({chosen_mb[:12]} vs {ex_mb[:12]})"
     return chosen_mb, valid_base_refs, None
 
-
 def _validate_merge_commits(
     repo_dir: str,
     chosen_mb: str,
@@ -274,8 +266,6 @@ def _validate_merge_commits(
             if not any(_is_git_ancestor(repo_dir, side_parent, bref) is True for bref in allowed_bases):
                 return [], f"merge_commit_requires_linear_history: PR #{pr_number} contains merge commit(s)"
     return merge_shas, None
-
-
 
 def _build_pr_squash_commit(
     repo_dir: str,
@@ -313,7 +303,6 @@ def _build_pr_squash_commit(
     if ct.returncode != 0:
         return [], f"cannot build squash commit for PR #{pr_number}: {ct.stderr.strip()}"
     return [_require_hex40(ct.stdout, f"PR #{pr_number} squash commit")], None
-
 
 def resolve_open_pr_replay_commits(
     repo_dir: str,
@@ -371,7 +360,6 @@ def resolve_open_pr_replay_commits(
 
     return _build_pr_squash_commit(repo_dir, chosen_mb, pr_head, pr_number, subject)
 
-
 def cherry_pick_replay_commits(
     repo_dir: str,
     commit_shas: Sequence[str],
@@ -393,14 +381,13 @@ def cherry_pick_replay_commits(
         return False
     return True
 
-
 def _select_conflict_reconciliation_strategy(
     sha: str,
     unmerged_files: set[str],
     later_items: Sequence[Mapping[str, Any]],
     convergence_ref: Optional[str],
     run_git: Callable[[Sequence[str]], Any],
-    supersedes_credit_out: Optional[Dict[str, str]] = None,
+    supersedes_credit_out: Optional[Dict[str, Any]] = None,
     *,
     external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
     pulled_superseder_out: Optional[List[Mapping[str, Any]]] = None,
@@ -416,9 +403,7 @@ def _select_conflict_reconciliation_strategy(
         pulled_superseder_out=pulled_superseder_out, current_item=current_item,
     )
 
-
 _apply_conflict_reconciliation = apply_conflict_reconciliation
-
 
 def _try_reconcile_cherry_pick_conflict(
     sha: str,
@@ -428,7 +413,7 @@ def _try_reconcile_cherry_pick_conflict(
     run_git: Callable[[Sequence[str]], Any],
     *,
     missing_ancestor: bool,
-    supersedes_credit_out: Optional[Dict[str, str]] = None,
+    supersedes_credit_out: Optional[Dict[str, Any]] = None,
     external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
     pulled_superseder_out: Optional[List[Mapping[str, Any]]] = None,
     current_item: Optional[Mapping[str, Any]] = None,
@@ -454,7 +439,9 @@ def _try_reconcile_cherry_pick_conflict(
     )
     if strategy is None:
         return None
-    supersedes_sha = credit.get(sha, "")
+    _raw_sup = credit.get(sha)
+    _sup_set = set(_raw_sup) if isinstance(_raw_sup, (set, list, tuple, frozenset)) else ({_raw_sup} if _raw_sup else set())
+    supersedes_sha = sorted(str(s) for s in _sup_set if s)[0] if _sup_set else ""
     reconciled_status = _apply_conflict_reconciliation(
         sha,
         unmerged_files,
@@ -463,14 +450,12 @@ def _try_reconcile_cherry_pick_conflict(
         supersedes_sha=supersedes_sha,
     )
     if reconciled_status is not None:
-        if supersedes_sha and supersedes_credit_out is not None:
-            # Remember which later commit was supposed to replace the dropped hunks; the caller
-            # verifies that it actually replayed before this drop may stay in the replayed ledger.
-            supersedes_credit_out[sha] = supersedes_sha
+        if _sup_set and supersedes_credit_out is not None:
+            _dst = supersedes_credit_out.setdefault(sha, set())
+            _dst.update(_sup_set) if isinstance(_dst, set) else supersedes_credit_out.__setitem__(sha, {_dst} | _sup_set)
         if pulled_local and pulled_superseder_out is not None:
             pulled_superseder_out.extend(pulled_local)
     return reconciled_status
-
 
 def _replay_one_commit(
     item: Mapping[str, Any],
@@ -479,7 +464,7 @@ def _replay_one_commit(
     later_items: Sequence[Mapping[str, Any]] = (),
     convergence_ref: Optional[str] = None,
     replayed_ancestors: Optional[set[str]] = None,
-    supersedes_credit: Optional[Dict[str, str]] = None,
+    supersedes_credit: Optional[Dict[str, Any]] = None,
     external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
     pulled_superseder_out: Optional[List[Mapping[str, Any]]] = None,
 ) -> Tuple[str, Optional[Dict[str, Any]]]:
@@ -572,7 +557,6 @@ def _replay_one_commit(
             err["attested_by_pr"] = attested_by_pr
     return "failed", err
 
-
 def _replay_commit_into(
     item: Mapping[str, Any],
     run_git: Callable[[Sequence[str]], Any],
@@ -582,7 +566,7 @@ def _replay_commit_into(
     later_items: Sequence[Mapping[str, Any]] = (),
     convergence_ref: Optional[str] = None,
     replayed_ancestors: Optional[set[str]] = None,
-    supersedes_credit: Optional[Dict[str, str]] = None,
+    supersedes_credit: Optional[Dict[str, Any]] = None,
     landed_shas: Optional[set[str]] = None,
     external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
     pulled_superseder_out: Optional[List[Mapping[str, Any]]] = None,
@@ -629,7 +613,6 @@ def _replay_commit_into(
         ejected.append(err)
     return status
 
-
 def _init_convergence_baseline(
     convergence_ref: Optional[str],
     run_git: Callable[[Sequence[str]], Any],
@@ -653,7 +636,6 @@ def _init_convergence_baseline(
         raise RuntimeError("Fail-Closed: convergence baseline git rev-parse HEAD failed")
     return True, base_had_conflict, base_conflict_set, base_head
 
-
 def _isolate_convergence_conflicts(
     convergence_ref: str,
     base_head: str,
@@ -664,7 +646,7 @@ def _isolate_convergence_conflicts(
     run_git: Callable[[Sequence[str]], Any],
     *,
     verified: Sequence[Mapping[str, Any]] = (),
-    supersedes_credit: Optional[Dict[str, str]] = None,
+    supersedes_credit: Optional[Dict[str, Any]] = None,
     landed_shas: Optional[set[str]] = None,
     max_replayed: int = 0,
 ) -> Optional[List[Dict[str, Any]]]:
@@ -755,7 +737,6 @@ def _isolate_convergence_conflicts(
         ejected.append(ejection)
     return surviving
 
-
 def replay_verified_commits(
     verified: Sequence[Mapping[str, Any]],
     run_git: Callable[[Sequence[str]], Any],
@@ -782,7 +763,7 @@ def replay_verified_commits(
     if not base_head:
         base_head = _read_head_hex40(run_git)
     eligible_verified: List[Mapping[str, Any]] = []
-    supersedes_credit: Dict[str, str] = {}
+    supersedes_credit: Dict[str, Any] = {}
     landed_shas: set[str] = set()
     for item in verified:
         attested_by = item.get("attested_by_pr")
@@ -823,7 +804,7 @@ def replay_verified_commits(
         queued_shas: set[str] = {
             _item_commit_sha(it).lower() for it in items_to_replay if _item_commit_sha(it)
         }
-        required_superseder_shas: set[str] = set()
+        required_superseder_shas: set[str] = set(); folded_bundle_shas: set[str] = set()
         attempt_cap_deferred: List[str] = []
 
         def _filtered_external_later(target_sha: str) -> Sequence[Mapping[str, Any]]:
@@ -844,6 +825,7 @@ def replay_verified_commits(
             item = items_to_replay[idx]
             raw_sha = _item_commit_sha(item)
             norm_sha = raw_sha.lower()
+            if norm_sha in folded_bundle_shas: idx += 1; continue
             if max_replayed > 0:
                 if len(replayed) >= max_replayed:
                     break
@@ -878,9 +860,8 @@ def replay_verified_commits(
                 external_later_items_fn=_filtered_external_later if external_later_items_fn is not None else None,
                 pulled_superseder_out=pulled_superseders, base_conflict_set=base_conflict_set, reconcile_merge_back=check_convergence,
             )
-            credited_sup = supersedes_credit.get(raw_sha)
-            if credited_sup:
-                required_superseder_shas.add(str(credited_sup).strip().lower())
+            try_fold_same_issue_bundle_after_conflict(item, items_to_replay, idx, run_git, replayed, ejected, landed_shas, folded_bundle_shas, has_verified_evidence_fn=_has_verifiable_non_retroactive_evidence)
+            required_superseder_shas.update(s.lower() for s in _credit_shas_for(supersedes_credit, raw_sha))
             append_pulled_superseders_ordered(
                 items_to_replay, idx, raw_sha, pulled_superseders, queued_shas, order_map,
             )
@@ -921,7 +902,6 @@ def replay_verified_commits(
         )
     raise RuntimeError("Fail-Closed: supersedes ejections did not converge")
 
-
 def _run_git_cleanup(repo_dir: str, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
     """Run a teardown git command bounded by the active signal guard cleanup budget."""
     try:
@@ -930,7 +910,6 @@ def _run_git_cleanup(repo_dir: str, args: Sequence[str]) -> subprocess.Completed
         if "allow_during_cleanup" not in str(type_exc):
             raise
         return _run_git(repo_dir, args)
-
 
 def _rollback_staging_on_error(
     repo_dir: str,
@@ -959,7 +938,6 @@ def _rollback_staging_on_error(
             f"WARNING: staging rollback interrupted by exhausted cleanup budget for {staging_branch}: {exc}",
             file=sys.stderr,
         )
-
 
 def _restore_checkout_and_delete_staging(
     repo_dir: str,
