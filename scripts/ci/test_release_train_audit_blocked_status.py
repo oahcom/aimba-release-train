@@ -56,9 +56,17 @@ def _local_remote_run(bare: Path):
 
     def _runner(self_gh, args, *, input_text=None, cwd=None, env=None, timeout=None):
         argv = list(args)
-        if argv[:2] == ["gh", "api"] and len(argv) >= 3 and "/issues/" in str(argv[2]):
-            issue_num = int(str(argv[2]).rsplit("/", 1)[-1])
-            return json.dumps({"number": issue_num, "state": "open"})
+        if argv and argv[0] == "gh":
+            if argv[:2] == ["gh", "api"] and len(argv) >= 3 and "/issues/" in str(argv[2]):
+                issue_num = int(str(argv[2]).rsplit("/", 1)[-1])
+                return json.dumps({"number": issue_num, "state": "open"})
+            if argv[:2] == ["gh", "api"] and any("matching-refs/heads/release/" in str(a) for a in argv):
+                return json.dumps([[]])
+            if argv[:2] == ["gh", "api"] and any("/compare/" in str(a) for a in argv):
+                return json.dumps({"status": "identical", "ahead_by": 0, "behind_by": 0, "commits": []})
+            if argv[:3] == ["gh", "pr", "list"]:
+                return "[]"
+            raise AssertionError(f"unexpected gh call: {argv}")
         rewritten = [
             str(bare) if str(arg).startswith("https://github.com/") else arg
             for arg in argv

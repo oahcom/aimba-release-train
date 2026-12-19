@@ -94,11 +94,26 @@ def _read_proc_starttime(pid: int) -> int | None:
 
 def _pid_same_instance_alive(pid: int, expected_starttime: int | None) -> bool:
     try:
+        os.waitpid(pid, os.WNOHANG)
+    except (ChildProcessError, OSError):
+        pass
+    try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        rparen = stat.rfind(")")
+        if rparen >= 0:
+            fields = stat[rparen + 2 :].split()
+            if fields and fields[0] in ("Z", "X", "x"):
+                return False
+            if expected_starttime is not None:
+                return len(fields) > 19 and int(fields[19]) == expected_starttime
+    except (OSError, ValueError, IndexError):
+        return False
     if expected_starttime is None:
         return True
     cur = _read_proc_starttime(pid)

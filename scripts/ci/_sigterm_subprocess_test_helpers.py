@@ -37,7 +37,18 @@ def wait_for_json(path: Path, *, timeout: float = 10.0, poll: float = 0.03) -> d
     raise AssertionError(f"timed out waiting for valid JSON at {path}")
 
 
-def read_proc_starttime(pid: int) -> int | None:
+_DEAD_PROC_STATES = frozenset(("Z", "X", "x"))
+
+
+def _try_reap_child(pid: int) -> None:
+    try:
+        os.waitpid(pid, os.WNOHANG)
+    except (ChildProcessError, OSError):
+        pass
+
+
+def _read_proc_stat(pid: int) -> tuple[str, int, int] | None:
+    """Return `(state_char, pgid, starttime)` from `/proc/<pid>/stat`, or `None` if gone."""
     try:
         raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -49,20 +60,29 @@ def read_proc_starttime(pid: int) -> int | None:
     if len(fields) <= 19:
         return None
     try:
-        return int(fields[19], 10)
+        return fields[0], int(fields[2], 10), int(fields[19], 10)
     except ValueError:
         return None
 
 
+def read_proc_starttime(pid: int) -> int | None:
+    parsed = _read_proc_stat(pid)
+    return parsed[2] if parsed is not None else None
+
+
 def pid_still_same_instance(pid: int, starttime: int | None) -> bool:
+    _try_reap_child(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
-    cur_start = read_proc_starttime(pid)
-    if cur_start is None:
+    parsed = _read_proc_stat(pid)
+    if parsed is None:
+        return False
+    state_char, _pgid, cur_start = parsed
+    if state_char in _DEAD_PROC_STATES:
         return False
     if starttime is not None and cur_start != starttime:
         return False
@@ -70,47 +90,55 @@ def pid_still_same_instance(pid: int, starttime: int | None) -> bool:
 
 
 def pgid_living_pids(pgid: int) -> list[int]:
-    """Return any PIDs currently in `/proc` belonging to `pgid`."""
+    """Return any non-zombie PIDs currently in `/proc` belonging to `pgid`."""
     found: list[int] = []
-    for entry in Path("/proc").iterdir():
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return found
+    for entry in proc_root.iterdir():
         if not entry.name.isdigit():
             continue
-        try:
-            raw = (entry / "stat").read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        pid = int(entry.name, 10)
+        parsed = _read_proc_stat(pid)
+        if parsed is None:
             continue
-        rparen = raw.rfind(")")
-        if rparen == -1:
-            continue
-        fields = raw[rparen + 1 :].split()
-        if len(fields) <= 2:
-            continue
-        try:
-            proc_pgid = int(fields[2], 10)
-        except ValueError:
-            continue
-        if proc_pgid == pgid:
-            found.append(int(entry.name, 10))
+        state_char, proc_pgid, _starttime = parsed
+        if proc_pgid == pgid and state_char not in _DEAD_PROC_STATES:
+            found.append(pid)
     return found
 
 
 def assert_pid_dead(pid: int, *, timeout: float = 5.0) -> None:
     deadline = time.monotonic() + timeout
+    last_state: str | None = None
     while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except (ProcessLookupError, PermissionError):
+        _try_reap_child(pid)
+        parsed = _read_proc_stat(pid)
+        if parsed is not None:
+            last_state = parsed[0]
+            if last_state in _DEAD_PROC_STATES:
+                return
+        elif Path("/proc").is_dir():
             return
+        else:
+            try:
+                os.kill(pid, 0)
+            except (ProcessLookupError, PermissionError):
+                return
         time.sleep(0.03)
-    raise AssertionError(f"leaked live process detected: pid={pid}")
+    state_info = f" state={last_state}" if last_state is not None else ""
+    raise AssertionError(f"leaked live process detected: pid={pid}{state_info}")
 
 
 def assert_pgid_dead(pgid: int, *, timeout: float = 5.0) -> None:
     deadline = time.monotonic() + timeout
+    has_proc = Path("/proc").is_dir()
     while time.monotonic() < deadline:
         try:
             os.killpg(pgid, 0)
         except (ProcessLookupError, PermissionError):
+            return
+        if has_proc and not pgid_living_pids(pgid):
             return
         time.sleep(0.03)
     raise AssertionError(f"leaked live process group detected: pgid={pgid}")

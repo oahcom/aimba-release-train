@@ -73,7 +73,7 @@ class P12StatusSignalAndStalePidTests(unittest.TestCase):
             script = (
                 "import sys, time\n"
                 "from pathlib import Path\n"
-                f"sys.path.insert(0, { _CI_DIR!r })\n"
+                f"sys.path.insert(0, {_CI_DIR!r})\n"
                 "import release_train_status as rts\n"
                 f"with rts.train_status_scope({str(lock)!r}, status_file={str(status_path)!r}) as scope:\n"
                 "    scope.mark_running('release/2026-12-10', 'release/2026-12-11', phase='integrating')\n"
