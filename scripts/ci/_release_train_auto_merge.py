@@ -54,6 +54,11 @@ from scripts.ci._release_train_integration_helpers import (
     _is_valid_release_branch_date,
     parse_retroactive_attestation_commits,
 )
+from scripts.ci.check_pr_file_overlap import (
+    _default_fetch_overlap_refs,
+    inject_overlap_disposition_trailer,
+    validate_pr_file_overlap,
+)
 from scripts.ci.owner_gate_state import _GITHUB_WRITE_LOCK, RELEASE_BRANCH_RE, _normalize_graphql_pr
 from scripts.ci._release_train_diff_fingerprint import (
     MAX_OWNER_GATE_RUNS,
@@ -647,6 +652,8 @@ def maybe_auto_squash_merge(
     cycle_deadline: float | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
+    overlap_check_fn: Callable[..., Any] | None = None,
+    fetch_overlap_refs_fn: Callable[..., tuple[bool, str, str]] | None = None,
 ) -> AutoMergeResult:
     """Execute Fail-Closed head-SHA-pinned non-admin squash merge when ALL live gates pass."""
     _ = comments  # Fail-Closed: always refresh live comments via get_comments_fn.
@@ -869,6 +876,32 @@ def maybe_auto_squash_merge(
             )
             if stop_res is not None:
                 return stop_res
+            if overlap_check_fn is not None or repo_root is not None:
+                locked_base_ref = str(locked_pr.get("baseRefName") or active_release_branch or "").strip()
+                if RELEASE_BRANCH_RE.fullmatch(locked_base_ref):
+                    locked_labels = locked_pr.get("labels") or ()
+                    locked_body = str(locked_pr.get("body") or "")
+                    effective_pr_head = head_sha
+                    if overlap_check_fn is None and repo_root is not None:
+                        fetcher = fetch_overlap_refs_fn or _default_fetch_overlap_refs
+                        fetch_ok, fetched_pr_head, fetch_err = fetcher(
+                            repo_root, base_ref=locked_base_ref, pr_number=pr_number,
+                            head_sha=head_sha, expected_base_sha=locked_base_sha,
+                        )
+                        if not fetch_ok:
+                            return _refuse(pr_number, head_sha, f"file_overlap_guard_failed: failed to fetch overlap refs: {fetch_err}")
+                        if fetched_pr_head:
+                            effective_pr_head = fetched_pr_head
+                    overlap_res = (overlap_check_fn or validate_pr_file_overlap)(
+                        repo_root, base_ref=locked_base_ref, pr_head=effective_pr_head,
+                        labels=locked_labels, pr_body=locked_body,
+                    )
+                    if not getattr(overlap_res, "ok", False):
+                        overlap_reason = str(getattr(overlap_res, "reason", "") or "file overlap validation failed")
+                        return _refuse(pr_number, head_sha, f"file_overlap_guard_failed: {overlap_reason}")
+                    locked_merge_body = inject_overlap_disposition_trailer(
+                        locked_merge_body, str(getattr(overlap_res, "disposition", "") or "")
+                    )
             proc = run_merge_fn(cmd, input_text=locked_merge_body) if accepts_input else run_merge_fn(cmd)
     except Exception as exc:
         status = "transient_error" if _is_transient_error(exc) else "error"

@@ -54,6 +54,7 @@ try:
         eject_unbacked_supersedes_replays,
         emit_conflict_reconciliation_audit,
         partition_convergence_conflicts,
+        resolve_superseder_overlap_disposition,
         select_conflict_reconciliation_strategy,
     )
 except ImportError:  # pragma: no cover
@@ -72,6 +73,7 @@ except ImportError:  # pragma: no cover
         eject_unbacked_supersedes_replays,
         emit_conflict_reconciliation_audit,
         partition_convergence_conflicts,
+        resolve_superseder_overlap_disposition,
         select_conflict_reconciliation_strategy,
     )
 try:
@@ -457,12 +459,10 @@ def _try_reconcile_cherry_pick_conflict(
     if strategy is None:
         return None
     supersedes_sha = credit.get(sha, "")
+    overlap_disposition = resolve_superseder_overlap_disposition(supersedes_sha, later_items, pulled_local)
     reconciled_status = _apply_conflict_reconciliation(
-        sha,
-        unmerged_files,
-        strategy,
-        run_git,
-        supersedes_sha=supersedes_sha,
+        sha, unmerged_files, strategy, run_git,
+        supersedes_sha=supersedes_sha, overlap_disposition=overlap_disposition,
     )
     if reconciled_status is not None:
         if supersedes_sha and supersedes_credit_out is not None:

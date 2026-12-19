@@ -1502,6 +1502,7 @@ class TestWiringOwnerGateAndTurboHooks(unittest.TestCase):
                     merged_stdin.append(input_text),
                     subprocess.CompletedProcess(list(cmd), 0, stdout="merged", stderr=""),
                 )[1],
+                overlap_check_fn=lambda *_a, **_k: mock.Mock(ok=True, reason="ok", disposition=""),
                 **kw,
             )
 
@@ -1689,6 +1690,7 @@ class TestWiringOwnerGateAndTurboHooks(unittest.TestCase):
                     merged_stdin.append(input_text),
                     subprocess.CompletedProcess(list(cmd), 0, stdout="merged", stderr=""),
                 )[1],
+                overlap_check_fn=lambda *_a, **_k: mock.Mock(ok=True, reason="ok", disposition=""),
                 **kw,
             )
 
@@ -2080,6 +2082,7 @@ class TestWiringOwnerGateAndTurboHooks(unittest.TestCase):
                 get_pr_fn=_get_pr,
                 get_check_runs_fn=_get_check_runs,
                 run_merge_fn=_run_merge,
+                overlap_check_fn=lambda *_a, **_k: mock.Mock(ok=True, reason="ok", disposition=""),
                 **kw,
             )
 
@@ -2453,6 +2456,7 @@ class TestWiringOwnerGateAndTurboHooks(unittest.TestCase):
                     merged_prs.append(int(p["number"])),
                     subprocess.CompletedProcess(list(cmd), 0, stdout="merged", stderr=""),
                 )[1],
+                overlap_check_fn=lambda *_a, **_k: mock.Mock(ok=True, reason="ok", disposition=""),
                 **kw,
             )
 

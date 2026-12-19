@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, reopened, synchronize, edited, labeled, unlabeled, ready_for_review]
 
 permissions:
   contents: read
@@ -40,3 +41,23 @@ jobs:
         run: python3 scripts/ci/release_train_preflight.py --ci-contract-check
       - name: Run release-train unit & integration tests
         run: python3 -m pytest -q scripts/ci/ scripts/ops/
+
+  pr-file-overlap-guard:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Run PR file-overlap consolidation gate
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          GH_EVENT_PATH: ${{ github.event_path }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --quiet origin "+refs/heads/main:refs/remotes/origin/main" "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          python3 scripts/ci/check_pr_file_overlap.py --event-path "$GH_EVENT_PATH" --base-ref "${BASE_REF}"

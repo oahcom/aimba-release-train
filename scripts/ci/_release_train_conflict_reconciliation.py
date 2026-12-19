@@ -109,7 +109,9 @@ def select_conflict_reconciliation_strategy(
     if not cut_still_conflicts:
         matching_later = next((
             later for later in later_items
-            if matches_commit_sha_fn(
+            if _extract_overlap_disposition(later) != "merge"
+            and not _has_conflicting_overlap_disposition(later)
+            and matches_commit_sha_fn(
                 sha,
                 extract_superseded_refs_fn(later, run_git=run_git),
                 run_git=run_git,
@@ -124,6 +126,8 @@ def select_conflict_reconciliation_strategy(
             and (csha := _item_commit_sha(cand).lower())
             and is_hex40(csha)
             and csha != norm_sha
+            and _extract_overlap_disposition(cand) != "merge"
+            and not _has_conflicting_overlap_disposition(cand)
         ]
         if external_candidates:
             ext_known_shas = [
@@ -195,6 +199,7 @@ def apply_conflict_reconciliation(
     run_git: Callable[[Sequence[str]], Any],
     *,
     supersedes_sha: str = "",
+    overlap_disposition: str = "",
 ) -> Optional[str]:
     """Apply an ``"ours"`` reconciliation: keep HEAD content, drop this commit's conflicting hunks.
 
@@ -203,6 +208,15 @@ def apply_conflict_reconciliation(
     """
     # "theirs" no longer exists: the incoming commit is never a trusted source for a whole file.
     if strategy != "ours" or not unmerged_files:
+        return None
+    if str(overlap_disposition or "").strip().lower() == "merge":
+        emit_conflict_reconciliation_audit(
+            "conflict_reconciliation_merge_disposition_refused",
+            commit_sha=sha,
+            supersedes_commit=supersedes_sha or None,
+            overlap_disposition="merge",
+            reason="overlap:merge does not authorize dropping/evicting the older commit",
+        )
         return None
     if not _restore_paths_from_ref("HEAD", sorted(unmerged_files), run_git):
         return None
@@ -216,6 +230,8 @@ def apply_conflict_reconciliation(
         "supersedes_commit": supersedes_sha or None,
         "trigger": "verified_supersedes",
     }
+    if overlap_disposition:
+        drop_fields["overlap_disposition"] = overlap_disposition
     cached = run_git(["diff", "--cached", "--quiet"])
     if getattr(cached, "returncode", 1) == 0:
         skip = run_git(["cherry-pick", "--skip"])
@@ -448,6 +464,8 @@ def _extract_superseded_commit_refs(
     """Return superseded commit refs from un-forgeable review_evidence/digest-bound PR body."""
     if item.get("attested_by_pr") is not None or _is_retroactively_promoted(item):
         return ()
+    if _extract_overlap_disposition(item) == "merge" or _has_conflicting_overlap_disposition(item):
+        return ()
     review_evidence = item.get("review_evidence")
     item_sha = (str(item["commit"].get("sha") or "").strip() if isinstance(item.get("commit"), Mapping) else "") or ""
     if isinstance(review_evidence, Mapping):
@@ -472,6 +490,65 @@ def _extract_superseded_commit_refs(
                 for token in _HEX_PREFIX_RE.findall(match.lower()):
                     refs.append(token)
     return tuple(dict.fromkeys(refs))
+
+
+_OVERLAP_DISPOSITION_TRAILER_RE = re.compile(
+    r"(?im)^Aimba-Overlap-Disposition:\s*(merge|replace|revert-old)\s*$"
+)
+_VALID_OVERLAP_DISPOSITIONS = frozenset({"merge", "replace", "revert-old"})
+
+
+def _extract_overlap_dispositions_from_body(verified_body: str) -> Tuple[str, ...]:
+    if not verified_body:
+        return ()
+    try:
+        from scripts.ci._release_train_issue_bundle import _strip_markdown_code
+    except ImportError:  # pragma: no cover
+        from _release_train_issue_bundle import _strip_markdown_code  # type: ignore[no-redef]
+    stripped = _strip_markdown_code(verified_body)
+    return tuple(sorted({m.strip().lower() for m in _OVERLAP_DISPOSITION_TRAILER_RE.findall(stripped)}))
+
+
+def _resolve_overlap_disposition_sources(item: Mapping[str, Any]) -> Tuple[str, Tuple[str, ...]]:
+    item_sha = _item_commit_sha(item)
+    review_evidence = item.get("review_evidence")
+    ev_disp = ""
+    if isinstance(review_evidence, Mapping) and _evidence_matches_item(item, item_sha):
+        raw_disp = str(review_evidence.get("overlap_disposition") or "").strip().lower()
+        if raw_disp in _VALID_OVERLAP_DISPOSITIONS:
+            ev_disp = raw_disp
+    body_disps = _extract_overlap_dispositions_from_body(_extract_verified_pr_body(item, item_sha))
+    return ev_disp, body_disps
+
+
+def _has_conflicting_overlap_disposition(item: Mapping[str, Any]) -> bool:
+    ev_disp, body_disps = _resolve_overlap_disposition_sources(item)
+    return len(body_disps) > 1 or bool(ev_disp and body_disps and ev_disp != body_disps[0])
+
+
+def _extract_overlap_disposition(item: Mapping[str, Any]) -> str:
+    """Return single verified overlap disposition ('merge', 'replace', 'revert-old') or empty string."""
+    ev_disp, body_disps = _resolve_overlap_disposition_sources(item)
+    if len(body_disps) > 1 or (ev_disp and body_disps and ev_disp != body_disps[0]):
+        return ""
+    body_disp = body_disps[0] if body_disps else ""
+    return ev_disp or body_disp
+
+
+def resolve_superseder_overlap_disposition(
+    supersedes_sha: str,
+    later_items: Sequence[Mapping[str, Any]],
+    pulled_local: Sequence[Mapping[str, Any]] = (),
+) -> str:
+    """Return verified overlap_disposition for the matched superseder item, if any."""
+    norm_sup = str(supersedes_sha or "").strip().lower()
+    if not norm_sup:
+        return ""
+    matched_item = next(
+        (it for it in (*later_items, *pulled_local) if _item_commit_sha(it).lower() == norm_sup),
+        None,
+    )
+    return _extract_overlap_disposition(matched_item) if matched_item is not None else ""
 
 
 def _matches_commit_sha(

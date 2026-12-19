@@ -33,6 +33,8 @@ _ATTESTATION_OPEN_RE = re.compile(
 )
 _SUPERSEDES_HTML_RE = re.compile(r"<!--\s*aimba-supersedes-commit\s*:[\s\S]*?-->", re.IGNORECASE)
 _SUPERSEDES_TRAILER_RE = re.compile(r"(?im)^(?:Aimba-)?Supersedes-Commit:\s*\S.*$")
+_OVERLAP_DISPOSITION_TRAILER_RE = re.compile(r"(?im)^Aimba-Overlap-Disposition:\s*(?:merge|replace|revert-old)\s*$")
+_OVERLAP_REASON_TRAILER_RE = re.compile(r"(?im)^Aimba-Overlap-Reason:\s*\S.*$")
 
 
 def _norm_sha(value: Any) -> str:
@@ -478,6 +480,8 @@ def collect_squash_preserved_markers(repo_dir: str, base_sha: str, head_sha: str
             (_ATTESTATION_MARKER_RE, code_stripped),
             (_SUPERSEDES_HTML_RE, code_stripped),
             (_SUPERSEDES_TRAILER_RE, prose),
+            (_OVERLAP_DISPOSITION_TRAILER_RE, prose),
+            (_OVERLAP_REASON_TRAILER_RE, prose),
         ):
             for match in pat.findall(source):
                 text = match.strip()
