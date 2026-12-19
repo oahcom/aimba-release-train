@@ -197,9 +197,21 @@ print("{{}}")
 """,
     )
 
+    fake_git = fake_bin / "git"
+    _write_executable(
+        fake_git,
+        f"""#!{sys.executable}
+import sys
+sys.stderr.write("isolated fake git: clone disabled in SIGTERM sleep test\n")
+sys.exit(128)
+""",
+    )
+
     env = os.environ.copy()
     env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
     env["PYTHONUNBUFFERED"] = "1"
+    env["AIMBA_SYNC_REPO_DIR"] = str(tmp_path / "sync-repo")
+    env["AIMBA_GIT_REFERENCE_REPO"] = ""
     state_file = tmp_path / "turbo_state.json"
     lock_file = tmp_path / "turbo_rt.lock"
 
@@ -229,20 +241,26 @@ print("{{}}")
         assert proc.stdout is not None
         fd = proc.stdout.fileno()
         entered_sleep = False
+        buf = ""
         wait_deadline = time.monotonic() + 8.0
         while time.monotonic() < wait_deadline:
             if proc.poll() is not None:
                 break
             ready, _, _ = select.select([fd], [], [], 0.2)
             if ready:
-                line = proc.stdout.readline()
-                if line:
-                    captured.append(line)
-                    low = line.lower()
-                    if "sleep" in low or "idle" in low or "poll" in low or "240" in low:
-                        entered_sleep = True
+                chunk = os.read(fd, 4096).decode("utf-8", errors="replace")
+                if chunk:
+                    captured.append(chunk)
+                    buf += chunk
+                    while "\n" in buf:
+                        line, buf = buf.split("\n", 1)
+                        low = line.lower()
+                        if "sleep" in low or "idle" in low or "poll" in low or "240" in low:
+                            entered_sleep = True
+                            break
+                    if entered_sleep:
                         break
-        assert entered_sleep or proc.poll() is None, f"turbo exited early: rc={proc.poll()} out={''.join(captured)}"
+        assert entered_sleep, f"turbo did not enter sleep before SIGTERM: rc={proc.poll()} out={''.join(captured)}"
 
         t0 = time.monotonic()
         proc.send_signal(signal.SIGTERM)

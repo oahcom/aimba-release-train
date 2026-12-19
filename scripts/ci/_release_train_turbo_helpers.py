@@ -539,7 +539,12 @@ def _sanitize_error(exc: BaseException) -> str:
     return _safe_error(str(exc))
 
 
-def resolve_active_release_branch_for_cst_date(repo: str, cst_date: str) -> str:
+def resolve_active_release_branch_for_cst_date(
+    repo: str,
+    cst_date: str,
+    *,
+    gh_cli_factory: Optional[Callable[..., Any]] = None,
+) -> str:
     """Resolve active release branch for cst_date using carryover selection."""
     from scripts.ci.release_train_github import GitHubCLI
     from scripts.ci.release_train_phase2 import resolve_target_release_branch
@@ -548,7 +553,7 @@ def resolve_active_release_branch_for_cst_date(repo: str, cst_date: str) -> str:
         dt.date.fromisoformat(cst_date), dt.time(12, 0), tzinfo=ZoneInfo("Asia/Shanghai"),
     )
     sel = resolve_target_release_branch(
-        GitHubCLI(repo, dry_run=True),
+        (gh_cli_factory or GitHubCLI)(repo, dry_run=True),
         release_date=None,
         now=target_dt,
     )
@@ -695,11 +700,15 @@ def run_pre_cycle_governance_hooks(
             if not resolved_branch:
                 raise ValueError("resolve_branch_fn returned empty active_release_branch")
         elif ensure_repo_fn is None and main_sync_fn is None and owner_gate_fn is None:
-            resolved_branch = str(resolve_active_release_branch_for_cst_date(repo, cst_date) or "").strip()
+            resolved_branch = str(
+                resolve_active_release_branch_for_cst_date(repo, cst_date, gh_cli_factory=gh_cli_factory) or ""
+            ).strip()
             if not resolved_branch:
                 raise ValueError("carryover branch resolution returned empty active_release_branch")
         else:
             resolved_branch = fallback_branch
+    except (InterruptedError, RunCancelledError, UnreapedChildProcessError):
+        raise
     except Exception as exc:
         safe_err = _sanitize_error(exc)
         log_turbo_event("branch_resolve_error", branch=fallback_branch, error=type(exc).__name__)
@@ -726,8 +735,16 @@ def run_pre_cycle_governance_hooks(
     if sync_repo_dir is None and (ensure_repo_fn is not None or (run_main_sync and main_sync_fn is None) or (run_owner_gate and owner_gate_fn is None)):
         try:
             if ensure_repo_fn is None:
-                ensure_repo_fn = ensure_managed_target_repo
-            sync_repo_dir = ensure_repo_fn(repo)
+                if stop_requested_fn is not None:
+                    def _git_run(argv: Sequence[str], *, cwd: Any = None, timeout: Any = None, env: Any = None, **_kw: Any) -> subprocess.CompletedProcess[str]:
+                        return run_interruptible_subprocess(argv, timeout_seconds=timeout, cwd=cwd, env=env, stop_requested_fn=stop_requested_fn)
+                    sync_repo_dir = ensure_managed_target_repo(repo, run_fn=_git_run)
+                else:
+                    sync_repo_dir = ensure_managed_target_repo(repo)
+            else:
+                sync_repo_dir = ensure_repo_fn(repo)
+        except (InterruptedError, RunCancelledError, UnreapedChildProcessError):
+            raise
         except Exception as exc:
             safe_err = _sanitize_error(exc)
             summary["main_sync"] = {"action": "repo_init_failed", "error": safe_err}
