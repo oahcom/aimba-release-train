@@ -569,6 +569,9 @@ def _audit_with_isolation_slot_budget(
                 run_audit_fn, commit_shas, pending_auditable[len(commit_shas):],
             )
             cursor = len(commit_shas)
+            if not isolate_unverified and not (len(verified) + len(unverified) < len(commit_shas)):
+                if not all(isinstance(u, dict) and (u.get("structural_skip") or u.get("blocked_attestor")) for u in unverified):
+                    break
 
         partial_batch = len(commit_shas) < len(pending_auditable)
         cut_sha = commit_shas[-1] if partial_batch else None
