@@ -219,7 +219,7 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
         today, nxt = "release/2026-12-08", "release/2026-12-09"
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            bare, work, main_sha = _init_local_repo(root, create_today=None)
+            bare, work, main_sha = _init_local_repo(root, create_today=today)
             pr_sha = _add_pr_ref(bare, work, 201)
             db = root / "session.sqlite3"
             db.touch()
@@ -227,7 +227,7 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
                 number=201,
                 title="feat: test unapproved PR",
                 head_sha=pr_sha,
-                base_branch="main",
+                base_branch=today,
                 created_at="2026-12-08T00:00:00Z",
                 labels=[rt.READY_LABEL],
                 checks={c: "success" for c in rt.REQUIRED_CHECKS},
@@ -254,7 +254,7 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
                 mock.patch("scripts.ci.pr_owner_gate.resolve_impacted_owners", return_value=(["B"], "A")),
                 mock.patch("scripts.ci.pr_owner_gate.verify_all_owner_approvals", return_value=denied_decision),
                 mock.patch.object(rt.GitHubCLI, "_run", new=_make_local_remote_run(bare)),
-                mock.patch.object(rt.GitHubCLI, "branch_exists", return_value=False),
+                mock.patch.object(rt.GitHubCLI, "branch_exists", side_effect=lambda br: br == today),
                 mock.patch.object(rt.GitHubCLI, "list_ready_prs", return_value=[cand_pr]),
                 mock.patch.object(rt.GitHubCLI, "set_branch_lock", return_value=None),
                 mock.patch.object(rt.GitHubCLI, "reconcile_main_protection", return_value=None),
@@ -291,13 +291,13 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
             self.assertEqual(result["approval_status"], "missing_owner_approval")
             self.assertEqual(result["main_after"], main_sha)
             self.assertEqual(ensure_calls, [])
-            self.assertEqual(protection_calls, [])
+            self.assertNotIn(nxt, [br for br, _ in protection_calls])
 
     def test_promoted_true_creates_and_protects_next_branch(self) -> None:
         today, nxt = "release/2026-12-08", "release/2026-12-09"
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            bare, work, main_sha = _init_local_repo(root, create_today=None)
+            bare, work, main_sha = _init_local_repo(root, create_today=today)
             pr_sha = _add_pr_ref(bare, work, 202)
             db = root / "session.sqlite3"
             db.touch()
@@ -305,7 +305,7 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
                 number=202,
                 title="feat: approved PR",
                 head_sha=pr_sha,
-                base_branch="main",
+                base_branch=today,
                 created_at="2026-12-08T00:00:00Z",
                 labels=[rt.READY_LABEL],
                 checks={c: "success" for c in rt.REQUIRED_CHECKS},
@@ -350,7 +350,7 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
                 mock.patch("scripts.ci.pr_owner_gate.resolve_impacted_owners", return_value=(["B"], "A")),
                 mock.patch("scripts.ci.pr_owner_gate.verify_all_owner_approvals", return_value=approved_decision),
                 mock.patch.object(rt.GitHubCLI, "_run", new=_make_local_remote_run(bare)),
-                mock.patch.object(rt.GitHubCLI, "branch_exists", return_value=False),
+                mock.patch.object(rt.GitHubCLI, "branch_exists", side_effect=lambda br: br == today),
                 mock.patch.object(rt.GitHubCLI, "list_ready_prs", return_value=[cand_pr]),
                 mock.patch.object(rt.GitHubCLI, "set_branch_lock", return_value=None),
                 mock.patch.object(rt.GitHubCLI, "reconcile_main_protection", return_value=None),
@@ -401,7 +401,7 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
         today, nxt = "release/2026-12-08", "release/2026-12-09"
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            bare, work, main_sha = _init_local_repo(root, create_today=None)
+            bare, work, main_sha = _init_local_repo(root, create_today=today)
             pr_sha = _add_pr_ref(bare, work, 203)
             db = root / "session.sqlite3"
             db.touch()
@@ -409,7 +409,7 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
                 number=203,
                 title="feat: historical catch-up PR",
                 head_sha=pr_sha,
-                base_branch="main",
+                base_branch=today,
                 created_at="2026-12-08T23:30:00Z",
                 labels=[rt.READY_LABEL],
                 checks={c: "success" for c in rt.REQUIRED_CHECKS},
@@ -452,7 +452,7 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
                 mock.patch("scripts.ci.pr_owner_gate.resolve_impacted_owners", return_value=(["B"], "A")),
                 mock.patch("scripts.ci.pr_owner_gate.verify_all_owner_approvals", return_value=approved_decision),
                 mock.patch.object(rt.GitHubCLI, "_run", new=_make_local_remote_run(bare)),
-                mock.patch.object(rt.GitHubCLI, "branch_exists", return_value=False),
+                mock.patch.object(rt.GitHubCLI, "branch_exists", side_effect=lambda br: br == today),
                 mock.patch.object(rt.GitHubCLI, "list_ready_prs", return_value=[cand_pr]),
                 mock.patch.object(rt.GitHubCLI, "set_branch_lock", return_value=None),
                 mock.patch.object(rt.GitHubCLI, "reconcile_main_protection", return_value=None),

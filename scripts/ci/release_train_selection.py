@@ -166,12 +166,18 @@ def select_eligible_prs(
     issue_verifier: Optional[Callable[[int], Tuple[bool, str]]] = None,
     repo_name: str = "",
     trusted_hotfix_prs: frozenset[int] = frozenset(),
+    allowed_base_branches: Optional[Sequence[str]] = None,
 ) -> Tuple[List[CandidatePR], List[Tuple[int, str]]]:
     eligible: List[CandidatePR] = []
     skipped: List[Tuple[int, str]] = []
+    allowed_bases: Optional[frozenset[str]] = None if allowed_base_branches is None else frozenset(str(b).strip() for b in allowed_base_branches if str(b).strip())
     for pr in sort_prs_with_p0_hotfix(prs, trusted_hotfix_prs=trusted_hotfix_prs):
         if pr.is_draft:
             skipped.append((pr.number, "draft"))
+            continue
+        if allowed_bases is not None and (pr.base_branch or "").strip() not in allowed_bases:
+            detail = f"only {', '.join(sorted(allowed_bases))} allowed" if allowed_bases else "no active release branch"
+            skipped.append((pr.number, f"disallowed base branch: {pr.base_branch!r} ({detail})"))
             continue
         blocked = [lb for lb in pr.labels if lb in BLOCKING_LABELS]
         if blocked:
