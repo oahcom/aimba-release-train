@@ -43,6 +43,20 @@ def _calc_depth(node: ast.AST, current: int = 0) -> int:
     return best
 
 
+def _iter_scoped_functions(node: ast.AST, scope: Tuple[str, ...] = ()) -> List[Tuple[str, ast.AST]]:
+    found: List[Tuple[str, ast.AST]] = []
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, ast.ClassDef):
+            found.extend(_iter_scoped_functions(child, (*scope, child.name)))
+        elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            qualname = ".".join((*scope, child.name))
+            found.append((qualname, child))
+            found.extend(_iter_scoped_functions(child, (*scope, child.name)))
+        else:
+            found.extend(_iter_scoped_functions(child, scope))
+    return found
+
+
 def _git(cwd: Path, *args: str) -> str:
     proc = subprocess.run(
         ["git", *args],
@@ -60,8 +74,11 @@ class TestProductionLineBudgetsAndExports(unittest.TestCase):
     def test_repo_net_zero_sloc_file_count_and_cc_ratchet(self) -> None:
         budget = json.loads((_CI_DIR / "config" / "complexity-budget.json").read_text(encoding="utf-8"))
         prod_files = sorted(
-            p for p in _CI_DIR.glob("*.py")
-            if not p.name.startswith("test_") and not p.name.startswith("_test_")
+            p for p in _CI_DIR.rglob("*.py")
+            if "__pycache__" not in p.relative_to(_CI_DIR).parts
+            and not p.name.startswith("test_")
+            and not p.name.startswith("_test_")
+            and not p.name.endswith(("_test_helpers.py", "_test_support.py"))
         )
         self.assertLessEqual(len(prod_files), budget["prod_file_count"], f"Production file count {len(prod_files)} > {budget['prod_file_count']}")
         total_sloc = 0
@@ -71,17 +88,17 @@ class TestProductionLineBudgetsAndExports(unittest.TestCase):
         cc_ratchet, depth_ratchet = budget["function_cc_ratchet"], budget["function_depth_ratchet"]
         for py in prod_files:
             src = py.read_text(encoding="utf-8")
+            rel_path = py.relative_to(_CI_DIR).as_posix()
             total_sloc += sum(1 for ln in src.splitlines() if (s := ln.strip()) and not s.startswith("#"))
-            for n in ast.walk(ast.parse(src, filename=str(py))):
-                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    key = f"{py.name}:{n.name}"
-                    cc, depth = _calc_cc(n), _calc_depth(n)
-                    cc_lim = int(cc_ratchet.get(key, max_cc))
-                    d_lim = int(depth_ratchet.get(key, max_depth))
-                    if cc > cc_lim:
-                        cc_violations.append((key, cc, cc_lim))
-                    if depth > d_lim:
-                        depth_violations.append((key, depth, d_lim))
+            for qualname, n in _iter_scoped_functions(ast.parse(src, filename=str(py))):
+                key = f"{rel_path}:{qualname}"
+                cc, depth = _calc_cc(n), _calc_depth(n)
+                cc_lim = int(cc_ratchet.get(key, max_cc))
+                d_lim = int(depth_ratchet.get(key, max_depth))
+                if cc > cc_lim:
+                    cc_violations.append((key, cc, cc_lim))
+                if depth > d_lim:
+                    depth_violations.append((key, depth, d_lim))
         self.assertLessEqual(total_sloc, budget["prod_total_sloc"], f"Production SLOC {total_sloc} > {budget['prod_total_sloc']}")
         self.assertEqual(cc_violations, [], f"Function CC ratchet violations: {cc_violations}")
         self.assertEqual(depth_violations, [], f"Function depth ratchet violations: {depth_violations}")

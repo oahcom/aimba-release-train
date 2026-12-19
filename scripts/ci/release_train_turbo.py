@@ -690,9 +690,11 @@ class TurboSupervisor:
             return "stop_requested", 0.0
         if should_retry_immediately(outcome, has_tx_checkpoint=post_tx, remaining_eligible_prs=post_identity.eligible_prs):
             self._transient_streak = 0
+            self._stall_breaker.reset()
             return "partial_batch_immediate", 0.0
         if outcome.retry_class != "blocked_transient" and (outcome.summary.get("ejected_prs") or ()) and post_identity != identity and post_identity.eligible_prs:
             self._transient_streak = 0
+            self._stall_breaker.reset()
             return "ejected_rescan_immediate", 0.0
         if outcome.retry_class == "blocked_transient":
             stalled = self._check_same_state_stall(outcome, post_identity)

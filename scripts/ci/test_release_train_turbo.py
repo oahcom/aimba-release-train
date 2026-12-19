@@ -1141,5 +1141,92 @@ class TestReleaseTrainTurboSupervisor(unittest.TestCase):
         self.assertFalse(sup._stall_breaker.tripped)
         self.assertIsNone(sup._last_blocked_identity)
 
+    def test_41_stall_breaker_threshold_env_clamping_and_invalid_fallback(self) -> None:
+        env_key = turbo.STALL_BREAKER_THRESHOLD_ENV
+        self.assertEqual(turbo.SameStateStallBreaker(env={}).threshold, 2)
+        self.assertEqual(turbo.SameStateStallBreaker(env={env_key: ""}).threshold, 2)
+        self.assertEqual(turbo.SameStateStallBreaker(env={env_key: "0"}).threshold, 1)
+        self.assertEqual(turbo.SameStateStallBreaker(env={env_key: "-5"}).threshold, 1)
+        self.assertEqual(turbo.SameStateStallBreaker(env={env_key: "11"}).threshold, 10)
+        self.assertEqual(turbo.SameStateStallBreaker(env={env_key: "999"}).threshold, 10)
+        self.assertEqual(turbo.SameStateStallBreaker(env={env_key: "4"}).threshold, 4)
+        for bad in ("abc", "2.5", "NaN", "none", "1e2"):
+            with self.subTest(bad=bad):
+                self.assertEqual(turbo.SameStateStallBreaker(env={env_key: bad}).threshold, 2)
+        self.assertEqual(turbo.SameStateStallBreaker(threshold=0).threshold, 1)
+        self.assertEqual(turbo.SameStateStallBreaker(threshold=50).threshold, 10)
+
+    def test_42_stall_breaker_exempt_blockers_never_trip(self) -> None:
+        for blocker_kind in ("ci_timeout", "rate_limit", "lock_contention"):
+            with self.subTest(blocker_kind=blocker_kind):
+                payload = json.dumps({
+                    "status": "blocked",
+                    "promoted": False,
+                    "retry_class": "blocked_transient",
+                    "retry_after_seconds": 90,
+                    "blocker_kind": blocker_kind,
+                    "blocking_reason": f"transient {blocker_kind}",
+                })
+                sup = self._make_sup(lambda _c, _d, p=payload: (2, p, ""), lambda _d: _id())
+                for _ in range(3):
+                    action, _delay = sup.run_once()
+                    self.assertEqual(action, f"backoff_transient:{blocker_kind}")
+                self.assertEqual(sup._stall_breaker.streak, 0)
+                self.assertFalse(sup._stall_breaker.tripped)
+                self.assertIsNone(sup._last_blocked_identity)
+
+    def test_43_stall_breaker_resets_on_partial_batch_and_ejected_rescan(self) -> None:
+        transient_payload = json.dumps({
+            "status": "blocked",
+            "promoted": False,
+            "retry_class": "blocked_transient",
+            "retry_after_seconds": 120,
+            "blocker_kind": "transient_replay_blocked",
+            "blocking_reason": "same transient conflict",
+        })
+        partial_payload = json.dumps({
+            "status": "blocked",
+            "promoted": False,
+            "partial_batch": True,
+            "retry_class": "progress",
+            "retry_after_seconds": 0,
+            "blocker_kind": "none",
+        })
+        responses = iter([(2, transient_payload, ""), (0, partial_payload, ""), (2, transient_payload, "")])
+        sup = self._make_sup(lambda _c, _d: next(responses), lambda _d: _id())
+        self.assertEqual(sup.run_once(), ("backoff_transient:transient_replay_blocked", 60.0))
+        self.assertEqual(sup._stall_breaker.streak, 1)
+        self.assertEqual(sup.run_once(), ("partial_batch_immediate", 0.0))
+        self.assertEqual(sup._stall_breaker.streak, 0)
+        self.assertIsNone(sup._stall_breaker.last_fp)
+        self.assertEqual(sup.run_once(), ("backoff_transient:transient_replay_blocked", 60.0))
+        self.assertFalse(sup._stall_breaker.tripped)
+
+        ejected_payload = json.dumps({
+            "status": "blocked",
+            "promoted": False,
+            "retry_class": "blocked_permanent",
+            "retry_after_seconds": 120,
+            "blocker_kind": "ejected_prs",
+            "ejected_prs": [{"pr_number": 101, "transient": False}],
+        })
+        ids = iter([
+            _id(prs=(101, 102)),
+            _id(prs=(101, 102)),
+            _id(prs=(101, 102)),
+            _id(prs=(102,)),
+            _id(prs=(102,)),
+            _id(prs=(102,)),
+        ])
+        responses2 = iter([(2, transient_payload, ""), (2, ejected_payload, ""), (2, transient_payload, "")])
+        sup2 = self._make_sup(lambda _c, _d: next(responses2), lambda _d: next(ids))
+        self.assertEqual(sup2.run_once(), ("backoff_transient:transient_replay_blocked", 60.0))
+        self.assertEqual(sup2._stall_breaker.streak, 1)
+        self.assertEqual(sup2.run_once(), ("ejected_rescan_immediate", 0.0))
+        self.assertEqual(sup2._stall_breaker.streak, 0)
+        self.assertIsNone(sup2._stall_breaker.last_fp)
+        self.assertEqual(sup2.run_once(), ("backoff_transient:transient_replay_blocked", 60.0))
+        self.assertFalse(sup2._stall_breaker.tripped)
+
 if __name__ == "__main__":
     unittest.main()
