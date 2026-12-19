@@ -526,5 +526,97 @@ class TestSupersedesMergeBackConflict(unittest.TestCase):
             mt_conflict, mt_files = merge_tree_conflicts(release_tip, "HEAD", run_git)
             self.assertFalse(mt_conflict, f"expected clean merge-tree, got {mt_files}")
 
+    def test_supersedes_credit_out_none_reconciles_without_silent_rollback(self) -> None:
+        """Calling reconcile_post_replay_merge_back_conflict with supersedes_credit_out=None
+        must still resolve supersedes_sha via internal credit_map and reconcile cleanly.
+        """
+        with tempfile.TemporaryDirectory(prefix="art-mb-credit-none-") as td:
+            repo = Path(td)
+            _init_repo(repo)
+            base_sha = _commit(
+                repo,
+                {"clean_keep.py": "keep0\n", "test_lifecycle.py": "v0\n"},
+                "chore: base",
+            )
+            _git_ok(repo, "checkout", "-b", "release/2026-12-19", base_sha)
+            sha_a = _commit(
+                repo,
+                {"clean_keep.py": "keep-a\n", "test_lifecycle.py": "v1-a\n"},
+                "feat: A (#921)",
+            )
+            _commit(repo, {"test_lifecycle.py": "v2-4376\n"}, "fix: overwrite (#4376)")
+            sha_b = _commit(
+                repo,
+                {"docs/audit_note.md": "pure doc reconciliation\n"},
+                "docs: reconcile A (#922)",
+            )
+            release_tip = sha_b
+
+            _git_ok(repo, "checkout", "-B", "staging", base_sha)
+            prev_head = _commit(repo, {"main_only.py": "m1\n"}, "chore: main diverges")
+            _git_ok(repo, "cherry-pick", sha_a)
+            cur_head = _git_ok(repo, "rev-parse", "HEAD")
+            run_git = lambda args: _git(repo, *args)
+
+            item_b = _verified_superseder_item(922, sha_b, sha_a, "docs: reconcile A (#922)")
+            status = reconcile_post_replay_merge_back_conflict(
+                sha_a,
+                prev_head,
+                cur_head,
+                [item_b],
+                release_tip,
+                run_git,
+                merge_tree_conflicts_fn=merge_tree_conflicts,
+                supersedes_credit_out=None,
+            )
+            self.assertEqual(status, "replayed")
+            self.assertNotEqual(_git_ok(repo, "rev-parse", "HEAD"), cur_head)
+            self.assertEqual((repo / "clean_keep.py").read_text(encoding="utf-8"), "keep-a\n")
+            self.assertEqual((repo / "test_lifecycle.py").read_text(encoding="utf-8"), "v0\n")
+            mt_conflict, mt_files = merge_tree_conflicts(release_tip, "HEAD", run_git)
+            self.assertFalse(mt_conflict, f"expected clean merge-tree, got {mt_files}")
+
+    def test_fail_closed_non_doc_disjoint_code_pr_cannot_bypass_pure_doc_branch(self) -> None:
+        """Fail-Closed: a disjoint non-doc code PR (e.g. scripts/unrelated_tool.py) declaring
+        Aimba-Supersedes-Commit: <A> must NOT bypass the pure-doc branch when it does not touch F.
+        """
+        with tempfile.TemporaryDirectory(prefix="art-mb-nondoc-") as td:
+            repo = Path(td)
+            _init_repo(repo)
+            base_sha = _commit(
+                repo,
+                {"clean_keep.py": "keep0\n", "test_lifecycle.py": "v0\n"},
+                "chore: base",
+            )
+            _git_ok(repo, "checkout", "-b", "release/2026-12-19", base_sha)
+            sha_a = _commit(
+                repo,
+                {"clean_keep.py": "keep-a\n", "test_lifecycle.py": "v1-a\n"},
+                "feat: A (#931)",
+            )
+            _commit(repo, {"test_lifecycle.py": "v2-later\n"}, "fix: overwrite (#932)")
+            sha_b = _commit(
+                repo,
+                {"scripts/unrelated_tool.py": "print('unrelated')\n"},
+                "feat: unrelated code PR claiming supersedes A (#933)",
+            )
+            release_tip = sha_b
+
+            _git_ok(repo, "checkout", "-B", "staging", base_sha)
+            run_git = lambda args: _git(repo, *args)
+
+            item_a = {"pr_number": 931, "commit": {"sha": sha_a}}
+            item_b = _verified_superseder_item(933, sha_b, sha_a, "feat: unrelated code PR (#933)")
+            replayed, ejected = replay_verified_commits(
+                [item_a, item_b],
+                run_git,
+                convergence_ref=release_tip,
+            )
+            self.assertEqual([r["pr_number"] for r in replayed], [933])
+            self.assertEqual(len(ejected), 1)
+            self.assertEqual(ejected[0]["number"], 931)
+            self.assertIn("merge_back_conflict_with_release_branch", ejected[0]["reason"])
+            self.assertIn("test_lifecycle.py", ejected[0]["reason"])
+
 if __name__ == "__main__":
     unittest.main()

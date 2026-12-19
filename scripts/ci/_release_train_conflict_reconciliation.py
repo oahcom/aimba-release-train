@@ -69,6 +69,7 @@ def select_conflict_reconciliation_strategy(
     external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
     pulled_superseder_out: Optional[List[Mapping[str, Any]]] = None,
     head_ref: str = "HEAD",
+    current_item: Optional[Mapping[str, Any]] = None,
 ) -> Optional[str]:
     """Return ``"ours"`` only for a conflict covered by a verified supersedes claim.
 
@@ -242,6 +243,30 @@ def apply_conflict_reconciliation(
 
 
 
+def _is_pure_doc_path(rel_path: str) -> bool:
+    norm = str(rel_path or "").strip().replace("\\", "/")
+    return bool(norm) and (norm.startswith("docs/") or norm.lower().endswith((".md", ".txt", ".rst")))
+
+
+def _has_later_convergence_overwrite(
+    sha: str,
+    convergence_ref: str,
+    target_paths: Collection[str],
+    run_git: Callable[[Sequence[str]], Any],
+) -> bool:
+    for rel_path in sorted(target_paths):
+        proc = run_git(["rev-list", "--count", f"{sha}..{convergence_ref}", "--", rel_path])
+        if getattr(proc, "returncode", 1) != 0:
+            return False
+        try:
+            count = int(str(getattr(proc, "stdout", "") or "").strip())
+        except ValueError:
+            return False
+        if count < 1:
+            return False
+    return True
+
+
 def reconcile_post_replay_merge_back_conflict(
     sha: str,
     prev_head: str,
@@ -257,6 +282,7 @@ def reconcile_post_replay_merge_back_conflict(
     external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
     pulled_superseder_out: Optional[List[Mapping[str, Any]]] = None,
     base_conflict_set: Optional[Collection[str]] = None,
+    current_item: Optional[Mapping[str, Any]] = None,
 ) -> str:
     """Reconcile incremental post-replay merge-back conflicts covered by verified supersedes."""
     if not convergence_ref or not prev_head or not cur_head or not sha:
@@ -281,7 +307,8 @@ def reconcile_post_replay_merge_back_conflict(
     target_paths = new_conflict_files & _changed_files_for_commit("HEAD", run_git)
     if not target_paths:
         return "replayed"
-    prev_credit = supersedes_credit_out.get(sha) if supersedes_credit_out is not None else None
+    credit_map: Dict[str, str] = supersedes_credit_out if supersedes_credit_out is not None else {}
+    prev_credit = credit_map.get(sha)
     prev_pulled_len = len(pulled_superseder_out) if pulled_superseder_out is not None else 0
     strategy = select_conflict_reconciliation_strategy(
         sha,
@@ -290,12 +317,13 @@ def reconcile_post_replay_merge_back_conflict(
         convergence_ref,
         run_git,
         merge_tree_conflicts_fn=merge_tree_conflicts_fn,
-        extract_superseded_refs_fn=extract_superseded_refs_fn or _extract_superseded_commit_refs,
-        matches_commit_sha_fn=matches_commit_sha_fn or _matches_commit_sha,
-        supersedes_credit_out=supersedes_credit_out,
+        extract_superseded_refs_fn=extract_fn,
+        matches_commit_sha_fn=match_fn,
+        supersedes_credit_out=credit_map,
         external_later_items_fn=external_later_items_fn,
         pulled_superseder_out=pulled_superseder_out,
         head_ref=prev_head,
+        current_item=current_item,
     )
     if strategy != "ours":
         return "replayed"
@@ -303,19 +331,27 @@ def reconcile_post_replay_merge_back_conflict(
     def _rollback(*, reset_git: bool = True) -> str:
         if reset_git:
             run_git(["reset", "--hard", cur_head])
-        if supersedes_credit_out is not None:
-            if prev_credit is None:
-                supersedes_credit_out.pop(sha, None)
-            else:
-                supersedes_credit_out[sha] = prev_credit
+        if prev_credit is None:
+            credit_map.pop(sha, None)
+        else:
+            credit_map[sha] = prev_credit
         if pulled_superseder_out is not None:
             del pulled_superseder_out[prev_pulled_len:]
         return "replayed"
 
-    supersedes_sha = (supersedes_credit_out or {}).get(sha, "")
+    supersedes_sha = credit_map.get(sha, "")
     sup_files = _changed_files_for_commit(supersedes_sha, run_git) if supersedes_sha else set()
     victim_orig_files = _changed_files_for_commit(sha, run_git)
-    if not supersedes_sha or (not target_paths.issubset(sup_files) and bool(sup_files & victim_orig_files)):
+    if not supersedes_sha or not sup_files or not victim_orig_files:
+        return _rollback(reset_git=False)
+    direct_cover = target_paths.issubset(sup_files)
+    pure_doc_cover = (
+        not direct_cover
+        and not (sup_files & victim_orig_files)
+        and all(_is_pure_doc_path(p) for p in sup_files)
+        and _has_later_convergence_overwrite(sha, convergence_ref, target_paths, run_git)
+    )
+    if not (direct_cover or pure_doc_cover):
         return _rollback(reset_git=False)
 
     def _cherry_pick_conflicts_on(target_ref: str) -> Optional[set[str]]:

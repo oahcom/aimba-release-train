@@ -600,7 +600,7 @@ def _replay_commit_into(
         status = reconcile_post_replay_merge_back_conflict(
             _item_commit_sha(item), prev_head, cur_sha, later_items, convergence_ref, run_git,
             merge_tree_conflicts_fn=merge_tree_conflicts, supersedes_credit_out=supersedes_credit,
-            external_later_items_fn=external_later_items_fn, pulled_superseder_out=pulled_superseder_out, base_conflict_set=base_conflict_set)
+            external_later_items_fn=external_later_items_fn, pulled_superseder_out=pulled_superseder_out, base_conflict_set=base_conflict_set, current_item=item)
         cur_sha = _read_head_hex40(run_git) if status == "replayed" else ""
     if status == "replayed":
         rec = dict(item)
