@@ -454,13 +454,13 @@ class TestSupersedesMergeBackConflict(unittest.TestCase):
                     commit_order={sha_a: 0, sha_b: 1},
                 )
 
-            self.assertEqual(ejected, [], f"unexpected ejections: {ejected}")
-            self.assertEqual([r["pr_number"] for r in replayed], [901, 4388])
-            self.assertEqual((repo / "clean_keep.py").read_text(encoding="utf-8"), "keep-from-a\n")
+            # P1-1: Disjoint pure-doc PR touching only docs/report.md MUST fail closed and cannot drop
+            # real code conflict hunks from test_lifecycle.py.
+            self.assertEqual([e["number"] for e in ejected], [901])
+            self.assertIn("merge_back_conflict_with_release_branch", ejected[0]["reason"])
+            self.assertEqual([r["pr_number"] for r in replayed], [])
+            self.assertEqual((repo / "clean_keep.py").read_text(encoding="utf-8"), "keep-base\n")
             self.assertEqual((repo / "test_lifecycle.py").read_text(encoding="utf-8"), "v0\n")
-            self.assertEqual((repo / "docs/report.md").read_text(encoding="utf-8"), "reconciliation report for A\n")
-            mt_conflict, mt_files = merge_tree_conflicts(release_tip, "HEAD", run_git)
-            self.assertFalse(mt_conflict, f"expected clean merge-tree, got {mt_files}")
 
     def test_pass2_isolation_preserves_reconciled_supersedes_pair_when_unrelated_commit_conflicts(self) -> None:
         """P1: When Pass 1 reconciles an independent-superseder pair (A, B) and an unrelated commit C

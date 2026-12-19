@@ -198,6 +198,10 @@ def _validate_evidence_sessions_and_digests(obj: dict[str, Any]) -> tuple[str, s
     return worker, reviewer1, reviewer2
 
 
+def _attach_supersedes_and_body_sha(obj: dict[str, Any], payload: dict[str, str | int | list[str]]) -> None:
+    _attach_supersedes_and_body_sha(obj, payload)
+
+
 def _extract_evidence(comments: list[str], head_sha: str,
                       number: int) -> dict[str, str | int]:
     matching: list[dict[str, Any]] = []
@@ -229,7 +233,7 @@ def _extract_evidence(comments: list[str], head_sha: str,
         raise GateError(first_error or "EVIDENCE_MISSING")
     obj = matching[0]
     _optional = {
-        "supersedes_commits", "schema_version",
+        "supersedes_commits", "schema_version", "pr_body_sha256", "verified_pr_body_sha256",
         "reviewer_1_reply_sha256", "reviewer_2_reply_sha256",
         "review_provider", "reviewer_1_provider", "reviewer_2_provider",
     }
@@ -241,7 +245,7 @@ def _extract_evidence(comments: list[str], head_sha: str,
     if obj["verdict"].upper() != "APPROVE_2X":
         raise GateError("EVIDENCE_VERDICT_INVALID")
     worker, reviewer1, reviewer2 = _validate_evidence_sessions_and_digests(obj)
-    payload: dict[str, str | int] = {
+    payload: dict[str, str | int | list[str]] = {
         "head_ref_oid": head_sha,
         "worker_session": worker,
         "reviewer_1": reviewer1,
@@ -254,6 +258,14 @@ def _extract_evidence(comments: list[str], head_sha: str,
         val = obj.get(key)
         if isinstance(val, str) and val.strip():
             payload[key] = val.strip()
+    raw_sup = obj.get("supersedes_commits")
+    if isinstance(raw_sup, list) and raw_sup:
+        payload["supersedes_commits"] = [str(x).strip().lower() for x in raw_sup if str(x or "").strip()]
+    body_sha = str(obj.get("verified_pr_body_sha256") or obj.get("pr_body_sha256") or "").strip().lower()
+    if body_sha:
+        if not re.fullmatch(r"[0-9a-f]{64}", body_sha):
+            raise GateError("EVIDENCE_PR_BODY_SHA256_INVALID")
+        payload["pr_body_sha256"] = body_sha
     return payload
 
 

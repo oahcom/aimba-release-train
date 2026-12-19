@@ -24,6 +24,56 @@ def emit_conflict_reconciliation_audit(event: str, **fields: Any) -> None:
         file=sys.stderr,
     )
 
+def _record_supersedes_credit(credit: Optional[Dict[str, Any]], victim_sha: str, superseder_sha: str) -> None:
+    """Record superseder_sha under victim_sha without overwriting earlier credited superseders."""
+    if credit is None or not victim_sha or not superseder_sha:
+        return
+    existing = credit.get(victim_sha)
+    if existing is None:
+        credit[victim_sha] = {superseder_sha}
+    elif isinstance(existing, set):
+        existing.add(superseder_sha)
+    elif isinstance(existing, (list, tuple, frozenset)):
+        credit[victim_sha] = set(existing) | {superseder_sha}
+    else:
+        credit[victim_sha] = {str(existing), superseder_sha}
+
+
+
+def _snapshot_credit(credit: Optional[Mapping[str, Any]], sha: str) -> Any:
+    raw = credit.get(sha) if credit is not None else None
+    if isinstance(raw, set):
+        return set(raw)
+    if isinstance(raw, list):
+        return list(raw)
+    return raw
+
+
+def _pick_superseder_sha(credit: Optional[Mapping[str, Any]], sha: str, prev_credit: Any) -> str:
+    cur = _credit_shas_for(credit or {}, sha)
+    prev = {str(x).strip() for x in (prev_credit if isinstance(prev_credit, (set, list, tuple, frozenset)) else ([prev_credit] if prev_credit else []))}
+    return next(iter(sorted((cur - prev) or cur)), "")
+
+
+def _normalize_credit_map(supersedes_credit: Mapping[str, Any]) -> Dict[str, set[str]]:
+    out: Dict[str, set[str]] = {}
+    for _sha, _sup in supersedes_credit.items():
+        _nsha = str(_sha).strip().lower()
+        if not _nsha:
+            continue
+        _vals = _sup if isinstance(_sup, (set, list, tuple, frozenset)) else [_sup]
+        out.setdefault(_nsha, set()).update(str(v).strip().lower() for v in _vals if str(v or "").strip())
+    return out
+
+def _credit_shas_for(credit: Mapping[str, Any], victim_sha: str) -> set[str]:
+    raw = credit.get(victim_sha)
+    if not raw:
+        return set()
+    if isinstance(raw, (set, list, tuple, frozenset)):
+        return {str(s).strip() for s in raw if str(s or "").strip()}
+    s = str(raw).strip()
+    return {s} if s else set()
+
 
 def _item_commit_sha(item: Mapping[str, Any]) -> str:
     commit = item.get("commit")
@@ -67,7 +117,7 @@ def select_conflict_reconciliation_strategy(
     merge_tree_conflicts_fn: Callable[[str, str, Callable[[Sequence[str]], Any]], Tuple[Optional[bool], list[str]]],
     extract_superseded_refs_fn: Callable[..., Tuple[str, ...]],
     matches_commit_sha_fn: Callable[..., bool],
-    supersedes_credit_out: Optional[Dict[str, str]] = None,
+    supersedes_credit_out: Optional[Dict[str, Any]] = None,
     external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
     pulled_superseder_out: Optional[List[Mapping[str, Any]]] = None,
     head_ref: str = "HEAD",
@@ -120,12 +170,9 @@ def select_conflict_reconciliation_strategy(
                 known_shas=known_shas,
             )
         ), None)
-        if matching_later is None and current_item is not None:
-            matching_later = find_same_issue_bundle_reconciler(
-                current_item, unmerged_files, later_items, run_git,
-                has_verified_evidence_fn=_has_verifiable_non_retroactive_evidence,
-                changed_files_fn=_changed_files_for_commit,
-            )
+        # Issue #412 / #407: Case B same-Issue bundle conflicts are never dropped via "ours";
+        # they are combined as a net-diff unit (A + B) via try_combine_same_issue_bundle_replay.
+        _ = current_item
     matched_external = False
     if matching_later is None and external_later_items_fn is not None:
         external_candidates = [
@@ -160,8 +207,7 @@ def select_conflict_reconciliation_strategy(
         ext_mt_conflict, ext_mt_files = merge_tree_conflicts_fn(supersedes_sha, head_ref, run_git)
         if ext_mt_conflict is None or (unmerged_files & set(ext_mt_files)):
             return None
-    if supersedes_credit_out is not None:
-        supersedes_credit_out[sha] = supersedes_sha
+    _record_supersedes_credit(supersedes_credit_out, sha, supersedes_sha)
     if matched_external and pulled_superseder_out is not None:
         pulled_superseder_out.append(matching_later)
     return "ours"
@@ -262,7 +308,7 @@ def reconcile_post_replay_merge_back_conflict(
     merge_tree_conflicts_fn: Callable[[str, str, Callable[[Sequence[str]], Any]], Tuple[Optional[bool], list[str]]],
     extract_superseded_refs_fn: Optional[Callable[..., Tuple[str, ...]]] = None,
     matches_commit_sha_fn: Optional[Callable[..., bool]] = None,
-    supersedes_credit_out: Optional[Dict[str, str]] = None,
+    supersedes_credit_out: Optional[Dict[str, Any]] = None,
     external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
     pulled_superseder_out: Optional[List[Mapping[str, Any]]] = None,
     base_conflict_set: Optional[Collection[str]] = None,
@@ -290,7 +336,7 @@ def reconcile_post_replay_merge_back_conflict(
     target_paths = new_conflict_files & _changed_files_for_commit("HEAD", run_git)
     if not target_paths:
         return "replayed"
-    prev_credit = supersedes_credit_out.get(sha) if supersedes_credit_out is not None else None
+    prev_credit = _snapshot_credit(supersedes_credit_out, sha)
     prev_pulled_len = len(pulled_superseder_out) if pulled_superseder_out is not None else 0
     strategy = select_conflict_reconciliation_strategy(
         sha,
@@ -322,10 +368,10 @@ def reconcile_post_replay_merge_back_conflict(
             del pulled_superseder_out[prev_pulled_len:]
         return "replayed"
 
-    supersedes_sha = (supersedes_credit_out or {}).get(sha, "")
+    supersedes_sha = _pick_superseder_sha(supersedes_credit_out, sha, prev_credit)
     sup_files = _changed_files_for_commit(supersedes_sha, run_git) if supersedes_sha else set()
-    victim_orig_files = _changed_files_for_commit(sha, run_git)
-    if not supersedes_sha or (not target_paths.issubset(sup_files) and bool(sup_files & victim_orig_files)):
+    # P1-1: Fail closed unless the superseding commit actually covers every conflicted target path.
+    if not supersedes_sha or not target_paths.issubset(sup_files):
         return _rollback(reset_git=False)
 
     def _cherry_pick_conflicts_on(target_ref: str) -> Optional[set[str]]:
@@ -399,7 +445,7 @@ def reconcile_post_replay_merge_back_conflict(
 def eject_unbacked_supersedes_replays(
     replayed: list[Dict[str, Any]],
     ejected: list[Dict[str, Any]],
-    supersedes_credit: Mapping[str, str],
+    supersedes_credit: Mapping[str, Any],
     landed_shas: Collection[str],
     *,
     items_by_sha: Optional[Mapping[str, Mapping[str, Any]]] = None,
@@ -417,14 +463,15 @@ def eject_unbacked_supersedes_replays(
     """
     if not supersedes_credit:
         return set()
-    credit = {
-        str(sha).strip().lower(): str(superseder).strip().lower()
-        for sha, superseder in supersedes_credit.items()
-    }
+    credit = _normalize_credit_map(supersedes_credit)
     landed = {str(sha).strip().lower() for sha in landed_shas}
     replayed_shas = {_item_commit_sha(item).lower() for item in replayed}
     ejected_shas = {str(entry.get("commit") or "").strip().lower() for entry in ejected}
-    unbacked = {sha: superseder for sha, superseder in credit.items() if superseder not in landed}
+    unbacked = {
+        sha: sorted(missing)[0]
+        for sha, sups in credit.items()
+        if (missing := sups - landed)
+    }
     if not unbacked:
         return set()
     kept: list[Dict[str, Any]] = []
@@ -487,7 +534,7 @@ def eject_unbacked_supersedes_replays(
 
 def clear_replay_transient_state(
     landed_shas: Optional[set[str]],
-    supersedes_credit: Optional[Dict[str, str]],
+    supersedes_credit: Optional[Dict[str, Any]],
 ) -> None:
     """Clear per-pass replay caches after resetting the staging branch."""
     if landed_shas is not None:

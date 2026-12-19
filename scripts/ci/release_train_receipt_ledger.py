@@ -104,6 +104,15 @@ def owner_prompt_matches(prompt_text: str, expected_owner: str) -> bool:
     return (explicit == {oid}) if explicit else bool(re.search(rf"\bOwner\s+{re.escape(oid)}\b", prompt_text or "", re.I))
 _approval_sig = lambda a: (a.owner, a.release_sha, a.session_id, a.verdict, a.rejected_prs)
 _owner_prompt_matches = owner_prompt_matches
+def validate_supersedes_prompt_bindings(prompt_text: str, supersedes_commits: Sequence[str], *, role: str, sid: str) -> Tuple[bool, str]:
+    """Fail-Closed: every declared supersedes_commit must appear inside the verified reviewer prompt (no login allowlist)."""
+    for raw_sup in (supersedes_commits or ()):
+        sup = str(raw_sup or "").strip().lower()
+        if not sup:
+            continue
+        if not re.search(rf"(?<![0-9a-f]){re.escape(sup)}(?![0-9a-f])", prompt_text.lower()):
+            return False, f"{role} {sid} prompt is not cryptographically bound to supersedes_commit {sup}"
+    return True, "ok"
 def validate_reviewer_prompt_bindings(prompt_text: str, *, role: str, sid: str, pr_number: Optional[int] = None, repo: Optional[str] = None) -> Tuple[bool, str]:
     if not REVIEW_PROMPT_INTENT_RE.search(prompt_text):
         return False, f"{role} {sid} prompt lacks PR review/audit instructions (Fail-Closed)"
@@ -645,7 +654,7 @@ def extract_reviewer_receipt_from_sqlite(
     integration_commit_sha: Optional[str] = None, expected_prompt_sha256: str = "", expected_reply_sha256: str = "",
     inline_reply: str = "", strict_verdict_fn: Optional[Callable[[str], Tuple[bool, str]]] = parse_strict_final_verdict,
 ) -> Tuple[Optional[Dict[str, str]], str]:
-    _ = supersedes_commits, integration_commit_sha
+    _ = integration_commit_sha
     if strict_verdict_fn is None or not callable(strict_verdict_fn):
         return None, f"{role} {sid} strict_verdict_fn is required (Fail-Closed)"
     q_cr = "SELECT 1 FROM chatgpt_jobs WHERE conversation_id = ? AND operation = 'session.create' AND status = 'succeeded' LIMIT 1"
@@ -661,6 +670,9 @@ def extract_reviewer_receipt_from_sqlite(
     ok_p, p_err = validate_reviewer_prompt_bindings(prompt_text, role=role, sid=sid, pr_number=pr_number, repo=repo)
     if not ok_p:
         return None, p_err
+    ok_s, s_err = validate_supersedes_prompt_bindings(prompt_text, supersedes_commits, role=role, sid=sid)
+    if not ok_s:
+        return None, s_err
     actual_p_sha, r_sha, d_err = validate_reviewer_receipt_digests(
         prompt_text, res_obj, role=role, sid=sid,
         expected_prompt_sha256=expected_prompt_sha256, expected_reply_sha256=expected_reply_sha256,
