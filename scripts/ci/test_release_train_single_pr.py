@@ -161,9 +161,9 @@ def test_r1_hardening(tmp_path, monkeypatch):
     amba, fc, lc, ev, skw, nop = get_repo_profile(ar), [], [], [], {}, lambda *a, **kw: None
     lk._reconcile_main_with_profile(NS(reconcile_main_protection=lambda c, *, required_linear_history=None, **kw: fc.append((kw["locked"], required_linear_history, kw["required_conversation_resolution"]))), ["c1"], None, amba)
     lk._reconcile_main_with_profile(NS(reconcile_main_protection=lambda c, *, locked=True: lc.append(locked)), ["c1"], None, amba); assert fc == [(True, False, False)] and lc == [True]
-    gh3 = lambda r, dry_run=False: NS(list_ready_prs=lambda today_branch=None: [CP(1, "n", s1, "2026-12-01", False, []), CP(2, "h", s2, "2026-12-02", False, ["priority:p0-hotfix"])], _run_with_transient_retry=lambda a, **kw: (ev.append(a), '[{"event":"labeled","label":{"name":"priority:p0-hotfix"},"actor":{"login":"oahcom0831-design"}}]')[1])
-    sel = NS(target_date=rt.date(2026, 12, 15), today_branch="release/2026-12-15", next_branch="release/2026-12-16", today_branch_exists=False, selection_status="branch_missing")
-    stg.stage_preflight_and_branch(stg.TrainRunConfig(ar, True, tmp_path / "l", 60, 4, False, None, None, None, 10), release_date=None, train_status=NS(mark_running=nop), release_guard=None, rt=NS(GitHubCLI=gh3, run_startup_preflight=nop, _verify_baseline_digest=None, _resolve_baseline_digest_path=None, resolve_target_release_branch=lambda *a, **kw: sel, datetime=rt.datetime, CST=rt.CST, daily_release_branches=rt.daily_release_branches, daily_release_tag=rt.daily_release_tag, select_eligible_prs=lambda prs, **kw: (skw.update(kw), ([], []))[1]))
+    gh3 = lambda r, dry_run=False: NS(list_ready_prs=lambda today_branch=None: [CP(1, "n", s1, "2026-12-01", False, [], base_branch="release/2026-12-15"), CP(2, "h", s2, "2026-12-02", False, ["priority:p0-hotfix"], base_branch="release/2026-12-15")], _run_with_transient_retry=lambda a, **kw: (ev.append(a), '[{"event":"labeled","label":{"name":"priority:p0-hotfix"},"actor":{"login":"oahcom0831-design"}}]')[1])
+    sel = NS(target_date=rt.date(2026, 12, 15), today_branch="release/2026-12-15", next_branch="release/2026-12-16", today_branch_exists=True, selection_status="today_branch")
+    stg.stage_preflight_and_branch(stg.TrainRunConfig(ar, True, tmp_path / "l", 60, 4, False, None, None, str(db), 10), release_date=None, train_status=NS(mark_running=nop), release_guard=None, rt=NS(GitHubCLI=gh3, make_sqlite_session_verifier=lambda *a, **kw: None, run_startup_preflight=nop, _verify_baseline_digest=None, _resolve_baseline_digest_path=None, resolve_target_release_branch=lambda *a, **kw: sel, datetime=rt.datetime, CST=rt.CST, daily_release_branches=rt.daily_release_branches, daily_release_tag=rt.daily_release_tag, select_eligible_prs=lambda prs, **kw: (skw.update(kw), ([], []))[1]))
     assert len(ev) == 1 and "/issues/2/events" in ev[0][-1] and skw["trusted_hotfix_prs"] == frozenset({2})
 
 
@@ -451,7 +451,7 @@ def test_r3_p1_3_single_pr_requires_nonempty_inline_checks_and_locking_uses_forb
         )
 
 
-def test_stage_preflight_unions_profile_trusted_logins_with_defaults_and_env(monkeypatch):
+def test_stage_preflight_unions_profile_trusted_logins_with_defaults_and_env(tmp_path, monkeypatch):
     from datetime import date, datetime
     from types import SimpleNamespace
     from scripts.ci import owner_gate_state as og_state, release_train_stages as stg
@@ -464,7 +464,9 @@ def test_stage_preflight_unions_profile_trusted_logins_with_defaults_and_env(mon
         return True, "ok"
 
     monkeypatch.setattr(og_state, "verify_trusted_p0_hotfix_actor", _fake_verify)
-    pr = SimpleNamespace(number=77, labels=("priority:p0-hotfix",))
+    db = tmp_path / "work-items.sqlite3"
+    db.touch()
+    pr = SimpleNamespace(number=77, labels=("priority:p0-hotfix",), base_branch="release/2026-12-16")
 
     class _FakeGH:
         def __init__(self, repo, dry_run=False):
@@ -484,8 +486,8 @@ def test_stage_preflight_unions_profile_trusted_logins_with_defaults_and_env(mon
             target_date=date(2026, 12, 16),
             today_branch="release/2026-12-16",
             next_branch="release/2026-12-17",
-            today_branch_exists=False,
-            selection_status="new_branch",
+            today_branch_exists=True,
+            selection_status="today_branch",
         ),
         datetime=datetime,
         CST=None,
@@ -502,7 +504,7 @@ def test_stage_preflight_unions_profile_trusted_logins_with_defaults_and_env(mon
         require_review_evidence=False,
         chatgpt_eval_cmd=None,
         approval_issue=None,
-        session_db=None,
+        session_db=str(db),
         effective_max_commits=1,
     )
     status = SimpleNamespace(mark_running=lambda **_k: None)

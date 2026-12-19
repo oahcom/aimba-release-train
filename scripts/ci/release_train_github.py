@@ -445,10 +445,12 @@ class GitHubCLI:
     def _enrich_pr_via_rest(self, pr_number: int) -> Dict[str, Any]:
         return enrich_pr_via_rest(self.repo, pr_number, self._run)
 
-    def list_ready_prs(self, *, today_branch: Optional[str] = None) -> List[CandidatePR]:
-        bases = ["main"]
+    def list_ready_prs(self, *, today_branch: Optional[str] = None, include_main: bool = True) -> List[CandidatePR]:
+        bases: List[str] = ["main"] if include_main else []
         if today_branch and re.fullmatch(r"release/\d{4}-\d{2}-\d{2}", today_branch) and today_branch not in bases:
             bases.append(today_branch)
+        if not bases:
+            return []
         metadata_by_number = collect_ready_pr_metadata(self._run_with_transient_retry, self.repo, bases)
 
         from release_train_common import enrich_prs_parallel, parse_ordered_status_check_rollup

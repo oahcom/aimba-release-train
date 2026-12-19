@@ -423,12 +423,14 @@ class ReleaseTrainTests(unittest.TestCase):
                 labels=[READY_LABEL],
                 checks={c: "success" for c in REQUIRED_CHECKS},
                 comments=[ev_comment],
+                base_branch="release/2026-12-04",
                 closing_issues=[9101],
             )
 
             def run_scenario(scenario_name: str, setup_comments_and_db) -> dict:
                 # Reset bare origin/main to clean main_sha before each scenario
                 subprocess.run(["git", "update-ref", "refs/heads/main", main_sha], cwd=bare, check=True)
+                subprocess.run(["git", "update-ref", f"refs/heads/{today_branch_test}", main_sha], cwd=bare, check=True)
                 active_staging["branch"] = today_branch_test.replace("release/", "release-staging/", 1)
                 db = root / f"work-items-{scenario_name}.sqlite3"
                 if db.exists():
@@ -470,6 +472,8 @@ class ReleaseTrainTests(unittest.TestCase):
                         return json.dumps(comments)
                     if argv[:2] == ["gh", "api"] and any(str(a).endswith("/issues/9101") for a in argv):
                         return json.dumps({"number": 9101, "state": "open"})
+                    if argv[:2] == ["gh", "api"] and any("matching-refs/heads/release/" in str(a) for a in argv):
+                        return "[]"
                     if argv[:3] == ["gh", "api", "rate_limit"]:
                         return json.dumps({"resources": {"core": {"remaining": 4999, "reset": 9999999999}}})
                     if argv[:1] == ["gh"]:
@@ -487,7 +491,7 @@ class ReleaseTrainTests(unittest.TestCase):
                      mock.patch.object(GitHubCLI, "list_ready_prs", return_value=[cand_pr]) as list_ready_prs_mock, \
                      mock.patch.object(rt_mod, "daily_release_branches", return_value=(today_branch_test, "release/2026-12-05")), \
                      mock.patch.object(rt_mod, "daily_release_tag", return_value="v2026.12.04"), \
-                     mock.patch.object(GitHubCLI, "branch_exists", return_value=False), \
+                     mock.patch.object(GitHubCLI, "branch_exists", side_effect=lambda br: br == today_branch_test), \
                      mock.patch.object(GitHubCLI, "set_branch_lock", return_value=None), \
                      mock.patch.object(GitHubCLI, "reconcile_main_protection", return_value=None), \
                      mock.patch.object(GitHubCLI, "ensure_branch", fake_ensure_branch), \
@@ -504,8 +508,7 @@ class ReleaseTrainTests(unittest.TestCase):
                         approval_issue=999,
                         session_db=str(db),
                     )
-                # No official daily branch exists in this fixture; never query it as a PR base.
-                list_ready_prs_mock.assert_called_once_with(today_branch=None)
+                list_ready_prs_mock.assert_called_once_with(today_branch=today_branch_test)
                 return result
 
             def _mk_block(owner: str, sha: str, sid: str, verdict: str = "APPROVE", rej: str = "none") -> str:

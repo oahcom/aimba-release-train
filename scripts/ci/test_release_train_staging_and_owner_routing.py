@@ -89,6 +89,8 @@ class ReleaseTrainStagingAndOwnerRoutingTests(unittest.TestCase):
             con.commit()
             con.close()
 
+            today_branch = "release/2026-12-04"
+            subprocess.run(["git", "update-ref", f"refs/heads/{today_branch}", "refs/heads/main"], cwd=bare, check=True)
             cand_pr = CandidatePR(
                 number=202,
                 title="feat: tamper owners",
@@ -114,6 +116,7 @@ class ReleaseTrainStagingAndOwnerRoutingTests(unittest.TestCase):
                     })
                     + " -->"
                 ],
+                base_branch=today_branch,
                 closing_issues=[9202],
             )
 
@@ -138,9 +141,11 @@ class ReleaseTrainStagingAndOwnerRoutingTests(unittest.TestCase):
                 )
 
             with mock.patch.object(GitHubCLI, "_git_remote", fake_git_remote), \
+                 mock.patch.object(rt_mod, "daily_release_branches", return_value=(today_branch, "release/2026-12-05")), \
+                 mock.patch.object(rt_mod, "retarget_rollover_open_prs", return_value={"status": "skipped"}), \
                  mock.patch.object(GitHubCLI, "verify_issue_exists", create=True, return_value=(True, "ok")), \
                  mock.patch.object(GitHubCLI, "list_ready_prs", return_value=[cand_pr]), \
-                 mock.patch.object(GitHubCLI, "branch_exists", return_value=False), \
+                 mock.patch.object(GitHubCLI, "branch_exists", side_effect=lambda br: br == today_branch), \
                  mock.patch.object(GitHubCLI, "set_branch_lock", return_value=None), \
                  mock.patch.object(GitHubCLI, "reconcile_main_protection", return_value=None), \
                  mock.patch.object(GitHubCLI, "ensure_branch", return_value=None), \

@@ -189,8 +189,14 @@ class ReleaseTrainApprovalDiagnosticsTests(unittest.TestCase):
                     return real_run(self_gh, rewritten, input_text=input_text, cwd=cwd, env=env, timeout=timeout)
                 if list(args)[:2] == ["gh", "api"] and any(str(a).endswith("/issues/9101") for a in args):
                     return json.dumps({"number": 9101, "state": "open"})
+                if list(args)[:2] == ["gh", "api"] and any("matching-refs/heads/release/" in str(a) for a in args):
+                    return "[]"
+                if list(args)[:3] == ["gh", "pr", "list"]:
+                    return "[]"
                 return ""
 
+            today_branch = "release/2026-12-05"
+            subprocess.run(["git", "update-ref", f"refs/heads/{today_branch}", "refs/heads/main"], cwd=bare, check=True)
             cand = rt.CandidatePR(
                 number=101,
                 title="test",
@@ -200,17 +206,18 @@ class ReleaseTrainApprovalDiagnosticsTests(unittest.TestCase):
                 labels=[],
                 checks={c: "success" for c in rt.REQUIRED_CHECKS},
                 comments=[],
-                base_branch="main",
+                base_branch=today_branch,
                 closing_issues=[9101],
             )
             with (
+                mock.patch.object(rt, "daily_release_branches", return_value=(today_branch, "release/2026-12-06")),
                 mock.patch.object(rt.GitHubCLI, "_run", new=fake_run),
                 mock.patch.object(rt.GitHubCLI, "set_branch_lock", return_value=None),
                 mock.patch.object(rt.GitHubCLI, "reconcile_main_protection", return_value=None),
                 mock.patch.object(rt.GitHubCLI, "ensure_branch", return_value=None),
                 mock.patch.object(rt.GitHubCLI, "reconcile_integration_release_protection", return_value=None),
                 mock.patch.object(rt.GitHubCLI, "list_ready_prs", return_value=[cand]),
-                mock.patch.object(rt.GitHubCLI, "branch_exists", return_value=False),
+                mock.patch.object(rt.GitHubCLI, "branch_exists", side_effect=lambda br: br == today_branch),
                 mock.patch.object(
                     rt.GitHubCLI,
                     "get_check_runs",
