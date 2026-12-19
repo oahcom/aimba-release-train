@@ -40,10 +40,8 @@ except ImportError:  # pragma: no cover
     from release_train_common import _LOWER_HEX40_RE as _HEX40_RE, is_hex40, is_positive_int  # type: ignore[no-redef]
 try:
     from scripts.ci._release_train_conflict_reconciliation import (
-        _changed_files_for_commit,
-        _extract_superseded_commit_refs,
-        _extract_verified_pr_body,
-        _has_verifiable_non_retroactive_evidence,
+        _changed_files_for_commit, _extract_superseded_commit_refs,
+        _extract_verified_pr_body, _has_verifiable_non_retroactive_evidence,
         _item_commit_sha,
         _matches_commit_sha,
         _path_exists_in_ref,
@@ -54,14 +52,12 @@ try:
         eject_unbacked_supersedes_replays,
         emit_conflict_reconciliation_audit,
         partition_convergence_conflicts,
-        select_conflict_reconciliation_strategy,
+        reconcile_post_replay_merge_back_conflict, select_conflict_reconciliation_strategy,
     )
 except ImportError:  # pragma: no cover
     from _release_train_conflict_reconciliation import (  # type: ignore[no-redef]
-        _changed_files_for_commit,
-        _extract_superseded_commit_refs,
-        _extract_verified_pr_body,
-        _has_verifiable_non_retroactive_evidence,
+        _changed_files_for_commit, _extract_superseded_commit_refs,
+        _extract_verified_pr_body, _has_verifiable_non_retroactive_evidence,
         _item_commit_sha,
         _matches_commit_sha,
         _path_exists_in_ref,
@@ -72,7 +68,7 @@ except ImportError:  # pragma: no cover
         eject_unbacked_supersedes_replays,
         emit_conflict_reconciliation_audit,
         partition_convergence_conflicts,
-        select_conflict_reconciliation_strategy,
+        reconcile_post_replay_merge_back_conflict, select_conflict_reconciliation_strategy,
     )
 try:
     from scripts.ci._release_train_git_probes import (
@@ -588,23 +584,25 @@ def _replay_commit_into(
     landed_shas: Optional[set[str]] = None,
     external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
     pulled_superseder_out: Optional[List[Mapping[str, Any]]] = None,
+    base_conflict_set: Optional[Collection[str]] = None, reconcile_merge_back: bool = False,
 ) -> Optional[str]:
     """Replay one item and append to target_list only when HEAD actually advances."""
     prev_head = _read_head_hex40(run_git)
     status, err = _replay_one_commit(
-        item,
-        run_git,
-        later_items=later_items,
-        convergence_ref=convergence_ref,
-        replayed_ancestors=replayed_ancestors,
-        supersedes_credit=supersedes_credit,
-        external_later_items_fn=external_later_items_fn,
-        pulled_superseder_out=pulled_superseder_out,
+        item, run_git, later_items=later_items, convergence_ref=convergence_ref,
+        replayed_ancestors=replayed_ancestors, supersedes_credit=supersedes_credit,
+        external_later_items_fn=external_later_items_fn, pulled_superseder_out=pulled_superseder_out,
     )
+    cur_sha = _read_head_hex40(run_git) if status == "replayed" else ""
+    if status == "replayed" and prev_head and cur_sha == prev_head:
+        return
+    if reconcile_merge_back and status == "replayed" and convergence_ref and prev_head and (later_items or external_later_items_fn is not None):
+        status = reconcile_post_replay_merge_back_conflict(
+            _item_commit_sha(item), prev_head, cur_sha, later_items, convergence_ref, run_git,
+            merge_tree_conflicts_fn=merge_tree_conflicts, supersedes_credit_out=supersedes_credit,
+            external_later_items_fn=external_later_items_fn, pulled_superseder_out=pulled_superseder_out, base_conflict_set=base_conflict_set)
+        cur_sha = _read_head_hex40(run_git) if status == "replayed" else ""
     if status == "replayed":
-        cur_sha = _read_head_hex40(run_git)
-        if prev_head and cur_sha and cur_sha == prev_head:
-            return
         rec = dict(item)
         if cur_sha:
             rec["replayed_sha"] = cur_sha
@@ -719,7 +717,7 @@ def _isolate_convergence_conflicts(
                 convergence_ref=convergence_ref,
                 replayed_ancestors=replay_ancestors,
                 supersedes_credit=supersedes_credit,
-                landed_shas=landed_shas,
+                landed_shas=landed_shas, base_conflict_set=base_conflict_set, reconcile_merge_back=True,
             )
         if surviving:
             still_conflict, still_files = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
@@ -876,7 +874,7 @@ def replay_verified_commits(
                 supersedes_credit=supersedes_credit,
                 landed_shas=landed_shas,
                 external_later_items_fn=_filtered_external_later if external_later_items_fn is not None else None,
-                pulled_superseder_out=pulled_superseders,
+                pulled_superseder_out=pulled_superseders, base_conflict_set=base_conflict_set, reconcile_merge_back=check_convergence,
             )
             credited_sup = supersedes_credit.get(raw_sha)
             if credited_sup:
