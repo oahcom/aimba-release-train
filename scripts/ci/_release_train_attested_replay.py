@@ -556,8 +556,6 @@ def log_staging_batch_summary(
     *, configured_max: int = 0, replay_max: int = 0,
 ) -> None:
     issue_units = len(_issue_unit_ids_for(verified, range(len(verified))))
-    if isinstance(batch_state, dict):
-        batch_state.update(configured_max=configured_max, replay_max=replay_max, selected_issue_units=issue_units, selected_commits=len(verified))
     print(f"[release-train] event=staging_batch_summary prepared={len(prepared)} verified={len(verified)} configured_max={configured_max} replay_max={replay_max} selected_issue_units={issue_units} selected_commits={len(verified)} cap_deferred={len(cap_deferred)} cap_starved={bool(batch_state.get('cap_starved')) if batch_state is not None else False} replayed={len(replayed)} rollback_unpaired={max(0, replayed_before_rb - len(replayed))} replay_ejections={len(replay_ejections)} landed_shas={len(landed_shas)}", file=sys.stderr, flush=True)
 
 

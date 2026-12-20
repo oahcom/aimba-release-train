@@ -28,7 +28,7 @@ try:
         rollback_unpaired_replayed_commits,
         split_blocked_attestor_ledger,
         split_structural_skips,
-        log_staging_batch_summary,
+        log_staging_batch_summary as _log_staging_batch_summary,
         resolve_replay_max,
         truncate_prepared_batch,
     )
@@ -44,7 +44,7 @@ except ImportError:  # pragma: no cover
         rollback_unpaired_replayed_commits,
         split_blocked_attestor_ledger,
         split_structural_skips,
-        log_staging_batch_summary,
+        log_staging_batch_summary as _log_staging_batch_summary,
         resolve_replay_max,
         truncate_prepared_batch,
     )
@@ -960,7 +960,7 @@ def _initialize_and_top_up_staging_branch(
         expected_units=expected_units, landed_shas=landed_shas if "landed_shas_out" in init_kwargs else None,
         original_verified=verified_integrated,
     )
-    log_staging_batch_summary(batch_state, prepared_before_truncation, verified_integrated, cap_deferred, replayed_before_rb, replayed_integrated, replay_ejections, landed_shas, configured_max=effective_max, replay_max=replay_max)
+    _log_staging_batch_summary(batch_state, prepared_before_truncation, verified_integrated, cap_deferred, replayed_before_rb, replayed_integrated, replay_ejections, landed_shas, configured_max=effective_max, replay_max=replay_max)
     topped_up = False
     if merge_replay_cap_deferred(cap_deferred, replay_cap_deferred, replayed_integrated, batch_state):
         partial_batch, aligned_cut_ref = True, None

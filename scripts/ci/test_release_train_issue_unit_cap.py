@@ -73,10 +73,7 @@ class IssueUnitCapTests(unittest.TestCase):
         line = buf.getvalue()
         for token in ("configured_max=1", "replay_max=3", "selected_issue_units=1", "selected_commits=3"):
             self.assertIn(token, line)
-        self.assertEqual(bs["configured_max"], 1)
-        self.assertEqual(bs["replay_max"], 3)
-        self.assertEqual(bs["selected_issue_units"], 1)
-        self.assertEqual(bs["selected_commits"], 3)
+        self.assertEqual(bs, {})
 
 if __name__ == "__main__":
     unittest.main()
