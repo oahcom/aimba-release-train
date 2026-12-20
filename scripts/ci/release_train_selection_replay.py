@@ -946,9 +946,15 @@ def _initialize_and_top_up_staging_branch(
         structural_skip_shas=structural_skip_shas, full_convergence_ref=integration_ref,
     )
     replay_cap_deferred: List[str] = []
+    replay_max = (
+        max(effective_max, len(verified_integrated))
+        if effective_max > 0
+        and any(str(it.get("atomic_unit_id") or "").strip().startswith("unit:issue:") for it in verified_integrated)
+        else effective_max
+    )
     bind_staging_init_kwargs(
         initialize_staging_branch_fn, init_kwargs, effective_convergence_ref=effective_convergence_ref,
-        landed_shas=landed_shas, effective_max=effective_max, tail_supersedes_provider=tail_supersedes_provider,
+        landed_shas=landed_shas, effective_max=replay_max, tail_supersedes_provider=tail_supersedes_provider,
         replay_cap_deferred=replay_cap_deferred, raw_commit_shas=raw_commit_shas,
     )
     integration_base_sha, replayed_integrated, replay_ejections = initialize_staging_branch_fn(

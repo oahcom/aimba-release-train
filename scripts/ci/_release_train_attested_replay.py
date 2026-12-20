@@ -496,19 +496,27 @@ def _atomic_batch_units(items: Sequence[Dict[str, Any]]) -> List[List[int]]:
     return [units[root] for root in sorted(units)]
 
 
+def _issue_unit_ids_for(items: Sequence[Dict[str, Any]], indices: Sequence[int] | set[int]) -> set[str]:
+    """Return distinct Tier-1 ``unit:issue:*`` identifiers present in ``indices``."""
+    return {
+        uid
+        for idx in indices
+        if (uid := str(items[idx].get("atomic_unit_id") or "").strip()).startswith("unit:issue:")
+    }
+
+
 def truncate_prepared_batch(
     prepared: Sequence[Dict[str, Any]], effective_max: int,
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
-    """Cap a prepared batch at ``effective_max`` commits without splitting an atomic unit.
+    """Cap a prepared batch at ``effective_max`` without splitting an atomic unit.
 
-    ``max_commits`` is a hard cap on the commits that reach staging, so the tail attestor pulled in
-    by ``bundle_attested_convergence_pairs`` counts against it. Atomic units are packed in order of
-    their earliest batch position so a tail-pulled attestor (e.g. bare commit #0 paired with a PR
-    merged >effective_max commits later) fits within ``effective_max`` by deferring trailing
-    independent commits instead of starving the batch. Kept items preserve their original
-    chronological order; we stop at the first unit that would exceed ``effective_max`` (fail-closed,
-    no unit split, no jumping over an earlier deferred unit). When the first unit itself exceeds
-    ``effective_max`` the kept list stays empty so the caller flags ``cap_starved``.
+    Tier-1 ``unit:issue:*`` bundles are counted by distinct issue unit rather than raw
+    prefix-closed commit span so a small issue bundle spanning >``effective_max`` interleaved
+    commits (e.g. 2 commits across 59 positions) cannot permanently deadlock the batch.
+    Non-issue solo commits and retroactive attested ``(A, B)`` pairs retain commit-count
+    accounting (preserving existing ``cap_starved`` and fail-closed guarantees). Kept items
+    preserve chronological order and we stop at the first unit exceeding ``effective_max``
+    (no unit split, no jumping over an earlier deferred unit).
     """
     items = list(prepared)
     if effective_max <= 0 or len(items) <= effective_max:
@@ -516,6 +524,8 @@ def truncate_prepared_batch(
     units = _atomic_batch_units(items)
     idx_to_unit = {idx: unit for unit in units for idx in unit}
     kept_indices: set[int] = set()
+    kept_issue_ids: set[str] = set()
+    used_quota = 0
     for unit in units:
         if all(idx in kept_indices for idx in unit):
             continue
@@ -532,9 +542,17 @@ def truncate_prepared_batch(
                     hi = max(hi, max(peer_unit))
                 cursor += 1
         new_indices = group - kept_indices
-        if len(kept_indices) + len(new_indices) > effective_max:
+        unit_issue_ids = _issue_unit_ids_for(items, unit)
+        new_issue_ids = _issue_unit_ids_for(items, new_indices) - kept_issue_ids
+        if unit_issue_ids:
+            unit_cost = len(new_issue_ids)
+        else:
+            unit_cost = len(new_indices)
+        if used_quota + unit_cost > effective_max:
             break
         kept_indices.update(new_indices)
+        kept_issue_ids.update(new_issue_ids)
+        used_quota += unit_cost
     kept = [items[idx] for idx in range(len(items)) if idx in kept_indices]
     deferred = [
         _commit_sha_of(items[idx])
