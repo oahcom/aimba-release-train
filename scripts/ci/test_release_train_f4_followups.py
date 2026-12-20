@@ -9,7 +9,6 @@ from pathlib import Path
 from unittest import mock
 
 from scripts.ci import release_train_integration as rti
-from scripts.ci._release_train_attested_replay import truncate_prepared_batch
 from scripts.ci._release_train_conflict_reconciliation import _item_commit_sha
 from scripts.ci.release_train_git_utils import _replay_commit_into, replay_verified_commits
 from scripts.ci.release_train_integration import audit_integrated_commits

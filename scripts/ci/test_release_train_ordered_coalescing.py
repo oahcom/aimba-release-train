@@ -235,8 +235,8 @@ class OrderedCoalescingTests(unittest.TestCase):
         self.assertEqual(sorted(e["number"] for e in ejected_fc), [301, 302])
         self.assertTrue(all(e.get("deferred") and e.get("transient") for e in ejected_fc))
 
-    # 4. Single atomic unit (or interleaved closure) exceeding max_commits triggers cap_starved
-    def test_04_oversized_atomic_unit_and_interleaved_closure_trigger_cap_starved(self) -> None:
+    # 4. Sparse Tier-1 atomic unit packs by membership within max_commits and defers unrelated interleaved commit
+    def test_04_sparse_tier1_unit_packs_by_membership_and_defers_interleaved_commit(self) -> None:
         with tempfile.TemporaryDirectory(prefix="art-pr2-cap-") as tmp:
             repo, main_sha = _init_repo(Path(tmp))
             _ok(repo, "checkout", "-b", "release/2026-12-18")
@@ -266,6 +266,80 @@ class OrderedCoalescingTests(unittest.TestCase):
             self.assertEqual(replay_ej, [])
             self.assertFalse(batch_state.get("cap_starved"))
             self.assertEqual(batch_state.get("cap_deferred_commits"), [s2])
+
+    # 4b. Multi-batch convergence: batch 1 skips independent deferred commit; batch 2 replays it and final tree matches
+    def test_04b_sparse_tier1_multi_batch_deferred_commit_converges_tree(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-pr420-mb-") as tmp:
+            repo, main_sha = _init_repo(Path(tmp))
+            _ok(repo, "checkout", "-b", "release/2026-12-18")
+            s1 = _commit(repo, {"a.txt": "1\n"}, "feat: issue 400 part 1 (#401)")
+            s2 = _commit(repo, {"b.txt": "2\n"}, "feat: unrelated (#402)")
+            s3 = _commit(repo, {"c.txt": "3\n"}, "feat: issue 400 part 2 (#403)")
+            v1, v2, v3 = _pr_item(401, s1, [400]), _pr_item(402, s2, [401]), _pr_item(403, s3, [400])
+            meta_map = {401: v1["pr_meta"], 402: v2["pr_meta"], 403: v3["pr_meta"]}
+            sha_to_pr = {s1: 401, s2: 402, s3: 403}
+
+            bs1: Dict[str, Any] = {}
+            head1, replayed1, ej1 = _initialize_and_top_up_staging_branch(
+                None, str(repo), main_sha, "release/2026-12-18", "release-staging/mb1", "release/2026-12-18",
+                cut_sha=None, partial_batch=False, raw_commit_shas=[s1, s2, s3],
+                already_replayed_shas=set(), commit_shas=[s1, s2, s3], commit_shas_count=3,
+                verified_integrated=[v1, v2, v3], unverified_integrated=[], isolated_unverified=[],
+                effective_max=2, isolate_unverified=True, ejected=[], batch_state=bs1,
+                run_audit_fn=lambda _s: ([], []), initialize_staging_branch_fn=initialize_staging_branch,
+                eject_replay_failures_fn=lambda *_a, **_k: None,
+                repo_name=REPO, get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
+            )
+            self.assertEqual([it["pr_number"] for it in replayed1], [401, 403])
+            self.assertEqual(ej1, [])
+            self.assertEqual(bs1.get("cap_deferred_commits"), [s2])
+
+            bs2: Dict[str, Any] = {}
+            head2, replayed2, ej2 = _initialize_and_top_up_staging_branch(
+                None, str(repo), head1, "release/2026-12-18", "release-staging/mb2", "release/2026-12-18",
+                cut_sha=None, partial_batch=False, raw_commit_shas=[s1, s2, s3],
+                already_replayed_shas={s1, s3}, commit_shas=[s2], commit_shas_count=1,
+                verified_integrated=[v2], unverified_integrated=[], isolated_unverified=[],
+                effective_max=2, isolate_unverified=True, ejected=[], batch_state=bs2,
+                run_audit_fn=lambda _s: ([], []), initialize_staging_branch_fn=initialize_staging_branch,
+                eject_replay_failures_fn=lambda *_a, **_k: None,
+                repo_name=REPO, get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
+            )
+            self.assertEqual([it["pr_number"] for it in replayed2], [402])
+            self.assertEqual(ej2, [])
+            tree_files = _ok(repo, "ls-tree", "--name-only", head2).splitlines()
+            self.assertEqual(sorted(p for p in tree_files if p in {"a.txt", "b.txt", "c.txt"}), ["a.txt", "b.txt", "c.txt"])
+            self.assertEqual(_ok(repo, "rev-parse", f"{head2}^{{tree}}"), _ok(repo, "rev-parse", f"{s3}^{{tree}}"))
+
+    # 4c. Dependency safety: if skipped commit is actually required by later unit member, whole unit rolls back atomically
+    def test_04c_sparse_tier1_dependent_on_deferred_commit_rolls_back_atomically(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-pr420-dep-") as tmp:
+            repo, main_sha = _init_repo(Path(tmp))
+            _ok(repo, "checkout", "-b", "release/2026-12-18")
+            s1 = _commit(repo, {"a.txt": "1\n"}, "feat: issue 410 part 1 (#411)")
+            s2 = _commit(repo, {"dep.txt": "line1\nline2\n"}, "feat: dependency (#412)")
+            s3 = _commit(repo, {"dep.txt": "line1\nline2-updated\n"}, "feat: issue 410 part 2 (#413)")
+            v1, v2, v3 = _pr_item(411, s1, [410]), _pr_item(412, s2, [411]), _pr_item(413, s3, [410])
+            meta_map = {411: v1["pr_meta"], 412: v2["pr_meta"], 413: v3["pr_meta"]}
+            sha_to_pr = {s1: 411, s2: 412, s3: 413}
+
+            bs: Dict[str, Any] = {}
+            head, replayed, replay_ej = _initialize_and_top_up_staging_branch(
+                None, str(repo), main_sha, "release/2026-12-18", "release-staging/dep", "release/2026-12-18",
+                cut_sha=None, partial_batch=False, raw_commit_shas=[s1, s2, s3],
+                already_replayed_shas=set(), commit_shas=[s1, s2, s3], commit_shas_count=3,
+                verified_integrated=[v1, v2, v3], unverified_integrated=[], isolated_unverified=[],
+                effective_max=2, isolate_unverified=True, ejected=[], batch_state=bs,
+                run_audit_fn=lambda _s: ([], []), initialize_staging_branch_fn=initialize_staging_branch,
+                eject_replay_failures_fn=lambda *_a, **_k: None,
+                repo_name=REPO, get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
+            )
+            self.assertEqual(replayed, [])
+            self.assertEqual(sorted(e["commit"] for e in replay_ej), sorted([s1, s3]))
+            self.assertEqual(head, main_sha)
+            tree_files = _ok(repo, "ls-tree", "--name-only", head).splitlines()
+            self.assertNotIn("a.txt", tree_files)
+            self.assertNotIn("dep.txt", tree_files)
 
     # 5. Replay conflict rolls back whole atomic unit in single fixed-point loop; skipped_empty stays in landed_shas
     def test_05_replay_conflict_rolls_back_unit_and_skipped_empty_counts_as_landed(self) -> None:
