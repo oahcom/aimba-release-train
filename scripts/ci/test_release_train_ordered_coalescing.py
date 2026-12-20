@@ -251,7 +251,7 @@ class OrderedCoalescingTests(unittest.TestCase):
 
             batch_state: Dict[str, Any] = {}
             ejected: List[Dict[str, Any]] = []
-            # Interleaved closure [401, 402, 403] has span 3 > effective_max=2 -> cap_starved=True
+            # Interleaved Tier-1 unit [401, 403] packs by membership (size 2 == effective_max) and defers 402.
             _base, replayed, replay_ej = _initialize_and_top_up_staging_branch(
                 None, str(repo), main_sha, "release/2026-12-18", "release-staging/cap", "release/2026-12-18",
                 cut_sha=None, partial_batch=False, raw_commit_shas=[s1, s2, s3],
@@ -262,10 +262,10 @@ class OrderedCoalescingTests(unittest.TestCase):
                 eject_replay_failures_fn=lambda *_a, **_k: None,
                 repo_name=REPO, get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
             )
-            self.assertEqual(replayed, [])
+            self.assertEqual([item["pr_number"] for item in replayed], [401, 403])
             self.assertEqual(replay_ej, [])
-            self.assertTrue(batch_state.get("cap_starved"))
-            self.assertEqual(batch_state.get("cap_deferred_commits"), [s1, s2, s3])
+            self.assertFalse(batch_state.get("cap_starved"))
+            self.assertEqual(batch_state.get("cap_deferred_commits"), [s2])
 
     # 5. Replay conflict rolls back whole atomic unit in single fixed-point loop; skipped_empty stays in landed_shas
     def test_05_replay_conflict_rolls_back_unit_and_skipped_empty_counts_as_landed(self) -> None:

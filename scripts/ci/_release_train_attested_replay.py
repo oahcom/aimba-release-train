@@ -502,10 +502,11 @@ def truncate_prepared_batch(
     """Cap a prepared batch at ``effective_max`` commits without splitting an atomic unit.
 
     ``max_commits`` is a hard cap on the commits that reach staging, so the tail attestor pulled in
-    by ``bundle_attested_convergence_pairs`` counts against it. Atomic units are packed in order of
-    their earliest batch position so a tail-pulled attestor (e.g. bare commit #0 paired with a PR
-    merged >effective_max commits later) fits within ``effective_max`` by deferring trailing
-    independent commits instead of starving the batch. Kept items preserve their original
+    by ``bundle_attested_convergence_pairs`` counts against it. Atomic units (both retroactive
+    attested pairs and Tier-1 same-issue bundles) are packed strictly by actual unit membership in
+    order of their earliest batch position without transitive interval closure, so a sparse pair
+    (e.g. indices ``[1, 79]``) fits within ``effective_max`` by deferring trailing independent
+    commits instead of swallowing unrelated interleaved commits. Kept items preserve their original
     chronological order; we stop at the first unit that would exceed ``effective_max`` (fail-closed,
     no unit split, no jumping over an earlier deferred unit). When the first unit itself exceeds
     ``effective_max`` the kept list stays empty so the caller flags ``cap_starved``.
@@ -514,27 +515,11 @@ def truncate_prepared_batch(
     if effective_max <= 0 or len(items) <= effective_max:
         return items, []
     units = _atomic_batch_units(items)
-    idx_to_unit = {idx: unit for unit in units for idx in unit}
     kept_indices: set[int] = set()
     for unit in units:
-        if all(idx in kept_indices for idx in unit):
-            continue
-        group: set[int] = set(unit)
-        # Keep Tier-1 issue-bundle spans prefix-closed (no jumping over interleaved commits),
-        # while allowing tail-pulled retroactive attested (A, B) pairs to pack within effective_max.
-        if not any(is_positive_int(items[idx].get("attested_by_pr")) for idx in unit):
-            lo, hi = min(group), max(group)
-            cursor = lo
-            while cursor <= hi:
-                if cursor not in group:
-                    peer_unit = idx_to_unit[cursor]
-                    group.update(peer_unit)
-                    hi = max(hi, max(peer_unit))
-                cursor += 1
-        new_indices = group - kept_indices
-        if len(kept_indices) + len(new_indices) > effective_max:
+        if len(kept_indices) + len(unit) > effective_max:
             break
-        kept_indices.update(new_indices)
+        kept_indices.update(unit)
     kept = [items[idx] for idx in range(len(items)) if idx in kept_indices]
     deferred = [
         _commit_sha_of(items[idx])
