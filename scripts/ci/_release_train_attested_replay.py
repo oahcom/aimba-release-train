@@ -527,7 +527,8 @@ def truncate_prepared_batch(
     kept_issue_ids: set[str] = set()
     used_quota = 0
     for unit in units:
-        unit_issue_ids = _issue_unit_ids_for(items, unit)
+        is_attested = any(is_positive_int(items[idx].get("attested_by_pr")) for idx in unit)
+        unit_issue_ids = set() if is_attested else _issue_unit_ids_for(items, unit)
         new_issue_ids = unit_issue_ids - kept_issue_ids
         unit_cost = len(new_issue_ids) if unit_issue_ids else len(unit)
         if used_quota + unit_cost > effective_max:
