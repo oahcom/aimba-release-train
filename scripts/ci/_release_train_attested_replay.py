@@ -510,14 +510,10 @@ def truncate_prepared_batch(
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Cap a prepared batch at ``effective_max`` without splitting an atomic unit.
 
-    Atomic units (both retroactive attested pairs and Tier-1 same-issue bundles) are packed
-    strictly by actual union-find membership in earliest-batch-position order without transitive
-    interval closure. Tier-1 ``unit:issue:*`` bundles count by distinct issue unit rather than raw
-    commit count so a large or sparse issue bundle cannot deadlock the batch; non-issue solo
-    commits and retroactive attested ``(A, B)`` pairs retain commit-count accounting (preserving
-    existing ``cap_starved`` and fail-closed guarantees). Kept items preserve their original
-    chronological order; we stop at the first unit exceeding ``effective_max`` (no unit split,
-    no jumping over an earlier deferred unit).
+    Contract: pack by union-find membership without transitive interval closure. Pure Tier-1
+    ``unit:issue:*`` bundles bill by distinct issue ID; solo commits and retroactive attested
+    pairs (``attested_by_pr > 0``) bill by commit count. Detection boundary: cherry-pick rollback
+    catches text conflicts only; non-textual semantic dependencies rely on post-replay CI gates.
     """
     items = list(prepared)
     if effective_max <= 0 or len(items) <= effective_max:
@@ -543,6 +539,26 @@ def truncate_prepared_batch(
         if idx not in kept_indices
     ]
     return kept, [sha for sha in deferred if sha]
+
+
+
+def resolve_replay_max(verified_integrated: Sequence[Dict[str, Any]], effective_max: int) -> int:
+    """Expand replay cap to admitted batch size when Tier-1 issue-unit packing is active."""
+    if effective_max > 0 and _issue_unit_ids_for(verified_integrated, range(len(verified_integrated))):
+        return max(effective_max, len(verified_integrated))
+    return effective_max
+
+
+def log_staging_batch_summary(
+    batch_state: Optional[Mapping[str, Any]], prepared: Sequence[Any], verified: Sequence[Any],
+    cap_deferred: Sequence[Any], replayed_before_rb: int, replayed: Sequence[Any],
+    replay_ejections: Sequence[Any], landed_shas: set[str],
+    *, configured_max: int = 0, replay_max: int = 0,
+) -> None:
+    issue_units = len(_issue_unit_ids_for(verified, range(len(verified))))
+    if isinstance(batch_state, dict):
+        batch_state.update(configured_max=configured_max, replay_max=replay_max, selected_issue_units=issue_units, selected_commits=len(verified))
+    print(f"[release-train] event=staging_batch_summary prepared={len(prepared)} verified={len(verified)} configured_max={configured_max} replay_max={replay_max} selected_issue_units={issue_units} selected_commits={len(verified)} cap_deferred={len(cap_deferred)} cap_starved={bool(batch_state.get('cap_starved')) if batch_state is not None else False} replayed={len(replayed)} rollback_unpaired={max(0, replayed_before_rb - len(replayed))} replay_ejections={len(replay_ejections)} landed_shas={len(landed_shas)}", file=sys.stderr, flush=True)
 
 
 def build_tail_supersedes_provider(

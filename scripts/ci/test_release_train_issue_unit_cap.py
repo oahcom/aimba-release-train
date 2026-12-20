@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import unittest
 
-from scripts.ci._release_train_attested_replay import truncate_prepared_batch
+import io
+from contextlib import redirect_stderr
+
+from scripts.ci._release_train_attested_replay import log_staging_batch_summary, resolve_replay_max, truncate_prepared_batch
 
 
 def _item(idx: int, pr: int, unit_id: str = "") -> dict:
@@ -58,6 +61,22 @@ class IssueUnitCapTests(unittest.TestCase):
         self.assertEqual(kept, [])
         self.assertEqual(len(deferred), 32)
 
+
+    def test_resolve_replay_max_and_summary_log_distinguish_quota_fields(self) -> None:
+        verified = [_item(1, 34201, "unit:issue:3420"), _item(2, 34202, "unit:issue:3420"), _item(3, 100, "unit:solo:pr:100")]
+        self.assertEqual(resolve_replay_max(verified, 1), 3)
+        self.assertEqual(resolve_replay_max([_item(1, 100, "unit:solo:pr:100")], 1), 1)
+        bs: dict = {}
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            log_staging_batch_summary(bs, verified, verified, [], 3, verified, [], set(), configured_max=1, replay_max=3)
+        line = buf.getvalue()
+        for token in ("configured_max=1", "replay_max=3", "selected_issue_units=1", "selected_commits=3"):
+            self.assertIn(token, line)
+        self.assertEqual(bs["configured_max"], 1)
+        self.assertEqual(bs["replay_max"], 3)
+        self.assertEqual(bs["selected_issue_units"], 1)
+        self.assertEqual(bs["selected_commits"], 3)
 
 if __name__ == "__main__":
     unittest.main()

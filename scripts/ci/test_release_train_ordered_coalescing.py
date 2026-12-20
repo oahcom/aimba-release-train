@@ -341,6 +341,54 @@ class OrderedCoalescingTests(unittest.TestCase):
             self.assertNotIn("a.txt", tree_files)
             self.assertNotIn("dep.txt", tree_files)
 
+    # 4d. P2-1 boundary: non-textual semantic dependency applies without cherry-pick conflict (guarded by post-replay CI)
+    def test_04d_cross_batch_non_textual_semantic_dependency_boundary(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-pr420-sem-") as tmp:
+            repo, main_sha = _init_repo(Path(tmp))
+            _ok(repo, "checkout", "-b", "release/2026-12-18")
+            s1 = _commit(repo, {"base.txt": "ok\n"}, "feat: issue 500 part 1 (#501)")
+            s2 = _commit(repo, {"lib.py": "def helper(): return 1\n"}, "feat: add lib helper (#502)")
+            s3 = _commit(repo, {"app.py": "from lib import helper\nVALUE = helper()\n"}, "feat: issue 500 part 2 (#503)")
+            v1, v2, v3 = _pr_item(501, s1, [500]), _pr_item(502, s2, [501]), _pr_item(503, s3, [500])
+            meta_map = {501: v1["pr_meta"], 502: v2["pr_meta"], 503: v3["pr_meta"]}
+            sha_to_pr = {s1: 501, s2: 502, s3: 503}
+
+            bs1: Dict[str, Any] = {}
+            head1, replayed1, ej1 = _initialize_and_top_up_staging_branch(
+                None, str(repo), main_sha, "release/2026-12-18", "release-staging/sem1", "release/2026-12-18",
+                cut_sha=None, partial_batch=False, raw_commit_shas=[s1, s2, s3],
+                already_replayed_shas=set(), commit_shas=[s1, s2, s3], commit_shas_count=3,
+                verified_integrated=[v1, v2, v3], unverified_integrated=[], isolated_unverified=[],
+                effective_max=1, isolate_unverified=True, ejected=[], batch_state=bs1,
+                run_audit_fn=lambda _s: ([], []), initialize_staging_branch_fn=initialize_staging_branch,
+                eject_replay_failures_fn=lambda *_a, **_k: None,
+                repo_name=REPO, get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
+            )
+            self.assertEqual([it["pr_number"] for it in replayed1], [501, 503])
+            self.assertEqual(ej1, [])
+            self.assertEqual(bs1.get("selected_issue_units"), 1)
+            self.assertEqual(bs1.get("selected_commits"), 2)
+            self.assertEqual(bs1.get("replay_max"), 2)
+            self.assertEqual(bs1.get("configured_max"), 1)
+            files1 = set(_ok(repo, "ls-tree", "--name-only", head1).splitlines())
+            self.assertIn("app.py", files1)
+            self.assertNotIn("lib.py", files1)
+
+            bs2: Dict[str, Any] = {}
+            head2, replayed2, ej2 = _initialize_and_top_up_staging_branch(
+                None, str(repo), head1, "release/2026-12-18", "release-staging/sem2", "release/2026-12-18",
+                cut_sha=None, partial_batch=False, raw_commit_shas=[s1, s2, s3],
+                already_replayed_shas={s1, s3}, commit_shas=[s2], commit_shas_count=1,
+                verified_integrated=[v2], unverified_integrated=[], isolated_unverified=[],
+                effective_max=1, isolate_unverified=True, ejected=[], batch_state=bs2,
+                run_audit_fn=lambda _s: ([], []), initialize_staging_branch_fn=initialize_staging_branch,
+                eject_replay_failures_fn=lambda *_a, **_k: None,
+                repo_name=REPO, get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
+            )
+            self.assertEqual([it["pr_number"] for it in replayed2], [502])
+            self.assertEqual(ej2, [])
+            self.assertEqual(_ok(repo, "rev-parse", f"{head2}^{{tree}}"), _ok(repo, "rev-parse", f"{s3}^{{tree}}"))
+
     # 5. Replay conflict rolls back whole atomic unit in single fixed-point loop; skipped_empty stays in landed_shas
     def test_05_replay_conflict_rolls_back_unit_and_skipped_empty_counts_as_landed(self) -> None:
         with tempfile.TemporaryDirectory(prefix="art-pr2-rb-") as tmp:
