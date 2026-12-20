@@ -233,6 +233,48 @@ class TestP0Batch30AttestedPairStarvation(unittest.TestCase):
         self.assertEqual([x["commit"]["sha"] for x in kept], ["1" * 40])
         self.assertEqual(deferred, ["2" * 40, "3" * 40, "4" * 40])
 
+    def test_tier1_atomic_unit_does_not_swallow_interleaved_commits(self) -> None:
+        items = [
+            {"commit": {"sha": f"{i + 1:040x}"}, "pr_number": 5000 + i}
+            for i in range(80)
+        ]
+        items[1]["atomic_unit_id"] = "issue:4200"
+        items[79]["atomic_unit_id"] = "issue:4200"
+        kept, deferred = truncate_prepared_batch(items, 30)
+        kept_indices = [int(x["commit"]["sha"], 16) - 1 for x in kept]
+        expected_kept = list(range(29)) + [79]
+        self.assertEqual(kept_indices, expected_kept)
+        self.assertEqual(len(kept), 30)
+        self.assertEqual(len(deferred), 50)
+        self.assertEqual(deferred[0], f"{30:040x}")
+        self.assertEqual(deferred[-1], f"{79:040x}")
+
+    def test_tier1_atomic_unit_never_splits_when_exceeding_cap(self) -> None:
+        items = [
+            {"commit": {"sha": "1" * 40}, "pr_number": 200},
+            {"commit": {"sha": "2" * 40}, "pr_number": 201, "atomic_unit_id": "issue:4300"},
+            {"commit": {"sha": "3" * 40}, "pr_number": 202, "atomic_unit_id": "issue:4300"},
+            {"commit": {"sha": "4" * 40}, "pr_number": 203},
+        ]
+        kept, deferred = truncate_prepared_batch(items, 2)
+        self.assertEqual([x["commit"]["sha"] for x in kept], ["1" * 40])
+        self.assertEqual(deferred, ["2" * 40, "3" * 40, "4" * 40])
+
+    def test_tier1_atomic_unit_preserves_chronological_order_with_multiple_units(self) -> None:
+        items = [
+            {"commit": {"sha": "1" * 40}, "pr_number": 300, "atomic_unit_id": "issue:4400"},
+            {"commit": {"sha": "2" * 40}, "pr_number": 301, "atomic_unit_id": "issue:4401"},
+            {"commit": {"sha": "3" * 40}, "pr_number": 302},
+            {"commit": {"sha": "4" * 40}, "pr_number": 303, "atomic_unit_id": "issue:4401"},
+            {"commit": {"sha": "5" * 40}, "pr_number": 304, "atomic_unit_id": "issue:4400"},
+        ]
+        kept, deferred = truncate_prepared_batch(items, 4)
+        self.assertEqual(
+            [x["commit"]["sha"] for x in kept],
+            ["1" * 40, "2" * 40, "4" * 40, "5" * 40],
+        )
+        self.assertEqual(deferred, ["3" * 40])
+
     def test_tail_attestor_cherry_pick_failure_atomically_rolls_back_bare_commit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)

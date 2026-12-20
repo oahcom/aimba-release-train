@@ -496,45 +496,42 @@ def _atomic_batch_units(items: Sequence[Dict[str, Any]]) -> List[List[int]]:
     return [units[root] for root in sorted(units)]
 
 
+def _issue_unit_ids_for(items: Sequence[Dict[str, Any]], indices: Sequence[int] | set[int]) -> set[str]:
+    """Return distinct Tier-1 ``unit:issue:*`` identifiers present in ``indices``."""
+    return {
+        uid
+        for idx in indices
+        if (uid := str(items[idx].get("atomic_unit_id") or "").strip()).startswith("unit:issue:")
+    }
+
+
 def truncate_prepared_batch(
     prepared: Sequence[Dict[str, Any]], effective_max: int,
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
-    """Cap a prepared batch at ``effective_max`` commits without splitting an atomic unit.
+    """Cap a prepared batch at ``effective_max`` without splitting an atomic unit.
 
-    ``max_commits`` is a hard cap on the commits that reach staging, so the tail attestor pulled in
-    by ``bundle_attested_convergence_pairs`` counts against it. Atomic units are packed in order of
-    their earliest batch position so a tail-pulled attestor (e.g. bare commit #0 paired with a PR
-    merged >effective_max commits later) fits within ``effective_max`` by deferring trailing
-    independent commits instead of starving the batch. Kept items preserve their original
-    chronological order; we stop at the first unit that would exceed ``effective_max`` (fail-closed,
-    no unit split, no jumping over an earlier deferred unit). When the first unit itself exceeds
-    ``effective_max`` the kept list stays empty so the caller flags ``cap_starved``.
+    Contract: pack by union-find membership without transitive interval closure. Pure Tier-1
+    ``unit:issue:*`` bundles bill by distinct issue ID; solo commits and retroactive attested
+    pairs (``attested_by_pr > 0``) bill by commit count. Detection boundary: cherry-pick rollback
+    catches text conflicts only; non-textual semantic dependencies rely on post-replay CI gates.
     """
     items = list(prepared)
     if effective_max <= 0 or len(items) <= effective_max:
         return items, []
     units = _atomic_batch_units(items)
-    idx_to_unit = {idx: unit for unit in units for idx in unit}
     kept_indices: set[int] = set()
+    kept_issue_ids: set[str] = set()
+    used_quota = 0
     for unit in units:
-        if all(idx in kept_indices for idx in unit):
-            continue
-        group: set[int] = set(unit)
-        # Keep Tier-1 issue-bundle spans prefix-closed (no jumping over interleaved commits),
-        # while allowing tail-pulled retroactive attested (A, B) pairs to pack within effective_max.
-        if not any(is_positive_int(items[idx].get("attested_by_pr")) for idx in unit):
-            lo, hi = min(group), max(group)
-            cursor = lo
-            while cursor <= hi:
-                if cursor not in group:
-                    peer_unit = idx_to_unit[cursor]
-                    group.update(peer_unit)
-                    hi = max(hi, max(peer_unit))
-                cursor += 1
-        new_indices = group - kept_indices
-        if len(kept_indices) + len(new_indices) > effective_max:
+        is_attested = any(is_positive_int(items[idx].get("attested_by_pr")) for idx in unit)
+        unit_issue_ids = set() if is_attested else _issue_unit_ids_for(items, unit)
+        new_issue_ids = unit_issue_ids - kept_issue_ids
+        unit_cost = len(new_issue_ids) if unit_issue_ids else len(unit)
+        if used_quota + unit_cost > effective_max:
             break
-        kept_indices.update(new_indices)
+        kept_indices.update(unit)
+        kept_issue_ids.update(new_issue_ids)
+        used_quota += unit_cost
     kept = [items[idx] for idx in range(len(items)) if idx in kept_indices]
     deferred = [
         _commit_sha_of(items[idx])
@@ -542,6 +539,24 @@ def truncate_prepared_batch(
         if idx not in kept_indices
     ]
     return kept, [sha for sha in deferred if sha]
+
+
+
+def resolve_replay_max(verified_integrated: Sequence[Dict[str, Any]], effective_max: int) -> int:
+    """Expand replay cap to admitted batch size when Tier-1 issue-unit packing is active."""
+    if effective_max > 0 and _issue_unit_ids_for(verified_integrated, range(len(verified_integrated))):
+        return max(effective_max, len(verified_integrated))
+    return effective_max
+
+
+def log_staging_batch_summary(
+    batch_state: Optional[Mapping[str, Any]], prepared: Sequence[Any], verified: Sequence[Any],
+    cap_deferred: Sequence[Any], replayed_before_rb: int, replayed: Sequence[Any],
+    replay_ejections: Sequence[Any], landed_shas: set[str],
+    *, configured_max: int = 0, replay_max: int = 0,
+) -> None:
+    issue_units = len(_issue_unit_ids_for(verified, range(len(verified))))
+    print(f"[release-train] event=staging_batch_summary prepared={len(prepared)} verified={len(verified)} configured_max={configured_max} replay_max={replay_max} selected_issue_units={issue_units} selected_commits={len(verified)} cap_deferred={len(cap_deferred)} cap_starved={bool(batch_state.get('cap_starved')) if batch_state is not None else False} replayed={len(replayed)} rollback_unpaired={max(0, replayed_before_rb - len(replayed))} replay_ejections={len(replay_ejections)} landed_shas={len(landed_shas)}", file=sys.stderr, flush=True)
 
 
 def build_tail_supersedes_provider(
