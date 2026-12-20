@@ -251,13 +251,13 @@ class OrderedCoalescingTests(unittest.TestCase):
 
             batch_state: Dict[str, Any] = {}
             ejected: List[Dict[str, Any]] = []
-            # Interleaved Tier-1 unit [401, 403] packs by membership (size 2 == effective_max) and defers 402.
+            # [401, 403] share unit:issue:400 (cost 1 == effective_max=1); 402 (unit:issue:401) is deferred.
             _base, replayed, replay_ej = _initialize_and_top_up_staging_branch(
                 None, str(repo), main_sha, "release/2026-12-18", "release-staging/cap", "release/2026-12-18",
                 cut_sha=None, partial_batch=False, raw_commit_shas=[s1, s2, s3],
                 already_replayed_shas=set(), commit_shas=[s1, s2, s3], commit_shas_count=3,
                 verified_integrated=[v1, v2, v3], unverified_integrated=[], isolated_unverified=[],
-                effective_max=2, isolate_unverified=True, ejected=ejected, batch_state=batch_state,
+                effective_max=1, isolate_unverified=True, ejected=ejected, batch_state=batch_state,
                 run_audit_fn=lambda _s: ([], []), initialize_staging_branch_fn=initialize_staging_branch,
                 eject_replay_failures_fn=lambda *_a, **_k: None,
                 repo_name=REPO, get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
@@ -285,7 +285,7 @@ class OrderedCoalescingTests(unittest.TestCase):
                 cut_sha=None, partial_batch=False, raw_commit_shas=[s1, s2, s3],
                 already_replayed_shas=set(), commit_shas=[s1, s2, s3], commit_shas_count=3,
                 verified_integrated=[v1, v2, v3], unverified_integrated=[], isolated_unverified=[],
-                effective_max=2, isolate_unverified=True, ejected=[], batch_state=bs1,
+                effective_max=1, isolate_unverified=True, ejected=[], batch_state=bs1,
                 run_audit_fn=lambda _s: ([], []), initialize_staging_branch_fn=initialize_staging_branch,
                 eject_replay_failures_fn=lambda *_a, **_k: None,
                 repo_name=REPO, get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
@@ -300,7 +300,7 @@ class OrderedCoalescingTests(unittest.TestCase):
                 cut_sha=None, partial_batch=False, raw_commit_shas=[s1, s2, s3],
                 already_replayed_shas={s1, s3}, commit_shas=[s2], commit_shas_count=1,
                 verified_integrated=[v2], unverified_integrated=[], isolated_unverified=[],
-                effective_max=2, isolate_unverified=True, ejected=[], batch_state=bs2,
+                effective_max=1, isolate_unverified=True, ejected=[], batch_state=bs2,
                 run_audit_fn=lambda _s: ([], []), initialize_staging_branch_fn=initialize_staging_branch,
                 eject_replay_failures_fn=lambda *_a, **_k: None,
                 repo_name=REPO, get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
@@ -329,7 +329,7 @@ class OrderedCoalescingTests(unittest.TestCase):
                 cut_sha=None, partial_batch=False, raw_commit_shas=[s1, s2, s3],
                 already_replayed_shas=set(), commit_shas=[s1, s2, s3], commit_shas_count=3,
                 verified_integrated=[v1, v2, v3], unverified_integrated=[], isolated_unverified=[],
-                effective_max=2, isolate_unverified=True, ejected=[], batch_state=bs,
+                effective_max=1, isolate_unverified=True, ejected=[], batch_state=bs,
                 run_audit_fn=lambda _s: ([], []), initialize_staging_branch_fn=initialize_staging_branch,
                 eject_replay_failures_fn=lambda *_a, **_k: None,
                 repo_name=REPO, get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
