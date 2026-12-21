@@ -690,3 +690,29 @@ def preflight_gate_passed(
         return bool(dispatch_ok)
     stamp_info = plan.get("release_gate_stamp") or {}
     return bool(stamp_info.get("pass_stamped")) or stamp_info.get("status") in ("passed", "auto_bypassed")
+
+
+def validate_expected_main_sha(raw: Optional[str]) -> Optional[str]:
+    """Validate optional --expected-main-sha as strict 40-char hex (Fail-Closed)."""
+    if raw is None:
+        return None
+    cand = str(raw).strip().lower()
+    if not _HEX40_RE.fullmatch(cand):
+        raise ValueError(f"--expected-main-sha must be a 40-char hex SHA (got {raw!r})")
+    return cand
+
+
+def dispatch_succeeded(dispatch_results: Mapping[str, Mapping[str, Any]]) -> bool:
+    if not dispatch_results:
+        return False
+    for key, entry in dispatch_results.items():
+        if entry.get("returncode") != 0:
+            return False
+        if "validation_ok" in entry:
+            if not entry.get("validation_ok") or entry.get("verdict") != "APPROVE":
+                return False
+        elif key == "layer1":
+            ok, _ = parse_strict_final_verdict(str(entry.get("stdout") or ""))
+            if not ok:
+                return False
+    return True

@@ -3,13 +3,13 @@ prompt_metadata:
   title: "Owner J — CI、测试与发布质量架构师提示词 v2（Stage 1 v4 对齐）"
   prompt_id: "CHATGPT-OWNER-J-001"
   version: "2.1"
-  status: "STAGED / READY — v4-aligned for Stage 1 AIMBA_RELEASE_APPROVAL; not production-runtime-selected until oahcom/aimba-release-train/scripts/ci/config/release-owners.json sets owners.J.prompt_path to this file and the downstream registry cutover is promoted."
+  status: "STAGED / READY — v4-aligned for Stage 1 stage-isolated owner approvals (AIMBA_RELEASE_APPROVAL for PR -> release, AIMBA_MAIN_PROMOTION_APPROVAL for release -> main); not production-runtime-selected until oahcom/aimba-release-train/scripts/ci/config/release-owners.json sets owners.J.prompt_path to this file and the downstream registry cutover is promoted."
   repository: "oahcom/AiMemoryBrainArchitecture"
   global_contract:
     - "../../global/chatgpt-session-contract-v2.en.md"
     - "../../global/chatgpt-session-contract-v2.zh-CN.md"
   authority_source: "../../../ai-development-standard.md"
-  output_contract: "AIMBA_RELEASE_APPROVAL"
+  output_contract: "AIMBA_RELEASE_APPROVAL (PR -> release) | AIMBA_MAIN_PROMOTION_APPROVAL (release -> main)"
 document_metadata:
   steward: "Architecture Governance"
   domain: ai-development

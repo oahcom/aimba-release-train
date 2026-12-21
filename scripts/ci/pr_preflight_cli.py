@@ -51,6 +51,10 @@ from scripts.ci.owner_scope_roster import (
     resolve_impacted_owners,
 )
 from scripts.ci.release_train_common import VALID_EVAL_PROVIDERS, parse_strict_final_verdict
+from scripts.ci._pr_preflight_stamp import (
+    dispatch_succeeded as _dispatch_succeeded,
+    validate_expected_main_sha as _validate_expected_main_sha,
+)
 from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
 from scripts.ci.release_train_evidence import DEFAULT_SESSION_DB, _owner_prompt_matches
 from scripts.ci.release_train_receipt_ledger import receipts_db_path_for
@@ -848,22 +852,6 @@ def dispatch_preflight_prompts(
     return {k: results_by_key[k] for k in prompt_keys if k in results_by_key}
 
 
-def _dispatch_succeeded(dispatch_results: Mapping[str, Mapping[str, Any]]) -> bool:
-    if not dispatch_results:
-        return False
-    for key, entry in dispatch_results.items():
-        if entry.get("returncode") != 0:
-            return False
-        if "validation_ok" in entry:
-            if not entry.get("validation_ok") or entry.get("verdict") != "APPROVE":
-                return False
-        elif key == "layer1":
-            ok, _ = parse_strict_final_verdict(str(entry.get("stdout") or ""))
-            if not ok:
-                return False
-    return True
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Opt-in self-service PR preflight CLI (reuses exact release-train prompt builders & receipts)."
@@ -873,6 +861,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--pr", type=int, required=True, help="PR number")
     parser.add_argument("--base", required=True, help="Base commit SHA")
     parser.add_argument("--head", required=True, help="Head commit SHA")
+    parser.add_argument(
+        "--expected-main-sha",
+        default=None,
+        help="Expected 40-char hex main HEAD SHA for AIMBA_EXPECTED_MAIN_SHA (distinct from --base when base is release/*)",
+    )
     parser.add_argument("--title", default="", help="Optional PR title")
     parser.add_argument("--changed-file", action="append", default=[], help="Explicit changed file (repeatable)")
     parser.add_argument("--layer", choices=("1", "2", "both"), default="both")
@@ -906,6 +899,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     repo_root = Path(args.repo_root).resolve()
     try:
         resolved_provider = _resolve_eval_provider(args.provider)
+        expected_main_sha = _validate_expected_main_sha(args.expected_main_sha)
         if args.trusted_ref is not None:
             _validate_ref_syntax(args.trusted_ref, label="--trusted-ref")
         if args.changed_file:
@@ -954,7 +948,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             stamp_res, disp_res = run_stamped_preflight_dispatch(
                 repo=args.repo, pr_number=args.pr, base_sha=base_sha, head_sha=head_sha, layer=args.layer,
                 dispatched=bool(args.dispatch), orphan_check_passed=bool(plan["orphan_check_passed"]),
-                dispatch_fn=lambda: dispatch_preflight_prompts(plan, eval_cmd=args.eval_cmd, provider=resolved_provider, max_workers=args.max_workers),
+                dispatch_fn=lambda: dispatch_preflight_prompts(plan, eval_cmd=args.eval_cmd, provider=resolved_provider, expected_main_sha=expected_main_sha, max_workers=args.max_workers),
                 attempt_state_path=Path(args.attempt_state_file) if args.attempt_state_file else None,
                 post_comment_cmd=args.post_comment_cmd, diff_fingerprint=diff_fp,
             )
@@ -970,6 +964,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             plan,
             eval_cmd=args.eval_cmd,
             provider=resolved_provider,
+            expected_main_sha=expected_main_sha,
             max_workers=args.max_workers,
         )
         dispatch_ok = _dispatch_succeeded(plan["dispatch_results"])

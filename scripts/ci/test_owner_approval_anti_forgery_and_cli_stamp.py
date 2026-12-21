@@ -1029,6 +1029,75 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
                 lock_fn=lambda *_a, **_kw: contextlib.nullcontext(),
             )
 
+    def test_cli_expected_main_sha_overrides_release_base_sha_for_eval_cmd(self) -> None:
+        main_sha = self.base_sha
+        release_sha = self._commit_files(
+            {"crates/mod_b/lib.rs": "pub fn b() -> u32 { 10 }\n"},
+            "chore: advance release branch",
+        )
+        pr_sha = self._commit_files(
+            {"crates/mod_c/lib.rs": "pub fn c() -> u32 { 20 }\n"},
+            "feat(mod_c): pr targeting release branch",
+        )
+        self.assertNotEqual(main_sha, release_sha)
+        env_capture = self.root / "captured_expected_main_sha.txt"
+        sid_c = "99999999-1111-4222-8333-444444444444"
+        reply_c = _make_11q_reply(
+            "C",
+            pr_sha,
+            verdict="APPROVE",
+            session_id=sid_c,
+            approval_tag=stage.PR_CANDIDATE_APPROVAL_TAG,
+        )
+        script = self.root / "capture_expected_main_eval.py"
+        script.write_text(
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "sys.stdin.read()\n"
+            f"Path({str(env_capture)!r}).write_text(os.environ.get('AIMBA_EXPECTED_MAIN_SHA', ''), encoding='utf-8')\n"
+            f"sys.stdout.write({reply_c!r})\n"
+            f"sys.stderr.write('verified_conversation_id={sid_c}\\n')\n",
+            encoding="utf-8",
+        )
+        eval_cmd = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
+        cfg_file = self.repo / "scripts/ci/config/release-owners.json"
+        rc, out, err = self._run_cli([
+            "--repo", "oahcom/AiMemoryBrainArchitecture",
+            "--repo-root", str(self.repo),
+            "--config", str(cfg_file),
+            "--pr", "455",
+            "--base", release_sha,
+            "--head", pr_sha,
+            "--expected-main-sha", main_sha,
+            "--layer", "2",
+            "--dispatch",
+            "--eval-cmd", eval_cmd,
+            "--session-db", str(self.session_db),
+        ])
+        self.assertEqual(rc, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data["base_sha"], release_sha)
+        self.assertEqual(data["changed_files_count"], 1)
+        self.assertEqual(data["impacted_owners"], ["C"])
+        self.assertEqual(env_capture.read_text(encoding="utf-8"), main_sha)
+        self.assertNotEqual(env_capture.read_text(encoding="utf-8"), release_sha)
+
+        for bad_sha in ("", "main", "abc123", "g" * 40):
+            with self.subTest(bad_expected_main_sha=bad_sha):
+                rc_bad, _, err_bad = self._run_cli([
+                    "--repo", "oahcom/AiMemoryBrainArchitecture",
+                    "--repo-root", str(self.repo),
+                    "--config", str(cfg_file),
+                    "--pr", "455",
+                    "--base", release_sha,
+                    "--head", pr_sha,
+                    "--expected-main-sha", bad_sha,
+                    "--layer", "1",
+                    "--session-db", str(self.session_db),
+                ])
+                self.assertEqual(rc_bad, 2)
+                self.assertIn("--expected-main-sha", err_bad)
+
 
 if __name__ == "__main__":
     unittest.main()

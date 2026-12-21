@@ -33,8 +33,8 @@ Each Owner has a separate ChatGPT conversation prompt. The prompt defines only t
 | G — Memory Context Architect | [owner-session-v2.md](G/owner-session-v2.md) — Global contract v2 & release-train approval alignment |
 | H — BMCP Protocol Architect | [owner-session-v2.md](H/owner-session-v2.md) — Global contract v2 & release-train approval alignment |
 | I — Security & Governance Architect | [owner-session-v3.md](I/owner-session-v3.md) — Global contract v2 + security/Forget governance boundary clarified |
-| J — CI, Testing & Release Quality Architect | [owner-session-v2.md](J/owner-session-v2.md) — Global contract v2 & Stage 1 `AIMBA_RELEASE_APPROVAL` for CI/test quality & release pipeline fail-closed checks |
-| K — Anti-Over-Engineering & Simplicity Architect | [owner-session-v2.md](K/owner-session-v2.md) — Global contract v2 & Stage 1 `AIMBA_RELEASE_APPROVAL` for P1 structural complexity & simplicity |
+| J — CI, Testing & Release Quality Architect | [owner-session-v2.md](J/owner-session-v2.md) — Global contract v2 & Stage 1 `AIMBA_RELEASE_APPROVAL` (`PR -> release`) / `AIMBA_MAIN_PROMOTION_APPROVAL` (`release -> main`) for CI/test quality & release pipeline fail-closed checks |
+| K — Anti-Over-Engineering & Simplicity Architect | [owner-session-v2.md](K/owner-session-v2.md) — Global contract v2 & Stage 1 `AIMBA_RELEASE_APPROVAL` (`PR -> release`) / `AIMBA_MAIN_PROMOTION_APPROVAL` (`release -> main`) for P1 structural complexity & simplicity |
 
 The active table above lists the execution versions that take effect (`ACTIVE`) once reviewed (2/2 independent cold-start reviews) and promoted to `main` via the daily 22:00 CST release train (`release_train.py` loads `scripts/ci/config/release-owners.json` strictly from `main`'s trusted Git ref, preventing premature activation before promotion). Unmerged branch drafts remain `PROPOSED` until promoted to `main`. Executed versions must never be overwritten; create a new version (`v2`, `v3`, ...) for material changes.
 

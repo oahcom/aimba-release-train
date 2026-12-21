@@ -378,6 +378,75 @@ class TestMainPromotionTagIsolationE2E(PreflightReceiptReuseTestBase):
             self.assertIsNone(reused)
             self.assertEqual(via, "")
 
+    def test_real_repo_prompts_release_to_main_have_no_contradictory_legacy_tag_directive(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        real_cfg = osr.load_release_owners(repo_root / "scripts" / "ci" / "config" / "release-owners.json")
+        forbidden_legacy_phrases = (
+            "并在回复末尾输出机器可校验的 `AIMBA_RELEASE_APPROVAL`",
+            "end your response with the machine-verifiable `AIMBA_RELEASE_APPROVAL`",
+            "独立会话 `AIMBA_RELEASE_APPROVAL: APPROVE`",
+            "必须按协议输出 `AIMBA_RELEASE_APPROVAL:`",
+            "MUST emit the `AIMBA_RELEASE_APPROVAL:`",
+            "发布审批末尾必须输出绑定精确",
+        )
+        for owner_id in sorted(real_cfg["owners"].keys()):
+            with self.subTest(owner=owner_id):
+                prompt = ov.build_owner_review_prompt(
+                    repo_root,
+                    owner_id,
+                    real_cfg,
+                    release_branch="release/2026-12-22",
+                    release_sha=SHA,
+                    pr_numbers=(440,),
+                    changed_files=["crates/memory-domain/src/lib.rs"],
+                    diff_summary="1 file changed",
+                    trusted_ref=None,
+                    domain_scoped=False,
+                    base_sha=BASE_SHA,
+                    slim_prompt=True,
+                    repo="oahcom/AiMemoryBrainArchitecture",
+                    pr_candidate_mode=False,
+                )
+                self.assertEqual(stage.infer_approval_tag_from_prompt(prompt), stage.MAIN_PROMOTION_APPROVAL_TAG)
+                self.assertEqual(stage.resolve_expected_approval_tag(prompt=prompt), stage.MAIN_PROMOTION_APPROVAL_TAG)
+                self.assertIn(f"{stage.MAIN_PROMOTION_APPROVAL_TAG}:", prompt)
+                self.assertNotIn(f"{stage.PR_CANDIDATE_APPROVAL_TAG}:", prompt)
+                for legacy in forbidden_legacy_phrases:
+                    self.assertNotIn(legacy, prompt)
+
+        for owner_id in ("B", "K"):
+            with self.subTest(pr_candidate_owner=owner_id):
+                pr_prompt = ov.build_owner_review_prompt(
+                    repo_root,
+                    owner_id,
+                    real_cfg,
+                    release_branch="release/2026-12-22",
+                    release_sha=SHA,
+                    pr_numbers=(440,),
+                    changed_files=["crates/memory-domain/src/lib.rs"],
+                    diff_summary="1 file changed",
+                    trusted_ref=None,
+                    domain_scoped=False,
+                    base_sha=BASE_SHA,
+                    slim_prompt=True,
+                    repo="oahcom/AiMemoryBrainArchitecture",
+                    pr_candidate_mode=True,
+                )
+                self.assertEqual(stage.infer_approval_tag_from_prompt(pr_prompt), stage.PR_CANDIDATE_APPROVAL_TAG)
+                self.assertEqual(stage.resolve_expected_approval_tag(prompt=pr_prompt), stage.PR_CANDIDATE_APPROVAL_TAG)
+                self.assertIn(f"{stage.PR_CANDIDATE_APPROVAL_TAG}:", pr_prompt)
+                self.assertNotIn(f"{stage.MAIN_PROMOTION_APPROVAL_TAG}:", pr_prompt)
+
+        for doc_rel in (
+            "docs/T8_release_train_owner_audit.en.md",
+            "docs/T8_release_train_owner_audit.zh-CN.md",
+            "14-ai-development/prompts/global/chatgpt-session-contract-v2.en.md",
+            "14-ai-development/prompts/global/chatgpt-session-contract-v2.zh-CN.md",
+        ):
+            doc_text = (repo_root / doc_rel).read_text(encoding="utf-8")
+            self.assertIn(stage.PR_CANDIDATE_APPROVAL_TAG, doc_text, doc_rel)
+            self.assertIn(stage.MAIN_PROMOTION_APPROVAL_TAG, doc_text, doc_rel)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -191,7 +191,7 @@ PR 头部：`<PR_HEAD_SHA>`
 - 三方 so-mcp 来源证明。
 - 相关 B–I Owner 已批准。
 - Chief Owner A 已批准。
-- 已完成 AIMBA_RELEASE_APPROVAL 冷启动核验。
+- 已完成阶段隔离冷启动核验（`PR -> release` 核验 `AIMBA_RELEASE_APPROVAL`，`release -> main` 核验 `AIMBA_MAIN_PROMOTION_APPROVAL`）。
 
 ### 7. 来源证明（Provenance）
 
