@@ -1,0 +1,283 @@
+"""Batch admission floor policy for aimba-release-train (Issue #425)."""
+from __future__ import annotations
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import math
+import os
+import sys
+import time
+from typing import Any, Mapping, Sequence
+
+MIN_COMMITS_ENV_VAR = "AIMBA_MIN_COMMITS_PER_BATCH"
+TAIL_DRAIN_SECONDS_ENV_VAR = "AIMBA_BATCH_TAIL_DRAIN_SECONDS"
+DEFAULT_TAIL_DRAIN_SECONDS, DEFAULT_WAIT_POLL_SECONDS = 300, 60
+DEFAULT_HOTFIX_LABEL, READY_FOR_RELEASE_LABEL = "priority:p0-hotfix", "ready-for-release"
+BATCH_FLOOR_BLOCKER_KIND = REASON_UNDERFILLED_WAITING = "batch_underfilled_waiting"
+REASON_BATCH_FULL_30, REASON_BATCH_CAPACITY_PACKED = "batch_full_30", "batch_capacity_packed"
+REASON_FLOOR_DISABLED, REASON_EMPTY_BATCH = "floor_disabled", "empty_batch"
+REASON_PRIORITY_HOTFIX, REASON_TAIL_DRAIN = "priority_hotfix", "tail_drain"
+REASON_EXHAUSTED_WITH_BLOCKERS = "exhausted_with_blockers"
+
+_NON_EFFECTIVE_FLAGS = ("tree_equivalent_skip", "zero_diff", "empty_commit", "skipped")
+_PENDING_CHECKS_PREFIX = "pr head checks not all green:"
+_NON_READY_SKIP_PREFIXES = ("draft", "disallowed base branch:", "blocked by label:", "missing label ")
+_BLOCKED_SKIP_PREFIXES = (
+    "missing_linked_issue:", "linked_issue_not_found_or_is_pr:",
+    "invalid_issue_verifier_result", "malformed_api_response", "invalid_issue_number",
+    "schema v2 ", "invalid evidence schema_version", "evidence schema_version ", "reviewer_1 and reviewer_2 ",
+    "failed to resolve required evidence schema version", "head_sha review failed:",
+    "missing review", "missing aimba_review_evidence", "review evidence", "missing linked issue", "issue ",
+    "replay patch verification", "commit sha or merge sha is invalid", "commit object unavailable or invalid",
+    "root or merge commits are not eligible for patch replay", "reviewed or integrated commit object is unavailable",
+    "rebase tree verification failed", "rebase tree mismatch",
+    "conflict", "merge_conflict", "ejected", "blocking_label:", "invalid_head_sha", "already_promoted_patch_id",
+)
+
+
+def _get(item: Any, key: str, default: Any = None) -> Any:
+    return item.get(key, default) if isinstance(item, Mapping) else getattr(item, key, default)
+
+
+def _parse_non_negative_int(raw: int | str, name: str) -> int:
+    if isinstance(raw, bool):
+        raise ValueError(f"{name} must be a non-negative integer, got bool")
+    try:
+        value = int(str(raw).strip())
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a non-negative integer, got {raw!r}") from exc
+    if value < 0:
+        raise ValueError(f"{name} must be >= 0, got {value}")
+    return value
+
+
+def resolve_min_commits(max_commits: int, min_commits: int | None = None, *, env_value: str | None = None) -> int:
+    cap = _parse_non_negative_int(max_commits, "max_commits")
+    if min_commits is not None:
+        resolved = _parse_non_negative_int(min_commits, "min_commits")
+    else:
+        raw = env_value if env_value is not None else os.environ.get(MIN_COMMITS_ENV_VAR)
+        resolved = (cap if cap > 1 else 0) if (raw is None or not str(raw).strip()) else _parse_non_negative_int(raw, MIN_COMMITS_ENV_VAR)
+    return cap if (cap > 0 and resolved > cap) else resolved
+
+
+def resolve_tail_drain_seconds(tail_drain_seconds: int | None = None, *, env_value: str | None = None) -> int:
+    if tail_drain_seconds is not None:
+        return _parse_non_negative_int(tail_drain_seconds, "tail_drain_seconds")
+    raw = env_value if env_value is not None else os.environ.get(TAIL_DRAIN_SECONDS_ENV_VAR)
+    return DEFAULT_TAIL_DRAIN_SECONDS if (raw is None or not str(raw).strip()) else _parse_non_negative_int(raw, TAIL_DRAIN_SECONDS_ENV_VAR)
+
+
+def _extract_labels(item: Any) -> set[str]:
+    return {
+        n.strip().lower()
+        for e in (_get(item, "labels", ()) or ())
+        if isinstance((n := e if isinstance(e, str) else _get(e, "name")), str)
+    }
+
+
+def _item_identifier(item: Any) -> str:
+    if isinstance(item, str) and (s := item.strip()):
+        return f"sha:{s.lower()}"
+    for key in ("number", "pr_number"):
+        val = _get(item, key)
+        if not isinstance(val, bool) and val is not None and (s := str(val).strip()).isdigit() and int(s) > 0:
+            return f"pr:{int(s)}"
+    for key in ("sha", "commit_sha"):
+        if (s := str(_get(item, key, "") or "").strip()):
+            return f"sha:{s.lower()}"
+    return f"id:{s}" if (s := str(_get(item, "id", "") or "").strip()) else repr(item)
+
+
+def count_net_effective_commits(integrated_prs: Sequence[Any] = (), surviving_prs: Sequence[Any] = (), *, deduplicate: bool = True) -> int:
+    items = [x for x in (*integrated_prs, *surviving_prs) if not any(bool(_get(x, f, False)) for f in _NON_EFFECTIVE_FLAGS)]
+    return len({_item_identifier(x) for x in items}) if deduplicate else len(items)
+
+
+def _parse_epoch_seconds(value: float | int | str | None) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if math.isfinite(float(value)) else None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(f"{text[:-1]}+00:00" if text.endswith("Z") else text)
+        return (dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt).timestamp()
+    except ValueError:
+        return None
+
+
+@dataclass(frozen=True)
+class BatchFloorDecision:
+    allow_promotion: bool
+    reason: str
+    net_effective_commits: int
+    effective_min_commits: int
+    effective_max_commits: int
+    retry_after_seconds: int | None = None
+    blocker_kind: str | None = None
+    quiet_elapsed_seconds: float | None = None
+    tail_drain_seconds: int = DEFAULT_TAIL_DRAIN_SECONDS
+    blocker_summary: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        extras = {
+            "retry_after_seconds": self.retry_after_seconds,
+            "blocker_kind": self.blocker_kind,
+            "quiet_elapsed_seconds": None if self.quiet_elapsed_seconds is None else round(self.quiet_elapsed_seconds, 2),
+        }
+        return {
+            **batch_floor_result_fields(self),
+            "allow_promotion": self.allow_promotion,
+            "max_commits": self.effective_max_commits,
+            "tail_drain_seconds": self.tail_drain_seconds,
+            **{k: v for k, v in extras.items() if v is not None},
+        }
+
+
+def _git_commit_epoch(gh: Any, tmpdir: str, ref: str, *, event_name: str, label: str = "") -> float | None:
+    try:
+        raw = gh._run(["git", "log", "-1", "--format=%ct", ref, "--"], cwd=tmpdir).strip()
+        if raw.isdigit():
+            return float(int(raw))
+        print(f"[release-train] event={event_name}_non_digit {label} raw={raw!r}", file=sys.stderr, flush=True)
+    except Exception as exc:
+        print(f"[release-train] event={event_name}_failed {label} error={exc!r}", file=sys.stderr, flush=True)
+    return None
+
+
+def _latest_timestamp(items: Sequence[Any], gh: Any = None, tmpdir: str | None = None) -> float | None:
+    best: float | None = None
+    for item in items:
+        sha = str(_get(item, "head_sha") or _get(item, "sha") or "").strip()
+        ts = _git_commit_epoch(gh, tmpdir, sha, event_name="batch_floor_surviving_git_log", label=f"sha={sha[:12]}") if all((gh, tmpdir, sha)) else None
+        if ts is None:
+            ts = next((v for k in ("commit_timestamp", "updated_at", "created_at") if (v := _parse_epoch_seconds(_get(item, k))) is not None), None)
+        if ts is not None:
+            best = ts if best is None else max(best, ts)
+    return best
+
+
+def _resolve_quiet_elapsed(*, surviving_prs: Sequence[Any], latest_commit_timestamp: Any, latest_surviving_timestamp: Any = None, now_epoch: Any) -> float | None:
+    branch_ts = _parse_epoch_seconds(latest_commit_timestamp)
+    if surviving_prs:
+        parsed = _parse_epoch_seconds(latest_surviving_timestamp)
+        surv_ts = _latest_timestamp(surviving_prs) if parsed is None else parsed
+        if surv_ts is None:
+            return 0.0
+        target_ts = surv_ts if branch_ts is None else max(branch_ts, surv_ts)
+    else:
+        target_ts = branch_ts
+    if target_ts is None:
+        return None
+    delta = (time.time() if now_epoch is None else float(now_epoch)) - target_ts
+    if delta < 0:
+        print(f"[release-train] event=batch_floor_future_commit_timestamp skew_seconds={round(-delta, 2)}", file=sys.stderr, flush=True)
+        return None
+    return delta
+
+
+def _build_blocker_summary(blocked: Sequence[Any], isolated: Sequence[Any], ejected: Sequence[Any], skipped_blocked: Sequence[Any] = (), limit: int = 10) -> dict[str, Any]:
+    groups = (("blocked", blocked), ("isolated", isolated), ("ejected", ejected), ("skipped_blocked", skipped_blocked))
+    return {"scan_exhausted": True, **{f"{k}_count": len(v) for k, v in groups}, **{f"{k}_sample": [_item_identifier(x) for x in v[:limit]] for k, v in groups}}
+
+
+def _check_bypass(
+    *, base_kw: dict[str, Any], has_queued: bool, open_pr_count: int | None, quiet: float | None,
+    tail_drain_seconds: int, cap_deferred: bool, has_unscanned_commits: bool,
+    blocked: Sequence[Any], isolated: Sequence[Any], ejected: Sequence[Any], skipped_open_prs: Sequence[Any], has_new_staged: bool,
+) -> BatchFloorDecision | None:
+    if cap_deferred:
+        return BatchFloorDecision(allow_promotion=True, reason=REASON_BATCH_CAPACITY_PACKED, quiet_elapsed_seconds=quiet, **base_kw)
+    if any((has_unscanned_commits, has_queued, open_pr_count != 0)):
+        return None
+    drained, has_blockers = (quiet is not None and quiet >= tail_drain_seconds), any((blocked, isolated, ejected))
+    if any((has_blockers and not has_new_staged, drained and any((has_blockers, skipped_open_prs)))):
+        return BatchFloorDecision(
+            allow_promotion=True, reason=REASON_EXHAUSTED_WITH_BLOCKERS, quiet_elapsed_seconds=quiet,
+            blocker_summary=_build_blocker_summary(blocked, isolated, ejected, skipped_open_prs), **base_kw,
+        )
+    return BatchFloorDecision(allow_promotion=True, reason=REASON_TAIL_DRAIN, quiet_elapsed_seconds=quiet, **base_kw) if drained else None
+
+
+def evaluate_batch_floor(
+    *, effective_max_commits: int, effective_min_commits: int, integrated_prs: Sequence[Any] = (), surviving_prs: Sequence[Any] = (),
+    remaining_eligible_prs: Sequence[Any] = (), skipped_open_prs: Sequence[Any] = (), pending_check_prs: Sequence[Any] = (),
+    open_pr_count_on_today_branch: int | None = None, latest_commit_timestamp: float | int | str | None = None,
+    latest_surviving_timestamp: float | int | str | None = None, now_epoch: float | None = None,
+    tail_drain_seconds: int = DEFAULT_TAIL_DRAIN_SECONDS, cap_deferred: bool = False, has_unscanned_commits: bool = False,
+    blocked_commits: Sequence[Any] = (), isolated_commits: Sequence[Any] = (), ejected_commits: Sequence[Any] = (),
+    hotfix_label: str = DEFAULT_HOTFIX_LABEL, default_wait_poll_seconds: int = DEFAULT_WAIT_POLL_SECONDS,
+) -> BatchFloorDecision:
+    net, hotfix = count_net_effective_commits(integrated_prs, surviving_prs), hotfix_label.strip().lower()
+    base_kw = dict(net_effective_commits=net, effective_min_commits=effective_min_commits, effective_max_commits=effective_max_commits, tail_drain_seconds=tail_drain_seconds)
+    for cond, reason in (
+        (effective_min_commits <= 1, REASON_FLOOR_DISABLED),
+        (net == 0, REASON_EMPTY_BATCH),
+        (net >= effective_min_commits, REASON_BATCH_FULL_30 if effective_min_commits == 30 else f"batch_full_{effective_min_commits}"),
+        (any(hotfix in _extract_labels(x) for x in (*integrated_prs, *surviving_prs)), REASON_PRIORITY_HOTFIX),
+    ):
+        if cond:
+            return BatchFloorDecision(allow_promotion=True, reason=reason, **base_kw)
+    quiet = _resolve_quiet_elapsed(surviving_prs=surviving_prs, latest_commit_timestamp=latest_commit_timestamp, latest_surviving_timestamp=latest_surviving_timestamp, now_epoch=now_epoch)
+    has_queued = any((remaining_eligible_prs, pending_check_prs, any(READY_FOR_RELEASE_LABEL in _extract_labels(pr) for pr in skipped_open_prs)))
+    if (bypass := _check_bypass(base_kw=base_kw, has_queued=has_queued, open_pr_count=open_pr_count_on_today_branch, quiet=quiet, tail_drain_seconds=tail_drain_seconds, cap_deferred=cap_deferred, has_unscanned_commits=has_unscanned_commits, blocked=blocked_commits, isolated=isolated_commits, ejected=ejected_commits, skipped_open_prs=skipped_open_prs, has_new_staged=bool(surviving_prs))) is not None:
+        return bypass
+    retry = max(1, min(default_wait_poll_seconds, math.ceil(tail_drain_seconds - quiet))) if (not has_queued and quiet is not None and quiet < tail_drain_seconds) else default_wait_poll_seconds
+    return BatchFloorDecision(allow_promotion=False, reason=REASON_UNDERFILLED_WAITING, retry_after_seconds=retry, blocker_kind=BATCH_FLOOR_BLOCKER_KIND, quiet_elapsed_seconds=quiet, **base_kw)
+
+
+def _classify_skipped_prs(skipped: Sequence[Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    pending_ready, skipped_blocked = [], []
+    for n, r in skipped:
+        text, low = (s := str(r).strip()), s.lower()
+        if low.startswith(_NON_READY_SKIP_PREFIXES):
+            continue
+        if low.startswith(_PENDING_CHECKS_PREFIX):
+            pending_ready.append({"number": n, "reason": text, "labels": [READY_FOR_RELEASE_LABEL]})
+        elif low.startswith(_BLOCKED_SKIP_PREFIXES):
+            skipped_blocked.append({"number": n, "reason": text})
+        else:
+            print(f"[release-train] event=batch_floor_unknown_skip_reason pr={n} reason={text!r}", file=sys.stderr, flush=True)
+            pending_ready.append({"number": n, "reason": text})
+    return pending_ready, skipped_blocked
+
+
+def evaluate_run_batch_floor(
+    gh: Any, tmpdir: str, today_branch: str, today_branch_exists: bool, *,
+    effective_max_commits: int, effective_min_commits: int, tail_drain_seconds: int,
+    integrated_prs: Sequence[Any], surviving_prs: Sequence[Any], eligible: Sequence[Any],
+    skipped: Sequence[Any], prefix_truncated: bool, batch_state: Mapping[str, Any], ejected: Sequence[Any],
+) -> BatchFloorDecision:
+    net = count_net_effective_commits(integrated_prs, surviving_prs)
+    need_ts = today_branch_exists and effective_min_commits > 1 and 0 < net < effective_min_commits
+    latest_ts = _git_commit_epoch(gh, tmpdir, f"refs/remotes/origin/{today_branch}", event_name="batch_floor_git_log", label=f"branch={today_branch}") if need_ts else None
+    seen = {_item_identifier(p) for p in (*integrated_prs, *surviving_prs, *ejected)}
+    rem_elig = [p for p in eligible if _item_identifier(p) not in seen]
+    pending_ready, skipped_blocked = _classify_skipped_prs(skipped)
+    dec = evaluate_batch_floor(
+        effective_max_commits=effective_max_commits, effective_min_commits=effective_min_commits, integrated_prs=integrated_prs, surviving_prs=surviving_prs,
+        remaining_eligible_prs=rem_elig, skipped_open_prs=skipped_blocked, pending_check_prs=pending_ready, open_pr_count_on_today_branch=len(rem_elig) + len(pending_ready),
+        latest_commit_timestamp=latest_ts, latest_surviving_timestamp=_latest_timestamp(surviving_prs, gh, tmpdir) if need_ts else None, tail_drain_seconds=tail_drain_seconds,
+        cap_deferred=bool(batch_state.get("cap_deferred_commits")), has_unscanned_commits=bool(prefix_truncated or batch_state.get("prefix_truncated")),
+        blocked_commits=(*(batch_state.get("deferred_issue_bundle_commits") or ()), *(batch_state.get("deferred_attested_commits") or ())),
+        isolated_commits=batch_state.get("deferred_unverified_commits") or (), ejected_commits=ejected,
+    )
+    print(f"[release-train] event=batch_floor_decision reason={dec.reason} allow={dec.allow_promotion} net={dec.net_effective_commits} min={dec.effective_min_commits} max={dec.effective_max_commits}", file=sys.stderr, flush=True)
+    return dec
+
+
+def deferred_promotion_stub() -> Any:
+    return type("_DeferredPromotion", (), {"promoted": False, "release_tag": None, "today_branch_converged": False, "issue_close_summary": {}})()
+
+
+def batch_floor_result_fields(dec: BatchFloorDecision) -> dict[str, Any]:
+    out: dict[str, Any] = {"min_commits": dec.effective_min_commits, "batch_admission_reason": dec.reason, "net_effective_commits": dec.net_effective_commits}
+    return {**out, "batch_floor_diagnostics": dec.blocker_summary} if dec.blocker_summary else out
+
+
+def classify_run_with_batch_floor(dec: BatchFloorDecision, rts: Any, *, promoted: bool, main_sha: str, last_good_sha: str, approval_decision: Any, ejected: Sequence[Any]) -> tuple[str, bool, str, int | None]:
+    if not dec.allow_promotion:
+        return "waiting_for_batch_fill", True, dec.reason, dec.retry_after_seconds
+    return (*rts.classify_execute_outcome(promoted=promoted, main_sha=main_sha, last_good_sha=last_good_sha, approval_decision=approval_decision, ejected=ejected), None)

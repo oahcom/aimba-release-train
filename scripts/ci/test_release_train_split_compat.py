@@ -282,6 +282,7 @@ class ReleaseTrainSplitCompatTest(unittest.TestCase):
                 "status_file",
                 "release_date",
                 "max_commits",
+                "min_commits",
             ],
         )
         self.assertEqual(sig.parameters["lock_file"].default, rt.DEFAULT_LOCK_FILE)

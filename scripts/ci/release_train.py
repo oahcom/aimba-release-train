@@ -106,8 +106,10 @@ from release_train_selection import (
     BLOCKING_LABELS, CST, CandidatePR, EJECTED_LABEL, READY_LABEL, REQUIRED_CHECKS, REQUIRED_CHECKS_APP_ID,
     _emit_integration_diagnostics_impl, audit_and_replay_integration_branch, bisect_batch,
     daily_release_branches, daily_release_tag, evaluate_checks, format_release_notes,
-    load_required_checks, resolve_max_commits, select_eligible_prs,
+    load_required_checks, resolve_max_commits, resolve_min_commits,
+    resolve_tail_drain_seconds, select_eligible_prs,
 )
+from _release_train_batch_floor import batch_floor_result_fields, classify_run_with_batch_floor, deferred_promotion_stub, evaluate_run_batch_floor
 from release_train_stages import (
     ApprovalStageResult, IntegrationAuditContext, RehearsalContext, TrainRunConfig,
     build_dry_run_result, prepare_staging_workspace, stage_preflight_and_branch, stage_promotion_and_rotation,
@@ -157,6 +159,11 @@ def _parse_release_date(value: str) -> date:
         raise argparse.ArgumentTypeError("release date must be YYYY-MM-DD and not in the future")
     return parsed
 
+def _assert_not_cap_starved(batch_state: Mapping[str, Any], effective_max_commits: int) -> None:
+    if batch_state.get("cap_starved"):
+        raise IntegrationAuditBlockedError([], message=f"Fail-Closed cap_starved: head atomic unit exceeds max_commits={effective_max_commits} ({len(batch_state.get('cap_deferred_commits') or ())} deferred commits)")
+
+
 def run_release_train(
     repo: str,
     *,
@@ -171,6 +178,7 @@ def run_release_train(
     status_file: Optional[str] = None,
     release_date: Optional[date] = None,
     max_commits: Optional[int] = None,
+    min_commits: Optional[int] = None,
 ) -> Dict[str, Any]:
     if repo.strip().lower() in FORBIDDEN_AUTO_MERGE_REPOS: raise RuntimeError(f"forbidden repo: {repo}")
     if release_date is not None and release_date > datetime.now(CST).date():
@@ -181,6 +189,8 @@ def run_release_train(
     if prof is not None and prof.merge_strategy.mode == "single_pr_squash":
         raise RuntimeError(f"single_pr_squash repo must use run_single_pr_squash: {repo}")
     effective_max_commits = resolve_max_commits(max_commits)
+    effective_min_commits = resolve_min_commits(effective_max_commits, min_commits)
+    tail_drain_seconds = resolve_tail_drain_seconds()
     rts = _get_release_train_status()
     lock_path = Path(lock_file)
     lock_fd = _open_lock_file(lock_path)
@@ -289,8 +299,7 @@ def run_release_train(
             )
 
             try:
-                if batch_state.get("cap_starved"):
-                    raise IntegrationAuditBlockedError([], message=f"Fail-Closed cap_starved: head atomic unit exceeds max_commits={effective_max_commits} ({len(batch_state.get('cap_deferred_commits') or ())} deferred commits)")
+                _assert_not_cap_starved(batch_state, effective_max_commits)
                 defer_phase1b_kw = {"defer_ci_to_promotion": True, "rehearsal_base_sha": main_sha} if defer_ci_to_promotion else {}
                 last_good_sha, surviving_prs = run_staging_integration_batches(
                     gh, tmpdir, [] if prefix_truncated else eligible, today_branch, last_good_sha, active_required,
@@ -306,55 +315,55 @@ def run_release_train(
                 rehearsal_ctx = RehearsalContext(last_good_sha, tuple(surviving_prs))
                 _mark_promotion_started = unlock_guard.mark_promotion_started
                 phase2_meta: Dict[str, Any] = {}
-                if require_review_evidence:
-                    preverified_sha = integration_base_sha if (integrated_prs and not defer_ci_to_promotion) else ""
-                    aligned_conv_ref = partial_convergence_refs[0] if (partial_convergence_refs and partial_batch and not surviving_prs) else None
-                    (
-                        last_good_sha, accepted, approval_decision, approval_diagnostics,
-                        impacted_module_owners, chief_owner, release_tag, promoted,
-                    ) = run_decoupled_promotion_with_owner_gate(
-                        gh, repo=repo, repo_dir=tmpdir, lock_path=lock_path, today_branch=today_branch,
-                        staging_branch=staging_branch, tag_base=tag_base, main_sha=main_sha,
-                        last_good_sha=last_good_sha, integrated_prs=integrated_prs, surviving_prs=surviving_prs,
-                        active_required=active_required, timeout_per_pr=timeout_per_pr, batch_size=batch_size,
-                        target_now=target_now, chatgpt_eval_cmd=chatgpt_eval_cmd, approval_issue=approval_issue,
-                        session_db=session_db, ejected=ejected, push_staging_fn=_push_staging_branch,
-                        skipped=skipped, partial_batch=partial_batch,
-                        integrated_commit_shas=integrated_commit_shas,
-                        preverified_ci_shas=(preverified_sha,) if preverified_sha else (),
-                        convergence_ref_override=aligned_conv_ref, phase2_meta_out=phase2_meta,
-                        wait_for_checks_fn=wait_for_required_checks, verify_review_evidence_fn=verify_review_evidence,
-                        session_verifier=sess_verifier, verify_owner_session_fn=verify_owner_session_in_sqlite,
-                        run_owner_approval_gate_fn=run_owner_approval_gate, on_promotion_started=_mark_promotion_started,
-                        write_tx_checkpoint_fn=_write_tx_checkpoint, clear_tx_checkpoint_fn=_clear_tx_checkpoint,
-                        run_phase2_promotion_fn=run_phase2_promotion, promote_fn=promote_approved_candidates,
-                    )
+                floor_decision = evaluate_run_batch_floor(
+                    gh, tmpdir, today_branch, today_branch_exists, effective_max_commits=effective_max_commits,
+                    effective_min_commits=effective_min_commits, tail_drain_seconds=tail_drain_seconds,
+                    integrated_prs=integrated_prs, surviving_prs=surviving_prs, eligible=eligible,
+                    skipped=skipped, prefix_truncated=prefix_truncated, batch_state=batch_state, ejected=ejected,
+                )
+                if not floor_decision.allow_promotion:
+                    accepted, approval_decision, approval_diagnostics, impacted_module_owners, chief_owner, release_tag, promoted = [], None, [], [], None, None, False
+                    promotion = deferred_promotion_stub()
                 else:
-                    (
-                        last_good_sha, accepted, approval_decision,
-                        approval_diagnostics, impacted_module_owners, chief_owner,
-                    ) = run_owner_approval_gate(
-                        gh, repo, tmpdir, main_sha, integration_base_sha, last_good_sha,
-                        today_branch, staging_branch, integrated_prs, surviving_prs,
-                        active_required, timeout_per_pr=timeout_per_pr,
-                        chatgpt_eval_cmd=chatgpt_eval_cmd, approval_issue=approval_issue,
-                        session_db=session_db, push_staging_fn=_push_staging_branch,
-                        wait_for_checks_fn=wait_for_required_checks, ejected=ejected,
-                        verify_owner_session_fn=verify_owner_session_in_sqlite, partial_batch=partial_batch,
+                    if require_review_evidence:
+                        preverified_sha = integration_base_sha if (integrated_prs and not defer_ci_to_promotion) else ""
+                        aligned_conv_ref = partial_convergence_refs[0] if (partial_convergence_refs and partial_batch and not surviving_prs) else None
+                        last_good_sha, accepted, approval_decision, approval_diagnostics, impacted_module_owners, chief_owner, release_tag, promoted = run_decoupled_promotion_with_owner_gate(
+                            gh, repo=repo, repo_dir=tmpdir, lock_path=lock_path, today_branch=today_branch,
+                            staging_branch=staging_branch, tag_base=tag_base, main_sha=main_sha,
+                            last_good_sha=last_good_sha, integrated_prs=integrated_prs, surviving_prs=surviving_prs,
+                            active_required=active_required, timeout_per_pr=timeout_per_pr, batch_size=batch_size,
+                            target_now=target_now, chatgpt_eval_cmd=chatgpt_eval_cmd, approval_issue=approval_issue,
+                            session_db=session_db, ejected=ejected, push_staging_fn=_push_staging_branch,
+                            skipped=skipped, partial_batch=partial_batch, integrated_commit_shas=integrated_commit_shas,
+                            preverified_ci_shas=(preverified_sha,) if preverified_sha else (),
+                            convergence_ref_override=aligned_conv_ref, phase2_meta_out=phase2_meta,
+                            wait_for_checks_fn=wait_for_required_checks, verify_review_evidence_fn=verify_review_evidence,
+                            session_verifier=sess_verifier, verify_owner_session_fn=verify_owner_session_in_sqlite,
+                            run_owner_approval_gate_fn=run_owner_approval_gate, on_promotion_started=_mark_promotion_started,
+                            write_tx_checkpoint_fn=_write_tx_checkpoint, clear_tx_checkpoint_fn=_clear_tx_checkpoint,
+                            run_phase2_promotion_fn=run_phase2_promotion, promote_fn=promote_approved_candidates,
+                        )
+                    else:
+                        last_good_sha, accepted, approval_decision, approval_diagnostics, impacted_module_owners, chief_owner = run_owner_approval_gate(
+                            gh, repo, tmpdir, main_sha, integration_base_sha, last_good_sha, today_branch, staging_branch,
+                            integrated_prs, surviving_prs, active_required, timeout_per_pr=timeout_per_pr,
+                            chatgpt_eval_cmd=chatgpt_eval_cmd, approval_issue=approval_issue, session_db=session_db,
+                            push_staging_fn=_push_staging_branch, wait_for_checks_fn=wait_for_required_checks,
+                            ejected=ejected, verify_owner_session_fn=verify_owner_session_in_sqlite, partial_batch=partial_batch,
+                        )
+                        release_tag, promoted = None, False
+                    approval = ApprovalStageResult(
+                        last_good_sha, tuple(accepted), approval_decision, tuple(approval_diagnostics),
+                        tuple(impacted_module_owners), chief_owner, bool(promoted), release_tag,
+                        today_branch_converged=(False if branch_sel.selection_status == "branch_missing" else bool(phase2_meta.get("today_branch_converged", False))),
+                        issue_close_summary=dict(phase2_meta.get("issue_close_summary") or {}),
                     )
-                    release_tag, promoted = None, False
-                approval = ApprovalStageResult(
-                    last_good_sha, tuple(accepted), approval_decision, tuple(approval_diagnostics),
-                    tuple(impacted_module_owners), chief_owner, bool(promoted), release_tag,
-                    today_branch_converged=(False if branch_sel.selection_status == "branch_missing" else bool(phase2_meta.get("today_branch_converged", False))),
-                    issue_close_summary=dict(phase2_meta.get("issue_close_summary") or {}),
-                )
-                promotion = stage_promotion_and_rotation(
-                    preflight, audit_ctx, approval,
-                    on_promotion_started=unlock_guard.mark_promotion_started,
-                    ejected=ejected, rt=_THIS_MODULE,
-                )
-                unlock_guard.promoted = promotion.promoted
+                    promotion = stage_promotion_and_rotation(
+                        preflight, audit_ctx, approval, on_promotion_started=unlock_guard.mark_promotion_started,
+                        ejected=ejected, rt=_THIS_MODULE,
+                    )
+                    unlock_guard.promoted = promotion.promoted
             finally:
                 staging_guard.close()
 
@@ -369,9 +378,9 @@ def run_release_train(
                 unlock_guard.unlock_if_unpromoted(propagate_errors=True)
 
         promoted, release_tag = promotion.promoted, promotion.release_tag
-        run_state, is_blocked, blocking_reason = rts.classify_execute_outcome(
-            promoted=promoted, main_sha=main_sha, last_good_sha=last_good_sha,
-            approval_decision=approval_decision, ejected=ejected,
+        run_state, is_blocked, blocking_reason, floor_wait = classify_run_with_batch_floor(
+            floor_decision, rts, promoted=promoted, main_sha=main_sha,
+            last_good_sha=last_good_sha, approval_decision=approval_decision, ejected=ejected,
         )
         classify_retry_outcome = _load_classify_retry_outcome()
         retry_class, retry_after_seconds, blocker_kind = classify_retry_outcome(
@@ -383,6 +392,7 @@ def run_release_train(
             ejected=ejected,
             blocking_reason=blocking_reason,
             has_tx_checkpoint=rts.tx_checkpoint_path_for_lock(lock_file).exists() if lock_file else False,
+            wait_seconds=floor_wait,
         )
         result = {
             "mode": "execute",
@@ -405,6 +415,7 @@ def run_release_train(
             "today_branch_converged": (False if branch_sel.selection_status == "branch_missing" else bool(getattr(promotion, "today_branch_converged", False))),
             "issue_close_summary": dict(getattr(promotion, "issue_close_summary", None) or {}),
             "max_commits": effective_max_commits,
+            **batch_floor_result_fields(floor_decision),
             "partial_batch": partial_batch,
             "impacted_module_owners": impacted_module_owners,
             "chief_owner": chief_owner,
@@ -481,6 +492,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--timeout-per-pr", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--max-commits", type=int, default=None, help="Max commits per batch (0=unlimited; env AIMBA_MAX_COMMITS_PER_BATCH)")
+    parser.add_argument("--min-commits", type=int, default=None, help="Min net effective commits per batch (0=disable; default=max-commits when >1; env AIMBA_MIN_COMMITS_PER_BATCH)")
     parser.add_argument("--allow-missing-review-evidence", action="store_true", help="Diagnostic/emergency opt-out from 2/2 AIMBA_REVIEW_EVIDENCE hard gate")
     parser.add_argument("--require-review-evidence", action="store_true", default=True, help="Enforce strict 3-session AIMBA_REVIEW_EVIDENCE hard gate (default: enabled)")
     parser.add_argument("--chatgpt-eval-cmd", default=None, help="Stateless command reading Owner prompt on stdin and printing ChatGPT response on stdout")
@@ -519,7 +531,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             require_review_evidence=not bool(args.allow_missing_review_evidence),
             chatgpt_eval_cmd=args.chatgpt_eval_cmd, approval_issue=args.approval_issue,
             session_db=args.session_db, status_file=args.status_file,
-            release_date=args.release_date, max_commits=resolve_max_commits(args.max_commits),
+            release_date=args.release_date, max_commits=resolve_max_commits(args.max_commits), min_commits=args.min_commits,
         )
     except IntegrationAuditBlockedError as exc:
         classify_retry_outcome = _load_classify_retry_outcome()
