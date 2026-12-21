@@ -355,7 +355,8 @@ def compute_transient_backoff(streak: int, base_seconds: float, max_seconds: flo
 
 STALL_BREAKER_THRESHOLD_ENV = "AIMBA_STALL_BREAKER_THRESHOLD"
 DEFAULT_STALL_BREAKER_THRESHOLD = 2
-STALL_BREAKER_EXEMPT_BLOCKERS = frozenset({"ci_timeout", "rate_limit", "lock_contention", "batch_underfilled_waiting"})
+STALL_BREAKER_EXEMPT_BLOCKERS = frozenset({"ci_timeout", "rate_limit", "lock_contention"})
+STALL_BREAKER_BOUNDED_THRESHOLDS: dict[str, int] = {"batch_underfilled_waiting": 10}
 _STALL_NOISE_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?|\bpid\s*[:=]?\s*\d+\b|\b\d{10,13}\b", re.IGNORECASE)
 
 
@@ -380,10 +381,11 @@ class SameStateStallBreaker:
         self.threshold = max(1, min(10, int(raw_val)))
         self.last_fp, self.streak, self.tripped = None, 0, False
 
-    def record(self, fingerprint: str) -> bool:
+    def record(self, fingerprint: str, *, threshold_override: Optional[int] = None) -> bool:
+        effective_threshold = self.threshold if threshold_override is None else max(1, int(threshold_override))
         self.streak = self.streak + 1 if fingerprint == self.last_fp else 1
         self.last_fp = fingerprint
-        self.tripped = self.streak >= self.threshold
+        self.tripped = self.streak >= effective_threshold
         return self.tripped
 
     def reset(self) -> None:

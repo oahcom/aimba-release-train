@@ -651,7 +651,8 @@ class TurboSupervisor:
         if outcome.blocker_kind in _turbo_helpers.STALL_BREAKER_EXEMPT_BLOCKERS:
             return None
         fp = compute_stall_fingerprint(post_identity.main_sha, post_identity.today_branch_sha, outcome.blocker_kind, str(outcome.summary.get("blocking_reason") or ""))
-        if not self._stall_breaker.record(fp):
+        bounded_threshold = _turbo_helpers.STALL_BREAKER_BOUNDED_THRESHOLDS.get(outcome.blocker_kind)
+        if not self._stall_breaker.record(fp, threshold_override=bounded_threshold):
             return None
         self._last_blocked_identity = post_identity
         _turbo_helpers.log_turbo_event(
