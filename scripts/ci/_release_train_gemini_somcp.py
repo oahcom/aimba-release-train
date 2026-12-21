@@ -1,11 +1,21 @@
 """Fail-Closed so-mcp SQLite provenance extraction for Gemini PR review sessions."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
+import os
+import re
 import sqlite3
+import stat
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+MAX_GEMINI_ARCHIVE_BYTES = 64 * 1024 * 1024  # 64 MiB
+_SOMCP_BASELINE_PREFIX_RE = re.compile(
+    r"\A<!-- (?:AIMBA_BASELINE_DIGEST|SO_MCP_GLOBAL_BASELINE|SO_MCP_REPO_BASELINE): [^\r\n>]+ -->\r?\n"
+)
+_SOMCP_BASELINE_SEPARATOR = "\n\n---\n\n"
 
 
 def gemini_somcp_candidate_ids(sid: str) -> Tuple[str, ...]:
@@ -65,8 +75,105 @@ def is_gemini_somcp_session(
     return _res_indicates_gemini(turn_res_obj)
 
 
+def _validate_gemini_archive_path(
+    db_path: Path,
+    archive_path: str,
+    *,
+    role: str,
+    sid: str,
+) -> Tuple[Optional[Path], str]:
+    """Verify archive_path is a non-symlink path strictly contained in db_path.parent/gemini_archives."""
+    ap = Path(archive_path)
+    if not ap.is_absolute() or ".." in ap.parts:
+        return None, f"{role} {sid} archive_path violates containment: {archive_path}"
+    try:
+        db_parent = db_path.parent.resolve(strict=True)
+    except OSError as exc:
+        return None, f"{role} {sid} db_path parent unresolvable: {exc}"
+    archives_dir = db_parent / "gemini_archives"
+    try:
+        dir_st = archives_dir.lstat()
+    except OSError as exc:
+        return None, f"{role} {sid} gemini_archives directory unavailable: {exc}"
+    if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+        return None, f"{role} {sid} gemini_archives must be a non-symlink directory"
+    raw_archives_dir = db_path.parent / "gemini_archives"
+    cur = ap
+    reached_root = False
+    while True:
+        if cur == archives_dir or cur == raw_archives_dir:
+            reached_root = True
+            break
+        try:
+            cst = cur.lstat()
+        except OSError as exc:
+            return None, f"{role} {sid} archive_path missing: {exc}"
+        if stat.S_ISLNK(cst.st_mode):
+            return None, f"{role} {sid} symlink rejected in archive_path: {archive_path}"
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    if not reached_root:
+        return None, f"{role} {sid} archive_path outside gemini_archives: {archive_path}"
+    try:
+        resolved = ap.resolve(strict=True)
+        resolved.relative_to(db_parent)
+        rel = resolved.relative_to(archives_dir)
+    except (OSError, ValueError):
+        return None, f"{role} {sid} archive_path escapes db_path.parent/gemini_archives: {archive_path}"
+    if not rel.parts:
+        return None, f"{role} {sid} archive_path must reference a file inside gemini_archives"
+    return ap, "ok"
+
+
+def _read_bounded_nofollow_file(
+    ap: Path,
+    raw_size: Any,
+    *,
+    role: str,
+    sid: str,
+) -> Tuple[Optional[bytes], str]:
+    """Open archive with O_NOFOLLOW, validate S_ISREG and size bounds before reading."""
+    if raw_size is not None and (
+        isinstance(raw_size, bool) or not isinstance(raw_size, int) or raw_size < 0 or raw_size > MAX_GEMINI_ARCHIVE_BYTES
+    ):
+        return None, f"{role} {sid} archive_size mismatch"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(str(ap), flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, f"{role} {sid} symlink rejected on archive open: {ap}"
+        return None, f"{role} {sid} archive read error: {exc}"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, f"{role} {sid} archive_path is not a regular file"
+        if st.st_size > MAX_GEMINI_ARCHIVE_BYTES:
+            return None, f"{role} {sid} archive exceeds {MAX_GEMINI_ARCHIVE_BYTES} bytes limit"
+        if raw_size is not None and st.st_size != raw_size:
+            return None, f"{role} {sid} archive_size mismatch"
+        buf = bytearray()
+        while len(buf) <= MAX_GEMINI_ARCHIVE_BYTES:
+            chunk = os.read(fd, min(65536, MAX_GEMINI_ARCHIVE_BYTES + 1 - len(buf)))
+            if not chunk:
+                break
+            buf.extend(chunk)
+        if len(buf) > MAX_GEMINI_ARCHIVE_BYTES:
+            return None, f"{role} {sid} archive read exceeded {MAX_GEMINI_ARCHIVE_BYTES} bytes limit"
+        if raw_size is not None and len(buf) != raw_size:
+            return None, f"{role} {sid} archive_size mismatch"
+        return bytes(buf), "ok"
+    except OSError as exc:
+        return None, f"{role} {sid} archive read error: {exc}"
+    finally:
+        os.close(fd)
+
+
 def _load_verified_gemini_envelope(
     ledger: Any,
+    db_path: Path,
     *,
     role: str,
     sid: str,
@@ -79,26 +186,35 @@ def _load_verified_gemini_envelope(
     archive_sha = str(res_obj.get("archive_sha256") or "").strip().lower()
     if not ledger.SHA256_HEX_RE.fullmatch(archive_sha):
         return None, f"{role} {sid} missing or invalid archive_sha256 in Gemini so-mcp receipt"
-    ap = Path(archive_path)
-    if not ap.is_file():
-        return None, f"{role} {sid} archive_path missing: {archive_path}"
-    try:
-        raw_bytes = ap.read_bytes()
-    except OSError as exc:
-        return None, f"{role} {sid} archive read error: {exc}"
+    ap, path_err = _validate_gemini_archive_path(db_path, archive_path, role=role, sid=sid)
+    if ap is None:
+        return None, path_err
+    raw_bytes, read_err = _read_bounded_nofollow_file(ap, res_obj.get("archive_size"), role=role, sid=sid)
+    if raw_bytes is None:
+        return None, read_err
     if hashlib.sha256(raw_bytes).hexdigest() != archive_sha:
         return None, f"{role} {sid} archive_sha256 tampered"
-    raw_size = res_obj.get("archive_size")
-    if raw_size is not None and (isinstance(raw_size, bool) or not isinstance(raw_size, int) or len(raw_bytes) != raw_size):
-        return None, f"{role} {sid} archive_size mismatch"
     envelope = _parse_json_dict(raw_bytes)
     if envelope is None:
         return None, f"{role} {sid} invalid Gemini JSON-envelope archive"
     return envelope, "ok"
 
 
+def _envelope_prompt_matches(envelope: Mapping[str, Any], env_prompt: str, prompt_text: str) -> bool:
+    """Accept exact prompt match or so-mcp Turn-1 baseline-prefixed prompt on session.create only."""
+    if env_prompt == prompt_text:
+        return True
+    if envelope.get("operation") != "session.create":
+        return False
+    if not _SOMCP_BASELINE_PREFIX_RE.match(env_prompt):
+        return False
+    suffix = f"{_SOMCP_BASELINE_SEPARATOR}{prompt_text}"
+    return len(env_prompt) > len(suffix) and env_prompt.endswith(suffix)
+
+
 def _verify_gemini_json_envelope(
     ledger: Any,
+    db_path: Path,
     *,
     role: str,
     sid: str,
@@ -109,7 +225,7 @@ def _verify_gemini_json_envelope(
     enforce_expected_reply_sha256: bool,
 ) -> Tuple[Optional[str], Optional[str], str]:
     """Verify a real so-mcp Gemini JSON-envelope archive (Schema A). Returns (reply_text, reply_sha256, err)."""
-    envelope, load_err = _load_verified_gemini_envelope(ledger, role=role, sid=sid, res_obj=res_obj)
+    envelope, load_err = _load_verified_gemini_envelope(ledger, db_path, role=role, sid=sid, res_obj=res_obj)
     if envelope is None:
         return None, None, load_err
     env_cid = str(envelope.get("conversation_id") or "").strip().lower()
@@ -118,10 +234,11 @@ def _verify_gemini_json_envelope(
     }
     if not env_cid or env_cid not in valid_cids:
         return None, None, f"{role} {sid} archive envelope conversation_id mismatch ({env_cid!r})"
-    if "prompt" in envelope and envelope.get("prompt") is not None:
-        env_prompt = envelope.get("prompt")
-        if not isinstance(env_prompt, str) or env_prompt != prompt_text:
-            return None, None, f"{role} {sid} archive envelope prompt mismatch"
+    env_prompt = envelope.get("prompt")
+    if not isinstance(env_prompt, str) or not env_prompt.strip():
+        return None, None, f"{role} {sid} archive envelope missing non-empty prompt"
+    if not _envelope_prompt_matches(envelope, env_prompt, prompt_text):
+        return None, None, f"{role} {sid} archive envelope prompt mismatch"
     reply_text = envelope.get("reply")
     if not isinstance(reply_text, str) or not reply_text.strip():
         return None, None, f"{role} {sid} archive envelope missing non-empty reply"
@@ -133,6 +250,57 @@ def _verify_gemini_json_envelope(
     if enforce_expected_reply_sha256 and exp_r_sha and r_sha != exp_r_sha:
         return None, None, f"{role} {sid} expected_reply_sha256 mismatch"
     return reply_text, r_sha, "ok"
+
+
+def _try_verify_gemini_envelope_turn(
+    ledger: Any,
+    db_path: Path,
+    *,
+    role: str,
+    sid: str,
+    storage_sid: str,
+    prompt_text: str,
+    res_obj: Mapping[str, Any],
+    expected_prompt_sha256: str,
+    expected_reply_sha256: str,
+    strict_verdict_fn: Callable[[str], Tuple[bool, str]],
+    enforce_expected_reply_sha256: bool,
+) -> Tuple[bool, Optional[Dict[str, str]], str]:
+    """Handle Gemini JSON-envelope (Schema A) turn verification. Returns (handled, receipt_or_none, err)."""
+    if "receipt_durable" in res_obj and res_obj.get("receipt_durable") is not True:
+        return (
+            True,
+            None,
+            f"{role} {sid} latest reply receipt_durable is {res_obj.get('receipt_durable')!r}, expected True (Fail-Closed)",
+        )
+    if "reply_state" in res_obj and res_obj.get("reply_state") is not None and res_obj.get("reply_state") != "captured":
+        return True, None, f"{role} {sid} latest reply_state is {res_obj.get('reply_state')!r}, expected 'captured'"
+    actual_p_sha = ledger.sha256_text(prompt_text)
+    if expected_prompt_sha256 and actual_p_sha != expected_prompt_sha256.strip().lower():
+        return True, None, f"{role} {sid} prompt_sha256 mismatch"
+    archive_path = str(res_obj.get("archive_path") or "").strip()
+    has_schema_b = (
+        res_obj.get("reply_state") == "captured"
+        and res_obj.get("receipt_durable") is True
+        and bool(str(res_obj.get("reply_sha256") or "").strip())
+    )
+    if has_schema_b and not archive_path.lower().endswith(".json"):
+        return False, None, "use_schema_b"
+    reply_text, r_sha, env_err = _verify_gemini_json_envelope(
+        ledger, db_path, role=role, sid=sid, storage_sid=storage_sid,
+        prompt_text=prompt_text, res_obj=res_obj,
+        expected_reply_sha256=expected_reply_sha256,
+        enforce_expected_reply_sha256=enforce_expected_reply_sha256,
+    )
+    if reply_text is None or r_sha is None:
+        return True, None, env_err
+    ok_v, v_err = strict_verdict_fn(reply_text)
+    if not ok_v:
+        return True, None, f"{role} {sid} strict verdict check failed: {v_err}"
+    return True, {
+        "session_id": sid, "prompt_sha256": actual_p_sha,
+        "reply_sha256": r_sha, "reply": reply_text,
+    }, "ok"
 
 
 def verify_somcp_turn_provenance(
@@ -173,35 +341,16 @@ def verify_somcp_turn_provenance(
     if not ok_c:
         return None, c_err
     if allow_gemini_json_envelope:
-        if res_obj.get("receipt_durable") is False:
-            return None, f"{role} {sid} latest reply receipt_durable is False (Fail-Closed)"
-        if "reply_state" in res_obj and res_obj.get("reply_state") is not None and res_obj.get("reply_state") != "captured":
-            return None, f"{role} {sid} latest reply_state is {res_obj.get('reply_state')!r}, expected 'captured'"
-        actual_p_sha = ledger.sha256_text(prompt_text)
-        if expected_prompt_sha256 and actual_p_sha != expected_prompt_sha256.strip().lower():
-            return None, f"{role} {sid} prompt_sha256 mismatch"
-        archive_path = str(res_obj.get("archive_path") or "").strip()
-        has_schema_b = (
-            res_obj.get("reply_state") == "captured"
-            and bool(res_obj.get("receipt_durable"))
-            and bool(str(res_obj.get("reply_sha256") or "").strip())
+        handled, rec_env, err_env = _try_verify_gemini_envelope_turn(
+            ledger, db_path, role=role, sid=sid, storage_sid=storage_sid,
+            prompt_text=prompt_text, res_obj=res_obj,
+            expected_prompt_sha256=expected_prompt_sha256,
+            expected_reply_sha256=expected_reply_sha256,
+            strict_verdict_fn=strict_verdict_fn,
+            enforce_expected_reply_sha256=enforce_expected_reply_sha256,
         )
-        if (not has_schema_b) or archive_path.lower().endswith(".json"):
-            reply_text, r_sha, env_err = _verify_gemini_json_envelope(
-                ledger, role=role, sid=sid, storage_sid=storage_sid,
-                prompt_text=prompt_text, res_obj=res_obj,
-                expected_reply_sha256=expected_reply_sha256,
-                enforce_expected_reply_sha256=enforce_expected_reply_sha256,
-            )
-            if reply_text is None or r_sha is None:
-                return None, env_err
-            ok_v, v_err = strict_verdict_fn(reply_text)
-            if not ok_v:
-                return None, f"{role} {sid} strict verdict check failed: {v_err}"
-            return {
-                "session_id": sid, "prompt_sha256": actual_p_sha,
-                "reply_sha256": r_sha, "reply": reply_text,
-            }, "ok"
+        if handled:
+            return rec_env, err_env
     actual_p_sha, r_sha, d_err = ledger.validate_reviewer_receipt_digests(
         prompt_text, res_obj, role=role, sid=sid,
         expected_prompt_sha256=expected_prompt_sha256,

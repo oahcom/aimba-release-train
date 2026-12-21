@@ -304,14 +304,14 @@ def _load_create_payload_dicts(
 
 
 def _is_durable_create_receipt(c_res: Mapping[str, Any]) -> bool:
-    if c_res.get("reply_state") != "captured" or not c_res.get("receipt_durable"):
+    if c_res.get("reply_state") != "captured" or c_res.get("receipt_durable") is not True:
         return False
     digest = c_res.get("reply_sha256") or c_res.get("archive_sha256")
     return bool(str(digest or "").strip())
 
 
 def _is_durable_gemini_archive_receipt(c_res: Mapping[str, Any]) -> bool:
-    if c_res.get("receipt_durable") is False:
+    if "receipt_durable" in c_res and c_res.get("receipt_durable") is not True:
         return False
     if "reply_state" in c_res and c_res.get("reply_state") is not None and c_res.get("reply_state") != "captured":
         return False
