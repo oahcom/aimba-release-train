@@ -152,7 +152,7 @@ def validate_reviewer_receipt_digests(
 def find_sha_bound_send_turn(send_rows: Sequence[Tuple[Any, Any]], head_sha: str) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
     for raw_args, raw_res in send_rows:
         args_obj, res_obj = _json_dict(raw_args or "{}"), _json_dict(raw_res or "{}")
-        if args_obj is not None and res_obj is not None and head_sha in str(args_obj.get("prompt") or ""):
+        if args_obj is not None and res_obj is not None and head_sha.lower() in str(args_obj.get("prompt") or "").lower():
             return str(args_obj.get("prompt") or ""), res_obj
     return None, None
 def _read_snapshot_reply(db_path: Path, sid: str, expected_sha256: str, con: Optional[sqlite3.Connection] = None) -> Optional[str]:

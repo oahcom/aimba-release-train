@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import sqlite3
 import sys
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -135,6 +137,130 @@ def _insert_two_step_gemini_session(
         )
     con.commit()
     con.close()
+
+
+def _write_gemini_json_envelope(
+    db: Path,
+    cid: str,
+    prompt: str,
+    reply: str,
+    *,
+    operation: str = "session.create",
+    receipt_id: str | None = None,
+    env_cid: str | None = None,
+    env_prompt: str | None = None,
+) -> tuple[Path, str, int, str]:
+    rid = receipt_id or f"gdr_{uuid.uuid4().hex}"
+    arch_dir = db.parent / "gemini_archives"
+    arch_dir.mkdir(parents=True, exist_ok=True)
+    arch = arch_dir / f"{rid}.json"
+    payload = {
+        "receipt_id": rid,
+        "job_id": f"cgj_{uuid.uuid4().hex[:12]}",
+        "conversation_id": env_cid if env_cid is not None else cid,
+        "operation": operation,
+        "prompt": env_prompt if env_prompt is not None else prompt,
+        "reply": reply,
+        "node_url": "http://127.0.0.1:8788",
+        "bridge_chat_id": cid.split(":", 1)[-1],
+        "bridge_chat_url": f"https://gemini.google.com/app/{cid.split(':', 1)[-1]}",
+        "created_at": "2026-12-21T18:00:00Z",
+    }
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    arch.write_bytes(raw)
+    return arch, hashlib.sha256(raw).hexdigest(), len(raw), rid
+
+
+def _insert_real_gemini_dispatch_single_turn(
+    db: Path,
+    cid: str,
+    prompt: str,
+    reply: str,
+    *,
+    args_override: dict | None = None,
+    res_extra: dict | None = None,
+    env_cid: str | None = None,
+    env_prompt: str | None = None,
+) -> Path:
+    arch, digest, size, rid = _write_gemini_json_envelope(
+        db, cid, prompt, reply, operation="session.create", env_cid=env_cid, env_prompt=env_prompt,
+    )
+    args = args_override if args_override is not None else {"routing_policy": "gemini_only", "prompt": prompt}
+    res: dict = {
+        "conversation_id": cid,
+        "reply": reply,
+        "provider": "gemini",
+        "account": "gemini",
+        "node_url": "http://127.0.0.1:8788",
+        "bridge_chat_id": cid.split(":", 1)[-1],
+        "bridge_chat_url": f"https://gemini.google.com/app/{cid.split(':', 1)[-1]}",
+        "archive_path": str(arch),
+        "archive_sha256": digest,
+        "archive_size": size,
+        "receipt_id": rid,
+    }
+    if res_extra:
+        res.update(res_extra)
+    con = sqlite3.connect(str(db))
+    con.execute(
+        "INSERT INTO chatgpt_jobs VALUES (?, 'session.create', 'succeeded', ?, ?)",
+        (cid, json.dumps(args), json.dumps(res)),
+    )
+    con.commit()
+    con.close()
+    return arch
+
+
+def _insert_real_gemini_dispatch_two_step(
+    db: Path,
+    cid: str,
+    prompt: str,
+    reply: str,
+    *,
+    res_extra: dict | None = None,
+    env_cid: str | None = None,
+    env_prompt: str | None = None,
+) -> Path:
+    arch, digest, size, rid = _write_gemini_json_envelope(
+        db, cid, prompt, reply, operation="session.send", env_cid=env_cid, env_prompt=env_prompt,
+    )
+    create_res = {
+        "conversation_id": cid,
+        "reply": "pong",
+        "provider": "gemini",
+        "account": "gemini",
+        "node_url": "http://127.0.0.1:8788",
+        "bridge_chat_id": cid.split(":", 1)[-1],
+        "bridge_chat_url": f"https://gemini.google.com/app/{cid.split(':', 1)[-1]}",
+        "receipt_id": f"gdr_{uuid.uuid4().hex}",
+    }
+    send_res: dict = {
+        "conversation_id": cid,
+        "reply": reply,
+        "provider": "gemini",
+        "account": "gemini",
+        "node_url": "http://127.0.0.1:8788",
+        "bridge_chat_id": cid.split(":", 1)[-1],
+        "bridge_chat_url": f"https://gemini.google.com/app/{cid.split(':', 1)[-1]}",
+        "archive_path": str(arch),
+        "archive_sha256": digest,
+        "archive_size": size,
+        "receipt_id": rid,
+    }
+    if res_extra:
+        send_res.update(res_extra)
+    con = sqlite3.connect(str(db))
+    con.execute(
+        "INSERT INTO chatgpt_jobs VALUES (?, 'session.create', 'succeeded', ?, ?)",
+        (cid, json.dumps({"routing_policy": "gemini_only", "prompt": "ping"}), json.dumps(create_res)),
+    )
+    con.execute(
+        "INSERT INTO chatgpt_jobs VALUES (?, 'session.send', 'succeeded', ?, ?)",
+        (cid, json.dumps({"prompt": prompt}), json.dumps(send_res)),
+    )
+    con.commit()
+    con.close()
+    return arch
 
 
 def _make_evidence(
@@ -343,6 +469,149 @@ class TestGeminiSoMcpDualFormatProvenance(unittest.TestCase):
             self.assertEqual(payload["reviewer_2"], REV2_COLON)
             self.assertNotIn(f"`{REV1_COLON}`", body)
             self.assertIn(REV1_COLON, body)
+
+    def test_real_gemini_dispatch_json_envelope_single_turn_and_two_step_succeed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "work-items.sqlite3"
+            _init_somcp_db(db)
+            # rev1: single-turn session.create with routing_policy="gemini_only" (no args["provider"])
+            _insert_real_gemini_dispatch_single_turn(db, REV1_COLON, PROMPT_1, REPLY_1)
+            # rev2: two-step session.create + session.send using real gemini_dispatch.py result_json
+            _insert_real_gemini_dispatch_two_step(db, REV2_COLON, PROMPT_2, REPLY_2)
+
+            ok, reason = gr.verify_review_sessions_with_providers(
+                _make_evidence(rev1=REV1_COLON, rev2=REV2_HYPHEN),
+                HEAD_SHA,
+                db_path=db,
+                repo=REPO,
+            )
+            self.assertTrue(ok, msg=reason)
+
+    def test_real_gemini_dispatch_json_envelope_fail_closed_cases_no_fallback(self) -> None:
+        cases = (
+            ("tampered_envelope_bytes", "tamper", {}, {}),
+            ("mismatched_envelope_cid", "none", {"env_cid": "gemini:deadbeefdeadbeef"}, {}),
+            ("mismatched_envelope_prompt", "none", {"env_prompt": PROMPT_1 + " tampered"}, {}),
+            ("missing_archive_file", "unlink", {}, {}),
+            ("receipt_durable_false", "none", {"res_extra": {"receipt_durable": False}}, {}),
+            ("reply_state_pending", "none", {"res_extra": {"reply_state": "pending"}}, {}),
+            ("expected_reply_sha256_mismatch", "none", {}, {"reviewer_1_reply_sha256": "0" * 64}),
+        )
+        for name, file_op, db_kw, ev_kw in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as td:
+                db = Path(td) / "work-items.sqlite3"
+                _init_somcp_db(db)
+                # Seed a valid HMAC receipt to prove Fail-Closed NEVER falls back to receipts.sqlite3
+                gr.record_gemini_pr_review_receipt(
+                    session_db=db, review_id=REV1_COLON, repo=REPO, pr_number=PR_NUM,
+                    head_sha=HEAD_SHA, reviewer_slot="reviewer_1", prompt=PROMPT_1, reply=REPLY_1,
+                )
+                arch = _insert_real_gemini_dispatch_single_turn(
+                    db, REV1_COLON, PROMPT_1, REPLY_1, **db_kw,
+                )
+                if file_op == "tamper":
+                    arch.write_bytes(arch.read_bytes() + b" ")
+                elif file_op == "unlink":
+                    arch.unlink()
+                _insert_real_gemini_dispatch_two_step(db, REV2_COLON, PROMPT_2, REPLY_2)
+
+                ok, reason = gr.verify_review_sessions_with_providers(
+                    _make_evidence(**ev_kw), HEAD_SHA, db_path=db, repo=REPO,
+                )
+                self.assertFalse(ok, msg=f"{name} unexpectedly passed: {reason}")
+
+    def test_rejects_gemini_first_fallback_chatgpt_uuid_spoofing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "work-items.sqlite3"
+            _init_somcp_db(db)
+            # arguments_json claims provider='gemini' (e.g. gemini_first), but execution fell back to ChatGPT
+            arch = _write_archive(db, REV1_UUID, REPLY_1)
+            con = sqlite3.connect(str(db))
+            con.execute(
+                "INSERT INTO chatgpt_jobs VALUES (?, 'session.create', 'succeeded', ?, ?)",
+                (
+                    REV1_UUID,
+                    json.dumps({"provider": "gemini", "routing_policy": "gemini_first", "prompt": "ping"}),
+                    json.dumps({"conversation_id": REV1_UUID, "account": "acct1"}),
+                ),
+            )
+            con.execute(
+                "INSERT INTO chatgpt_jobs VALUES (?, 'session.send', 'succeeded', ?, ?)",
+                (
+                    REV1_UUID,
+                    json.dumps({"prompt": PROMPT_1}),
+                    json.dumps({
+                        "account": "acct1",
+                        "reply_state": "captured",
+                        "receipt_durable": True,
+                        "reply_sha256": gr.sha256_text(REPLY_1),
+                        "archive_path": str(arch),
+                    }),
+                ),
+            )
+            con.commit()
+            con.close()
+            _insert_real_gemini_dispatch_single_turn(db, REV2_COLON, PROMPT_2, REPLY_2)
+
+            ok, reason = gr.verify_review_sessions_with_providers(
+                _make_evidence(rev1=REV1_UUID, rev2=REV2_COLON),
+                HEAD_SHA,
+                db_path=db,
+                repo=REPO,
+            )
+            self.assertFalse(ok)
+            self.assertIn("not a Gemini session", reason)
+
+    def test_missing_chatgpt_jobs_table_falls_back_cleanly_while_corrupt_db_fails_closed(self) -> None:
+        # Case 1: valid SQLite DB without chatgpt_jobs table -> clean fallback to receipts.sqlite3
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "work-items.sqlite3"
+            con = sqlite3.connect(str(db))
+            con.execute("CREATE TABLE other_table (id INTEGER PRIMARY KEY)")
+            con.commit()
+            con.close()
+            os.chmod(db, 0o600)
+            gr.record_gemini_pr_review_receipt(
+                session_db=db, review_id=REV1_COLON, repo=REPO, pr_number=PR_NUM,
+                head_sha=HEAD_SHA, reviewer_slot="reviewer_1", prompt=PROMPT_1, reply=REPLY_1,
+            )
+            gr.record_gemini_pr_review_receipt(
+                session_db=db, review_id=REV2_COLON, repo=REPO, pr_number=PR_NUM,
+                head_sha=HEAD_SHA, reviewer_slot="reviewer_2", prompt=PROMPT_2, reply=REPLY_2,
+            )
+            ok, reason = gr.verify_review_sessions_with_providers(
+                _make_evidence(), HEAD_SHA, db_path=db, repo=REPO,
+            )
+            self.assertTrue(ok, msg=reason)
+
+        # Case 2: corrupt work-items.sqlite3 -> Fail-Closed (no fallback to receipts.sqlite3)
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "work-items.sqlite3"
+            db.write_bytes(b"not-a-valid-sqlite-database-header")
+            os.chmod(db, 0o600)
+            gr.record_gemini_pr_review_receipt(
+                session_db=db, review_id=REV1_COLON, repo=REPO, pr_number=PR_NUM,
+                head_sha=HEAD_SHA, reviewer_slot="reviewer_1", prompt=PROMPT_1, reply=REPLY_1,
+            )
+            gr.record_gemini_pr_review_receipt(
+                session_db=db, review_id=REV2_COLON, repo=REPO, pr_number=PR_NUM,
+                head_sha=HEAD_SHA, reviewer_slot="reviewer_2", prompt=PROMPT_2, reply=REPLY_2,
+            )
+            ok, reason = gr.verify_review_sessions_with_providers(
+                _make_evidence(), HEAD_SHA, db_path=db, repo=REPO,
+            )
+            self.assertFalse(ok)
+            self.assertIn("DB read error", reason)
+
+    def test_uppercase_head_sha_matching_in_find_sha_bound_send_turn(self) -> None:
+        upper_prompt = f"Audit {REPO} PR #{PR_NUM} head {HEAD_SHA.upper()}."
+        row = (json.dumps({"prompt": upper_prompt}), json.dumps({"ok": True}))
+        pt, res = gr.find_sha_bound_send_turn([row], HEAD_SHA.lower())
+        self.assertEqual(pt, upper_prompt)
+        self.assertEqual(res, {"ok": True})
+        pt2, res2 = gr.find_sha_bound_send_turn([(json.dumps({"prompt": PROMPT_1}), json.dumps({"ok": True}))], HEAD_SHA.upper())
+        self.assertEqual(pt2, PROMPT_1)
+        self.assertEqual(res2, {"ok": True})
 
 
 if __name__ == "__main__":

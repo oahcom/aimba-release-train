@@ -310,6 +310,23 @@ def _is_durable_create_receipt(c_res: Mapping[str, Any]) -> bool:
     return bool(str(digest or "").strip())
 
 
+def _is_durable_gemini_archive_receipt(c_res: Mapping[str, Any]) -> bool:
+    if c_res.get("receipt_durable") is False:
+        return False
+    if "reply_state" in c_res and c_res.get("reply_state") is not None and c_res.get("reply_state") != "captured":
+        return False
+    is_gemini_exec = (
+        str(c_res.get("provider") or "").strip().lower() == "gemini"
+        or str(c_res.get("account") or "").strip().lower() == "gemini"
+        or str(c_res.get("conversation_id") or "").strip().lower().startswith("gemini:")
+    )
+    if not is_gemini_exec:
+        return False
+    return bool(str(c_res.get("archive_path") or "").strip()) and bool(
+        str(c_res.get("archive_sha256") or "").strip()
+    )
+
+
 def _is_gemini_provider_pair(
     c_args: Mapping[str, Any],
     c_res: Mapping[str, Any],
@@ -333,7 +350,11 @@ def extract_single_turn_gemini_create_row(
     prompt_val = str(c_args.get("prompt") or "").strip()
     if not prompt_val or prompt_val.lower() == "ping":
         return None
-    if _is_durable_create_receipt(c_res) or _is_gemini_provider_pair(c_args, c_res):
+    if (
+        _is_durable_create_receipt(c_res)
+        or _is_durable_gemini_archive_receipt(c_res)
+        or _is_gemini_provider_pair(c_args, c_res)
+    ):
         return [(cs_rows[0][1], cs_rows[0][2])]
     return None
 
