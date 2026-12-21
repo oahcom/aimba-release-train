@@ -43,6 +43,7 @@ def _make_11q_reply(
     rejected_prs: str = "none",
     summary: str = "Verified domain diff, invariants, tests, and rollback path cleanly.",
     q_count: int = 11,
+    approval_tag: str = "AIMBA_RELEASE_APPROVAL",
 ) -> str:
     q_lines = "\n".join(
         f"- Q{i}: Verified `crates/mod_{owner.lower()}/lib.rs` diff, invariants, and rollback path for question {i}."
@@ -50,7 +51,7 @@ def _make_11q_reply(
     )
     return (
         f"{q_lines}\n\n"
-        f"AIMBA_RELEASE_APPROVAL:\n"
+        f"{approval_tag}:\n"
         f"owner: {owner}\n"
         f"release_sha: {sha}\n"
         f"session_id: {session_id}\n"

@@ -92,7 +92,7 @@ class ReleaseTrainHolAndGeminiTests(unittest.TestCase):
         prompt = f"Role: Owner A\nRelease SHA: {sha}\nPlease audit."
         p_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         reply = (
-            f"AIMBA_RELEASE_APPROVAL:\n"
+            f"AIMBA_MAIN_PROMOTION_APPROVAL:\n"
             f"owner: A\n"
             f"release_sha: {sha}\n"
             f"session_id: {sid}\n"
@@ -363,7 +363,7 @@ class TestSingleTurnCreateArchiveProvenance(unittest.TestCase):
         prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         reply = (
             "# reply header\n\n"
-            "AIMBA_RELEASE_APPROVAL:\n"
+            "AIMBA_MAIN_PROMOTION_APPROVAL:\n"
             "owner: B\n"
             f"release_sha: {sha}\n"
             "session_id: NOT_AVAILABLE\n"
@@ -434,7 +434,7 @@ class TestDirectGeminiNeonReceiptLedger(unittest.TestCase):
         prompt = f"Release review for Owner B on target {sha}"
         p_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         reply = (
-            "AIMBA_RELEASE_APPROVAL:\n"
+            "AIMBA_MAIN_PROMOTION_APPROVAL:\n"
             "owner: B\n"
             f"release_sha: {sha}\n"
             "session_id: NOT_AVAILABLE\n"
@@ -502,11 +502,11 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
             session_db.write_bytes(b"")
             os.chmod(session_db, 0o600)
             prompt = (
-                "Owner E review\nAIMBA_RELEASE_APPROVAL:\n"
+                "Owner E review\nAIMBA_MAIN_PROMOTION_APPROVAL:\n"
                 "owner: E\nrelease_sha: " + "a" * 40 + "\n"
             )
             valid_reply = (
-                "Verified.\n\nAIMBA_RELEASE_APPROVAL:\n"
+                "Verified.\n\nAIMBA_MAIN_PROMOTION_APPROVAL:\n"
                 "owner: E\nrelease_sha: " + "a" * 40 + "\n"
                 "session_id: NOT_AVAILABLE\nverdict: APPROVE\n"
                 "rejected_prs: none\nsummary: Verified all 24 Owner E files cleanly.\n"
@@ -552,7 +552,7 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
             session_db = root / "work-items.sqlite3"
             session_db.write_bytes(b"")
             os.chmod(session_db, 0o600)
-            prompt = "Owner D review\nAIMBA_RELEASE_APPROVAL:\nowner: D\n"
+            prompt = "Owner D review\nAIMBA_MAIN_PROMOTION_APPROVAL:\nowner: D\n"
 
             with self.assertRaises(RuntimeError) as ctx:
                 gr.dispatch_gemini_bridge_with_receipt(
@@ -607,12 +607,12 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
         import scripts.ci.release_train_receipt_ledger as gr
 
         sha = "e" * 40
-        prompt = f"Owner E review\nAIMBA_RELEASE_APPROVAL:\nowner: E\nrelease_sha: {sha}\n"
+        prompt = f"Owner E review\nAIMBA_MAIN_PROMOTION_APPROVAL:\nowner: E\nrelease_sha: {sha}\n"
         bad_replies = [
             "Looks great, ship it!",  # no block at all (no Gemini said suffix needed)
-            f"AIMBA_RELEASE_APPROVAL:\nowner: B\nrelease_sha: {sha}\nsession_id: NOT_AVAILABLE\nverdict: APPROVE\nrejected_prs: none\nsummary: Verified all owner E invariants cleanly.\n",
-            f"AIMBA_RELEASE_APPROVAL:\nowner: E\nrelease_sha: {'f' * 40}\nsession_id: NOT_AVAILABLE\nverdict: APPROVE\nrejected_prs: none\nsummary: Verified all owner E invariants cleanly.\n",
-            f"AIMBA_RELEASE_APPROVAL:\nowner: E\nrelease_sha: {sha}\nsession_id: NOT_AVAILABLE\nverdict: APPROVE\nrejected_prs: none\nsummary: LGTM\n",
+            f"AIMBA_MAIN_PROMOTION_APPROVAL:\nowner: B\nrelease_sha: {sha}\nsession_id: NOT_AVAILABLE\nverdict: APPROVE\nrejected_prs: none\nsummary: Verified all owner E invariants cleanly.\n",
+            f"AIMBA_MAIN_PROMOTION_APPROVAL:\nowner: E\nrelease_sha: {'f' * 40}\nsession_id: NOT_AVAILABLE\nverdict: APPROVE\nrejected_prs: none\nsummary: Verified all owner E invariants cleanly.\n",
+            f"AIMBA_MAIN_PROMOTION_APPROVAL:\nowner: E\nrelease_sha: {sha}\nsession_id: NOT_AVAILABLE\nverdict: APPROVE\nrejected_prs: none\nsummary: LGTM\n",
         ]
         for idx, bad_reply in enumerate(bad_replies):
             with self.subTest(case=idx), tempfile.TemporaryDirectory() as td:
@@ -637,9 +637,9 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
         import scripts.ci.release_train_receipt_ledger as gr
 
         sha = "a" * 40
-        prompt = f"Owner E review\nAIMBA_RELEASE_APPROVAL:\nowner: E\nrelease_sha: {sha}\n"
+        prompt = f"Owner E review\nAIMBA_MAIN_PROMOTION_APPROVAL:\nowner: E\nrelease_sha: {sha}\n"
         valid_reply = (
-            f"Verified.\n\nAIMBA_RELEASE_APPROVAL:\nowner: E\nrelease_sha: {sha}\n"
+            f"Verified.\n\nAIMBA_MAIN_PROMOTION_APPROVAL:\nowner: E\nrelease_sha: {sha}\n"
             "session_id: NOT_AVAILABLE\nverdict: APPROVE\nrejected_prs: none\n"
             "summary: Verified all module invariants and rollback paths cleanly.\n"
         )
@@ -692,9 +692,9 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
         import scripts.ci.release_train_receipt_ledger as gr
 
         sha = "b" * 40
-        prompt = f"Owner C review\nAIMBA_RELEASE_APPROVAL:\nowner: C\nrelease_sha: {sha}\n"
+        prompt = f"Owner C review\nAIMBA_MAIN_PROMOTION_APPROVAL:\nowner: C\nrelease_sha: {sha}\n"
         valid_reply = (
-            f"AIMBA_RELEASE_APPROVAL:\nowner: C\nrelease_sha: {sha}\n"
+            f"AIMBA_MAIN_PROMOTION_APPROVAL:\nowner: C\nrelease_sha: {sha}\n"
             "session_id: NOT_AVAILABLE\nverdict: APPROVE\nrejected_prs: none\n"
             "summary: Verified Owner C boundary invariants without regressions.\n"
         )
@@ -765,9 +765,9 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
         import scripts.ci.release_train_receipt_ledger as gr
 
         sha = "c" * 40
-        prompt = f"Owner F review\nAIMBA_RELEASE_APPROVAL:\nowner: F\nrelease_sha: {sha}\n"
+        prompt = f"Owner F review\nAIMBA_MAIN_PROMOTION_APPROVAL:\nowner: F\nrelease_sha: {sha}\n"
         valid_reply = (
-            f"AIMBA_RELEASE_APPROVAL:\nowner: F\nrelease_sha: {sha}\n"
+            f"AIMBA_MAIN_PROMOTION_APPROVAL:\nowner: F\nrelease_sha: {sha}\n"
             "session_id: NOT_AVAILABLE\nverdict: APPROVE\nrejected_prs: none\n"
             "summary: Verified Owner F storage invariants and clean rollback.\n"
         )

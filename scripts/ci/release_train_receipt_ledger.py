@@ -26,10 +26,12 @@ if __package__:
     from . import release_train_common as _common
     from .release_train_eleven_questions import prompt_requires_eleven_questions
     from . import _release_train_http_deadline as _http
+    from . import _owner_approval_stage as _stage
 else:
     import release_train_common as _common
     from release_train_eleven_questions import prompt_requires_eleven_questions
     import _release_train_http_deadline as _http
+    import _owner_approval_stage as _stage
 
 extract_single_turn_gemini_create_row = _common.extract_single_turn_gemini_create_row
 parse_strict_final_verdict = _common.parse_strict_final_verdict
@@ -102,7 +104,7 @@ def owner_prompt_matches(prompt_text: str, expected_owner: str) -> bool:
         return False
     explicit = {(m.group(1) or m.group(2)).upper() for m in _PROMPT_EXPLICIT_OWNER_RE.finditer(prompt_text or "")}
     return (explicit == {oid}) if explicit else bool(re.search(rf"\bOwner\s+{re.escape(oid)}\b", prompt_text or "", re.I))
-_approval_sig = lambda a: (a.owner, a.release_sha, a.session_id, a.verdict, a.rejected_prs)
+_approval_sig = lambda a: (a.owner, a.release_sha, a.session_id, a.verdict, a.rejected_prs, getattr(a, "approval_tag", _stage.MAIN_PROMOTION_APPROVAL_TAG))
 _owner_prompt_matches = owner_prompt_matches
 def validate_supersedes_prompt_bindings(prompt_text: str, supersedes_commits: Sequence[str], *, role: str, sid: str) -> Tuple[bool, str]:
     """Fail-Closed: every declared supersedes_commit must appear inside the verified reviewer prompt (no login allowlist)."""
@@ -237,9 +239,13 @@ def _parse_durable_owner_reply(
     )
     if reply_text is None:
         return None, None, src_or_err
+    expected_tag = _stage.infer_approval_tag_from_prompt(prompt_text, default=_stage.MAIN_PROMOTION_APPROVAL_TAG)
+    if expected_tag is None:
+        return None, None, f"owner session {sid} prompt has ambiguous approval tag (Fail-Closed)"
     real, parse_reason = ra.parse_owner_approval(
         reply_text, expected_owner=expected_owner, expected_sha=release_sha, expected_session_id=sid,
         require_expected_session_id=True, require_eleven_questions=prompt_requires_eleven_questions(prompt_text),
+        expected_approval_tag=expected_tag,
     )
     return (real, reply_text, "ok") if real is not None else (None, None, f"owner session {sid} real reply approval parse failed: {parse_reason}")
 
@@ -358,30 +364,39 @@ def _rank_healthy_gemini_bridges(urls: Sequence[str], *, probe_fn: Callable[[str
     return _http._rank_healthy_gemini_bridges(urls, probe_fn=probe_fn)
 def select_healthy_gemini_bridge(urls: Sequence[str], *, probe_fn: Callable[[str], Optional[Dict[str, Any]]] = probe_gemini_bridge_health) -> str:
     return _rank_healthy_gemini_bridges(urls, probe_fn=probe_fn)[0]
-def _extract_expected_approval_target(prompt: str) -> Tuple[Optional[str], Optional[str]]:
-    tail = prompt[prompt.rfind("AIMBA_RELEASE_APPROVAL:"):] if "AIMBA_RELEASE_APPROVAL:" in (prompt or "") else (prompt or "")
-    om, sm = _PROMPT_EXPLICIT_OWNER_RE.search(tail) or _PROMPT_EXPLICIT_OWNER_RE.search(prompt or ""), _PROMPT_APPROVAL_SHA_RE.search(tail) or _PROMPT_APPROVAL_SHA_RE.search(prompt or "")
+def _extract_expected_approval_target(prompt: str, *, expected_approval_tag: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
+    p = prompt or ""
+    tag = _stage.normalize_approval_tag(expected_approval_tag) if expected_approval_tag is not None else _stage.infer_approval_tag_from_prompt(p, default=None)
+    marker = f"{tag}:" if tag else ""
+    tail = p[p.rfind(marker):] if (marker and marker in p) else p
+    om, sm = _PROMPT_EXPLICIT_OWNER_RE.search(tail) or _PROMPT_EXPLICIT_OWNER_RE.search(p), _PROMPT_APPROVAL_SHA_RE.search(tail) or _PROMPT_APPROVAL_SHA_RE.search(p)
     return ((om.group(1) or om.group(2)).upper() if om else None), ((sm.group(1) or sm.group(2)).lower() if sm else None)
-def detect_transient_gemini_bridge_reply(reply: str, *, prompt: str = "", expected_session_id: Optional[str] = None) -> Optional[str]:
+def detect_transient_gemini_bridge_reply(reply: str, *, prompt: str = "", expected_session_id: Optional[str] = None, expected_approval_tag: Optional[str] = None) -> Optional[str]:
     if not (text := (reply or "").strip()):
         return "empty Gemini bridge reply"
     for pat in _GEMINI_TRANSIENT_REPLY_RES:
         if pat.search(text):
             return f"Gemini bridge rate/task limit reply ({pat.pattern})"
-    if "AIMBA_RELEASE_APPROVAL:" in (prompt or ""):
-        exp_owner, exp_sha = _extract_expected_approval_target(prompt)
+    expected_tag, tag_err = _stage.resolve_bridge_approval_tag(prompt, expected_approval_tag)
+    if tag_err is not None:
+        return tag_err
+    if expected_tag is not None:
+        exp_owner, exp_sha = _extract_expected_approval_target(prompt, expected_approval_tag=expected_tag)
         if exp_owner and exp_sha:
             parsed, parse_reason = ra.parse_owner_approval(
                 text, expected_owner=exp_owner, expected_sha=exp_sha,
                 expected_session_id=(expected_session_id or str(uuid.uuid4())).strip(),
                 require_expected_session_id=True, require_eleven_questions=prompt_requires_eleven_questions(prompt),
+                expected_approval_tag=expected_tag,
             )
             if parsed is None:
                 return f"Gemini bridge reply rejected by structured approval guard ({parse_reason})"
-        elif not ra.APPROVAL_BLOCK_RE.search(ra.strip_non_authoritative_markdown(text)):
-            tf = ra._TRAILING_FENCED_APPROVAL_RE.search(text)
-            if tf is None or not ra.APPROVAL_BLOCK_RE.search(tf.group("inner")):
-                return "Gemini bridge returned incomplete reply missing authoritative AIMBA_RELEASE_APPROVAL block"
+        else:
+            block_re = _stage.approval_block_re_for_tag(expected_tag)
+            if not block_re.search(ra.strip_non_authoritative_markdown(text)):
+                tf = ra.find_trailing_fenced_approval(text, expected_approval_tag=expected_tag)
+                if tf is None or not block_re.search(tf.group("inner")):
+                    return f"Gemini bridge returned incomplete reply missing authoritative {expected_tag} block"
     return None
 
 def post_gemini_bridge_send(
@@ -547,9 +562,13 @@ def _parse_verified_owner_archive(
     reply_text, src_or_err = _read_verified_archive(r_db, archive_path, reply_sha, base_uid)
     if reply_text is None:
         return None, src_or_err
+    expected_tag = _stage.infer_approval_tag_from_prompt(prompt_text, default=_stage.MAIN_PROMOTION_APPROVAL_TAG)
+    if expected_tag is None:
+        return None, f"gemini owner session {sid} prompt has ambiguous approval tag (Fail-Closed)"
     real, parse_reason = ra.parse_owner_approval(
         reply_text, expected_owner=expected_owner, expected_sha=release_sha, expected_session_id=sid,
         require_expected_session_id=True, require_eleven_questions=prompt_requires_eleven_questions(prompt_text),
+        expected_approval_tag=expected_tag,
     )
     return (real, "ok") if real is not None else (None, f"gemini owner session {sid} approval parse failed: {parse_reason}")
 def verify_gemini_owner_session_in_receipts(

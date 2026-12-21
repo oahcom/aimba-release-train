@@ -22,7 +22,7 @@ class ReleaseTrainApprovalDiagnosticsTests(unittest.TestCase):
         canonical_prompt = f"Owner B review for {sha}"
         p_sha = hashlib.sha256(canonical_prompt.encode("utf-8")).hexdigest()
         reply_ok = (
-            "AIMBA_RELEASE_APPROVAL:\n"
+            "AIMBA_MAIN_PROMOTION_APPROVAL:\n"
             "owner: B\n"
             f"release_sha: {sha}\n"
             f"session_id: {sid_prime}\n"

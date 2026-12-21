@@ -30,6 +30,7 @@ sys.modules.setdefault("pr_preflight_cli", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.pr_preflight_cli", sys.modules[__name__])
 
 from scripts.ci.owner_verdict import (
+    PR_CANDIDATE_APPROVAL_TAG,
     VERDICT_APPROVE,
     VERDICT_CLASSIFICATION_BUG,
     VERDICT_UNKNOWN,
@@ -346,6 +347,7 @@ def check_reusable_owner_receipts(
             domain_scope_fingerprint=entry.get("domain_scope_fingerprint"),
             chief_owner=chief_owner,
             repo=str(plan_repo) if plan_repo else None,
+            expected_approval_tag=PR_CANDIDATE_APPROVAL_TAG,
         )
         if hit is None:
             results[key] = {"reusable": False, "status": "miss"}
@@ -583,6 +585,7 @@ def _validate_owner_dispatch(
         expected_session_id=session_id,
         require_expected_session_id=True,
         require_eleven_questions=prompt_requires_eleven_questions(prompt_text),
+        expected_approval_tag=PR_CANDIDATE_APPROVAL_TAG,
     )
     if parsed.is_bug or parsed.verdict == VERDICT_UNKNOWN:
         return {

@@ -95,7 +95,9 @@ class PreflightReceiptReuseE2ETest(PreflightReceiptReuseTestBase):
         )
         self.assertIsNotNone(train_core_sha)
         self.assertEqual(owner_c_entry["prompt_core_spec_sha256"], preflight_core_sha)
-        self.assertEqual(preflight_core_sha, train_core_sha)
+        # Main-promotion (AIMBA_MAIN_PROMOTION_APPROVAL) and PR-candidate (AIMBA_RELEASE_APPROVAL)
+        # prompts MUST be stage-isolated with distinct core spec hashes (Fail-Closed).
+        self.assertNotEqual(preflight_core_sha, train_core_sha)
 
     def test_preflight_read_only_validation_and_trusted_receipt_reuse_hit_and_cross_dir_miss(
         self,
@@ -182,7 +184,8 @@ class PreflightReceiptReuseE2ETest(PreflightReceiptReuseTestBase):
                 repo="oahcom/AiMemoryBrainArchitecture",
             )
             self.assertIsNotNone(fp)
-            train_prompt = ra.build_owner_review_prompt(
+            # Main-promotion prompt (pr_candidate_mode=False) MUST NOT reuse PR->release receipt!
+            main_promo_prompt = ra.build_owner_review_prompt(
                 self.repo,
                 oid,
                 self.owners_cfg,
@@ -198,17 +201,47 @@ class PreflightReceiptReuseE2ETest(PreflightReceiptReuseTestBase):
                 domain_scope_fingerprint=fp,
                 repo="oahcom/AiMemoryBrainArchitecture",
             )
+            self.assertIsNone(
+                rtos.find_reusable_owner_approval_in_receipts(
+                    self.session_db,
+                    release_sha=batch_sha,
+                    expected_owner=oid,
+                    expected_prompt=main_promo_prompt,
+                    owner_prompt_matcher=rte._owner_prompt_matches,
+                    base_sha=self.base_sha,
+                    domain_scope_fingerprint=fp,
+                    repo="oahcom/AiMemoryBrainArchitecture",
+                )
+            )
+            # Same-stage PR-candidate lookup (pr_candidate_mode=True) still reuses the PR-stage receipt.
+            pr_stage_prompt = ra.build_owner_review_prompt(
+                self.repo,
+                oid,
+                self.owners_cfg,
+                release_branch="release-staging/split-2026-12-12-12345678",
+                release_sha=batch_sha,
+                pr_numbers=(101, 102),
+                changed_files=["crates/mod_b/lib.rs", "crates/mod_c/lib.rs", "scripts/tool.py"],
+                diff_summary="",
+                trusted_ref=self.base_sha,
+                domain_scoped=True,
+                base_sha=self.base_sha,
+                slim_prompt=True,
+                domain_scope_fingerprint=fp,
+                repo="oahcom/AiMemoryBrainArchitecture",
+                pr_candidate_mode=True,
+            )
             hit = rtos.find_reusable_owner_approval_in_receipts(
                 self.session_db,
                 release_sha=batch_sha,
                 expected_owner=oid,
-                expected_prompt=train_prompt,
+                expected_prompt=pr_stage_prompt,
                 owner_prompt_matcher=rte._owner_prompt_matches,
                 base_sha=self.base_sha,
                 domain_scope_fingerprint=fp,
                 repo="oahcom/AiMemoryBrainArchitecture",
             )
-            self.assertIsNotNone(hit, f"Expected release-train reuse HIT for Owner {oid}")
+            self.assertIsNotNone(hit, f"Expected same-stage PR reuse HIT for Owner {oid}")
             approval, via = hit
             self.assertEqual(approval.owner, oid)
             self.assertEqual(approval.release_sha, batch_sha)

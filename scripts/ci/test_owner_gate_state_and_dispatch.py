@@ -41,7 +41,7 @@ def _make_domain_prompt(owner: str, base_sha: str, head_sha: str, fp: str, repo:
 def _make_approval_reply(owner: str = "B", sha: str = SHA, sid: str = SID, verdict: str = "APPROVE") -> str:
     return (
         "Review complete.\n\n"
-        "AIMBA_RELEASE_APPROVAL:\n"
+        "AIMBA_MAIN_PROMOTION_APPROVAL:\n"
         f"owner: {owner}\n"
         f"release_sha: {sha}\n"
         f"session_id: {sid}\n"
@@ -194,7 +194,7 @@ class TestOwnerGateStateAndDispatchContract(unittest.TestCase):
         with mock.patch("subprocess.run", return_value=fake_proc):
             reply, sid = ogs.dispatch_chatgpt_owner_eval_with_session(["echo", "ok"], "prompt text")
         self.assertEqual(sid, SID)
-        self.assertIn("AIMBA_RELEASE_APPROVAL", reply)
+        self.assertIn("AIMBA_MAIN_PROMOTION_APPROVAL", reply)
 
     def test_dispatch_stage1_module_owners_parallel_and_abort_cancel(self) -> None:
         barrier = threading.Barrier(3, timeout=5.0)
@@ -518,7 +518,7 @@ class TestOwnerGateStateAndDispatchContract(unittest.TestCase):
             os.chmod(gem_archives, 0o700)
             gem_arch = gem_archives / "gem_reply.txt"
             gem_rej = (
-                "Blocking defect.\n\nAIMBA_RELEASE_APPROVAL:\nowner: B\n"
+                "Blocking defect.\n\nAIMBA_MAIN_PROMOTION_APPROVAL:\nowner: B\n"
                 f"release_sha: {old_sha}\nsession_id: {SID2}\nverdict: REJECT\n"
                 "rejected_prs: #99\nsummary: critical bug in #99\n"
             )

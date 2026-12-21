@@ -947,7 +947,7 @@ class TestReleaseApprovalBlockStartFailClosed(unittest.TestCase):
         sid = "11111111-1111-4111-8111-111111111111"
         body = (
             "Q1-Q11 answers present here\n\n"
-            "AIMBA_RELEASE_APPROVAL:\n"
+            "AIMBA_MAIN_PROMOTION_APPROVAL:\n"
             "owner: B\n"
             f"release_sha: {sha}\n"
             f"session_id: {sid}\n"

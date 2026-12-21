@@ -64,12 +64,12 @@ from scripts.ci.owner_gate_state import (
 )
 from scripts.ci.owner_scope_roster import (find_orphan_paths, load_release_owners_from_git, resolve_impacted_owners)
 from scripts.ci.owner_verdict import (
-    APPROVAL_BLOCK_RE, BUG_CODE_EXPLICIT_UNKNOWN_VERDICT, VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED,
+    APPROVAL_BLOCK_RE, BUG_CODE_EXPLICIT_UNKNOWN_VERDICT, MAIN_PROMOTION_APPROVAL_TAG, VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED,
     VERDICT_CLASSIFICATION_BUG, VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN,
-    ApprovalGateDecision, OwnerApproval, block_targets_owner_sha, build_owner_review_prompt,
+    ApprovalGateDecision, OwnerApproval, approval_block_re_for_tag, block_targets_owner_sha, build_owner_review_prompt,
     build_unknown_bug_diagnostic, classify_unknown_bug_code, classify_verdict, parse_owner_approval,
-    parse_owner_approval_tristate, scan_authoritative_fenced_approvals, strip_non_authoritative_markdown,
-    verify_all_owner_approvals,
+    parse_owner_approval_tristate, resolve_expected_approval_tag, scan_authoritative_fenced_approvals,
+    strip_non_authoritative_markdown, verify_all_owner_approvals,
 )
 from scripts.ci.release_train_drift_gate import (collect_git_raw_diff_entries, compute_owner_domain_scope_fingerprint)
 from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
@@ -716,15 +716,19 @@ def fetch_issue_comments(gh: Any, repo: str, approval_issue: int) -> List[Dict[s
         comments.extend(c for c in entries if isinstance(c, dict))
     return comments
 
-def _is_issue_comment_for_other_target(body: str, *, owner_id: str, last_good_sha: str, bug_code: str) -> bool:
+def _is_issue_comment_for_other_target(
+    body: str, *, owner_id: str, last_good_sha: str, bug_code: str,
+    expected_approval_tag: str = MAIN_PROMOTION_APPROVAL_TAG,
+) -> bool:
     raw = body or ""
-    blocks = list(APPROVAL_BLOCK_RE.finditer(strip_non_authoritative_markdown(raw)))
-    fenced_scan = scan_authoritative_fenced_approvals(raw)
+    block_re = approval_block_re_for_tag(expected_approval_tag)
+    blocks = list(block_re.finditer(strip_non_authoritative_markdown(raw)))
+    fenced_scan = scan_authoritative_fenced_approvals(raw, expected_approval_tag=expected_approval_tag)
     fenced_sources = list(fenced_scan.closed_inners)
     if fenced_scan.trailing is not None and fenced_scan.trailing.inner not in fenced_sources:
         fenced_sources.append(fenced_scan.trailing.inner)
     for inner in fenced_sources:
-        blocks.extend(APPROVAL_BLOCK_RE.finditer(inner))
+        blocks.extend(block_re.finditer(inner))
     if any(block_targets_owner_sha(m.group("body"), expected_owner=owner_id, expected_sha=last_good_sha) for m in blocks):
         return False
     return True
@@ -738,16 +742,21 @@ def verify_issue_owner_comments(
     verified: List[OwnerApproval] = []
     unknown_candidates: List[OwnerApproval] = []
     require_eq = prompt_requires_eleven_questions(expected_prompt)
+    expected_tag = resolve_expected_approval_tag(prompt=expected_prompt)
     for comment in raw_comments:
         body = str(comment.get("body") or "")
         parsed, parse_reason = parse_owner_approval_tristate(
             body, expected_owner=owner_id, expected_sha=last_good_sha,
             require_eleven_questions=require_eq, ignore_other_target_blocks=True,
             allow_trailing_fenced_approval=True,
+            expected_approval_tag=expected_tag,
         )
         if parsed.is_bug or parsed.verdict == VERDICT_UNKNOWN:
             bug_code = (parsed.bug_code or "").strip()
-            if not _is_issue_comment_for_other_target(body, owner_id=owner_id, last_good_sha=last_good_sha, bug_code=bug_code):
+            if not _is_issue_comment_for_other_target(
+                body, owner_id=owner_id, last_good_sha=last_good_sha, bug_code=bug_code,
+                expected_approval_tag=expected_tag,
+            ):
                 _record_approval_diag(
                     approval_diagnostics, round_num=round_num, source="approval_issue", stage=stage,
                     owner=owner_id, session_id=parsed.session_id or None, phase="parse",
@@ -930,6 +939,7 @@ def run_owner_approval_gate(
         approval_decision = verify_all_owner_approvals(
             impacted_module_owners, chief_owner, collected,
             expected_sha=last_good_sha, forbidden_sessions=pr_worker_sessions,
+            expected_approval_tag=MAIN_PROMOTION_APPROVAL_TAG,
         )
         if approval_decision.approved or preserve_target_sha:
             break

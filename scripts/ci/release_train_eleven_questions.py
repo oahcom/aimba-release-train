@@ -4,9 +4,21 @@ from __future__ import annotations
 
 import functools
 import re
+import sys
 import unicodedata
 from bisect import bisect_left
+from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
+
+_CI_DIR = str(Path(__file__).resolve().parent)
+if _CI_DIR not in sys.path:
+    sys.path.insert(0, _CI_DIR)
+
+from _owner_approval_stage import (
+    MAIN_PROMOTION_APPROVAL_TAG,
+    approval_header_re_for_tag,
+    normalize_approval_tag,
+)
 
 ELEVEN_QUESTIONS_MARKER = "AIMBA_ELEVEN_QUESTIONS_AUDIT"
 
@@ -755,13 +767,19 @@ def _is_substantive_answer(raw: str, *, qid: str = "") -> bool:
     return normalized not in _BOILERPLATE_ANSWERS
 
 
-def parse_eleven_questions_answers(body: str, *, pre_sliced: bool = False) -> Dict[str, str]:
-    """Extract Q1..Q11 answers appearing before the final AIMBA_RELEASE_APPROVAL block."""
+def parse_eleven_questions_answers(
+    body: str,
+    *,
+    pre_sliced: bool = False,
+    expected_approval_tag: str = MAIN_PROMOTION_APPROVAL_TAG,
+) -> Dict[str, str]:
+    """Extract Q1..Q11 answers appearing before the final stage-bound approval block."""
     clean = strip_non_authoritative_block_markdown(body or "")
     if pre_sliced:
         prefix = clean
     else:
-        header_matches = list(_APPROVAL_HEADER_RE.finditer(mask_inline_backticks_preserving_offsets(clean)))
+        header_re = approval_header_re_for_tag(expected_approval_tag)
+        header_matches = list(header_re.finditer(mask_inline_backticks_preserving_offsets(clean)))
         prefix = clean[:header_matches[-1].start()] if header_matches else clean
     chunks: Dict[str, list[str]] = {}
     current_qid: Optional[str] = None
@@ -779,20 +797,25 @@ def parse_eleven_questions_answers(body: str, *, pre_sliced: bool = False) -> Di
     return {qid: "\n".join(parts).strip() for qid, parts in chunks.items()}
 
 
+extract_eleven_questions_before_approval = parse_eleven_questions_answers
+
+
 def validate_eleven_questions_reply(
     body: str,
     *,
     expected_owner: str = "",
     pre_sliced: bool = False,
+    expected_approval_tag: str = MAIN_PROMOTION_APPROVAL_TAG,
 ) -> Tuple[bool, str]:
     """Fail-Closed check that all Q1..Q11 answers are present and substantive before the approval block."""
-    answers = parse_eleven_questions_answers(body, pre_sliced=pre_sliced)
+    tag = normalize_approval_tag(expected_approval_tag)
+    answers = parse_eleven_questions_answers(body, pre_sliced=pre_sliced, expected_approval_tag=tag)
     prefix = f"Owner {expected_owner}: " if expected_owner else ""
     missing = [qid for qid, _ in ELEVEN_QUESTIONS if qid not in answers]
     if missing:
         return False, (
             f"{prefix}missing mandatory 11-question audit items ({', '.join(missing)}) "
-            "before AIMBA_RELEASE_APPROVAL (Fail-Closed)"
+            f"before {tag} (Fail-Closed)"
         )
     weak = [qid for qid, _ in ELEVEN_QUESTIONS if not _is_substantive_answer(answers[qid], qid=qid)]
     if weak:

@@ -45,6 +45,12 @@ from scripts.ci.owner_verdict import (
     VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN, build_unknown_bug_diagnostic,
     classify_unknown_bug_code, classify_verdict, parse_owner_approval, parse_owner_approval_tristate,
 )
+from scripts.ci._owner_approval_stage import (
+    MAIN_PROMOTION_APPROVAL_TAG,
+    infer_approval_tag_from_prompt,
+    normalize_approval_tag,
+    resolve_expected_approval_tag,
+)
 from scripts.ci.release_train_common import (
     make_outcome_unknown_retry_resolver as _make_outcome_unknown_retry_resolver,
 )
@@ -1314,8 +1320,12 @@ def _match_prompt_for_reuse(
     prompt_text: str, *, oid: str, release_sha: str, canon_sha: str,
     owner_prompt_matcher: Callable[[str, str], bool], scope_match: Optional[_ScopeMatchSpec],
     expected_repo: Optional[str] = None,
+    expected_approval_tag: str = MAIN_PROMOTION_APPROVAL_TAG,
 ) -> Optional[str]:
     if not owner_prompt_matcher(prompt_text, oid):
+        return None
+    cand_tag = infer_approval_tag_from_prompt(prompt_text, default=MAIN_PROMOTION_APPROVAL_TAG)
+    if cand_tag != expected_approval_tag:
         return None
     cand_repo, cand_repo_ok = _extract_target_repo(prompt_text)
     if not cand_repo_ok or cand_repo != expected_repo:
@@ -1358,6 +1368,7 @@ def _scan_gemini_receipts_canonical(
     session_db: Path, *, release_sha: str, oid: str, canon_sha: str,
     owner_prompt_matcher: Callable[[str, str], bool],
     scope_match: Optional[_ScopeMatchSpec] = None, expected_repo: Optional[str] = None,
+    expected_approval_tag: str = MAIN_PROMOTION_APPROVAL_TAG,
 ) -> Tuple[List[_VerdictRecord], bool]:
     from scripts.ci.release_train_receipt_ledger import (
         _check_receipts_trust_boundary, _read_verified_archive, receipts_db_path_for,
@@ -1398,6 +1409,7 @@ def _scan_gemini_receipts_canonical(
         matched_sha = _match_prompt_for_reuse(
             prompt_text, oid=oid, release_sha=release_sha, canon_sha=canon_sha,
             owner_prompt_matcher=owner_prompt_matcher, scope_match=scope_match, expected_repo=expected_repo,
+            expected_approval_tag=expected_approval_tag,
         )
         if matched_sha is None:
             continue
@@ -1409,6 +1421,7 @@ def _scan_gemini_receipts_canonical(
         parsed, _ = parse_owner_approval(
             reply_text, expected_owner=oid, expected_sha=matched_sha, expected_session_id=sid,
             require_expected_session_id=True, require_eleven_questions=prompt_requires_eleven_questions(prompt_text),
+            expected_approval_tag=expected_approval_tag,
         )
         if parsed is not None:
             records.append(("gemini", parsed, _parse_utc_timestamp(created_at), int(rowid)))
@@ -1431,6 +1444,7 @@ def _evaluate_chatgpt_job_row(
     owner_prompt_matcher: Callable[[str, str], bool], verify_fn: Callable[..., Tuple[bool, str]],
     scope_match: Optional[_ScopeMatchSpec], expected_repo: Optional[str],
     uuid_session_re: re.Pattern[str], resolve_raw_reply_fn: Callable[..., Tuple[Optional[str], str]],
+    expected_approval_tag: str = MAIN_PROMOTION_APPROVAL_TAG,
 ) -> Tuple[Optional[_VerdictRecord], bool]:
     rowid, op, raw_sid, _status, raw_args, raw_res, ts_raw = row
     parsed_payload = _parse_chatgpt_job_payload(op, raw_args, raw_res)
@@ -1440,6 +1454,7 @@ def _evaluate_chatgpt_job_row(
     matched_sha = _match_prompt_for_reuse(
         prompt_text, oid=oid, release_sha=release_sha, canon_sha=canon_sha,
         owner_prompt_matcher=owner_prompt_matcher, scope_match=scope_match, expected_repo=expected_repo,
+        expected_approval_tag=expected_approval_tag,
     )
     if matched_sha is None:
         return None, False
@@ -1453,6 +1468,7 @@ def _evaluate_chatgpt_job_row(
     parsed, _ = parse_owner_approval(
         reply_text, expected_owner=oid, expected_sha=matched_sha, expected_session_id=sid,
         require_expected_session_id=True, require_eleven_questions=prompt_requires_eleven_questions(prompt_text),
+        expected_approval_tag=expected_approval_tag,
     )
     if parsed is None:
         return None, False
@@ -1468,6 +1484,7 @@ def _scan_chatgpt_jobs_canonical(
     owner_prompt_matcher: Callable[[str, str], bool],
     verify_owner_session_fn: Optional[Callable[..., Tuple[bool, str]]] = None,
     scope_match: Optional[_ScopeMatchSpec] = None, expected_repo: Optional[str] = None,
+    expected_approval_tag: str = MAIN_PROMOTION_APPROVAL_TAG,
 ) -> Tuple[List[_VerdictRecord], bool]:
     from scripts.ci.release_train_evidence import (
         UUID_SESSION_RE,
@@ -1506,6 +1523,7 @@ def _scan_chatgpt_jobs_canonical(
             row, session_db=session_db, release_sha=release_sha, oid=oid, canon_sha=canon_sha,
             owner_prompt_matcher=owner_prompt_matcher, verify_fn=verify_fn, scope_match=scope_match,
             expected_repo=expected_repo, uuid_session_re=UUID_SESSION_RE, resolve_raw_reply_fn=_resolve_verified_raw_reply,
+            expected_approval_tag=expected_approval_tag,
         )
         if blocked:
             return [], True
@@ -1540,10 +1558,12 @@ def _scan_dual_db(
     session_db: Path, *, r_sha: str, oid: str, canon_sha: str, owner_prompt_matcher: Callable[[str, str], bool],
     verify_owner_session_fn: Optional[Callable[..., Tuple[bool, str]]],
     scope_match: Optional[_ScopeMatchSpec], expected_repo: Optional[str],
+    expected_approval_tag: str = MAIN_PROMOTION_APPROVAL_TAG,
 ) -> Optional[List[_VerdictRecord]]:
     gem_recs, gem_blocked = _scan_gemini_receipts_canonical(
         session_db, release_sha=r_sha, oid=oid, canon_sha=canon_sha,
         owner_prompt_matcher=owner_prompt_matcher, scope_match=scope_match, expected_repo=expected_repo,
+        expected_approval_tag=expected_approval_tag,
     )
     if gem_blocked:
         return None
@@ -1551,6 +1571,7 @@ def _scan_dual_db(
         session_db, release_sha=r_sha, oid=oid, canon_sha=canon_sha,
         owner_prompt_matcher=owner_prompt_matcher, verify_owner_session_fn=verify_owner_session_fn,
         scope_match=scope_match, expected_repo=expected_repo,
+        expected_approval_tag=expected_approval_tag,
     )
     return None if gpt_blocked else [*gem_recs, *gpt_recs]
 
@@ -1560,6 +1581,7 @@ def _find_domain_scope_approval(
     forbidden: set[str], verify_owner_session_fn: Optional[Callable[..., Tuple[bool, str]]],
     max_age_seconds: Optional[float], now_ts: Optional[float], expected_repo: Optional[str] = None,
     require_prompt_fp_match: bool = True,
+    expected_approval_tag: str = MAIN_PROMOTION_APPROVAL_TAG,
 ) -> Tuple[Optional[Tuple[OwnerApproval, str]], bool]:
     if not (_HEX40_RE.fullmatch(b_sha) and _HEX64_RE.fullmatch(fp)):
         return None, False
@@ -1571,6 +1593,7 @@ def _find_domain_scope_approval(
     all_recs = _scan_dual_db(
         session_db, r_sha=r_sha, oid=oid, canon_sha=canon_sha, owner_prompt_matcher=owner_prompt_matcher,
         verify_owner_session_fn=verify_owner_session_fn, scope_match=scope_match, expected_repo=expected_repo,
+        expected_approval_tag=expected_approval_tag,
     )
     if all_recs is None:
         return None, True
@@ -1582,12 +1605,22 @@ def _find_domain_scope_approval(
         owner=orig.owner, release_sha=r_sha, session_id=orig.session_id,
         verdict=orig.verdict, rejected_prs=orig.rejected_prs, batch_block=orig.batch_block,
         summary=f"[reused domain_scope_fingerprint={fp[:12]} from {orig.release_sha[:12]}] {orig.summary}",
+        approval_tag=getattr(orig, "approval_tag", expected_approval_tag),
     )
     return (rebound, f"domain_scope_fingerprint:{fp[:12]}:from:{orig.release_sha[:12]}"), had_reject
 
+def _resolve_reuse_expected_tag(
+    expected_prompt: str, expected_approval_tag: Optional[str],
+) -> Optional[str]:
+    try:
+        return resolve_expected_approval_tag(expected_approval_tag=expected_approval_tag, prompt=expected_prompt)
+    except ValueError:
+        return None
+
 def _validate_reuse_lookup_inputs(
     session_db: Path, *, expected_owner: str, release_sha: str, expected_prompt: str, repo: Optional[str],
-) -> Optional[Tuple[str, str, Optional[str]]]:
+    expected_approval_tag: Optional[str] = None,
+) -> Optional[Tuple[str, str, Optional[str], str]]:
     oid, r_sha = (expected_owner or "").strip().upper(), (release_sha or "").strip().lower()
     if not (_OWNER_ID_RE.fullmatch(oid) and _HEX40_RE.fullmatch(r_sha) and session_db and session_db.exists()):
         return None
@@ -1597,7 +1630,10 @@ def _validate_reuse_lookup_inputs(
     prompt_repo, prompt_repo_ok = _extract_target_repo(expected_prompt)
     if not prompt_repo_ok or (norm_repo is not None and prompt_repo != norm_repo):
         return None
-    return oid, r_sha, (norm_repo if norm_repo is not None else prompt_repo)
+    resolved_tag = _resolve_reuse_expected_tag(expected_prompt, expected_approval_tag)
+    if resolved_tag is None:
+        return None
+    return oid, r_sha, (norm_repo if norm_repo is not None else prompt_repo), resolved_tag
 
 def find_reusable_owner_approval_in_receipts(
     session_db: Path, *, release_sha: str, expected_owner: str, expected_prompt: str,
@@ -1606,19 +1642,22 @@ def find_reusable_owner_approval_in_receipts(
     base_sha: Optional[str] = None, domain_scope_fingerprint: Optional[str] = None, chief_owner: str = "A",
     domain_scope_max_age_seconds: Optional[float] = DEFAULT_DOMAIN_SCOPE_MAX_AGE_SECONDS,
     now_ts: Optional[float] = None, repo: Optional[str] = None,
+    expected_approval_tag: Optional[str] = None,
 ) -> Optional[Tuple[OwnerApproval, str]]:
     """Fail-Closed unified dual-DB lookup of exact-SHA or Stage 1 domain-scope Owner APPROVE."""
     validated = _validate_reuse_lookup_inputs(
-        session_db, expected_owner=expected_owner, release_sha=release_sha, expected_prompt=expected_prompt, repo=repo
+        session_db, expected_owner=expected_owner, release_sha=release_sha, expected_prompt=expected_prompt, repo=repo,
+        expected_approval_tag=expected_approval_tag,
     )
     if validated is None:
         return None
-    oid, r_sha, effective_repo = validated
+    oid, r_sha, effective_repo, resolved_tag = validated
     canon_sha = canonical_prompt_sha256(expected_prompt)
     forbidden = {s.strip().lower() for s in (forbidden_sessions or ()) if s and s.strip()}
     exact_recs = _scan_dual_db(
         session_db, r_sha=r_sha, oid=oid, canon_sha=canon_sha, owner_prompt_matcher=owner_prompt_matcher,
         verify_owner_session_fn=verify_owner_session_fn, scope_match=None, expected_repo=effective_repo,
+        expected_approval_tag=resolved_tag,
     )
     if exact_recs is None:
         return None
@@ -1632,6 +1671,7 @@ def find_reusable_owner_approval_in_receipts(
         canon_sha=canon_sha, expected_prompt=expected_prompt, owner_prompt_matcher=owner_prompt_matcher,
         forbidden=forbidden, verify_owner_session_fn=verify_owner_session_fn,
         max_age_seconds=domain_scope_max_age_seconds, now_ts=now_ts, expected_repo=effective_repo,
+        expected_approval_tag=resolved_tag,
     )[0]
 
 def _collect_approval_session_ids(approval: Any) -> List[str]:
@@ -1649,16 +1689,18 @@ def find_per_pr_owner_scope_approval_in_receipts(
     pr_head_shas: Optional[Mapping[int, str]] = None, expected_pr_numbers: Optional[Sequence[int]] = None,
     batch_raw_diff_entries: Optional[Mapping[str, Any]] = None,
     pr_raw_diff_cache: Optional[Dict[str, Optional[Dict[str, Any]]]] = None,
+    expected_approval_tag: Optional[str] = None,
 ) -> Optional[Tuple[OwnerApproval, str]]:
     """Fail-Closed conjunctive per-PR Stage 1 Owner reuse after whole-domain fingerprint miss."""
     if not (base_sha and domain_scope_fingerprint and pr_head_shas and repo_root is not None and owners_cfg is not None):
         return None
     validated = _validate_reuse_lookup_inputs(
-        session_db, expected_owner=expected_owner, release_sha=release_sha, expected_prompt=expected_prompt, repo=repo
+        session_db, expected_owner=expected_owner, release_sha=release_sha, expected_prompt=expected_prompt, repo=repo,
+        expected_approval_tag=expected_approval_tag,
     )
     if validated is None:
         return None
-    oid, r_sha, effective_repo = validated
+    oid, r_sha, effective_repo, resolved_tag = validated
     if oid == (chief_owner or "A").strip().upper():
         return None
     b_sha = base_sha.strip().lower()
@@ -1667,6 +1709,7 @@ def find_per_pr_owner_scope_approval_in_receipts(
     exact_recs = _scan_dual_db(
         session_db, r_sha=r_sha, oid=oid, canon_sha=canon_sha, owner_prompt_matcher=owner_prompt_matcher,
         verify_owner_session_fn=verify_owner_session_fn, scope_match=None, expected_repo=effective_repo,
+        expected_approval_tag=resolved_tag,
     )
     if exact_recs is None or _select_unblocked_approve(exact_recs, forbidden)[1]:
         return None
@@ -1675,6 +1718,7 @@ def find_per_pr_owner_scope_approval_in_receipts(
         canon_sha=canon_sha, expected_prompt=expected_prompt, owner_prompt_matcher=owner_prompt_matcher,
         forbidden=forbidden, verify_owner_session_fn=verify_owner_session_fn,
         max_age_seconds=domain_scope_max_age_seconds, now_ts=now_ts, expected_repo=effective_repo,
+        expected_approval_tag=resolved_tag,
     )
     if had_dom_reject:
         return None
@@ -1694,6 +1738,7 @@ def find_per_pr_owner_scope_approval_in_receipts(
             forbidden=used_sessions, verify_owner_session_fn=verify_owner_session_fn,
             max_age_seconds=domain_scope_max_age_seconds, now_ts=now_ts, expected_repo=effective_repo,
             require_prompt_fp_match=False,
+            expected_approval_tag=resolved_tag,
         )
         if pr_hit is None:
             return None
@@ -1707,6 +1752,7 @@ def find_per_pr_owner_scope_approval_in_receipts(
         verdict=primary.verdict, rejected_prs=primary.rejected_prs, batch_block=primary.batch_block,
         summary=f"[reused per_pr_owner_scope_fingerprint:{pr_tags}] {primary.summary}",
         reused_session_ids=tuple(ap.session_id for _, _, ap in matched),
+        approval_tag=getattr(primary, "approval_tag", resolved_tag),
     )
     return rebound, f"per_pr_owner_scope_fingerprint:{pr_tags}"
 
@@ -1724,15 +1770,20 @@ def _lookup_reusable_owner_approval(
     pr_head_shas: Optional[Mapping[int, str]] = None, expected_pr_numbers: Optional[Sequence[int]] = None,
     batch_raw_diff_entries: Optional[Mapping[str, Any]] = None,
     pr_raw_diff_cache: Optional[Dict[str, Optional[Dict[str, Any]]]] = None,
+    expected_approval_tag: Optional[str] = None,
 ) -> Tuple[Optional[Any], str]:
     from scripts.ci.release_train_evidence import _owner_prompt_matches
 
     if use_canonical_receipt_reuse:
+        resolved_tag = _resolve_reuse_expected_tag(prompt, expected_approval_tag)
+        if resolved_tag is None:
+            return None, ""
         hit = find_reusable_owner_approval_in_receipts(
             Path(session_db), release_sha=last_good_sha, expected_owner=owner_id, expected_prompt=prompt,
             owner_prompt_matcher=_owner_prompt_matches, forbidden_sessions=list(forbidden_sessions),
             verify_owner_session_fn=verify_owner_session_fn, base_sha=base_sha,
             domain_scope_fingerprint=domain_scope_fingerprint, chief_owner=chief_owner, repo=repo,
+            expected_approval_tag=resolved_tag,
         )
         if hit is not None:
             return hit[0], hit[1]
@@ -1744,6 +1795,7 @@ def _lookup_reusable_owner_approval(
             repo_root=repo_root, owners_cfg=owners_cfg, pr_head_shas=pr_head_shas,
             expected_pr_numbers=expected_pr_numbers, batch_raw_diff_entries=batch_raw_diff_entries,
             pr_raw_diff_cache=pr_raw_diff_cache,
+            expected_approval_tag=resolved_tag,
         )
         return (per_pr_hit[0], per_pr_hit[1]) if per_pr_hit is not None else (None, "")
     reused = find_verified_owner_session_fn(
@@ -1824,6 +1876,7 @@ def _dispatch_and_verify_owner(
     parse_kw: Dict[str, Any] = {
         "expected_owner": owner_id, "expected_sha": last_good_sha,
         "expected_session_id": dispatched_sid, "require_expected_session_id": True,
+        "expected_approval_tag": resolve_expected_approval_tag(prompt=prompt),
     }
     if prompt_requires_eleven_questions(prompt):
         parse_kw["require_eleven_questions"] = True

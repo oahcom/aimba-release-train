@@ -518,7 +518,7 @@ class ReleaseTrainTests(unittest.TestCase):
                 )
                 return (
                     f"{q_block}\n\n"
-                    f"AIMBA_RELEASE_APPROVAL:\nowner: {owner}\nrelease_sha: {sha}\n"
+                    f"AIMBA_MAIN_PROMOTION_APPROVAL:\nowner: {owner}\nrelease_sha: {sha}\n"
                     f"session_id: {sid}\nverdict: {verdict}\nrejected_prs: {rej}\nsummary: Storage transaction and rollback invariants verified.\n"
                 )
 
@@ -613,7 +613,7 @@ class ReleaseTrainTests(unittest.TestCase):
             # Scenario 5a (R14-P1-01): Duplicate verdict (REJECT then APPROVE) in backup Issue & SQLite reply -> MUST block promotion
             def setup_dup_verdict(db: Path, sha: str):
                 dup_blk = (
-                    f"AIMBA_RELEASE_APPROVAL:\nowner: B\nrelease_sha: {sha}\n"
+                    f"AIMBA_MAIN_PROMOTION_APPROVAL:\nowner: B\nrelease_sha: {sha}\n"
                     f"session_id: {ob_sid}\nverdict: REJECT\nverdict: APPROVE\nrejected_prs: 101\nsummary: dup\n"
                 )
                 _insert_owner(db, ob_sid, "B", sha, dup_blk, "s5a_b_dup.md")

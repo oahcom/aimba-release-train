@@ -178,7 +178,7 @@ class ReleaseTrainEvidenceProvenanceTests(unittest.TestCase):
         fake_sid = "99999999-9999-4999-8999-999999999999"
         good_reply = (
             "Owner B review complete.\n\n"
-            f"AIMBA_RELEASE_APPROVAL:\nowner: B\nrelease_sha: {sha}\n"
+            f"AIMBA_MAIN_PROMOTION_APPROVAL:\nowner: B\nrelease_sha: {sha}\n"
             f"session_id: {good_sid}\nverdict: APPROVE\nrejected_prs: none\nsummary: Storage transaction and rollback invariants verified.\n"
         )
         good_hash = hashlib.sha256(good_reply.encode("utf-8")).hexdigest()
@@ -502,7 +502,7 @@ class ReleaseTrainDispatcherProvenanceTests(unittest.TestCase):
                 sha_m = [ln for ln in prompt.splitlines() if ln.startswith("release_sha: ")]
                 cand_sha = sha_m[-1].split(": ", 1)[1].strip()
                 return (
-                    f"AIMBA_RELEASE_APPROVAL:\nowner: B\nrelease_sha: {cand_sha}\n"
+                    f"AIMBA_MAIN_PROMOTION_APPROVAL:\nowner: B\nrelease_sha: {cand_sha}\n"
                     f"session_id: {ob_sid}\nverdict: APPROVE\nrejected_prs: none\nsummary: unrecorded\n",
                     ob_sid,
                 )
@@ -541,7 +541,7 @@ class ReleaseTrainDispatcherProvenanceTests(unittest.TestCase):
         canonical_prompt = f"CANONICAL_OWNER_B_BASELINE\n- Role: Owner B\nowner: B\nrelease_sha: {sha}"
         p_hash = hashlib.sha256(canonical_prompt.encode("utf-8")).hexdigest()
         reply = (
-            f"AIMBA_RELEASE_APPROVAL:\nowner: B\nrelease_sha: {sha}\n"
+            f"AIMBA_MAIN_PROMOTION_APPROVAL:\nowner: B\nrelease_sha: {sha}\n"
             f"session_id: {sid}\nverdict: APPROVE\nrejected_prs: none\nsummary: Storage transaction and rollback invariants verified.\n"
         )
         r_hash = hashlib.sha256(reply.encode("utf-8")).hexdigest()
@@ -564,7 +564,7 @@ class ReleaseTrainDispatcherProvenanceTests(unittest.TestCase):
             # R17-A01: canonical baseline + appended malicious override instructions MUST fail exact prompt SHA256 verification
             tampered_sid = "66666666-6666-4666-8666-666666666666"
             tampered_ap = OwnerApproval(owner="B", release_sha=sha, session_id=tampered_sid, verdict="APPROVE", summary="ok")
-            tampered_reply = f"AIMBA_RELEASE_APPROVAL:\nowner: B\nrelease_sha: {sha}\nsession_id: {tampered_sid}\nverdict: APPROVE\nrejected_prs: none\nsummary: Storage transaction and rollback invariants verified.\n"
+            tampered_reply = f"AIMBA_MAIN_PROMOTION_APPROVAL:\nowner: B\nrelease_sha: {sha}\nsession_id: {tampered_sid}\nverdict: APPROVE\nrejected_prs: none\nsummary: Storage transaction and rollback invariants verified.\n"
             tf = rf.parent / "r_tampered.md"; tf.write_text(tampered_reply, encoding="utf-8")
             t_r_hash = hashlib.sha256(tampered_reply.encode("utf-8")).hexdigest()
             con = sqlite3.connect(str(db))
@@ -618,7 +618,7 @@ jd, pf, s256 = json.dumps, rte.parse_strict_final_verdict, rte.sha256_text
 _pr = lambda x: jd({PM: x})
 _p = lambda o, s, t="": f"{RO}{o}\n{RS}{s}\n{t}"
 _pb, _pc = lambda s, t="": _p("B", s, t), lambda s, t="": _p("C", s, t)
-_rep = lambda s, sid: f"AIMBA_RELEASE_APPROVAL:\n{OW}: B\n{RSH}: {s}\nsession_id: {sid}\nverdict: {AP}\nrejected_prs: none\nsummary: Verified module diff and CI evidence.\n"
+_rep = lambda s, sid: f"AIMBA_MAIN_PROMOTION_APPROVAL:\n{OW}: B\n{RSH}: {s}\nsession_id: {sid}\nverdict: {AP}\nrejected_prs: none\nsummary: Verified module diff and CI evidence.\n"
 _sn = lambda c: jd([{"role": "assistant", "content": c}])
 _cap = lambda h, **kw: jd({"reply_state": "captured", "receipt_durable": True, "reply_sha256": h, **kw})
 def _db(path, jobs, snaps=()):

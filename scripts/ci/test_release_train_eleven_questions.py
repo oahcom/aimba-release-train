@@ -95,7 +95,7 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
         sha = "b" * 40
         sid = "11111111-1111-1111-1111-111111111111"
         approval_tail = (
-            "\n\nAIMBA_RELEASE_APPROVAL:\n"
+            "\n\nAIMBA_MAIN_PROMOTION_APPROVAL:\n"
             "owner: B\n"
             f"release_sha: {sha}\n"
             f"session_id: {sid}\n"
@@ -156,10 +156,10 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
         sid = "22222222-2222-2222-2222-222222222222"
         prompt = (
             f"{eq.ELEVEN_QUESTIONS_PROMPT_BLOCK}\n"
-            f"AIMBA_RELEASE_APPROVAL:\nowner: A\nrelease_sha: {sha}\n"
+            f"AIMBA_MAIN_PROMOTION_APPROVAL:\nowner: A\nrelease_sha: {sha}\n"
         )
         incomplete_reply = (
-            "AIMBA_RELEASE_APPROVAL:\n"
+            "AIMBA_MAIN_PROMOTION_APPROVAL:\n"
             "owner: A\n"
             f"release_sha: {sha}\n"
             f"session_id: {sid}\n"
@@ -212,7 +212,7 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
         ]
         reply = (
             "\n".join(q_lines)
-            + f"\n\nAIMBA_RELEASE_APPROVAL:\nowner: B\nrelease_sha: {sha}\n"
+            + f"\n\nAIMBA_MAIN_PROMOTION_APPROVAL:\nowner: B\nrelease_sha: {sha}\n"
             f"session_id: {sid}\nverdict: APPROVE\nrejected_prs: none\n"
             "summary: Verified crates/foo/src/lib.rs and raw diff with zero regressions.\n"
         )
@@ -243,7 +243,7 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
         sid = "44444444-4444-4444-8444-444444444444"
         fenced_approval = (
             "\n```yaml\n"
-            "AIMBA_RELEASE_APPROVAL:\n"
+            "AIMBA_MAIN_PROMOTION_APPROVAL:\n"
             "owner: B\n"
             f"release_sha: {sha}\n"
             f"session_id: {sid}\n"
@@ -284,9 +284,9 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
         )
         self.assertIsNotNone(p_ok, r_ok)
 
-        # Lowercase aimba_release_approval: with Q1..Q11 placed AFTER block -> MUST fail closed
+        # Lowercase aimba_main_promotion_approval: with Q1..Q11 placed AFTER block -> MUST fail closed
         lower_after = (
-            "aimba_release_approval:\n"
+            "aimba_main_promotion_approval:\n"
             "owner: B\n"
             f"release_sha: {sha}\n"
             f"session_id: {sid}\n"
@@ -306,10 +306,10 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
         self.assertIsNone(p_after)
         self.assertIn("missing mandatory 11-question", r_after)
 
-        # Lowercase aimba_release_approval: with Q1..Q11 BEFORE block -> passes
+        # Lowercase aimba_main_promotion_approval: with Q1..Q11 BEFORE block -> passes
         lower_before = (
             _sample_q1_to_q11()
-            + "\n\naimba_release_approval:\n"
+            + "\n\naimba_main_promotion_approval:\n"
             "owner: B\n"
             f"release_sha: {sha}\n"
             f"session_id: {sid}\n"
@@ -372,7 +372,7 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
             "## Anti-Bias & Independent Verification\n"
             + ("anti-bias detail line\n" * 60)
             + eq.ELEVEN_QUESTIONS_PROMPT_BLOCK
-            + "## Mandatory Output Contract\nAIMBA_RELEASE_APPROVAL:\nowner: B\n"
+            + "## Mandatory Output Contract\nAIMBA_MAIN_PROMOTION_APPROVAL:\nowner: B\n"
             f"release_sha: {sha}\n"
         )
         res = rpb.enforce_owner_prompt_byte_budget(
@@ -405,18 +405,18 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
             "# MODULE OWNER RELEASE GATE — Owner B (Stage 1)\n"
             f"- Candidate HEAD SHA (must match verbatim): `{sha}`\n"
             + eq.ELEVEN_QUESTIONS_PROMPT_BLOCK
-            + f"## Mandatory Output Contract\nAIMBA_RELEASE_APPROVAL:\nowner: B\nrelease_sha: {sha}\n"
+            + f"## Mandatory Output Contract\nAIMBA_MAIN_PROMOTION_APPROVAL:\nowner: B\nrelease_sha: {sha}\n"
         )
         prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         bad_reply = (
-            "AIMBA_RELEASE_APPROVAL:\nowner: B\n"
+            "AIMBA_MAIN_PROMOTION_APPROVAL:\nowner: B\n"
             f"release_sha: {sha}\nsession_id: {sid_bad}\n"
             "verdict: APPROVE\nrejected_prs: none\n"
             "summary: Verified all invariants cleanly without answering Q1-Q11.\n"
         )
         good_reply = (
             _sample_q1_to_q11()
-            + "\n\nAIMBA_RELEASE_APPROVAL:\nowner: B\n"
+            + "\n\nAIMBA_MAIN_PROMOTION_APPROVAL:\nowner: B\n"
             f"release_sha: {sha}\nsession_id: {sid_good}\n"
             "verdict: APPROVE\nrejected_prs: none\n"
             "summary: Verified all 11 audit questions against raw diff and tests.\n"
