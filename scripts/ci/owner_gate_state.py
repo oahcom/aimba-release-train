@@ -966,29 +966,46 @@ def try_reserve_attempt_with_lock(
 
 def mark_attempt_outcome_with_lock(
     path: Path | None, repo: str, pr_number: int, run_number: int, head_sha: str,
-    *, outcome_status: str, lock_fn: Callable[..., Any], now_fn: Callable[[], float] = time.time,
+    *, outcome_status: str, stamp_status: str | None = None,
+    lock_fn: Callable[..., Any], now_fn: Callable[[], float] = time.time,
+    raise_on_error: bool = False,
 ) -> None:
     """Record terminal attempt outcome ('completed' | 'failed_terminal') in _attempt_meta."""
     head_lc = head_sha.strip().lower()
-    if path is None or not path.exists() or not head_lc:
+    if path is None or not head_lc:
+        if raise_on_error:
+            raise RuntimeError("failed to mark attempt outcome: path and head_sha must be non-empty")
+        return
+    if not path.exists():
+        if raise_on_error:
+            raise RuntimeError(f"failed to mark attempt outcome: attempt state file missing: {path}")
         return
     rb_key = f"{repo.lower()}#{pr_number}:{run_number}:{head_lc}"
     try:
         with lock_fn(path, timeout_seconds=15.0):
             if not path.exists():
+                if raise_on_error:
+                    raise FileNotFoundError(f"attempt state file missing: {path}")
                 return
             raw = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
+                if raise_on_error:
+                    raise ValueError(f"invalid attempt state root in {path}")
                 return
             meta_map: dict[str, Any] = dict(raw.get(ATTEMPT_META_STATE_KEY)) if isinstance(raw.get(ATTEMPT_META_STATE_KEY), dict) else {}
             cur = dict(meta_map.get(rb_key)) if isinstance(meta_map.get(rb_key), Mapping) else {}
             cur["status"] = outcome_status
             cur["finished_at"] = float(now_fn())
+            norm_stamp = str(stamp_status or "").strip()
+            if norm_stamp:
+                cur["stamp_status"] = norm_stamp
             meta_map[rb_key] = cur
             raw[ATTEMPT_META_STATE_KEY] = meta_map
             _save_attempt_state_atomic(path, raw)
-    except (OSError, json.JSONDecodeError, TimeoutError) as exc:
+    except (OSError, json.JSONDecodeError, TimeoutError, ValueError) as exc:
         _warn_gate(f"failed to mark attempt outcome for {rb_key}: {exc}")
+        if raise_on_error:
+            raise RuntimeError(f"failed to mark attempt outcome for {rb_key}: {exc}") from exc
 
 def _remove_attempt_entry(raw: dict[str, Any], key: str, rb_key: str, run_number: int, head_lc: str) -> bool:
     entries = raw.get(key)

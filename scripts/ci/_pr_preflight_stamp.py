@@ -32,11 +32,12 @@ if __package__:
     )
     from .owner_gate_state import (
         ATTEMPT_META_STATE_KEY,
+        TransientOwnerReviewError,
         _entry_run_int,
         _is_pid_alive,
-        _save_attempt_state_atomic,
         default_attempt_state_path,
         is_transient_dispatch_result,
+        mark_attempt_outcome_with_lock,
         release_reserved_attempt_with_lock,
         try_reserve_attempt_with_lock,
     )
@@ -52,11 +53,12 @@ else:
     )
     from owner_gate_state import (
         ATTEMPT_META_STATE_KEY,
+        TransientOwnerReviewError,
         _entry_run_int,
         _is_pid_alive,
-        _save_attempt_state_atomic,
         default_attempt_state_path,
         is_transient_dispatch_result,
+        mark_attempt_outcome_with_lock,
         release_reserved_attempt_with_lock,
         try_reserve_attempt_with_lock,
     )
@@ -329,44 +331,6 @@ def _reserve_or_find_terminal_stamp_atomic(
         return "reserved", target_run, None
 
 
-def _record_terminal_outcome_with_lock(
-    state_path: Path,
-    repo: str,
-    pr_number: int,
-    run_number: int,
-    head_sha: str,
-    *,
-    outcome_status: str,
-    stamp_status: Optional[str] = None,
-    lock_fn: Callable[..., Any],
-    now_fn: Callable[[], float] = time.time,
-) -> None:
-    """Atomically record terminal attempt status (and optional stamp_status) under one lock."""
-    head_lc = head_sha.strip().lower()
-    if not head_lc:
-        raise ValueError("head_sha must be non-empty when recording terminal outcome")
-    rb_key = f"{repo.lower()}#{pr_number}:{run_number}:{head_lc}"
-    try:
-        with lock_fn(state_path, timeout_seconds=15.0):
-            if not state_path.exists():
-                raise FileNotFoundError(f"attempt state file missing: {state_path}")
-            raw = json.loads(state_path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict):
-                raise ValueError(f"invalid attempt state root in {state_path}")
-            meta_map = dict(raw.get(ATTEMPT_META_STATE_KEY)) if isinstance(raw.get(ATTEMPT_META_STATE_KEY), dict) else {}
-            cur = dict(meta_map.get(rb_key)) if isinstance(meta_map.get(rb_key), Mapping) else {}
-            cur["status"] = outcome_status
-            cur["finished_at"] = float(now_fn())
-            if stamp_status is not None:
-                cur["stamp_status"] = stamp_status
-            meta_map[rb_key] = cur
-            raw[ATTEMPT_META_STATE_KEY] = meta_map
-            _save_attempt_state_atomic(state_path, raw)
-    except (OSError, json.JSONDecodeError, TimeoutError, ValueError) as exc:
-        print(f"pr_preflight_stamp: failed to record terminal outcome for {rb_key}: {exc}", file=sys.stderr)
-        raise RuntimeError(f"pr_preflight_stamp: failed to record terminal outcome for {rb_key}: {exc}") from exc
-
-
 def _post_comment_via_cmd(
     cmd: str,
     *,
@@ -508,9 +472,9 @@ def finalize_pr_release_gate_stamp(
     overall_ok = bool(layer1_ok) and bool(layer2_ok)
     can_auto_bypass = (not overall_ok) and (run_no >= MAX_OWNER_GATE_RUNS)
     if not overall_ok and not can_auto_bypass:
-        _record_terminal_outcome_with_lock(
+        mark_attempt_outcome_with_lock(
             state_path, repo, pr_number, run_no, norm_head,
-            outcome_status="completed", stamp_status="rejected", lock_fn=lock_fn,
+            outcome_status="completed", stamp_status="rejected", lock_fn=lock_fn, raise_on_error=True,
         )
         return _build_stamp_result(
             status="failed", run_number=run_no, comment_posted=False, attempt_state_path=state_path,
@@ -526,18 +490,26 @@ def finalize_pr_release_gate_stamp(
             post_comment_fn=post_comment_fn, post_comment_cmd=post_comment_cmd, head_sha=norm_head, status=status,
         )
         poster(repo, pr_number, comment_body)
+    except TransientOwnerReviewError as post_exc:
+        try:
+            release_reserved_attempt_with_lock(
+                state_path, repo, pr_number, run_no, norm_head, lock_fn=lock_fn,
+            )
+        except Exception as rel_exc:
+            raise RuntimeError(f"{post_exc}; also failed to release reserved attempt: {rel_exc}") from post_exc
+        raise
     except BaseException as post_exc:
         try:
-            _record_terminal_outcome_with_lock(
+            mark_attempt_outcome_with_lock(
                 state_path, repo, pr_number, run_no, norm_head,
-                outcome_status="failed_terminal", lock_fn=lock_fn,
+                outcome_status="failed_terminal", lock_fn=lock_fn, raise_on_error=True,
             )
         except Exception as rec_exc:
             raise RuntimeError(f"{post_exc}; also failed to record terminal outcome: {rec_exc}") from post_exc
         raise
-    _record_terminal_outcome_with_lock(
+    mark_attempt_outcome_with_lock(
         state_path, repo, pr_number, run_no, norm_head,
-        outcome_status="completed", stamp_status=status, lock_fn=lock_fn,
+        outcome_status="completed", stamp_status=status, lock_fn=lock_fn, raise_on_error=True,
     )
     return _build_stamp_result(
         status=status, run_number=run_no, comment_posted=True, comment_body=comment_body, attempt_state_path=state_path,

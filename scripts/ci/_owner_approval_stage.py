@@ -13,6 +13,7 @@ VALID_APPROVAL_TAGS = frozenset({PR_CANDIDATE_APPROVAL_TAG, MAIN_PROMOTION_APPRO
 _OUTPUT_SECTION_ANCHORS = ("## 输出格式", "## Mandatory Output Contract")
 _MAIN_LINE_RE = re.compile(rf"^[ \t]*{MAIN_PROMOTION_APPROVAL_TAG}[ \t]*:", re.MULTILINE)
 _PR_LINE_RE = re.compile(rf"^[ \t]*{PR_CANDIDATE_APPROVAL_TAG}[ \t]*:", re.MULTILINE)
+_LAYER1_PR_REVIEW_HEADER_RE = re.compile(r"^[ \t]*#[ \t]+Layer 1 Independent PR Review\b", re.MULTILINE)
 
 
 def normalize_approval_tag(tag: Optional[str], *, default: str = MAIN_PROMOTION_APPROVAL_TAG) -> str:
@@ -96,7 +97,9 @@ def resolve_bridge_approval_tag(
     if expected_approval_tag is not None:
         return normalize_approval_tag(expected_approval_tag), None
     p = prompt or ""
-    if f"{MAIN_PROMOTION_APPROVAL_TAG}:" not in p and f"{PR_CANDIDATE_APPROVAL_TAG}:" not in p:
+    if _LAYER1_PR_REVIEW_HEADER_RE.search(p):
+        return None, None
+    if not (_MAIN_LINE_RE.search(p) or _PR_LINE_RE.search(p)):
         return None, None
     tag = infer_approval_tag_from_prompt(p, default=None)
     if tag is None:

@@ -1312,9 +1312,11 @@ def _release_reserved_attempt_on_transient_error(
 
 def _mark_attempt_outcome(
     path: Path | None, repo: str, pr_number: int, run_number: int, head_sha: str, *, outcome_status: str,
+    stamp_status: str | None = None,
 ) -> None:
     mark_attempt_outcome_with_lock(
-        path, repo, pr_number, run_number, head_sha, outcome_status=outcome_status, lock_fn=managed_repo_lock,
+        path, repo, pr_number, run_number, head_sha,
+        outcome_status=outcome_status, stamp_status=stamp_status, lock_fn=managed_repo_lock,
     )
 
 def evaluate_pr_owner_gate(
@@ -1402,7 +1404,7 @@ def evaluate_pr_owner_gate(
                 return _handle_review_exc(run_no, exc)
             _mark_attempt_outcome(attempt_state_path, repo, pr_number, run_no, head_sha, outcome_status="failed_terminal")
             raise
-        _mark_attempt_outcome(attempt_state_path, repo, pr_number, run_no, head_sha, outcome_status="completed")
+        _mark_attempt_outcome(attempt_state_path, repo, pr_number, run_no, head_sha, outcome_status="completed", stamp_status=outcome.status)
         if outcome.status == "passed":
             _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number)
         return False, PRGateAction(

@@ -29,8 +29,12 @@ OWNER_MAIN_PROMOTION_HMAC_DOMAIN = "aimba-main-promotion-approval-v1"
 REQUIRE_OWNER_HMAC_ENV = "AIMBA_REQUIRE_OWNER_HMAC"
 OWNER_APPROVAL_HMAC_KEY_FILE_ENV = "AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE"
 DEFAULT_OWNER_APPROVAL_HMAC_KEY_FILE = "/etc/aimba/owner-approval-hmac.key"
+OWNER_ATTESTATION_DB_PATH_ENV = "AIMBA_OWNER_ATTESTATION_DB_PATH"
+_SO_MCP_STATE_ROOT = Path("/var/lib/so-mcp")
+DEFAULT_ROOT_OWNER_ATTESTATION_DB = Path("/var/lib/aimba-release-train/owner-attestations") / OWNER_APPROVAL_ATTESTATIONS_DB_NAME
 _MIN_OWNER_HMAC_KEY_BYTES = 16
 _MAX_OWNER_HMAC_KEY_FILE_BYTES = 4096
+_ATTESTATION_DIR_MODE = 0o755
 _ATTESTATION_DB_MODE = 0o644
 _ATTESTATION_WRITE_LOCK = threading.Lock()
 
@@ -63,9 +67,38 @@ def _ledger_mod() -> Any:
     return mod
 
 
-def resolve_owner_attestation_db_path(session_db: Path) -> Path:
-    """Return the dedicated root-writable attestation SQLite path sibling to session_db."""
-    return Path(session_db).with_name(OWNER_APPROVAL_ATTESTATIONS_DB_NAME)
+def _is_under_so_mcp_dir(path: Path) -> bool:
+    raw_norm = Path(os.path.normpath(str(path)))
+    candidates = [raw_norm]
+    try:
+        resolved = path.resolve(strict=False)
+        if resolved != raw_norm:
+            candidates.append(resolved)
+    except OSError:
+        pass
+    for cand in candidates:
+        try:
+            cand.relative_to(_SO_MCP_STATE_ROOT)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def resolve_owner_attestation_db_path(
+    session_db: Path,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> Path:
+    """Return the dedicated attestation SQLite path (root-exclusive dir for /var/lib/so-mcp)."""
+    env_map = os.environ if env is None else env
+    env_val = str(env_map.get(OWNER_ATTESTATION_DB_PATH_ENV) or "").strip()
+    if env_val:
+        return Path(env_val)
+    db_path = Path(session_db)
+    if _is_under_so_mcp_dir(db_path):
+        return DEFAULT_ROOT_OWNER_ATTESTATION_DB
+    return db_path.with_name(OWNER_APPROVAL_ATTESTATIONS_DB_NAME)
 
 
 def _validate_owner_hmac_key_stat(st: os.stat_result, key_path: Path, *, euid: int) -> Tuple[bool, str]:
@@ -151,6 +184,7 @@ def _check_attestation_db_trust_boundary(
 ) -> Tuple[bool, str]:
     """Fail-Closed trust-boundary check for the isolated owner_approval_attestations.sqlite3 DB."""
     lock_path = att_db.with_name(f".{att_db.name}.lock")
+    stats: Dict[Path, Optional[os.stat_result]] = {}
     for target, expect_dir in (
         (att_db.parent, True),
         (att_db, False),
@@ -160,20 +194,27 @@ def _check_attestation_db_trust_boundary(
         (lock_path, False),
     ):
         try:
-            _validate_attestation_path(target, expect_dir=expect_dir)
+            stats[target] = _validate_attestation_path(target, expect_dir=expect_dir)
         except (OSError, RuntimeError) as exc:
             return False, str(exc)
-    try:
-        st = att_db.lstat()
-    except FileNotFoundError:
+    euid = os.geteuid()
+    parent_st = stats.get(att_db.parent)
+    lock_st = stats.get(lock_path)
+    if euid == 0:
+        if parent_st is not None:
+            if parent_st.st_uid != 0:
+                return False, f"owner approval attestation parent dir {att_db.parent} owner uid {parent_st.st_uid} untrusted (expected 0)"
+            if (stat.S_IMODE(parent_st.st_mode) & 0o022) != 0:
+                return False, f"owner approval attestation parent dir {att_db.parent} must not be group/world writable (got {oct(stat.S_IMODE(parent_st.st_mode))})"
+        if lock_st is not None and lock_st.st_uid != 0:
+            return False, f"owner approval attestation lock file {lock_path} owner uid {lock_st.st_uid} untrusted (expected 0)"
+    st = stats.get(att_db)
+    if st is None:
         if allow_missing:
             return True, "ok"
         return False, f"owner approval attestation DB absent at {att_db}"
-    except OSError as exc:
-        return False, f"owner approval attestation DB stat error: {exc}"
     if (stat.S_IMODE(st.st_mode) & 0o022) != 0:
         return False, f"owner approval attestation DB {att_db} must not be group/world writable (got {oct(stat.S_IMODE(st.st_mode))})"
-    euid = os.geteuid()
     if euid == 0:
         if st.st_uid != 0:
             return False, f"owner approval attestation DB {att_db} owner uid {st.st_uid} untrusted (expected 0)"
@@ -193,8 +234,19 @@ def _check_attestation_db_trust_boundary(
 def _attestation_write_lock(att_db: Path) -> Iterator[None]:
     """Serialize writes to owner_approval_attestations.sqlite3 across threads and processes via flock."""
     with _ATTESTATION_WRITE_LOCK:
-        _validate_attestation_path(att_db.parent, expect_dir=True)
-        att_db.parent.mkdir(parents=True, exist_ok=True)
+        parent_st = _validate_attestation_path(att_db.parent, expect_dir=True)
+        euid = os.geteuid()
+        if parent_st is None:
+            att_db.parent.mkdir(parents=True, mode=_ATTESTATION_DIR_MODE, exist_ok=True)
+            parent_st = _validate_attestation_path(att_db.parent, expect_dir=True)
+            if parent_st is not None and euid == 0 and stat.S_IMODE(parent_st.st_mode) != _ATTESTATION_DIR_MODE:
+                os.chmod(att_db.parent, _ATTESTATION_DIR_MODE)
+                parent_st = _validate_attestation_path(att_db.parent, expect_dir=True)
+        if euid == 0 and parent_st is not None:
+            if parent_st.st_uid != 0:
+                raise RuntimeError(f"owner approval attestation parent dir {att_db.parent} owner uid {parent_st.st_uid} untrusted (expected 0)")
+            if (stat.S_IMODE(parent_st.st_mode) & 0o022) != 0:
+                raise RuntimeError(f"owner approval attestation parent dir {att_db.parent} must not be group/world writable")
         lock_path = att_db.with_name(f".{att_db.name}.lock")
         _validate_attestation_path(lock_path, expect_dir=False)
         try:
@@ -208,6 +260,11 @@ def _attestation_write_lock(att_db: Path) -> Iterator[None]:
                 raise RuntimeError(f"refusing symlink in owner attestation lock path: {lock_path}") from exc
             raise
         try:
+            lock_st = os.fstat(lock_fd)
+            if not stat.S_ISREG(lock_st.st_mode):
+                raise RuntimeError(f"owner attestation lock path must be a regular file: {lock_path}")
+            if euid == 0 and lock_st.st_uid != 0:
+                raise RuntimeError(f"owner approval attestation lock file {lock_path} owner uid {lock_st.st_uid} untrusted (expected 0)")
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
             try:
                 yield
@@ -316,7 +373,7 @@ def record_owner_approval_attestation(
     db_path = Path(session_db)
     if not db_path.is_file() and not allow_missing_session_db:
         raise ValueError(f"session provenance DB missing at {db_path}")
-    att_db = resolve_owner_attestation_db_path(db_path)
+    att_db = resolve_owner_attestation_db_path(db_path, env=env)
     hmac_key, key_err = load_owner_approval_hmac_key(hmac_key_file, env=env)
     if hmac_key is None:
         raise ValueError(key_err)
@@ -376,10 +433,10 @@ def maybe_record_owner_approval_attestation_from_dispatch(
     norm_sid = str(session_id or "").strip().lower()
     if not (owner and release_sha and norm_sid and reply):
         return False, "missing_owner_sha_session_or_reply"
-    att_db = resolve_owner_attestation_db_path(Path(session_db))
+    eff_env = os.environ if env is None else env
+    att_db = resolve_owner_attestation_db_path(Path(session_db), env=eff_env)
     if _attestation_already_exists(att_db, norm_sid, ledger):
         return True, "already_recorded"
-    eff_env = os.environ if env is None else env
     key, key_err = load_owner_approval_hmac_key(hmac_key_file, env=eff_env)
     if key is None:
         must_fail = require_hmac or str(eff_env.get(REQUIRE_OWNER_HMAC_ENV) or "").strip().lower() in ("1", "true", "yes")

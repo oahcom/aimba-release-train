@@ -1019,8 +1019,8 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
 
     def test_record_terminal_outcome_with_lock_raises_on_write_failure(self) -> None:
         missing_state = self.root / "does_not_exist_attempts.json"
-        with self.assertRaisesRegex(RuntimeError, "failed to record terminal outcome"):
-            pstamp._record_terminal_outcome_with_lock(
+        with self.assertRaisesRegex(RuntimeError, "failed to mark attempt outcome"):
+            ogs.mark_attempt_outcome_with_lock(
                 missing_state,
                 "oahcom/AiMemoryBrainArchitecture",
                 454,
@@ -1029,6 +1029,7 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
                 outcome_status="completed",
                 stamp_status="passed",
                 lock_fn=lambda *_a, **_kw: contextlib.nullcontext(),
+                raise_on_error=True,
             )
 
     def test_cli_expected_main_sha_overrides_release_base_sha_for_eval_cmd(self) -> None:
@@ -1315,6 +1316,173 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
                 hmac_key_file=self.hmac_key_file,
             )
             self.assertTrue(ok, err)
+
+    def test_pr_owner_gate_passed_attempt_reused_by_preflight_stamp_without_run2(self) -> None:
+        from scripts.ci import pr_owner_gate as pog
+
+        pr_sha = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 81 }\n"}, "feat: c pog reuse")
+        attempt_file = self.root / "attempts_pog_reuse.json"
+        repo = "oahcom/AiMemoryBrainArchitecture"
+        pr_obj = {
+            "number": 470,
+            "title": "feat: c pog reuse",
+            "baseRefName": "release/2026-12-22",
+            "baseRefOid": self.base_sha,
+            "headRefName": "feat/c-pog-reuse",
+            "headRefOid": pr_sha,
+            "isDraft": False,
+            "isCrossRepository": False,
+            "author": {"login": "oahcom"},
+            "labels": [],
+        }
+        posted: list[str] = []
+        act = pog.evaluate_pr_owner_gate(
+            repo,
+            pr_obj,
+            comments=[],
+            trusted_logins=frozenset({"oahcom"}),
+            repo_root=self.repo,
+            attempt_state_path=attempt_file,
+            run_owner_review_fn=lambda *_a, **_kw: pog.OwnerReviewOutcome(
+                status="passed",
+                summary="All owner checks passed.",
+                verdict=ov.VERDICT_APPROVE,
+                verdict_classification=ov.VERDICT_CLASSIFICATION_APPROVED,
+            ),
+            post_comment_fn=lambda _r, _p, body: posted.append(body),
+            rerun_pr_gate_fn=lambda *_a, **_kw: 0,
+        )
+        self.assertEqual(act.status, "passed")
+        self.assertEqual(act.run_number, 1)
+        self.assertEqual(len(posted), 1)
+
+        state_after_pog = json.loads(attempt_file.read_text(encoding="utf-8"))
+        rb1 = f"{repo.lower()}#470:1:{pr_sha}"
+        self.assertEqual(state_after_pog[ogs.ATTEMPT_META_STATE_KEY][rb1]["status"], "completed")
+        self.assertEqual(state_after_pog[ogs.ATTEMPT_META_STATE_KEY][rb1]["stamp_status"], "passed")
+
+        # CLI stamp entry must reuse Run 1 terminal passed state and NEVER open Run 2
+        cli_posted: list[str] = []
+        stamp_res = pstamp.stamp_pr_release_gate(
+            repo=repo,
+            pr_number=470,
+            base_sha=self.base_sha,
+            head_sha=pr_sha,
+            layer="both",
+            dispatched=True,
+            orphan_check_passed=True,
+            layer1_ok=True,
+            layer2_ok=True,
+            attempt_state_path=attempt_file,
+            post_comment_fn=lambda _r, _p, body: cli_posted.append(body),
+            verify_live_pr_refs_fn=lambda *_: None,
+        )
+        self.assertEqual(stamp_res["status"], "passed")
+        self.assertEqual(stamp_res["run"], 1)
+        self.assertTrue(stamp_res["pass_stamped"])
+        self.assertFalse(stamp_res["comment_posted"])
+        self.assertEqual(cli_posted, [])
+        state_after_cli = json.loads(attempt_file.read_text(encoding="utf-8"))
+        self.assertEqual(len(state_after_cli[f"{repo.lower()}#470"]), 1)
+
+    def test_preflight_stamp_transient_post_error_releases_slot_and_allows_retry(self) -> None:
+        pr_sha = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 82 }\n"}, "feat: c transient post")
+        attempt_file = self.root / "attempts_transient_post.json"
+        repo = "oahcom/AiMemoryBrainArchitecture"
+
+        def _flaky_poster(_r: str, _p: int, _b: str) -> None:
+            raise ogs.TransientOwnerReviewError("HTTP 503 transient GitHub comment error")
+
+        with self.assertRaises(ogs.TransientOwnerReviewError):
+            pstamp.stamp_pr_release_gate(
+                repo=repo,
+                pr_number=471,
+                base_sha=self.base_sha,
+                head_sha=pr_sha,
+                layer="both",
+                dispatched=True,
+                orphan_check_passed=True,
+                layer1_ok=True,
+                layer2_ok=True,
+                attempt_state_path=attempt_file,
+                post_comment_fn=_flaky_poster,
+                verify_live_pr_refs_fn=lambda *_: None,
+            )
+        state_after_err = json.loads(attempt_file.read_text(encoding="utf-8"))
+        self.assertNotIn(f"{repo.lower()}#471", state_after_err)
+        self.assertNotIn(ogs.ATTEMPT_META_STATE_KEY, state_after_err)
+
+        # Retrying after transient comment error succeeds cleanly on Run 1
+        posted: list[str] = []
+        res = pstamp.stamp_pr_release_gate(
+            repo=repo,
+            pr_number=471,
+            base_sha=self.base_sha,
+            head_sha=pr_sha,
+            layer="both",
+            dispatched=True,
+            orphan_check_passed=True,
+            layer1_ok=True,
+            layer2_ok=True,
+            attempt_state_path=attempt_file,
+            post_comment_fn=lambda _r, _p, body: posted.append(body),
+            verify_live_pr_refs_fn=lambda *_: None,
+        )
+        self.assertEqual(res["status"], "passed")
+        self.assertEqual(res["run"], 1)
+        self.assertTrue(res["comment_posted"])
+        self.assertEqual(len(posted), 1)
+
+    def test_layer1_pr_review_prompt_with_approval_tag_in_title_not_misclassified(self) -> None:
+        for title in (
+            "fix: guard AIMBA_RELEASE_APPROVAL: test",
+            "fix: isolate AIMBA_MAIN_PROMOTION_APPROVAL: test",
+            "fix: AIMBA_RELEASE_APPROVAL: vs AIMBA_MAIN_PROMOTION_APPROVAL:",
+        ):
+            prompt = ov.build_pr_review_prompt(
+                repo="oahcom/aimba-release-train",
+                pr_number=440,
+                base_sha=self.base_sha,
+                head_sha="c" * 40,
+                changed_files=("scripts/ci/_owner_approval_stage.py",),
+                pr_title=title,
+                impacted_owners=("B",),
+            )
+            tag, err = stage.resolve_bridge_approval_tag(prompt)
+            self.assertIsNone(tag, f"Layer 1 prompt misclassified for title={title!r}")
+            self.assertIsNone(err, f"Layer 1 prompt returned error for title={title!r}: {err}")
+
+    def test_resolve_owner_attestation_db_path_so_mcp_root_dir_and_env_override(self) -> None:
+        expected_root_db = Path("/var/lib/aimba-release-train/owner-attestations/owner_approval_attestations.sqlite3")
+        self.assertEqual(
+            ohmac.resolve_owner_attestation_db_path(Path("/var/lib/so-mcp/work-items.sqlite3"), env={}),
+            expected_root_db,
+        )
+        self.assertEqual(
+            ohmac.resolve_owner_attestation_db_path(Path("/var/lib/so-mcp/nested/work-items.sqlite3"), env={}),
+            expected_root_db,
+        )
+        custom_override = str(self.root / "custom_att" / "att.sqlite3")
+        self.assertEqual(
+            ohmac.resolve_owner_attestation_db_path(
+                Path("/var/lib/so-mcp/work-items.sqlite3"),
+                env={ohmac.OWNER_ATTESTATION_DB_PATH_ENV: custom_override},
+            ),
+            Path(custom_override),
+        )
+        self.assertEqual(
+            ohmac.resolve_owner_attestation_db_path(self.session_db, env={}),
+            self.session_db.with_name(ohmac.OWNER_APPROVAL_ATTESTATIONS_DB_NAME),
+        )
+        # When euid == 0, non-root parent dir must be rejected fail-closed
+        with unittest.mock.patch.object(ohmac.os, "geteuid", return_value=0):
+            ok, err = ohmac._check_attestation_db_trust_boundary(
+                self.session_db,
+                self.root / "nonroot_att.sqlite3",
+                allow_missing=True,
+            )
+            self.assertFalse(ok)
+            self.assertIn("parent dir", err)
 
 
 if __name__ == "__main__":
