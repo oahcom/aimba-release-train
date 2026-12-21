@@ -1,6 +1,6 @@
 {
-  "prod_total_sloc": 34747,
-  "prod_file_count": 62,
+  "prod_total_sloc": 36376,
+  "prod_file_count": 67,
   "max_function_cc": 25,
   "max_function_depth": 5,
   "function_cc_ratchet": {
@@ -52,6 +52,7 @@
     "publish_review_evidence.py:_collect_review_evidence_slots": 39,
     "release_train.py:main": 31,
     "release_train.py:run_release_train": 44,
+    "release_train_convergence.py:enforce_replayed_pair_atomicity": 34,
     "release_train_eleven_questions.py:_find_doctype_or_pi_end": 41,
     "release_train_eleven_questions.py:_find_html_tag_end": 100,
     "release_train_eleven_questions.py:_try_skip_inline_html_tag": 27,

@@ -18,49 +18,11 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
-from scripts.ci._test_daily_batch_profile_helpers import write_daily_batch_ff_profiles_dir
 
 
 def _write_executable(path: Path, content: str) -> None:
     path.write_text(content, encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-
-
-def _prepare_daily_batch_ff_site_override(tmp_path: Path, lock_file: Path) -> Path:
-    daily_profiles_dir = write_daily_batch_ff_profiles_dir(
-        tmp_path / "daily_profiles",
-        "oahcom/AiMemoryBrainArchitecture",
-        lock_file=str(lock_file),
-    )
-    site_override = tmp_path / "site_override"
-    site_override.mkdir()
-    (site_override / "sitecustomize.py").write_text(
-        f"""import importlib
-import sys
-from pathlib import Path
-
-_override = Path({str(daily_profiles_dir)!r})
-_ci_dir = {str(REPO_ROOT / "scripts" / "ci")!r}
-_repo_root = {str(REPO_ROOT)!r}
-if _ci_dir not in sys.path:
-    sys.path.insert(0, _ci_dir)
-import repo_profile
-repo_profile.DEFAULT_REPO_PROFILES_DIR = _override
-if _repo_root not in sys.path:
-    sys.path.insert(0, _repo_root)
-importlib.invalidate_caches()
-try:
-    import scripts.ci.repo_profile as _pkg_repo_profile
-    _pkg_repo_profile.DEFAULT_REPO_PROFILES_DIR = _override
-except ImportError:
-    pass
-""",
-        encoding="utf-8",
-    )
-    return site_override
 
 
 def _pid_alive(pid: int) -> bool:
@@ -99,7 +61,6 @@ def test_release_train_sigterm_unlocks_branch_emits_cancelled_json_and_reaps_gra
     lock_file = tmp_path / "rt.lock"
     session_db = tmp_path / "work-items.sqlite3"
     session_db.write_text("", encoding="utf-8")
-    site_override = _prepare_daily_batch_ff_site_override(tmp_path, lock_file)
 
     fake_gh = fake_bin / "gh"
     _write_executable(
@@ -149,8 +110,6 @@ print("[]")
 
     env = os.environ.copy()
     env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
-    existing_pp = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{site_override}{os.pathsep}{existing_pp}" if existing_pp else str(site_override)
     env["PYTHONUNBUFFERED"] = "1"
     env["AIMBA_SHUTDOWN_CLEANUP_BUDGET_SECONDS"] = "8"
 
@@ -243,9 +202,6 @@ print("{{}}")
     env["PYTHONUNBUFFERED"] = "1"
     state_file = tmp_path / "turbo_state.json"
     lock_file = tmp_path / "turbo_rt.lock"
-    site_override = _prepare_daily_batch_ff_site_override(tmp_path, lock_file)
-    existing_pp = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{site_override}{os.pathsep}{existing_pp}" if existing_pp else str(site_override)
 
     proc = subprocess.Popen(
         [

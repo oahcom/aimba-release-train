@@ -7,13 +7,7 @@ import unittest
 from scripts.ci.release_train import READY_LABEL
 
 
-from scripts.ci._test_daily_batch_profile_helpers import patch_daily_batch_ff_profile
-
 class ReleaseTrainStagingAndOwnerRoutingTests(unittest.TestCase):
-    def setUp(self) -> None:
-        super().setUp()
-        self.enterContext(patch_daily_batch_ff_profile())
-
     def test_r15_p1_01_and_p2_01_staging_cannot_tamper_owners_or_eject_outside_prs(self) -> None:
         import hashlib, json, sqlite3, subprocess, tempfile
         from pathlib import Path

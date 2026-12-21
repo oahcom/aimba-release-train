@@ -7,8 +7,6 @@ import unittest
 from scripts.ci.test_git_gh_helpers_support import init_git_repo, run_git
 
 
-from scripts.ci._test_daily_batch_profile_helpers import patch_daily_batch_ff_profile
-
 class ReleaseTrainLockingAndHardeningTests(unittest.TestCase):
     def test_lock_age_preserved_across_o_rdwr_contention(self) -> None:
         import os, tempfile, time
@@ -250,10 +248,6 @@ class ReleaseTrainLockingAndHardeningTests(unittest.TestCase):
 
 
 class ReleaseTrainLockAndUnlockHardeningTests(unittest.TestCase):
-    def setUp(self) -> None:
-        super().setUp()
-        self.enterContext(patch_daily_batch_ff_profile())
-
     def test_2816_lock_and_staging_cleanup_across_phase0_phase2_and_corrupt_checkpoint(self) -> None:
         import subprocess
         import tempfile

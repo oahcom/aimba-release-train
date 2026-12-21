@@ -21,8 +21,6 @@ from scripts.ci.release_train_phase2 import run_phase2_promotion  # noqa: E402
 from scripts.ci.test_git_gh_helpers_support import run_git  # noqa: E402
 
 
-from scripts.ci._test_daily_batch_profile_helpers import patch_daily_batch_ff_profile
-
 def _git(cwd: Path, *args: str) -> str:
     return run_git(cwd, *args, check=True).stdout.strip()
 
@@ -69,10 +67,6 @@ class _FakePhase2GH:
 
 
 class SameDayMultiPromotionTests(unittest.TestCase):
-    def setUp(self) -> None:
-        super().setUp()
-        self.enterContext(patch_daily_batch_ff_profile())
-
     def test_p0_1_phase2_same_day_promotion_keeps_today_unlocked_without_next_branch(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

@@ -6,13 +6,7 @@ import unittest
 from scripts.ci import owner_gate_state as ogs
 
 
-from scripts.ci._test_daily_batch_profile_helpers import patch_daily_batch_ff_profile
-
 class ReleaseTrainApprovalDiagnosticsTests(unittest.TestCase):
-    def setUp(self) -> None:
-        super().setUp()
-        self.enterContext(patch_daily_batch_ff_profile())
-
     def test_r22_verify_owner_session_rejects_multi_turn_priming_and_reroll(self) -> None:
         import hashlib
         import json

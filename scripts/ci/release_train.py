@@ -359,6 +359,11 @@ def run_release_train(
                 staging_guard.close()
 
             if not promotion.promoted and preflight.today_branch_exists:
+                if ejected:
+                    from release_train_convergence import safe_collect_blocking_ancestors_for_summary
+                    blocking_ancestors_payload, ejection_reasons_by_sha = safe_collect_blocking_ancestors_for_summary(
+                        gh, repo, tmpdir, main_sha, today_branch, ejected, lambda sha: resolve_pr_number_by_commit_sha(repo, sha, gh._run, rate_limit_query_fn=lambda: json.loads(gh._run(["gh", "api", "rate_limit"]))),
+                    )
                 converge_diverged_today_branch(gh, tmpdir, today_branch, main_sha)
                 # Normal unpromoted exit: propagate unlock failure loudly; exception unwind uses release_guard.
                 unlock_guard.unlock_if_unpromoted(propagate_errors=True)

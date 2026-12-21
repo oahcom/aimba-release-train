@@ -80,7 +80,6 @@ from pathlib import Path
 sys.path.insert(0, {str(_REPO_ROOT)!r})
 sys.path.insert(0, {str(_CI_DIR)!r})
 import scripts.ci.release_train as rt
-from scripts.ci._test_daily_batch_profile_helpers import patch_daily_batch_ff_profile
 from scripts.ci.release_train_github import GitHubCLI
 from scripts.ci.release_train_signal_guard import ShutdownSignalGuard
 from scripts.ci.release_train_stages import BranchUnlockGuard
@@ -100,8 +99,7 @@ def _fake_run_release_train(repo, **kwargs):
     return {{"mode": "execute", "status": "completed"}}
 
 rt.run_release_train = _fake_run_release_train
-with patch_daily_batch_ff_profile():
-    rc = rt.main(["--repo", "oahcom/AiMemoryBrainArchitecture", "--lock-file", {str(lock_file)!r}])
+rc = rt.main(["--repo", "oahcom/AiMemoryBrainArchitecture", "--lock-file", {str(lock_file)!r}])
 raise SystemExit(rc)
 """,
         encoding="utf-8",
