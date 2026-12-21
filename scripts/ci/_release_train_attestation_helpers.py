@@ -13,11 +13,11 @@ sys.modules.setdefault("scripts.ci._release_train_attestation_helpers", sys.modu
 try:
     from scripts.ci.release_train_common import extract_pr_label_names as _extract_pr_label_names, is_hex40, is_positive_int, owner_reject_isolation_comment_state as _owner_reject_isolation_comment_state
     from scripts.ci.release_train_convergence import HARD_NON_CONVERGEABLE_LABELS as _HARD_NON_CONVERGEABLE_LABELS
-    from scripts.ci._release_train_combine_commit import parse_combine_with_commit_refs
+    from scripts.ci._release_train_combine_commit import is_supersedes_disallowed, parse_combine_with_commit_refs
 except ImportError:  # pragma: no cover
     from release_train_common import extract_pr_label_names as _extract_pr_label_names, is_hex40, is_positive_int, owner_reject_isolation_comment_state as _owner_reject_isolation_comment_state  # type: ignore[no-redef]
     from release_train_convergence import HARD_NON_CONVERGEABLE_LABELS as _HARD_NON_CONVERGEABLE_LABELS  # type: ignore[no-redef]
-    from _release_train_combine_commit import parse_combine_with_commit_refs  # type: ignore[no-redef]
+    from _release_train_combine_commit import is_supersedes_disallowed, parse_combine_with_commit_refs  # type: ignore[no-redef]
 
 _FENCED_CODE_RE = re.compile(r"(?ms)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?^[ \t]*\1[ \t]*$")
 _INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
@@ -304,3 +304,73 @@ def skip_bare_commits_superseded_on_main(unverified: Sequence[Dict[str, Any]], *
             continue
         print(f"INFO: skipping bare commit {u_sha[:12]} already superseded/attested on main by verified PR #{matched[0]} ({matched[1][:12]} -> {matched[2][:12]})", file=sys.stderr)
     return remaining
+def find_precutoff_superseded_shas_on_main(
+    repo_dir: str,
+    main_sha: str,
+    *,
+    candidate_shas: Optional[Sequence[str] | set[str]] = None,
+    already_replayed_shas: Optional[Sequence[str] | set[str]] = None,
+    max_commits: int = 500,
+    cutoff_utc: Optional[str] = None,
+) -> set[str]:
+    """Scan main first-parent history for strictly pre-cutoff Aimba-Supersedes-Commit refs (Fail-Closed)."""
+    norm_main = str(main_sha or "").strip()
+    if (
+        not repo_dir
+        or not norm_main
+        or norm_main.startswith("-")
+        or isinstance(max_commits, bool)
+        or not isinstance(max_commits, int)
+        or max_commits <= 0
+    ):
+        return set()
+    candidates: Optional[set[str]] = None
+    if candidate_shas is not None:
+        candidates = {s for raw in candidate_shas if is_hex40(s := str(raw or "").strip().lower())}
+        if not candidates:
+            return set()
+    existing = {s for raw in (already_replayed_shas or ()) if is_hex40(s := str(raw or "").strip().lower())}
+    try:
+        proc = subprocess.run(
+            ["git", "log", "--first-parent", f"-n{max_commits}", "--format=%H%x1f%cI%x1f%B%x1e", norm_main],
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return set()
+    if proc.returncode != 0 or not proc.stdout:
+        return set()
+    found: set[str] = set()
+    for record in proc.stdout.split("\x1e"):
+        if not record.strip():
+            continue
+        parts = record.split("\x1f", 2)
+        if len(parts) != 3:
+            continue
+        m_sha = parts[0].strip().lower()
+        committer_ts = parts[1].strip()
+        body = parts[2]
+        if not is_hex40(m_sha):
+            continue
+        refs = parse_supersedes_commit_refs(body)
+        if not refs:
+            continue
+        disallowed, _reason = is_supersedes_disallowed(committer_ts, cutoff_utc=cutoff_utc)
+        if disallowed:
+            continue
+        for target_sha in sorted(refs):
+            if candidates is not None and target_sha not in candidates:
+                continue
+            if target_sha in existing or target_sha in found:
+                continue
+            found.add(target_sha)
+            print(
+                f"[release-train] event=skip_precutoff_superseded_commit "
+                f"reason=main_precutoff_supersedes target_sha={target_sha} "
+                f"main_commit={m_sha} committer_ts={committer_ts}",
+                file=sys.stderr,
+            )
+    return found

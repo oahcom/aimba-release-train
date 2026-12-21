@@ -50,17 +50,17 @@ except ImportError:  # pragma: no cover
     )
 
 try:
+    from scripts.ci._release_train_attestation_helpers import find_precutoff_superseded_shas_on_main
     from scripts.ci._release_train_integrated_conflict_guard import invoke_eject_replay_failures
     from scripts.ci._release_train_integration_sync import _resolve_partial_batch_convergence_ref, bind_staging_init_kwargs, merge_replay_cap_deferred
+    from scripts.ci._release_train_issue_bundle import check_top_up_atomic_units, collect_expected_atomic_units, normalize_prior_ejection_nodes, partition_top_up_atomic_units
     from scripts.ci._release_train_tree_prefix_skip import _compute_verbatim_patch_id, _find_tree_equivalent_squash_prefix_shas
 except ImportError:  # pragma: no cover
+    from _release_train_attestation_helpers import find_precutoff_superseded_shas_on_main  # type: ignore[no-redef]
     from _release_train_integrated_conflict_guard import invoke_eject_replay_failures  # type: ignore[no-redef]
     from _release_train_integration_sync import _resolve_partial_batch_convergence_ref, bind_staging_init_kwargs, merge_replay_cap_deferred  # type: ignore[no-redef]
-    from _release_train_tree_prefix_skip import _compute_verbatim_patch_id, _find_tree_equivalent_squash_prefix_shas  # type: ignore[no-redef]
-try:
-    from scripts.ci._release_train_issue_bundle import check_top_up_atomic_units, collect_expected_atomic_units, normalize_prior_ejection_nodes, partition_top_up_atomic_units
-except ImportError:  # pragma: no cover
     from _release_train_issue_bundle import check_top_up_atomic_units, collect_expected_atomic_units, normalize_prior_ejection_nodes, partition_top_up_atomic_units  # type: ignore[no-redef]
+    from _release_train_tree_prefix_skip import _compute_verbatim_patch_id, _find_tree_equivalent_squash_prefix_shas  # type: ignore[no-redef]
 
 from release_train_common import IntegrationLookupCache, extract_pr_comment_bodies
 from release_train_evidence import normalize_timestamp_field
@@ -222,28 +222,27 @@ def _find_already_replayed_shas(
         tree_prefix_shas = _find_tree_equivalent_squash_prefix_shas(
             tmpdir, main_sha, raw_commit_shas,
         )
-        if candidate_shas is not None:
-            already_replayed_shas.update(sha for sha in tree_prefix_shas if sha in candidate_shas)
-        else:
-            already_replayed_shas.update(tree_prefix_shas)
+        already_replayed_shas.update(
+            sha for sha in tree_prefix_shas if candidate_shas is None or sha in candidate_shas
+        )
     merge_base = gh._run(["git", "merge-base", main_sha, mb_target], cwd=tmpdir).strip()
-    if merge_base == main_sha:
-        return already_replayed_shas
-    main_replay_shas = gh._run(
-        ["git", "rev-list", "--first-parent", f"{merge_base}..{main_sha}"],
-        cwd=tmpdir,
-    ).splitlines()
-    patch_ids: Dict[str, str] = {}
-    for replayed_sha in main_replay_shas:
-        message = gh._run(["git", "show", "-s", "--format=%B", replayed_sha], cwd=tmpdir)
-        for original_sha in _CHERRY_PICK_FOOTER_RE.findall(message):
-            if candidate_shas is not None and original_sha not in candidate_shas:
-                continue
-            if original_sha in already_replayed_shas:
-                continue
-            replayed_patch = _compute_verbatim_patch_id(gh, tmpdir, replayed_sha, patch_ids)
-            if replayed_patch and replayed_patch == _compute_verbatim_patch_id(gh, tmpdir, original_sha, patch_ids):
-                already_replayed_shas.add(original_sha)
+    if merge_base != main_sha:
+        main_replay_shas = gh._run(
+            ["git", "rev-list", "--first-parent", f"{merge_base}..{main_sha}"],
+            cwd=tmpdir,
+        ).splitlines()
+        patch_ids: Dict[str, str] = {}
+        for replayed_sha in main_replay_shas:
+            message = gh._run(["git", "show", "-s", "--format=%B", replayed_sha], cwd=tmpdir)
+            for original_sha in _CHERRY_PICK_FOOTER_RE.findall(message):
+                if candidate_shas is not None and original_sha not in candidate_shas:
+                    continue
+                if original_sha in already_replayed_shas:
+                    continue
+                replayed_patch = _compute_verbatim_patch_id(gh, tmpdir, replayed_sha, patch_ids)
+                if replayed_patch and replayed_patch == _compute_verbatim_patch_id(gh, tmpdir, original_sha, patch_ids):
+                    already_replayed_shas.add(original_sha)
+    already_replayed_shas.update(find_precutoff_superseded_shas_on_main(tmpdir, main_sha, candidate_shas=candidate_shas, already_replayed_shas=already_replayed_shas))
     return already_replayed_shas
 
 
