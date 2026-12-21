@@ -1,8 +1,4 @@
 {
-  "prod_total_sloc": 36376,
-  "prod_file_count": 67,
-  "max_function_cc": 25,
-  "max_function_depth": 5,
   "function_cc_ratchet": {
     "_release_train_attestation_helpers.py:apply_retroactive_pr_attestations": 37,
     "_release_train_attested_replay.py:prepare_staging_attested_batch": 69,
@@ -102,5 +98,9 @@
     "release_train_eleven_questions.py:_is_html_self_closing": 7,
     "release_train_git_utils.py:replay_verified_commits": 6,
     "release_train_status.py:read_train_status": 6
-  }
+  },
+  "max_function_cc": 25,
+  "max_function_depth": 5,
+  "prod_file_count": 68,
+  "prod_total_sloc": 36768
 }

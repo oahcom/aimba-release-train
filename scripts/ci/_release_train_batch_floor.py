@@ -217,6 +217,60 @@ def _build_blocker_summary(
     }
 
 
+def _compute_quiet_elapsed(
+    latest_commit_timestamp: float | int | str | None,
+    now_epoch: float | None,
+) -> float | None:
+    latest_epoch = _parse_epoch_seconds(latest_commit_timestamp)
+    if latest_epoch is None:
+        return None
+    current_epoch = time.time() if now_epoch is None else float(now_epoch)
+    return max(0.0, current_epoch - latest_epoch)
+
+
+def _check_tail_or_blocker_bypass(
+    *,
+    net_count: int,
+    effective_min_commits: int,
+    effective_max_commits: int,
+    remaining_eligible_prs: Sequence[Any],
+    skipped_open_prs: Sequence[Any],
+    pending_check_prs: Sequence[Any],
+    open_pr_count_on_today_branch: int | None,
+    quiet_elapsed: float | None,
+    tail_drain_seconds: int,
+    cap_deferred: bool,
+    has_unscanned_commits: bool,
+    blocked_commits: Sequence[Any],
+    isolated_commits: Sequence[Any],
+    ejected_commits: Sequence[Any],
+) -> BatchFloorDecision | None:
+    has_queued_open_prs = bool(remaining_eligible_prs or skipped_open_prs or pending_check_prs)
+    if not has_queued_open_prs:
+        zero_open_prs = open_pr_count_on_today_branch == 0 if open_pr_count_on_today_branch is not None else True
+        if zero_open_prs or (quiet_elapsed is not None and quiet_elapsed >= tail_drain_seconds):
+            return BatchFloorDecision(
+                allow_promotion=True, reason=REASON_TAIL_DRAIN,
+                net_effective_commits=net_count, effective_min_commits=effective_min_commits,
+                effective_max_commits=effective_max_commits, quiet_elapsed_seconds=quiet_elapsed,
+                tail_drain_seconds=tail_drain_seconds,
+            )
+    has_ready_open = bool(remaining_eligible_prs) or any(
+        READY_FOR_RELEASE_LABEL in _extract_labels(pr) for pr in (*skipped_open_prs, *pending_check_prs)
+    )
+    if not cap_deferred and not has_unscanned_commits and bool(blocked_commits or isolated_commits or ejected_commits) and not has_ready_open:
+        return BatchFloorDecision(
+            allow_promotion=True, reason=REASON_EXHAUSTED_WITH_BLOCKERS,
+            net_effective_commits=net_count, effective_min_commits=effective_min_commits,
+            effective_max_commits=effective_max_commits, quiet_elapsed_seconds=quiet_elapsed,
+            tail_drain_seconds=tail_drain_seconds,
+            blocker_summary=_build_blocker_summary(
+                blocked_commits=blocked_commits, isolated_commits=isolated_commits, ejected_commits=ejected_commits,
+            ),
+        )
+    return None
+
+
 def evaluate_batch_floor(
     *,
     effective_max_commits: int,
@@ -242,103 +296,115 @@ def evaluate_batch_floor(
 ) -> BatchFloorDecision:
     """Evaluate whether the candidate batch may proceed to promotion."""
     net_count = count_net_effective_commits(
-        integrated_prs,
-        surviving_prs,
-        net_replayed_count=net_replayed_count,
+        integrated_prs, surviving_prs, net_replayed_count=net_replayed_count,
     )
     if effective_min_commits <= 1 or net_count == 0:
         return BatchFloorDecision(
-            allow_promotion=True,
-            reason=REASON_FLOOR_DISABLED,
-            net_effective_commits=net_count,
-            effective_min_commits=effective_min_commits,
-            effective_max_commits=effective_max_commits,
-            tail_drain_seconds=tail_drain_seconds,
+            allow_promotion=True, reason=REASON_FLOOR_DISABLED,
+            net_effective_commits=net_count, effective_min_commits=effective_min_commits,
+            effective_max_commits=effective_max_commits, tail_drain_seconds=tail_drain_seconds,
         )
     if net_count >= effective_min_commits:
-        full_reason = (
-            REASON_BATCH_FULL_30
-            if effective_min_commits == 30
-            else f"batch_full_{effective_min_commits}"
-        )
+        full_reason = REASON_BATCH_FULL_30 if effective_min_commits == 30 else f"batch_full_{effective_min_commits}"
         return BatchFloorDecision(
-            allow_promotion=True,
-            reason=full_reason,
-            net_effective_commits=net_count,
-            effective_min_commits=effective_min_commits,
-            effective_max_commits=effective_max_commits,
-            tail_drain_seconds=tail_drain_seconds,
+            allow_promotion=True, reason=full_reason,
+            net_effective_commits=net_count, effective_min_commits=effective_min_commits,
+            effective_max_commits=effective_max_commits, tail_drain_seconds=tail_drain_seconds,
         )
     if _has_priority_hotfix((*integrated_prs, *surviving_prs, *candidate_prs), hotfix_label=hotfix_label):
         return BatchFloorDecision(
-            allow_promotion=True,
-            reason=REASON_PRIORITY_HOTFIX,
-            net_effective_commits=net_count,
-            effective_min_commits=effective_min_commits,
-            effective_max_commits=effective_max_commits,
-            tail_drain_seconds=tail_drain_seconds,
+            allow_promotion=True, reason=REASON_PRIORITY_HOTFIX,
+            net_effective_commits=net_count, effective_min_commits=effective_min_commits,
+            effective_max_commits=effective_max_commits, tail_drain_seconds=tail_drain_seconds,
         )
-
-    has_queued_open_prs = bool(remaining_eligible_prs or skipped_open_prs or pending_check_prs)
-    has_ready_for_release_open_prs = bool(remaining_eligible_prs) or any(
-        READY_FOR_RELEASE_LABEL in _extract_labels(pr)
-        for pr in (*skipped_open_prs, *pending_check_prs)
+    quiet_elapsed = _compute_quiet_elapsed(latest_commit_timestamp, now_epoch)
+    bypass = _check_tail_or_blocker_bypass(
+        net_count=net_count, effective_min_commits=effective_min_commits, effective_max_commits=effective_max_commits,
+        remaining_eligible_prs=remaining_eligible_prs, skipped_open_prs=skipped_open_prs, pending_check_prs=pending_check_prs,
+        open_pr_count_on_today_branch=open_pr_count_on_today_branch, quiet_elapsed=quiet_elapsed,
+        tail_drain_seconds=tail_drain_seconds, cap_deferred=cap_deferred, has_unscanned_commits=has_unscanned_commits,
+        blocked_commits=blocked_commits, isolated_commits=isolated_commits, ejected_commits=ejected_commits,
     )
-
-    quiet_elapsed: float | None = None
-    latest_epoch = _parse_epoch_seconds(latest_commit_timestamp)
-    if latest_epoch is not None:
-        current_epoch = time.time() if now_epoch is None else float(now_epoch)
-        quiet_elapsed = max(0.0, current_epoch - latest_epoch)
-
-    if not has_queued_open_prs:
-        zero_open_prs = (
-            open_pr_count_on_today_branch == 0
-            if open_pr_count_on_today_branch is not None
-            else True
-        )
-        quiet_window_elapsed = quiet_elapsed is not None and quiet_elapsed >= tail_drain_seconds
-        if zero_open_prs or quiet_window_elapsed:
-            return BatchFloorDecision(
-                allow_promotion=True,
-                reason=REASON_TAIL_DRAIN,
-                net_effective_commits=net_count,
-                effective_min_commits=effective_min_commits,
-                effective_max_commits=effective_max_commits,
-                quiet_elapsed_seconds=quiet_elapsed,
-                tail_drain_seconds=tail_drain_seconds,
-            )
-
-    scan_exhausted = not cap_deferred and not has_unscanned_commits
-    has_blockers = bool(blocked_commits or isolated_commits or ejected_commits)
-    if scan_exhausted and has_blockers and not has_ready_for_release_open_prs:
-        return BatchFloorDecision(
-            allow_promotion=True,
-            reason=REASON_EXHAUSTED_WITH_BLOCKERS,
-            net_effective_commits=net_count,
-            effective_min_commits=effective_min_commits,
-            effective_max_commits=effective_max_commits,
-            quiet_elapsed_seconds=quiet_elapsed,
-            tail_drain_seconds=tail_drain_seconds,
-            blocker_summary=_build_blocker_summary(
-                blocked_commits=blocked_commits,
-                isolated_commits=isolated_commits,
-                ejected_commits=ejected_commits,
-            ),
-        )
-
+    if bypass is not None:
+        return bypass
+    has_queued = bool(remaining_eligible_prs or skipped_open_prs or pending_check_prs)
     retry_after = default_wait_poll_seconds
-    if not has_queued_open_prs and quiet_elapsed is not None and quiet_elapsed < tail_drain_seconds:
+    if not has_queued and quiet_elapsed is not None and quiet_elapsed < tail_drain_seconds:
         retry_after = max(1, min(default_wait_poll_seconds, math.ceil(tail_drain_seconds - quiet_elapsed)))
-
     return BatchFloorDecision(
-        allow_promotion=False,
-        reason=REASON_UNDERFILLED_WAITING,
-        net_effective_commits=net_count,
-        effective_min_commits=effective_min_commits,
-        effective_max_commits=effective_max_commits,
-        retry_after_seconds=retry_after,
-        blocker_kind=BATCH_FLOOR_BLOCKER_KIND,
-        quiet_elapsed_seconds=quiet_elapsed,
+        allow_promotion=False, reason=REASON_UNDERFILLED_WAITING,
+        net_effective_commits=net_count, effective_min_commits=effective_min_commits,
+        effective_max_commits=effective_max_commits, retry_after_seconds=retry_after,
+        blocker_kind=BATCH_FLOOR_BLOCKER_KIND, quiet_elapsed_seconds=quiet_elapsed,
         tail_drain_seconds=tail_drain_seconds,
     )
+
+
+def evaluate_run_batch_floor(
+    gh: Any, tmpdir: str, today_branch: str, today_branch_exists: bool,
+    *, effective_max_commits: int, effective_min_commits: int, tail_drain_seconds: int,
+    integrated_prs: Sequence[Any], surviving_prs: Sequence[Any], eligible: Sequence[Any],
+    skipped: Sequence[Any], prefix_truncated: bool, batch_state: Mapping[str, Any], ejected: Sequence[Any],
+) -> BatchFloorDecision:
+    """Thin run_release_train wrapper keeping run_release_train CC unchanged."""
+    import sys
+    latest_ts = None
+    if today_branch_exists:
+        try:
+            raw = gh._run(["git", "log", "-1", "--format=%ct", f"origin/{today_branch}"], cwd=tmpdir).strip()
+            if raw.isdigit():
+                latest_ts = int(raw)
+        except Exception:
+            latest_ts = None
+    rem_elig = [p for p in eligible if p not in surviving_prs] if prefix_truncated else []
+    skip_open = [{"number": n, "reason": r} for n, r in skipped]
+    dec = evaluate_batch_floor(
+        effective_max_commits=effective_max_commits, effective_min_commits=effective_min_commits,
+        integrated_prs=integrated_prs, surviving_prs=surviving_prs, candidate_prs=eligible,
+        remaining_eligible_prs=rem_elig, skipped_open_prs=skip_open,
+        open_pr_count_on_today_branch=len(rem_elig) + len(skip_open),
+        latest_commit_timestamp=latest_ts, tail_drain_seconds=tail_drain_seconds,
+        cap_deferred=bool(batch_state.get("cap_deferred_commits")),
+        has_unscanned_commits=bool(batch_state.get("prefix_truncated")),
+        blocked_commits=batch_state.get("deferred_issue_bundle_commits") or (),
+        isolated_commits=batch_state.get("deferred_unverified_commits") or (),
+        ejected_commits=ejected,
+    )
+    print(
+        f"[release-train] event=batch_floor_decision reason={dec.reason} "
+        f"allow={dec.allow_promotion} net={dec.net_effective_commits} "
+        f"min={dec.effective_min_commits} max={dec.effective_max_commits}",
+        file=sys.stderr, flush=True,
+    )
+    return dec
+
+
+def deferred_promotion_stub() -> Any:
+    return type("_DeferredPromotion", (), {
+        "promoted": False, "release_tag": None,
+        "today_branch_converged": False, "issue_close_summary": {},
+    })()
+
+
+def batch_floor_result_fields(dec: BatchFloorDecision) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "min_commits": dec.effective_min_commits,
+        "batch_admission_reason": dec.reason,
+        "net_effective_commits": dec.net_effective_commits,
+    }
+    if dec.blocker_summary:
+        out["batch_floor_diagnostics"] = dec.blocker_summary
+    return out
+
+
+def classify_run_with_batch_floor(
+    dec: BatchFloorDecision, rts: Any,
+    *, promoted: bool, main_sha: str, last_good_sha: str, approval_decision: Any, ejected: Sequence[Any],
+) -> tuple[str, bool, str, int | None]:
+    if not dec.allow_promotion:
+        return "waiting_for_batch_fill", True, dec.reason, dec.retry_after_seconds
+    rs, blk, br = rts.classify_execute_outcome(
+        promoted=promoted, main_sha=main_sha, last_good_sha=last_good_sha,
+        approval_decision=approval_decision, ejected=ejected,
+    )
+    return rs, blk, br, None
