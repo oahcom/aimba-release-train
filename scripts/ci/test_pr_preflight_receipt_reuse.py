@@ -427,8 +427,16 @@ class PreflightReceiptReuseE2ETest(PreflightReceiptReuseTestBase):
         finally:
             con.close()
         os.chmod(self.session_db, 0o600)
-        # Ensure Gemini receipts DB does NOT exist
+        # Ensure raw unsigned ChatGPT row without HMAC attestation is REJECTED (Fail-Closed)
         self.assertFalse(rtgr.receipts_db_path_for(self.session_db).exists())
+        unattested = preflight.check_reusable_owner_receipts(plan, session_db=self.session_db)
+        self.assertFalse(unattested["owner_C"]["reusable"], unattested)
+        # Now attest via release-train HMAC (still zero gemini_owner_receipts rows)
+        from scripts.ci.pr_preflight_receipt_reuse_helpers import attest_test_owner_session
+        attest_test_owner_session(
+            self.session_db, session_id=sid_c, prompt=plan["prompts"]["owner_C"]["prompt"],
+            reply=reply_c, provider="chatgpt", hmac_key_file=self.hmac_key_file,
+        )
         reusable = preflight.check_reusable_owner_receipts(plan, session_db=self.session_db)
         self.assertTrue(reusable["owner_C"]["reusable"], reusable)
         self.assertEqual(reusable["owner_C"]["status"], "hit")

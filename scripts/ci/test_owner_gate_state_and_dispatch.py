@@ -17,6 +17,10 @@ from scripts.ci import owner_gate_state as ogs
 from scripts.ci import owner_scope_roster as osr
 from scripts.ci import owner_verdict as ov
 from scripts.ci import release_train_receipt_ledger as gr
+from scripts.ci.pr_preflight_receipt_reuse_helpers import (
+    attest_test_owner_session_explicit,
+    create_test_hmac_key_file,
+)
 
 SHA = "c" * 40
 SID = "33333333-3333-4333-8333-333333333333"
@@ -53,6 +57,10 @@ def _make_approval_reply(owner: str = "B", sha: str = SHA, sid: str = SID, verdi
 
 def _init_chatgpt_jobs_db(db_path: Path, rows: list[tuple[str, str, str, str, str]]) -> None:
     import json as _json
+    import re as _re
+    key_path = create_test_hmac_key_file(db_path.parent)
+    if not os.environ.get(gr.HMAC_KEY_FILE_ENV) or not Path(os.environ[gr.HMAC_KEY_FILE_ENV]).is_file():
+        os.environ[gr.HMAC_KEY_FILE_ENV] = str(key_path)
     conn = sqlite3.connect(str(db_path))
     try:
         conn.execute(
@@ -61,6 +69,7 @@ def _init_chatgpt_jobs_db(db_path: Path, rows: list[tuple[str, str, str, str, st
             "arguments_json TEXT, result_json TEXT, completed_at TEXT)"
         )
         import hashlib as _hashlib
+        attested_rows: list[tuple[str, str, str, str, str]] = []
         for idx, (sid, status, prompt, reply, ts) in enumerate(rows):
             arch = db_path.parent / f"reply_{idx}.txt"
             arch.write_text(reply, encoding="utf-8")
@@ -70,9 +79,19 @@ def _init_chatgpt_jobs_db(db_path: Path, rows: list[tuple[str, str, str, str, st
                 "INSERT INTO chatgpt_jobs VALUES (?, ?, ?, ?, ?, ?)",
                 ("session.send", sid, status, _json.dumps({"prompt": prompt}), _json.dumps(res_obj), ts),
             )
+            if status == "succeeded":
+                om = _re.search(r"(?m)^owner:\s*([A-K])\b", reply)
+                sm = _re.search(r"(?m)^release_sha:\s*([0-9a-fA-F]{40})\b", reply)
+                if om and sm:
+                    attested_rows.append((sid, om.group(1).upper(), sm.group(1).lower(), prompt, reply))
         conn.commit()
     finally:
         conn.close()
+    for sid, owner_id, r_sha, prompt, reply in attested_rows:
+        attest_test_owner_session_explicit(
+            db_path, session_id=sid, owner=owner_id, release_sha=r_sha,
+            prompt=prompt, reply=reply, hmac_key_file=key_path,
+        )
 
 
 @contextlib.contextmanager
@@ -81,6 +100,15 @@ def _noop_lock(_path, **_kw):
 
 
 class TestOwnerGateStateAndDispatchContract(unittest.TestCase):
+    def setUp(self) -> None:
+        self._prev_hmac_key_env = os.environ.get(gr.HMAC_KEY_FILE_ENV)
+
+    def tearDown(self) -> None:
+        if self._prev_hmac_key_env is None:
+            os.environ.pop(gr.HMAC_KEY_FILE_ENV, None)
+        else:
+            os.environ[gr.HMAC_KEY_FILE_ENV] = self._prev_hmac_key_env
+
     def test_chatgpt_jobs_sqlite_canonical_scanner_and_verifier(self) -> None:
         prompt = f"Review release_sha={SHA} for owner B."
         reply = _make_approval_reply(owner="B", sha=SHA, sid=SID, verdict="APPROVE")
@@ -529,13 +557,15 @@ class TestOwnerGateStateAndDispatchContract(unittest.TestCase):
             con = sqlite3.connect(str(gem_db))
             try:
                 con.execute(
-                    "CREATE TABLE gemini_owner_receipts ("
+                    "CREATE TABLE IF NOT EXISTS gemini_owner_receipts ("
                     "session_id TEXT, prompt_text TEXT, prompt_sha256 TEXT, "
                     "reply_sha256 TEXT, archive_path TEXT, archive_sha256 TEXT, created_at TEXT)"
                 )
                 con.execute(
-                    "INSERT INTO gemini_owner_receipts VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (SID2, p_old, psha, rsha, str(gem_arch), rsha, "2026-12-16T00:30:00Z"),
+                    "INSERT INTO gemini_owner_receipts "
+                    "(session_id,prompt_text,prompt_sha256,reply_sha256,archive_path,archive_sha256,archive_size,provider,model,mode,bridge_url,bridge_chat_id,created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (SID2, p_old, psha, rsha, str(gem_arch), rsha, len(gem_rej.encode("utf-8")), "gemini", "Neon", "task", "http://127.0.0.1:3391", "c1", "2026-12-16T00:30:00Z"),
                 )
                 con.commit()
             finally:

@@ -27,11 +27,13 @@ if __package__:
     from .release_train_eleven_questions import prompt_requires_eleven_questions
     from . import _release_train_http_deadline as _http
     from . import _owner_approval_stage as _stage
+    from . import _owner_approval_hmac as _owner_hmac
 else:
     import release_train_common as _common
     from release_train_eleven_questions import prompt_requires_eleven_questions
     import _release_train_http_deadline as _http
     import _owner_approval_stage as _stage
+    import _owner_approval_hmac as _owner_hmac
 
 extract_single_turn_gemini_create_row = _common.extract_single_turn_gemini_create_row
 parse_strict_final_verdict = _common.parse_strict_final_verdict
@@ -290,7 +292,7 @@ def verify_owner_session_in_sqlite(
                 return False, f"owner session {session_id} prompt is not bound to Owner {expected_owner}"
             if expected_prompt_sha256 and sha256_text(latest_prompt) != expected_prompt_sha256:
                 return False, f"owner session {session_id} prompt SHA256 mismatch against canonical main_sha prompt"
-            real, _, err = _parse_durable_owner_reply(con, db_path, session_id, release_sha, expected_owner, latest_prompt, latest_res_obj, comment_body)
+            real, reply_text, err = _parse_durable_owner_reply(con, db_path, session_id, release_sha, expected_owner, latest_prompt, latest_res_obj, comment_body)
             if real is None:
                 return False, err
             if _approval_sig(real) != _approval_sig(expected_approval):
@@ -298,7 +300,7 @@ def verify_owner_session_in_sqlite(
                     f"owner session {session_id} Issue comment does not match real so-mcp reply "
                     f"(comment={expected_approval.verdict}/{expected_approval.rejected_prs} vs real={real.verdict}/{real.rejected_prs})"
                 )
-            return True, "ok"
+            return _owner_hmac.verify_owner_approval_attestation(db_path, session_id=session_id, approval_tag=real.approval_tag, owner=expected_owner, release_sha=release_sha, prompt_sha256=sha256_text(latest_prompt), reply_sha256=sha256_text(reply_text))
     except sqlite3.Error as exc:
         return False, f"owner session DB read error: {exc}"
 def find_verified_owner_session_in_sqlite(
@@ -464,6 +466,7 @@ def _init_receipts_db(db_file: Path) -> sqlite3.Connection:
                     "BEGIN SELECT RAISE(ABORT, 'gemini pr review receipt is immutable'); END",
                     "CREATE TRIGGER IF NOT EXISTS trg_gemini_pr_review_receipts_no_delete BEFORE DELETE ON gemini_pr_review_receipts "
                     "BEGIN SELECT RAISE(ABORT, 'gemini pr review receipt cannot be deleted'); END",
+                    *_owner_hmac.OWNER_APPROVAL_ATTESTATIONS_DDL,
                 ):
                     con.execute(ddl)
                 con.commit()
@@ -517,6 +520,7 @@ def dispatch_gemini_bridge_with_receipt(
     finally:
         if con is not None:
             con.close()
+    _owner_hmac.maybe_record_owner_approval_attestation_from_dispatch(session_db, session_id=session_id, prompt=prompt, reply=reply, provider="gemini", env=env, allow_missing_session_db=True)
     return session_id, "gemini", reply
 
 def _check_receipts_trust_boundary(session_db: Path, r_db: Path, *, allow_missing: bool = False) -> Tuple[bool, str]:
@@ -597,7 +601,7 @@ def verify_gemini_owner_session_in_receipts(
         return False, err
     if _approval_sig(real) != _approval_sig(expected_approval):
         return False, f"gemini owner session {session_id} real reply disagrees with declared approval"
-    return True, "ok"
+    return _owner_hmac.verify_owner_approval_attestation(session_db, session_id=session_id, approval_tag=real.approval_tag, owner=expected_owner, release_sha=release_sha, prompt_sha256=actual_psha, reply_sha256=reply_sha)
 def find_verified_gemini_owner_session_in_receipts(
     session_db: Path, release_sha: str, *, expected_owner: str, expected_prompt_sha256: str,
     owner_prompt_matcher: Callable[[str, str], bool], forbidden_sessions: Sequence[str] = (),
@@ -622,6 +626,8 @@ def find_verified_gemini_owner_session_in_receipts(
                 continue
             return None
         if parsed.verdict != "APPROVE":
+            return None
+        if not _owner_hmac.verify_owner_approval_attestation(session_db, session_id=sid, approval_tag=parsed.approval_tag, owner=expected_owner, release_sha=release_sha, prompt_sha256=expected_prompt_sha256, reply_sha256=reply_sha)[0]:
             return None
         if sid.lower() not in forbidden:
             return parsed

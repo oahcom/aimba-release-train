@@ -432,7 +432,9 @@ class ReleaseTrainTests(unittest.TestCase):
                 subprocess.run(["git", "update-ref", "refs/heads/main", main_sha], cwd=bare, check=True)
                 subprocess.run(["git", "update-ref", f"refs/heads/{today_branch_test}", main_sha], cwd=bare, check=True)
                 active_staging["branch"] = today_branch_test.replace("release/", "release-staging/", 1)
-                db = root / f"work-items-{scenario_name}.sqlite3"
+                scen_dir = root / f"scen-{scenario_name}"
+                scen_dir.mkdir(parents=True, exist_ok=True)
+                db = scen_dir / "work-items.sqlite3"
                 if db.exists():
                     db.unlink()
                 con = sqlite3.connect(str(db))
@@ -550,6 +552,18 @@ class ReleaseTrainTests(unittest.TestCase):
                     repo="oahcom/AiMemoryBrainArchitecture",
                 )
 
+            from scripts.ci.pr_preflight_receipt_reuse_helpers import (
+                attest_test_owner_session_explicit,
+                create_test_hmac_key_file,
+            )
+            _test_hmac_key = create_test_hmac_key_file(root)
+            _prev_hmac_env = os.environ.get("AIMBA_GEMINI_RECEIPT_HMAC_KEY_FILE")
+            os.environ["AIMBA_GEMINI_RECEIPT_HMAC_KEY_FILE"] = str(_test_hmac_key)
+            self.addCleanup(
+                lambda: os.environ.__setitem__("AIMBA_GEMINI_RECEIPT_HMAC_KEY_FILE", _prev_hmac_env)
+                if _prev_hmac_env is not None else os.environ.pop("AIMBA_GEMINI_RECEIPT_HMAC_KEY_FILE", None)
+            )
+
             def _insert_owner(db: Path, sid: str, owner: str, sha: str, reply_txt: str, fname: str, *, prior_approvals=None, prompt_suffix: str = "") -> None:
                 f = root / fname
                 f.write_text(reply_txt, encoding="utf-8")
@@ -567,6 +581,10 @@ class ReleaseTrainTests(unittest.TestCase):
                 )
                 con.commit()
                 con.close()
+                attest_test_owner_session_explicit(
+                    db, session_id=sid, owner=owner, release_sha=sha,
+                    prompt=prompt_val, reply=reply_txt, hmac_key_file=_test_hmac_key,
+                )
 
             # Scenario 1: Forged Issue comment UUID -> MUST block promotion
             res1 = run_scenario("forged_uuid", lambda db, sha: [

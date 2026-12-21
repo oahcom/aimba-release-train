@@ -1373,6 +1373,7 @@ def _scan_gemini_receipts_canonical(
     from scripts.ci.release_train_receipt_ledger import (
         _check_receipts_trust_boundary, _read_verified_archive, receipts_db_path_for,
     )
+    from scripts.ci._owner_approval_hmac import verify_owner_approval_attestation
 
     r_db = receipts_db_path_for(session_db)
     if not r_db.exists():
@@ -1423,7 +1424,14 @@ def _scan_gemini_receipts_canonical(
             require_expected_session_id=True, require_eleven_questions=prompt_requires_eleven_questions(prompt_text),
             expected_approval_tag=expected_approval_tag,
         )
-        if parsed is not None:
+        if parsed is not None and (
+            parsed.verdict != "APPROVE"
+            or verify_owner_approval_attestation(
+                session_db, session_id=sid, approval_tag=expected_approval_tag,
+                owner=oid, release_sha=matched_sha, prompt_sha256=norm_prompt_sha,
+                reply_sha256=reply_sha,
+            )[0]
+        ):
             records.append(("gemini", parsed, _parse_utc_timestamp(created_at), int(rowid)))
     return records, False
 
@@ -1446,6 +1454,7 @@ def _evaluate_chatgpt_job_row(
     uuid_session_re: re.Pattern[str], resolve_raw_reply_fn: Callable[..., Tuple[Optional[str], str]],
     expected_approval_tag: str = MAIN_PROMOTION_APPROVAL_TAG,
 ) -> Tuple[Optional[_VerdictRecord], bool]:
+    from scripts.ci._owner_approval_hmac import verify_owner_approval_attestation
     rowid, op, raw_sid, _status, raw_args, raw_res, ts_raw = row
     parsed_payload = _parse_chatgpt_job_payload(op, raw_args, raw_res)
     if parsed_payload is None:
@@ -1472,10 +1481,18 @@ def _evaluate_chatgpt_job_row(
     )
     if parsed is None:
         return None, False
-    if parsed.verdict == "APPROVE" and not verify_fn(
-        session_db, sid, matched_sha, expected_owner=oid, expected_approval=parsed,
-        comment_body=reply_text, expected_prompt_sha256=None,
-    )[0]:
+    if parsed.verdict == "APPROVE" and not (
+        verify_fn(
+            session_db, sid, matched_sha, expected_owner=oid, expected_approval=parsed,
+            comment_body=reply_text, expected_prompt_sha256=None,
+        )[0]
+        and verify_owner_approval_attestation(
+            session_db, session_id=sid, approval_tag=expected_approval_tag,
+            owner=oid, release_sha=matched_sha,
+            prompt_sha256=hashlib.sha256(prompt_text.encode("utf-8")).hexdigest(),
+            reply_sha256=r_sha,
+        )[0]
+    ):
         return None, False
     return ("chatgpt", parsed, _parse_utc_timestamp(ts_raw), int(rowid)), False
 

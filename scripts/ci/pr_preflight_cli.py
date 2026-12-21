@@ -866,9 +866,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--max-workers", type=int, default=None, help="Max concurrent preflight dispatch workers (default: AIMBA_PREFLIGHT_MAX_WORKERS or 4, cap 16)")
     parser.add_argument("--include-prompts", action="store_true", help="Include full prompt text in JSON output")
+    parser.add_argument("--stamp-release-gate", action="store_true", help="Stamp PR -> release owner-gate receipt comment (requires --dispatch and --layer both)")
+    parser.add_argument("--attempt-state-file", default=None, help="Path to owner-gate attempt state JSON (for --stamp-release-gate)")
+    parser.add_argument("--post-comment-cmd", default="", help="Optional command reading receipt comment body on stdin (for --stamp-release-gate)")
     args = parser.parse_args(argv)
     if args.strict_orphans and args.allow_orphan_paths:
         print("ERROR: --strict-orphans and --allow-orphan-paths are mutually exclusive", file=sys.stderr)
+        return 2
+    if args.stamp_release_gate and (not args.dispatch or args.layer != "both"):
+        print("ERROR: --stamp-release-gate requires --dispatch and --layer both", file=sys.stderr)
         return 2
 
     repo_root = Path(args.repo_root).resolve()
@@ -921,12 +927,34 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         dispatch_ok = _dispatch_succeeded(plan["dispatch_results"])
 
+    if args.stamp_release_gate:
+        if __package__:
+            from ._pr_preflight_stamp import stamp_pr_release_gate
+        else:
+            from _pr_preflight_stamp import stamp_pr_release_gate
+        try:
+            plan["release_gate_stamp"] = stamp_pr_release_gate(
+                repo=args.repo,
+                pr_number=args.pr,
+                head_sha=head_sha,
+                layer=args.layer,
+                dispatched=bool(args.dispatch),
+                orphan_check_passed=bool(plan["orphan_check_passed"]),
+                dispatch_ok=dispatch_ok,
+                attempt_state_path=Path(args.attempt_state_file) if args.attempt_state_file else None,
+                post_comment_cmd=args.post_comment_cmd,
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+
     if not args.include_prompts:
         for entry in plan["prompts"].values():
             entry.pop("prompt", None)
 
     print(json.dumps(plan, ensure_ascii=False, indent=2))
-    return 0 if (plan["orphan_check_passed"] and dispatch_ok) else 1
+    gate_passed = (plan["orphan_check_passed"] and dispatch_ok) or (plan.get("release_gate_stamp", {}).get("status") == "auto_bypassed")
+    return 0 if gate_passed else 1
 
 
 if __name__ == "__main__":

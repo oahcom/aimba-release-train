@@ -105,17 +105,23 @@ class ReleaseTrainHolAndGeminiTests(unittest.TestCase):
         )
         self.assertIsNotNone(approval, err)
         with tempfile.TemporaryDirectory() as td:
+            from scripts.ci.pr_preflight_receipt_reuse_helpers import attest_test_owner_session_explicit, scoped_owner_hmac_env
             db_path = Path(td) / "work.sqlite3"
             _make_owner_db(db_path, Path(td) / "archives", sid=sid, release_sha=sha, owner="A", prompt=prompt, reply=reply, provider="gemini")
-            ok, reason = rte.verify_owner_session_in_sqlite(
-                db_path, sid, sha, expected_owner="A", expected_approval=approval, expected_prompt_sha256=p_sha,
-            )
-            self.assertTrue(ok, reason)
-            found = rte.find_verified_owner_session_in_sqlite(
-                db_path, sha, expected_owner="A", expected_prompt_sha256=p_sha,
-            )
-            self.assertIsNotNone(found)
-            self.assertEqual(found.session_id, sid)
+            with scoped_owner_hmac_env(Path(td)) as key_path:
+                attest_test_owner_session_explicit(
+                    db_path, session_id=sid, owner="A", release_sha=sha,
+                    prompt=prompt, reply=reply, provider="gemini", hmac_key_file=key_path,
+                )
+                ok, reason = rte.verify_owner_session_in_sqlite(
+                    db_path, sid, sha, expected_owner="A", expected_approval=approval, expected_prompt_sha256=p_sha,
+                )
+                self.assertTrue(ok, reason)
+                found = rte.find_verified_owner_session_in_sqlite(
+                    db_path, sha, expected_owner="A", expected_prompt_sha256=p_sha,
+                )
+                self.assertIsNotNone(found)
+                self.assertEqual(found.session_id, sid)
 
             # Single-turn session.create without durable receipt must still fail closed
             db2 = Path(td) / "work2.sqlite3"
@@ -405,16 +411,22 @@ class TestSingleTurnCreateArchiveProvenance(unittest.TestCase):
                 expected_session_id=sid, require_expected_session_id=True,
             )
             self.assertIsNotNone(parsed, err)
-            ok, reason = verify_owner_session_in_sqlite(
-                db, sid, sha, expected_owner="B", expected_approval=parsed,
-                comment_body=reply, expected_prompt_sha256=prompt_sha,
-            )
-            self.assertTrue(ok, reason)
-            found = find_verified_owner_session_in_sqlite(
-                db, sha, expected_owner="B", expected_prompt_sha256=prompt_sha,
-            )
-            self.assertIsNotNone(found)
-            self.assertEqual(found.session_id, sid)
+            from scripts.ci.pr_preflight_receipt_reuse_helpers import attest_test_owner_session_explicit, scoped_owner_hmac_env
+            with scoped_owner_hmac_env(Path(td)) as key_path:
+                attest_test_owner_session_explicit(
+                    db, session_id=sid, owner="B", release_sha=sha,
+                    prompt=prompt, reply=reply, provider="gemini", hmac_key_file=key_path,
+                )
+                ok, reason = verify_owner_session_in_sqlite(
+                    db, sid, sha, expected_owner="B", expected_approval=parsed,
+                    comment_body=reply, expected_prompt_sha256=prompt_sha,
+                )
+                self.assertTrue(ok, reason)
+                found = find_verified_owner_session_in_sqlite(
+                    db, sha, expected_owner="B", expected_prompt_sha256=prompt_sha,
+                )
+                self.assertIsNotNone(found)
+                self.assertEqual(found.session_id, sid)
 
 
 
@@ -431,7 +443,7 @@ class TestDirectGeminiNeonReceiptLedger(unittest.TestCase):
         from scripts.ci.release_train_receipt_ledger import dispatch_gemini_bridge_with_receipt
 
         sha = "d" * 40
-        prompt = f"Release review for Owner B on target {sha}"
+        prompt = f"Release review for Owner B on target {sha}\nAIMBA_MAIN_PROMOTION_APPROVAL:\nowner: B\nrelease_sha: {sha}"
         p_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         reply = (
             "AIMBA_MAIN_PROMOTION_APPROVAL:\n"
@@ -457,36 +469,41 @@ class TestDirectGeminiNeonReceiptLedger(unittest.TestCase):
                 chosen.append(u)
                 return {"ok": True, "reply": reply, "chatId": "neon-chat-1", "model": "Neon", "mode": "task"}
 
-            sid, acct, out_reply = dispatch_gemini_bridge_with_receipt(
-                prompt, session_db=db,
-                env={"AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391,http://127.0.0.1:3392"},
-                probe_fn=fake_probe, send_fn=fake_send,
-            )
-            self.assertEqual((chosen, acct, out_reply), (["http://127.0.0.1:3392"], "gemini", reply))
+            from scripts.ci.pr_preflight_receipt_reuse_helpers import scoped_owner_hmac_env
+            with scoped_owner_hmac_env(Path(td)) as key_path:
+                sid, acct, out_reply = dispatch_gemini_bridge_with_receipt(
+                    prompt, session_db=db,
+                    env={
+                        "AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391,http://127.0.0.1:3392",
+                        "AIMBA_GEMINI_RECEIPT_HMAC_KEY_FILE": str(key_path),
+                    },
+                    probe_fn=fake_probe, send_fn=fake_send,
+                )
+                self.assertEqual((chosen, acct, out_reply), (["http://127.0.0.1:3392"], "gemini", reply))
 
-            parsed, err = ra.parse_owner_approval(
-                out_reply, expected_owner="B", expected_sha=sha,
-                expected_session_id=sid, require_expected_session_id=True,
-            )
-            self.assertIsNotNone(parsed, err)
-            ok, reason = verify_owner_session_in_sqlite(
-                db, sid, sha, expected_owner="B", expected_approval=parsed, expected_prompt_sha256=p_sha,
-            )
-            self.assertTrue(ok, reason)
-            found = find_verified_owner_session_in_sqlite(
-                db, sha, expected_owner="B", expected_prompt_sha256=p_sha,
-            )
-            self.assertIsNotNone(found)
-            self.assertEqual(found.session_id, sid)
+                parsed, err = ra.parse_owner_approval(
+                    out_reply, expected_owner="B", expected_sha=sha,
+                    expected_session_id=sid, require_expected_session_id=True,
+                )
+                self.assertIsNotNone(parsed, err)
+                ok, reason = verify_owner_session_in_sqlite(
+                    db, sid, sha, expected_owner="B", expected_approval=parsed, expected_prompt_sha256=p_sha,
+                )
+                self.assertTrue(ok, reason)
+                found = find_verified_owner_session_in_sqlite(
+                    db, sha, expected_owner="B", expected_prompt_sha256=p_sha,
+                )
+                self.assertIsNotNone(found)
+                self.assertEqual(found.session_id, sid)
 
-            # Tamper archive -> must Fail-Closed
-            ap = db.parent / "aimba-gemini-receipts" / "archives" / f"reply-{sid}.md"
-            ap.write_text(reply + "tampered", encoding="utf-8")
-            ok_bad, reason_bad = verify_owner_session_in_sqlite(
-                db, sid, sha, expected_owner="B", expected_approval=parsed, expected_prompt_sha256=p_sha,
-            )
-            self.assertFalse(ok_bad)
-            self.assertIn("tampered", reason_bad)
+                # Tamper archive -> must Fail-Closed
+                ap = db.parent / "aimba-gemini-receipts" / "archives" / f"reply-{sid}.md"
+                ap.write_text(reply + "tampered", encoding="utf-8")
+                ok_bad, reason_bad = verify_owner_session_in_sqlite(
+                    db, sid, sha, expected_owner="B", expected_approval=parsed, expected_prompt_sha256=p_sha,
+                )
+                self.assertFalse(ok_bad)
+                self.assertIn("tampered", reason_bad)
 
 
 

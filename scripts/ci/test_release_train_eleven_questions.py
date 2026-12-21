@@ -466,33 +466,42 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
                 )
             con.commit()
             con.close()
+            from scripts.ci.pr_preflight_receipt_reuse_helpers import (
+                attest_test_owner_session_explicit,
+                scoped_owner_hmac_env,
+            )
+            with scoped_owner_hmac_env(Path(td)) as key_path:
+                attest_test_owner_session_explicit(
+                    db, session_id=sid_good, owner="B", release_sha=sha,
+                    prompt=prompt, reply=good_reply, hmac_key_file=key_path,
+                )
 
-            # 1) SQLite verify_owner_session_in_sqlite: bad fails closed, good succeeds
-            ok_bad, r_bad = rte.verify_owner_session_in_sqlite(
-                db, sid_bad, sha, expected_owner="B", expected_approval=bad_ap,
-                comment_body=bad_reply, expected_prompt_sha256=prompt_sha,
-            )
-            self.assertFalse(ok_bad)
-            self.assertIn("11-question", r_bad)
-            ok_good, r_good = rte.verify_owner_session_in_sqlite(
-                db, sid_good, sha, expected_owner="B", expected_approval=good_ap,
-                comment_body=good_reply, expected_prompt_sha256=prompt_sha,
-            )
-            self.assertTrue(ok_good, r_good)
+                # 1) SQLite verify_owner_session_in_sqlite: bad fails closed, good succeeds
+                ok_bad, r_bad = rte.verify_owner_session_in_sqlite(
+                    db, sid_bad, sha, expected_owner="B", expected_approval=bad_ap,
+                    comment_body=bad_reply, expected_prompt_sha256=prompt_sha,
+                )
+                self.assertFalse(ok_bad)
+                self.assertIn("11-question", r_bad)
+                ok_good, r_good = rte.verify_owner_session_in_sqlite(
+                    db, sid_good, sha, expected_owner="B", expected_approval=good_ap,
+                    comment_body=good_reply, expected_prompt_sha256=prompt_sha,
+                )
+                self.assertTrue(ok_good, r_good)
 
-            # 2) SQLite find_verified_owner_session_in_sqlite: latest row missing Q1..Q11 -> Fail-Closed None
-            found_sq = rte.find_verified_owner_session_in_sqlite(
-                db, sha, expected_owner="B", expected_prompt_sha256=prompt_sha,
-            )
-            self.assertIsNone(found_sq)
+                # 2) SQLite find_verified_owner_session_in_sqlite: latest row missing Q1..Q11 -> Fail-Closed None
+                found_sq = rte.find_verified_owner_session_in_sqlite(
+                    db, sha, expected_owner="B", expected_prompt_sha256=prompt_sha,
+                )
+                self.assertIsNone(found_sq)
 
-            # 3) Canonical owner_state _scan_chatgpt_jobs_canonical ignores bad_reply and reuses good_reply
-            reusable = ros.find_reusable_owner_approval_in_receipts(
-                db, release_sha=sha, expected_owner="B", expected_prompt=prompt,
-                owner_prompt_matcher=rte._owner_prompt_matches,
-            )
-            self.assertIsNotNone(reusable)
-            self.assertEqual(reusable[0].session_id, sid_good)
+                # 3) Canonical owner_state _scan_chatgpt_jobs_canonical ignores bad_reply and reuses good_reply
+                reusable = ros.find_reusable_owner_approval_in_receipts(
+                    db, release_sha=sha, expected_owner="B", expected_prompt=prompt,
+                    owner_prompt_matcher=rte._owner_prompt_matches,
+                )
+                self.assertIsNotNone(reusable)
+                self.assertEqual(reusable[0].session_id, sid_good)
 
             # 4) Gemini receipts: write bad receipt under private directory
             r_db = gr.receipts_db_path_for(db)
@@ -504,7 +513,7 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
             os.chmod(db, 0o600)
             gcon = sqlite3.connect(r_db)
             gcon.execute(
-                "CREATE TABLE gemini_owner_receipts ("
+                "CREATE TABLE IF NOT EXISTS gemini_owner_receipts ("
                 "session_id TEXT PRIMARY KEY, prompt_text TEXT, prompt_sha256 TEXT, "
                 "reply_sha256 TEXT, archive_path TEXT, archive_sha256 TEXT, created_at TEXT)"
             )
@@ -515,8 +524,10 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
             g_bad_arch.write_text(g_bad_reply, encoding="utf-8")
             os.chmod(g_bad_arch, 0o600)
             gcon.execute(
-                "INSERT INTO gemini_owner_receipts VALUES (?,?,?,?,?,?,?)",
-                (gsid_bad, prompt, prompt_sha, g_bad_sha, str(g_bad_arch), g_bad_sha, "2026-12-12T02:00:00Z"),
+                "INSERT INTO gemini_owner_receipts "
+                "(session_id,prompt_text,prompt_sha256,reply_sha256,archive_path,archive_sha256,archive_size,provider,model,mode,bridge_url,bridge_chat_id,created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (gsid_bad, prompt, prompt_sha, g_bad_sha, str(g_bad_arch), g_bad_sha, len(g_bad_reply.encode("utf-8")), "gemini", "Neon", "task", "http://127.0.0.1:3391", "c1", "2026-12-12T02:00:00Z"),
             )
             gcon.commit()
             gcon.close()

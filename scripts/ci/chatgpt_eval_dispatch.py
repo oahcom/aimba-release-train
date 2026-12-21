@@ -31,6 +31,7 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 import owner_verdict as _owner_verdict  # noqa: F401 - preload before _drop_privs() while snapshot dir is readable
+import _owner_approval_hmac as _owner_hmac
 from release_train_common import VALID_EVAL_PROVIDERS, make_outcome_unknown_retry_resolver
 from release_train_receipt_ledger import dispatch_gemini_bridge_with_receipt
 
@@ -252,6 +253,8 @@ def _preload_ci_modules_before_drop_privs() -> None:
         import owner_verdict as mod  # noqa: PLC0415
     sys.modules.setdefault("owner_verdict", mod)
     sys.modules.setdefault("scripts.ci.owner_verdict", mod)
+    sys.modules.setdefault("_owner_approval_hmac", _owner_hmac)
+    sys.modules.setdefault("scripts.ci._owner_approval_hmac", _owner_hmac)
 
 
 def _resolve_account(env: dict[str, str]) -> str:
@@ -647,6 +650,14 @@ def _dispatch_with_retry(
             f"hard limit ({prompt_bytes} >= {PROMPT_HARD_BYTE_LIMIT})"
         )
     fixed_cid = (reuse_session_id or "").strip()
+    db_path = Path(getattr(client, "database_path", DB_PATH) or DB_PATH)
+
+    def _record_owner_attestation(cid: str, acct: str, reply_text: str) -> None:
+        _owner_hmac.maybe_record_owner_approval_attestation_from_dispatch(
+            db_path, session_id=cid, prompt=prompt, reply=reply_text,
+            provider=acct, env=env, allow_missing_session_db=True,
+        )
+
     gemini_result = _try_gemini_primary(
         client,
         prompt,
@@ -658,6 +669,7 @@ def _dispatch_with_retry(
         retryable_backoff_seconds=retryable_backoff_seconds,
     )
     if gemini_result is not None:
+        _record_owner_attestation(*gemini_result)
         return gemini_result
 
     retries = (
@@ -707,6 +719,7 @@ def _dispatch_with_retry(
                 poll_job_fn=_poll_job, read_reply_fn=_read_full_last_assistant_message,
                 sleep_fn=sleep_fn,
             )
+            _record_owner_attestation(cid, acct, reply_text)
             return cid, acct, reply_text
         except _OutcomeUnknownError as exc:
             if attempt >= effective_retries:
