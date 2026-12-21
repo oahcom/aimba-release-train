@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from contextlib import redirect_stderr
 from pathlib import Path
 
@@ -250,6 +251,113 @@ class TestPrecutoffSupersedesSkip(unittest.TestCase):
                 set(),
             )
 
+
+    def test_non_first_parent_merge_side_branch_supersedes_not_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _init_repo(tmp)
+            _git(tmp, "checkout", "-b", "release/2026-12-21")
+            target_sha = _commit(tmp, "target.txt", "v1\n", "feat: target commit", "2026-12-20T09:00:00Z")
+
+            _git(tmp, "checkout", "main")
+            _git(tmp, "checkout", "-b", "side-feat")
+            side_sha = _commit(
+                tmp,
+                "side.txt",
+                "side\n",
+                f"fix: side branch supersedes\n\nAimba-Supersedes-Commit: {target_sha}\n",
+                "2026-12-20T12:00:00Z",
+            )
+
+            _git(tmp, "checkout", "main")
+            _commit(tmp, "main_only.txt", "main\n", "chore: diverge main", "2026-12-20T12:05:00Z")
+            _git(
+                tmp,
+                "merge",
+                "--no-ff",
+                "side-feat",
+                "-m",
+                "merge: bring side-feat",
+                env_extra={
+                    "GIT_AUTHOR_DATE": "2026-12-20T12:10:00Z",
+                    "GIT_COMMITTER_DATE": "2026-12-20T12:10:00Z",
+                },
+            )
+            main_head = _git(tmp, "rev-parse", "HEAD").lower()
+            first_parents = _git(tmp, "rev-list", "--first-parent", main_head).splitlines()
+            all_ancestors = _git(tmp, "rev-list", main_head).splitlines()
+            self.assertNotIn(side_sha, first_parents)
+            self.assertIn(side_sha, all_ancestors)
+
+            skipped = find_precutoff_superseded_shas_on_main(
+                tmp,
+                main_head,
+                candidate_shas={target_sha},
+                cutoff_utc=CUTOFF,
+            )
+            self.assertEqual(skipped, set())
+            replayed = _find_already_replayed_shas(
+                _FakeGH(),
+                tmp,
+                main_head,
+                target_sha,
+                candidate_shas={target_sha},
+                raw_commit_shas=[target_sha],
+            )
+            self.assertNotIn(target_sha, replayed)
+
+    def test_subprocess_errors_and_non_utf8_bytes_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _init_repo(tmp)
+            valid_target = "7" * 40
+            _commit(
+                tmp,
+                "valid.txt",
+                "ok\n",
+                f"fix: valid precutoff\n\nAimba-Supersedes-Commit: {valid_target}\n",
+                "2026-12-20T11:00:00Z",
+            )
+            tree_sha = _git(tmp, "rev-parse", "HEAD^{tree}")
+            parent_sha = _git(tmp, "rev-parse", "HEAD")
+            env = dict(os.environ)
+            env.update({
+                "GIT_AUTHOR_DATE": "2026-12-20T11:05:00Z",
+                "GIT_COMMITTER_DATE": "2026-12-20T11:05:00Z",
+            })
+            bad_commit = subprocess.run(
+                ["git", "commit-tree", tree_sha, "-p", parent_sha],
+                input=b"chore: raw non-utf8 \xff\xfe\x80 bytes\n",
+                cwd=tmp,
+                env=env,
+                check=True,
+                capture_output=True,
+            ).stdout.decode("ascii").strip().lower()
+            _git(tmp, "reset", "--hard", bad_commit)
+
+            # Non-UTF-8 bytes in another commit must not raise and must still parse valid commits
+            skipped = find_precutoff_superseded_shas_on_main(
+                tmp,
+                bad_commit,
+                candidate_shas={valid_target},
+                cutoff_utc=CUTOFF,
+            )
+            self.assertEqual(skipped, {valid_target})
+
+            # TimeoutExpired, OSError, and UnicodeDecodeError must all fail closed cleanly
+            for exc in (
+                subprocess.TimeoutExpired(cmd=["git", "log"], timeout=60),
+                OSError("git unavailable"),
+                UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+            ):
+                with mock.patch("scripts.ci._release_train_attestation_helpers.subprocess.run", side_effect=exc):
+                    self.assertEqual(
+                        find_precutoff_superseded_shas_on_main(
+                            tmp,
+                            bad_commit,
+                            candidate_shas={valid_target},
+                            cutoff_utc=CUTOFF,
+                        ),
+                        set(),
+                    )
 
 if __name__ == "__main__":
     unittest.main()

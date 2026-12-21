@@ -223,11 +223,7 @@ def parse_supersedes_commit_refs(carrier: Any) -> frozenset[str]:
 
 
 def _extract_main_verified_commit_refs(message: Optional[str]) -> frozenset[str]:
-    return (
-        parse_retroactive_attestation_commits(message)
-        | parse_supersedes_commit_refs(message)
-        | parse_combine_with_commit_refs(message)
-    ) if isinstance(message, str) and message else frozenset()
+    return (parse_retroactive_attestation_commits(message) | parse_supersedes_commit_refs(message) | parse_combine_with_commit_refs(message)) if isinstance(message, str) and message else frozenset()
 
 
 def _compute_git_patch_id(repo_dir: str, commit_sha: str) -> Optional[str]:
@@ -262,12 +258,7 @@ def _matching_replayed_sources(u_sha: str, m_sha: str, repo_dir: str, replayed_p
     m_pid = patch_cache.setdefault(m_sha, _compute_git_patch_id(repo_dir, m_sha))
     if not m_pid:
         return []
-    return [
-        s_sha for s_sha in replayed_pool
-        if _is_strict_git_ancestor(repo_dir, u_sha, s_sha)
-        and u_sha in _extract_main_verified_commit_refs(_read_git_commit_message(repo_dir, s_sha))
-        and patch_cache.setdefault(s_sha, _compute_git_patch_id(repo_dir, s_sha)) == m_pid
-    ]
+    return [s_sha for s_sha in replayed_pool if _is_strict_git_ancestor(repo_dir, u_sha, s_sha) and u_sha in _extract_main_verified_commit_refs(_read_git_commit_message(repo_dir, s_sha)) and patch_cache.setdefault(s_sha, _compute_git_patch_id(repo_dir, s_sha)) == m_pid]
 
 
 def _verify_promoted_source_pr(s_sha: str, repo_dir: str, audit_commit_fn: Callable[[Dict[str, Any]], List[Dict[str, Any]]]) -> Optional[int]:
@@ -295,82 +286,50 @@ def skip_bare_commits_superseded_on_main(unverified: Sequence[Dict[str, Any]], *
         if rec.get("metadata_validation_error") or rec.get("structural_skip") or rec.get("pr_number") is not None or rec.get("confirmed_bare_commit") is not True or not is_hex40(u_sha):
             remaining.append(rec)
             continue
-        matched = next(
-            ((pr, s_sha, m_sha) for m_sha in _find_main_commits_mentioning_sha(repo_dir, norm_main, u_sha) if u_sha in _extract_main_verified_commit_refs(_read_git_commit_message(repo_dir, m_sha)) for s_sha in _matching_replayed_sources(u_sha, m_sha, repo_dir, replayed_pool, patch_cache) if (pr := _verify_promoted_source_pr(s_sha, repo_dir, audit_commit_fn)) is not None),
-            None,
-        )
+        matched = next(((pr, s_sha, m_sha) for m_sha in _find_main_commits_mentioning_sha(repo_dir, norm_main, u_sha) if u_sha in _extract_main_verified_commit_refs(_read_git_commit_message(repo_dir, m_sha)) for s_sha in _matching_replayed_sources(u_sha, m_sha, repo_dir, replayed_pool, patch_cache) if (pr := _verify_promoted_source_pr(s_sha, repo_dir, audit_commit_fn)) is not None), None)
         if matched is None:
             remaining.append(rec)
             continue
         print(f"INFO: skipping bare commit {u_sha[:12]} already superseded/attested on main by verified PR #{matched[0]} ({matched[1][:12]} -> {matched[2][:12]})", file=sys.stderr)
     return remaining
-def find_precutoff_superseded_shas_on_main(
-    repo_dir: str,
-    main_sha: str,
-    *,
-    candidate_shas: Optional[Sequence[str] | set[str]] = None,
-    already_replayed_shas: Optional[Sequence[str] | set[str]] = None,
-    max_commits: int = 500,
-    cutoff_utc: Optional[str] = None,
-) -> set[str]:
+def _normalize_hex40_set(values: Optional[Sequence[str] | set[str]]) -> set[str]:
+    return {s for raw in (values or ()) if is_hex40(s := str(raw or "").strip().lower())}
+
+
+def _parse_precutoff_supersedes_record(record: str, cutoff_utc: Optional[str]) -> Optional[Tuple[str, str, frozenset[str]]]:
+    parts = record.split("\x1f", 2)
+    if len(parts) != 3:
+        return None
+    m_sha, committer_ts, body = parts[0].strip().lower(), parts[1].strip(), parts[2]
+    refs = parse_supersedes_commit_refs(body) if is_hex40(m_sha) else frozenset()
+    return None if (not refs or is_supersedes_disallowed(committer_ts, cutoff_utc=cutoff_utc)[0]) else (m_sha, committer_ts, refs)
+
+
+def find_precutoff_superseded_shas_on_main(repo_dir: str, main_sha: str, *, candidate_shas: Optional[Sequence[str] | set[str]] = None, already_replayed_shas: Optional[Sequence[str] | set[str]] = None, max_commits: int = 500, cutoff_utc: Optional[str] = None) -> set[str]:
     """Scan main first-parent history for strictly pre-cutoff Aimba-Supersedes-Commit refs (Fail-Closed)."""
     norm_main = str(main_sha or "").strip()
-    if (
-        not repo_dir
-        or not norm_main
-        or norm_main.startswith("-")
-        or isinstance(max_commits, bool)
-        or not isinstance(max_commits, int)
-        or max_commits <= 0
-    ):
+    if not repo_dir or not norm_main or norm_main.startswith("-") or not is_positive_int(max_commits):
         return set()
-    candidates: Optional[set[str]] = None
-    if candidate_shas is not None:
-        candidates = {s for raw in candidate_shas if is_hex40(s := str(raw or "").strip().lower())}
-        if not candidates:
-            return set()
-    existing = {s for raw in (already_replayed_shas or ()) if is_hex40(s := str(raw or "").strip().lower())}
+    candidates = None if candidate_shas is None else _normalize_hex40_set(candidate_shas)
+    if candidate_shas is not None and not candidates:
+        return set()
+    seen = _normalize_hex40_set(already_replayed_shas)
     try:
-        proc = subprocess.run(
-            ["git", "log", "--first-parent", f"-n{max_commits}", "--format=%H%x1f%cI%x1f%B%x1e", norm_main],
-            cwd=repo_dir,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=60,
-        )
-    except (subprocess.TimeoutExpired, OSError):
+        proc = subprocess.run(["git", "log", "--first-parent", f"-n{max_commits}", "--format=%H%x1f%cI%x1f%B%x1e", norm_main], cwd=repo_dir, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=60)
+    except (subprocess.TimeoutExpired, OSError, UnicodeDecodeError):
         return set()
     if proc.returncode != 0 or not proc.stdout:
         return set()
     found: set[str] = set()
     for record in proc.stdout.split("\x1e"):
-        if not record.strip():
+        parsed = _parse_precutoff_supersedes_record(record, cutoff_utc)
+        if parsed is None:
             continue
-        parts = record.split("\x1f", 2)
-        if len(parts) != 3:
-            continue
-        m_sha = parts[0].strip().lower()
-        committer_ts = parts[1].strip()
-        body = parts[2]
-        if not is_hex40(m_sha):
-            continue
-        refs = parse_supersedes_commit_refs(body)
-        if not refs:
-            continue
-        disallowed, _reason = is_supersedes_disallowed(committer_ts, cutoff_utc=cutoff_utc)
-        if disallowed:
-            continue
+        m_sha, committer_ts, refs = parsed
         for target_sha in sorted(refs):
-            if candidates is not None and target_sha not in candidates:
+            if (candidates is not None and target_sha not in candidates) or target_sha in seen:
                 continue
-            if target_sha in existing or target_sha in found:
-                continue
+            seen.add(target_sha)
             found.add(target_sha)
-            print(
-                f"[release-train] event=skip_precutoff_superseded_commit "
-                f"reason=main_precutoff_supersedes target_sha={target_sha} "
-                f"main_commit={m_sha} committer_ts={committer_ts}",
-                file=sys.stderr,
-            )
+            print(f"[release-train] event=skip_precutoff_superseded_commit reason=main_precutoff_supersedes target_sha={target_sha} main_commit={m_sha} committer_ts={committer_ts}", file=sys.stderr)
     return found

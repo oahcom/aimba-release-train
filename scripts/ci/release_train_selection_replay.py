@@ -18,36 +18,10 @@ sys.modules.setdefault("scripts.ci.release_train_selection_replay", sys.modules[
 
 try:
     from scripts.ci.release_train_common import is_positive_int
-    from scripts.ci._release_train_attested_replay import (
-        _can_bridge_already_replayed_commits,
-        _invoke_run_audit_with_tail,
-        build_tail_supersedes_provider,
-        filter_remaining_isolated,
-        prepare_staging_attested_batch,
-        resolve_staging_integration_ref,
-        rollback_unpaired_replayed_commits,
-        split_blocked_attestor_ledger,
-        split_structural_skips,
-        log_staging_batch_summary as _log_staging_batch_summary,
-        resolve_replay_max,
-        truncate_prepared_batch,
-    )
+    from scripts.ci._release_train_attested_replay import _can_bridge_already_replayed_commits, _invoke_run_audit_with_tail, build_tail_supersedes_provider, filter_remaining_isolated, log_staging_batch_summary as _log_staging_batch_summary, prepare_staging_attested_batch, resolve_replay_max, resolve_staging_integration_ref, rollback_unpaired_replayed_commits, split_blocked_attestor_ledger, split_structural_skips, truncate_prepared_batch
 except ImportError:  # pragma: no cover
     from release_train_common import is_positive_int  # type: ignore[no-redef]
-    from _release_train_attested_replay import (  # type: ignore[no-redef]
-        _can_bridge_already_replayed_commits,
-        _invoke_run_audit_with_tail,
-        build_tail_supersedes_provider,
-        filter_remaining_isolated,
-        prepare_staging_attested_batch,
-        resolve_staging_integration_ref,
-        rollback_unpaired_replayed_commits,
-        split_blocked_attestor_ledger,
-        split_structural_skips,
-        log_staging_batch_summary as _log_staging_batch_summary,
-        resolve_replay_max,
-        truncate_prepared_batch,
-    )
+    from _release_train_attested_replay import _can_bridge_already_replayed_commits, _invoke_run_audit_with_tail, build_tail_supersedes_provider, filter_remaining_isolated, log_staging_batch_summary as _log_staging_batch_summary, prepare_staging_attested_batch, resolve_replay_max, resolve_staging_integration_ref, rollback_unpaired_replayed_commits, split_blocked_attestor_ledger, split_structural_skips, truncate_prepared_batch  # type: ignore[no-redef]
 
 try:
     from scripts.ci._release_train_attestation_helpers import find_precutoff_superseded_shas_on_main
@@ -64,17 +38,8 @@ except ImportError:  # pragma: no cover
 
 from release_train_common import IntegrationLookupCache, extract_pr_comment_bodies
 from release_train_evidence import normalize_timestamp_field
-from release_train_issue_close import (
-    _parse_closing_issue_refs,
-    make_github_issue_verifier,
-    verify_pr_issue_binding,
-)
-from release_train_integration import (
-    IntegrationAuditBlockedError,
-    _parse_release_branch_date,
-    _zero_diff_bridge_release_parent,
-    extract_pr_numbers_from_commits,
-)
+from release_train_issue_close import _parse_closing_issue_refs, make_github_issue_verifier, verify_pr_issue_binding
+from release_train_integration import IntegrationAuditBlockedError, _parse_release_branch_date, _zero_diff_bridge_release_parent, extract_pr_numbers_from_commits
 
 _CHERRY_PICK_FOOTER_RE = re.compile(r"(?m)^\(cherry picked from commit ([0-9a-f]{40})\)$")
 
@@ -82,13 +47,7 @@ _CHERRY_PICK_FOOTER_RE = re.compile(r"(?m)^\(cherry picked from commit ([0-9a-f]
 class _ReleaseBaseResolver:
     """Cached ancestor verification and earlier-branch enumeration for release branches."""
 
-    def __init__(
-        self,
-        gh: Any,
-        tmpdir: str,
-        today_branch: str,
-        fetch_release_branch_fn: Callable[..., str],
-    ) -> None:
+    def __init__(self, gh: Any, tmpdir: str, today_branch: str, fetch_release_branch_fn: Callable[..., str]) -> None:
         self._gh = gh
         self._tmpdir = tmpdir
         self._today_branch = today_branch
@@ -148,15 +107,7 @@ class _ReleaseBaseResolver:
         return self._earlier_bases_cache
 
 
-def _collect_raw_integration_commits(
-    gh: Any,
-    tmpdir: str,
-    main_sha: str,
-    today_branch: str,
-    integration_ref: str,
-    lookup_cache: IntegrationLookupCache,
-    base_resolver: _ReleaseBaseResolver,
-) -> Tuple[List[str], bool]:
+def _collect_raw_integration_commits(gh: Any, tmpdir: str, main_sha: str, today_branch: str, integration_ref: str, lookup_cache: IntegrationLookupCache, base_resolver: _ReleaseBaseResolver) -> Tuple[List[str], bool]:
     """Collect first-parent commits on integration_ref since main_sha, expanding zero-diff bridges.
 
     Nested zero-diff bridges are expanded recursively: a bridge carries an earlier release branch's
@@ -207,30 +158,15 @@ def _collect_raw_integration_commits(
     return raw_commit_shas, bridge_expanded
 
 
-def _find_already_replayed_shas(
-    gh: Any,
-    tmpdir: str,
-    main_sha: str,
-    mb_target: str,
-    *,
-    candidate_shas: Optional[set[str]] = None,
-    raw_commit_shas: Optional[Sequence[str]] = None,
-) -> set[str]:
+def _find_already_replayed_shas(gh: Any, tmpdir: str, main_sha: str, mb_target: str, *, candidate_shas: Optional[set[str]] = None, raw_commit_shas: Optional[Sequence[str]] = None) -> set[str]:
     """Identify original commit SHAs already replayed verbatim or squash-covered onto main_sha."""
     already_replayed_shas: set[str] = set()
     if raw_commit_shas:
-        tree_prefix_shas = _find_tree_equivalent_squash_prefix_shas(
-            tmpdir, main_sha, raw_commit_shas,
-        )
-        already_replayed_shas.update(
-            sha for sha in tree_prefix_shas if candidate_shas is None or sha in candidate_shas
-        )
+        tree_prefix_shas = _find_tree_equivalent_squash_prefix_shas(tmpdir, main_sha, raw_commit_shas)
+        already_replayed_shas.update(sha for sha in tree_prefix_shas if candidate_shas is None or sha in candidate_shas)
     merge_base = gh._run(["git", "merge-base", main_sha, mb_target], cwd=tmpdir).strip()
     if merge_base != main_sha:
-        main_replay_shas = gh._run(
-            ["git", "rev-list", "--first-parent", f"{merge_base}..{main_sha}"],
-            cwd=tmpdir,
-        ).splitlines()
+        main_replay_shas = gh._run(["git", "rev-list", "--first-parent", f"{merge_base}..{main_sha}"], cwd=tmpdir).splitlines()
         patch_ids: Dict[str, str] = {}
         for replayed_sha in main_replay_shas:
             message = gh._run(["git", "show", "-s", "--format=%B", replayed_sha], cwd=tmpdir)
@@ -246,16 +182,7 @@ def _find_already_replayed_shas(
     return already_replayed_shas
 
 
-def _verify_partial_batch_boundary(
-    gh: Any,
-    tmpdir: str,
-    main_sha: str,
-    cut_sha: str,
-    raw_commit_shas: Sequence[str],
-    commit_shas: Sequence[str],
-    already_replayed_shas: set[str],
-    is_bridge: Optional[Callable[[str], bool]] = None,
-) -> None:
+def _verify_partial_batch_boundary(gh: Any, tmpdir: str, main_sha: str, cut_sha: str, raw_commit_shas: Sequence[str], commit_shas: Sequence[str], already_replayed_shas: set[str], is_bridge: Optional[Callable[[str], bool]] = None) -> None:
     """Fail-Closed check that first-parent commit count up to cut_sha matches audited + replayed + structural prefix."""
     first_parent_count = gh._run(
         ["git", "rev-list", "--first-parent", "--count", f"{main_sha}..{cut_sha}"],
