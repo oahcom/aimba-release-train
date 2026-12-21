@@ -18,7 +18,7 @@ from _release_train_issue_bundle import (
     collect_expected_atomic_units,
     find_same_issue_bundle_reconciler,
 )
-from release_train_convergence import enforce_replayed_pair_atomicity
+from _release_train_attested_replay import enforce_replayed_pair_atomicity
 from release_train_git_utils import (
     _try_reconcile_cherry_pick_conflict,
     replay_verified_commits,
