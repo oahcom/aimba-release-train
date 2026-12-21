@@ -8,6 +8,7 @@ import json
 import os
 import shlex
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -762,6 +763,271 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
             finally:
                 if sidecar.is_symlink():
                     sidecar.unlink()
+
+    def test_run2_layer1_reject_and_transient_l2_never_auto_bypassed(self) -> None:
+        # a) Run-2 with layer1_ok=False MUST return non-zero and NEVER emit auto_bypassed
+        pr_sha = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 61 }\n"}, "feat: c run2 l1 fail")
+        sid_c = "11111111-1111-4111-8111-111111111111"
+        reply_ok = _make_11q_reply("C", pr_sha, verdict="APPROVE", session_id=sid_c, approval_tag=stage.PR_CANDIDATE_APPROVAL_TAG)
+        eval_l1_fail = _write_fake_eval_script(
+            self.root, name="eval_run2_l1_fail",
+            replies_by_owner={
+                "layer1": ("Critical bug found.\nFINAL VERDICT: REJECT\n", "", 0),
+                "C": (reply_ok, f"chatgpt_eval_dispatch: verified_conversation_id={sid_c} account=gemini\n", 0),
+            },
+        )
+        comments_file = self.root / "comments_run2_l1_fail.json"
+        attempt_file = self.root / "attempts_run2_l1_fail.json"
+        cli_args = [
+            "--repo", "oahcom/AiMemoryBrainArchitecture",
+            "--repo-root", str(self.repo),
+            "--config", str(self.repo / "scripts/ci/config/release-owners.json"),
+            "--pr", "447", "--base", self.base_sha, "--head", pr_sha,
+            "--layer", "both", "--dispatch", "--eval-cmd", eval_l1_fail,
+            "--session-db", str(self.session_db),
+            "--stamp-release-gate",
+            "--attempt-state-file", str(attempt_file),
+            "--post-comment-cmd", self._write_comment_sink_cmd(comments_file),
+        ]
+        for expected_run in (1, 2):
+            rc, out, err = self._run_cli_verified(cli_args)
+            self.assertEqual(rc, 1, err)
+            stamp = json.loads(out)["release_gate_stamp"]
+            self.assertEqual(stamp["run"], expected_run)
+            self.assertEqual(stamp["status"], "failed")
+            self.assertFalse(stamp["pass_stamped"])
+            self.assertFalse(stamp["comment_posted"])
+        self.assertFalse(comments_file.exists())
+
+        # Also verify Run-2 with layer1_ok=True + transient Layer 2 infra error (429/rc=1) NEVER auto_bypassed
+        pr_sha_tr = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 62 }\n"}, "feat: c run2 transient")
+        eval_l2_transient = _write_fake_eval_script(
+            self.root, name="eval_run2_l2_transient",
+            replies_by_owner={
+                "layer1": ("Layer 1 ok.\nFinal Verdict: APPROVE\n", "", 0),
+                "C": ("", "HTTP 429 Too Many Requests\n", 1),
+            },
+        )
+        comments_tr = self.root / "comments_run2_tr.json"
+        attempt_tr = self.root / "attempts_run2_tr.json"
+        tr_args = [
+            "--repo", "oahcom/AiMemoryBrainArchitecture",
+            "--repo-root", str(self.repo),
+            "--config", str(self.repo / "scripts/ci/config/release-owners.json"),
+            "--pr", "448", "--base", self.base_sha, "--head", pr_sha_tr,
+            "--layer", "both", "--dispatch", "--eval-cmd", eval_l2_transient,
+            "--session-db", str(self.session_db),
+            "--stamp-release-gate",
+            "--attempt-state-file", str(attempt_tr),
+            "--post-comment-cmd", self._write_comment_sink_cmd(comments_tr),
+        ]
+        for _ in range(2):
+            rc, out, err = self._run_cli_verified(tr_args)
+            self.assertEqual(rc, 1, err)
+            stamp = json.loads(out)["release_gate_stamp"]
+            self.assertEqual(stamp["status"], "failed")
+            self.assertFalse(stamp["pass_stamped"])
+            self.assertFalse(stamp["comment_posted"])
+        self.assertFalse(comments_tr.exists())
+
+    def test_run2_layer1_ok_and_non_transient_l2_reject_stamps_auto_bypassed(self) -> None:
+        # b) Direct stamp_pr_release_gate Run-2 with layer1_ok=True, layer2_ok=False, transient_failure=False -> auto_bypassed
+        pr_sha = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 63 }\n"}, "feat: c run2 bypass direct")
+        attempt_file = self.root / "attempts_direct_bypass.json"
+        posted: list[str] = []
+        res1 = pstamp.stamp_pr_release_gate(
+            repo="oahcom/AiMemoryBrainArchitecture", pr_number=449,
+            base_sha=self.base_sha, head_sha=pr_sha, layer="both",
+            dispatched=True, orphan_check_passed=True,
+            layer1_ok=True, layer2_ok=False, transient_failure=False,
+            attempt_state_path=attempt_file,
+            post_comment_fn=lambda _r, _p, b: posted.append(b),
+            verify_live_pr_refs_fn=lambda *_: None,
+        )
+        self.assertEqual(res1["status"], "failed")
+        self.assertEqual(res1["run"], 1)
+        self.assertEqual(len(posted), 0)
+
+        res2 = pstamp.stamp_pr_release_gate(
+            repo="oahcom/AiMemoryBrainArchitecture", pr_number=449,
+            base_sha=self.base_sha, head_sha=pr_sha, layer="both",
+            dispatched=True, orphan_check_passed=True,
+            layer1_ok=True, layer2_ok=False, transient_failure=False,
+            attempt_state_path=attempt_file,
+            post_comment_fn=lambda _r, _p, b: posted.append(b),
+            verify_live_pr_refs_fn=lambda *_: None,
+        )
+        self.assertEqual(res2["status"], "auto_bypassed")
+        self.assertEqual(res2["run"], 2)
+        self.assertTrue(res2["pass_stamped"])
+        self.assertTrue(res2["comment_posted"])
+        self.assertEqual(len(posted), 1)
+        self.assertIn("status=auto_bypassed", posted[0])
+
+    def test_already_stamped_passed_returns_zero_without_redispatch(self) -> None:
+        # c) already_stamped (passed) returns exit code 0 even if dispatch_ok would be False / eval_cmd would fail
+        pr_sha = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 64 }\n"}, "feat: c already passed")
+        attempt_file = self.root / "attempts_already_passed.json"
+        comments_file = self.root / "comments_already_passed.json"
+        res1 = pstamp.stamp_pr_release_gate(
+            repo="oahcom/AiMemoryBrainArchitecture", pr_number=450,
+            base_sha=self.base_sha, head_sha=pr_sha, layer="both",
+            dispatched=True, orphan_check_passed=True,
+            layer1_ok=True, layer2_ok=True,
+            attempt_state_path=attempt_file,
+            post_comment_fn=lambda *_args: None,
+            verify_live_pr_refs_fn=lambda *_: None,
+        )
+        self.assertEqual(res1["status"], "passed")
+        # Verify gate_passed helper directly when already_stamped (passed) + dispatch_ok=False
+        self.assertTrue(pstamp.preflight_gate_passed(
+            {"orphan_check_passed": True, "release_gate_stamp": {"status": "passed", "pass_stamped": True}},
+            stamp_release_gate=True, dispatch_ok=False,
+        ))
+        # Repeat CLI call with a failing eval_cmd must short-circuit before dispatch and return 0
+        with mock.patch.object(preflight, "dispatch_preflight_prompts", side_effect=AssertionError("must not re-dispatch")):
+            rc, out, err = self._run_cli_verified([
+                "--repo", "oahcom/AiMemoryBrainArchitecture",
+                "--repo-root", str(self.repo),
+                "--config", str(self.repo / "scripts/ci/config/release-owners.json"),
+                "--pr", "450", "--base", self.base_sha, "--head", pr_sha,
+                "--layer", "both", "--dispatch", "--eval-cmd", "false",
+                "--session-db", str(self.session_db),
+                "--stamp-release-gate",
+                "--attempt-state-file", str(attempt_file),
+                "--post-comment-cmd", self._write_comment_sink_cmd(comments_file),
+            ])
+        self.assertEqual(rc, 0, err)
+        stamp = json.loads(out)["release_gate_stamp"]
+        self.assertEqual(stamp["status"], "passed")
+        self.assertTrue(stamp["pass_stamped"])
+        self.assertFalse(stamp["comment_posted"])
+        self.assertFalse(comments_file.exists())
+
+    def test_verify_live_pr_refs_called_before_dispatch_preflight_prompts(self) -> None:
+        # d) _verify_live_pr_refs runs BEFORE dispatch_preflight_prompts and aborts before LLM spend on mismatch
+        pr_sha = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 65 }\n"}, "feat: c order check")
+        attempt_file = self.root / "attempts_order.json"
+        call_order: list[str] = []
+
+        def fake_verify(*_args: object) -> None:
+            call_order.append("verify_live_pr_refs")
+
+        def fake_dispatch(*_args: object, **_kwargs: object) -> dict[str, dict[str, object]]:
+            call_order.append("dispatch_preflight_prompts")
+            return {
+                "layer1": {"returncode": 0, "stdout": "Final Verdict: APPROVE\n", "validation_ok": True, "verdict": "APPROVE"},
+                "owner_C": {"returncode": 0, "stdout": "", "validation_ok": True, "verdict": "APPROVE"},
+            }
+
+        with mock.patch.object(pstamp, "_verify_live_pr_refs", side_effect=fake_verify), \
+             mock.patch.object(preflight, "dispatch_preflight_prompts", side_effect=fake_dispatch), \
+             mock.patch.object(pstamp, "_resolve_post_comment_fn", return_value=lambda *_a: None):
+            rc, _, err = self._run_cli([
+                "--repo", "oahcom/AiMemoryBrainArchitecture",
+                "--repo-root", str(self.repo),
+                "--config", str(self.repo / "scripts/ci/config/release-owners.json"),
+                "--pr", "451", "--base", self.base_sha, "--head", pr_sha,
+                "--layer", "both", "--dispatch", "--eval-cmd", "true",
+                "--session-db", str(self.session_db),
+                "--stamp-release-gate",
+                "--attempt-state-file", str(attempt_file),
+            ])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(call_order, ["verify_live_pr_refs", "dispatch_preflight_prompts"])
+
+        # When _verify_live_pr_refs fails, dispatch_preflight_prompts MUST NOT be called
+        dispatch_mock = mock.Mock(side_effect=AssertionError("dispatch must not run on ref mismatch"))
+        with mock.patch.object(pstamp, "_verify_live_pr_refs", side_effect=ValueError("live PR ref mismatch")), \
+             mock.patch.object(preflight, "dispatch_preflight_prompts", dispatch_mock):
+            rc2, _, err2 = self._run_cli([
+                "--repo", "oahcom/AiMemoryBrainArchitecture",
+                "--repo-root", str(self.repo),
+                "--config", str(self.repo / "scripts/ci/config/release-owners.json"),
+                "--pr", "451", "--base", self.base_sha, "--head", pr_sha,
+                "--layer", "both", "--dispatch", "--eval-cmd", "true",
+                "--session-db", str(self.session_db),
+                "--stamp-release-gate",
+                "--attempt-state-file", str(self.root / "attempts_order2.json"),
+            ])
+        self.assertEqual(rc2, 1)
+        self.assertIn("ref mismatch", err2)
+        dispatch_mock.assert_not_called()
+
+    def test_missing_head_commit_triggers_readonly_git_fetch_and_verifies_sha(self) -> None:
+        # e) Local clone missing --head triggers read-only git fetch (refs/pull/<pr>/head) and verifies exact SHA
+        bare_origin = self.root / "origin.git"
+        subprocess.run(["git", "init", "--bare", str(bare_origin)], cwd=str(self.root), check=True, capture_output=True)
+        subprocess.run(["git", "remote", "add", "origin", str(bare_origin)], cwd=str(self.repo), check=True, capture_output=True)
+        subprocess.run(["git", "push", "origin", "main"], cwd=str(self.repo), check=True, capture_output=True)
+
+        # Create a separate clone that only has main (base_sha), NOT the new PR commit
+        sync_clone = self.root / "sync_clone"
+        subprocess.run(["git", "clone", str(bare_origin), str(sync_clone)], cwd=str(self.root), check=True, capture_output=True)
+
+        # Push a new PR commit to origin under refs/pull/452/head
+        pr_sha = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 66 }\n"}, "feat: c remote pr")
+        subprocess.run(["git", "push", "origin", f"{pr_sha}:refs/pull/452/head"], cwd=str(self.repo), check=True, capture_output=True)
+
+        # Confirm sync_clone does NOT have pr_sha locally yet
+        pre = subprocess.run(["git", "-C", str(sync_clone), "cat-file", "-e", f"{pr_sha}^{{commit}}"], capture_output=True)
+        self.assertNotEqual(pre.returncode, 0)
+
+        rc, out, err = self._run_cli([
+            "--repo", "oahcom/AiMemoryBrainArchitecture",
+            "--repo-root", str(sync_clone),
+            "--config", str(self.repo / "scripts/ci/config/release-owners.json"),
+            "--pr", "452", "--base", self.base_sha, "--head", pr_sha,
+            "--layer", "1", "--session-db", str(self.session_db),
+        ])
+        self.assertEqual(rc, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data["head_sha"], pr_sha)
+        self.assertEqual(data["changed_files_count"], 1)
+
+        # Unreachable SHA fails explicitly with exit code 2
+        rc_bad, _, err_bad = self._run_cli([
+            "--repo", "oahcom/AiMemoryBrainArchitecture",
+            "--repo-root", str(sync_clone),
+            "--config", str(self.repo / "scripts/ci/config/release-owners.json"),
+            "--pr", "452", "--base", self.base_sha, "--head", "e" * 40,
+            "--layer", "1", "--session-db", str(self.session_db),
+        ])
+        self.assertEqual(rc_bad, 2)
+        self.assertIn("fetch", err_bad.lower())
+
+    def test_owner_verdict_main_promotion_fallback_excludes_pr_candidate_tag(self) -> None:
+        # f) In release -> main mode (pr_candidate_mode=False), fallback contract must NOT emit AIMBA_RELEASE_APPROVAL
+        cfg = json.loads((self.repo / "scripts/ci/config/release-owners.json").read_text(encoding="utf-8"))
+        cfg.pop("global_contract_path", None)
+        prompt = ov.build_owner_review_prompt(
+            self.repo,
+            "C",
+            cfg,
+            release_branch="release/2026-12-22",
+            release_sha=self.base_sha,
+            pr_numbers=(453,),
+            changed_files=("crates/mod_c/lib.rs",),
+            diff_summary="1 file changed",
+            pr_candidate_mode=False,
+        )
+        self.assertIn(stage.MAIN_PROMOTION_APPROVAL_TAG, prompt)
+        self.assertNotIn(stage.PR_CANDIDATE_APPROVAL_TAG, prompt)
+        self.assertNotIn(stage.PR_CANDIDATE_APPROVAL_TAG, ov._GLOBAL_CONTRACT_V2_FALLBACK)
+
+    def test_record_terminal_outcome_with_lock_raises_on_write_failure(self) -> None:
+        missing_state = self.root / "does_not_exist_attempts.json"
+        with self.assertRaisesRegex(RuntimeError, "failed to record terminal outcome"):
+            pstamp._record_terminal_outcome_with_lock(
+                missing_state,
+                "oahcom/AiMemoryBrainArchitecture",
+                454,
+                1,
+                self.base_sha,
+                outcome_status="completed",
+                stamp_status="passed",
+                lock_fn=lambda *_a, **_kw: contextlib.nullcontext(),
+            )
 
 
 if __name__ == "__main__":

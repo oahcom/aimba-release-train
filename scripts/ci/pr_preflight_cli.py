@@ -160,6 +160,8 @@ def _validate_and_resolve_commit_ref(
     *,
     label: str,
     allow_raw_hex40: bool = False,
+    allow_fetch: bool = False,
+    pr_number: int | None = None,
     deadline_monotonic: float | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
 ) -> str:
@@ -183,6 +185,11 @@ def _validate_and_resolve_commit_ref(
         raise ValueError(
             f"--changed-file requires a 40-hex commit SHA or git-resolvable {label} ref "
             f"(refusing to propagate symbolic ref {ref!r})"
+        )
+    if allow_fetch and _has_local_git_repo(repo_root, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn):
+        from scripts.ci._pr_preflight_stamp import resolve_commit_ref_with_fetch
+        return resolve_commit_ref_with_fetch(
+            repo_root, raw, label=label, pr_number=pr_number, deadline_monotonic=deadline_monotonic,
         )
     raise ValueError(f"Unable to resolve {label} git ref to a 40-hex commit SHA: {ref!r}")
 
@@ -907,8 +914,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             changed_files = list(args.changed_file)
             diff_summary = ""
         else:
-            base_sha = _validate_and_resolve_commit_ref(repo_root, args.base, label="--base")
-            head_sha = _validate_and_resolve_commit_ref(repo_root, args.head, label="--head")
+            base_sha = _validate_and_resolve_commit_ref(repo_root, args.base, label="--base", allow_fetch=True, pr_number=args.pr)
+            head_sha = _validate_and_resolve_commit_ref(repo_root, args.head, label="--head", allow_fetch=True, pr_number=args.pr)
             changed_files = _git_changed_files(repo_root, base_sha, head_sha, resolved=True)
             diff_summary = _git_diff_stat(repo_root, base_sha, head_sha, resolved=True)
     except ValueError as exc:
@@ -937,10 +944,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     plan["reusable_receipts"] = check_reusable_owner_receipts(plan, session_db=args.session_db)
 
     dispatch_ok = True
-    if args.dispatch:
-        if not args.eval_cmd.strip():
-            print("ERROR: --eval-cmd is required with --dispatch", file=sys.stderr)
-            return 2
+    if args.dispatch and not args.eval_cmd.strip():
+        print("ERROR: --eval-cmd is required with --dispatch", file=sys.stderr)
+        return 2
+    if args.stamp_release_gate:
+        from scripts.ci._pr_preflight_stamp import run_stamped_preflight_dispatch
+        diff_fp = compute_pr_diff_fingerprint(repo_root, base_sha, head_sha) if _has_local_git_repo(repo_root) else None
+        try:
+            stamp_res, disp_res = run_stamped_preflight_dispatch(
+                repo=args.repo, pr_number=args.pr, base_sha=base_sha, head_sha=head_sha, layer=args.layer,
+                dispatched=bool(args.dispatch), orphan_check_passed=bool(plan["orphan_check_passed"]),
+                dispatch_fn=lambda: dispatch_preflight_prompts(plan, eval_cmd=args.eval_cmd, provider=resolved_provider, max_workers=args.max_workers),
+                attempt_state_path=Path(args.attempt_state_file) if args.attempt_state_file else None,
+                post_comment_cmd=args.post_comment_cmd, diff_fingerprint=diff_fp,
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        plan["release_gate_stamp"] = stamp_res
+        if disp_res is not None:
+            plan["dispatch_results"] = disp_res
+            dispatch_ok = _dispatch_succeeded(disp_res)
+    elif args.dispatch:
         plan["dispatch_results"] = dispatch_preflight_prompts(
             plan,
             eval_cmd=args.eval_cmd,
@@ -949,32 +974,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         dispatch_ok = _dispatch_succeeded(plan["dispatch_results"])
 
-    if args.stamp_release_gate:
-        if __package__:
-            from ._pr_preflight_stamp import stamp_pr_release_gate
-        else:
-            from _pr_preflight_stamp import stamp_pr_release_gate
-        diff_fp = compute_pr_diff_fingerprint(repo_root, base_sha, head_sha) if _has_local_git_repo(repo_root) else None
-        try:
-            plan["release_gate_stamp"] = stamp_pr_release_gate(
-                repo=args.repo, pr_number=args.pr, base_sha=base_sha, head_sha=head_sha, layer=args.layer,
-                dispatched=bool(args.dispatch), orphan_check_passed=bool(plan["orphan_check_passed"]), dispatch_ok=dispatch_ok,
-                attempt_state_path=Path(args.attempt_state_file) if args.attempt_state_file else None,
-                post_comment_cmd=args.post_comment_cmd, diff_fingerprint=diff_fp,
-            )
-        except (OSError, ValueError, RuntimeError) as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
-            return 1
-
     if not args.include_prompts:
         for entry in plan["prompts"].values():
             entry.pop("prompt", None)
 
     print(json.dumps(plan, ensure_ascii=False, indent=2))
-    gate_passed = bool(plan["orphan_check_passed"]) and (
-        dispatch_ok or plan.get("release_gate_stamp", {}).get("status") == "auto_bypassed"
-    )
-    return 0 if gate_passed else 1
+    from scripts.ci._pr_preflight_stamp import preflight_gate_passed
+    return 0 if preflight_gate_passed(plan, stamp_release_gate=bool(args.stamp_release_gate), dispatch_ok=dispatch_ok) else 1
 
 
 if __name__ == "__main__":

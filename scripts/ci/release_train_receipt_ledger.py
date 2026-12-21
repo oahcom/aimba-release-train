@@ -28,12 +28,14 @@ if __package__:
     from . import _release_train_http_deadline as _http
     from . import _owner_approval_stage as _stage
     from . import _owner_approval_hmac as _owner_hmac
+    from . import _receipt_ledger_hmac as _hmac_helpers
 else:
     import release_train_common as _common
     from release_train_eleven_questions import prompt_requires_eleven_questions
     import _release_train_http_deadline as _http
     import _owner_approval_stage as _stage
     import _owner_approval_hmac as _owner_hmac
+    import _receipt_ledger_hmac as _hmac_helpers
 
 extract_single_turn_gemini_create_row = _common.extract_single_turn_gemini_create_row
 parse_strict_final_verdict = _common.parse_strict_final_verdict
@@ -41,8 +43,12 @@ _validate_repo_slug = _common.validate_repo_slug
 for _src, _names in (
     (_common, ("HEX40_RE", "HEX_SHA_RE", "SHA256_HEX_RE", "UUID_SESSION_RE", "NON_CHATGPT_WORKER_RE", "GEMINI_REVIEWER_RE", "_REPO_NAME_RE", "CHATGPT_REVIEW_PROVIDERS", "GEMINI_REVIEW_PROVIDERS", "ALLOWED_REVIEW_PROVIDERS", "validate_repo_slug", "normalize_review_provider", "is_gemini_review_provider", "resolve_reviewer_providers", "validate_session_ids")),
     (_http, ("GeminiBridgeUnavailableError", "DEFAULT_GEMINI_BRIDGE_URLS", "DEFAULT_GEMINI_TIMEOUT_MS", "MAX_GEMINI_FAILOVER_BUDGET_MS", "DEFAULT_GEMINI_BUSY_RETRIES", "MAX_GEMINI_BUSY_RETRIES", "DEFAULT_GEMINI_BUSY_BACKOFF_SECONDS", "MAX_GEMINI_BUSY_BACKOFF_SECONDS", "_BRIDGE_LOCK", "_LOCAL_IN_FLIGHT", "_TIMEOUT_TEXT_RE", "_is_loopback_host", "_is_gemini_clients_busy_error", "_is_safe_failover_exception", "_read_http_error_body", "_read_response_with_deadline", "parse_gemini_bridge_urls", "resolve_gemini_timeout_ms", "resolve_gemini_busy_retries", "resolve_gemini_busy_backoff_seconds", "_node_key_for_info", "_score_bridge_node", "_reserve_next_healthy_node", "_release_node_slot", "_sanitize_gemini_model", "_extract_bridge_chat_id", "_build_send_kwargs")),
+    (_hmac_helpers, ("ARCHIVES_DIR_NAME", "HMAC_KEY_FILE_ENV", "DEFAULT_HMAC_KEY_FILE", "_ALLOWED_SELF_KEY_MODES", "_ALLOWED_ROOT_EUID_KEY_MODES", "_ALLOWED_ROOT_SHARED_KEY_MODE", "_MIN_HMAC_KEY_BYTES", "_MAX_HMAC_KEY_FILE_BYTES", "_RECEIPT_HMAC_DOMAIN", "_check_receipts_trust_boundary", "_read_verified_archive", "_validate_hmac_key_stat", "compute_gemini_pr_receipt_hmac", "_validate_pr_target", "_prompt_binds_sha")),
 ):
     globals().update({n: getattr(_src, n) for n in _names})
+
+def load_gemini_receipt_hmac_key(hmac_key_file: Optional[Path] = None) -> Tuple[Optional[bytes], str]:
+    return _hmac_helpers.load_gemini_receipt_hmac_key(hmac_key_file, validate_stat_fn=_validate_hmac_key_stat, os_mod=os)
 
 class _RA:
     """Lazy proxy for owner_verdict (avoids startup cycle via owner_rejection)."""
@@ -61,16 +67,7 @@ _OWNER_FIELD_RE = re.compile(r"^(?:Owner\s+)?([A-K])$", re.I)
 _PR_REVIEW_SLOTS = frozenset({"reviewer_1", "reviewer_2"})
 RECEIPTS_SUBDIR = "aimba-gemini-receipts"
 RECEIPTS_DB_NAME = "receipts.sqlite3"
-ARCHIVES_DIR_NAME = "archives"
 PR_REVIEW_RECEIPTS_TABLE = "gemini_pr_review_receipts"
-HMAC_KEY_FILE_ENV = "AIMBA_GEMINI_RECEIPT_HMAC_KEY_FILE"
-DEFAULT_HMAC_KEY_FILE = "/etc/aimba/gemini-receipt-hmac.key"
-_ALLOWED_SELF_KEY_MODES = frozenset({0o400, 0o600})
-_ALLOWED_ROOT_EUID_KEY_MODES = frozenset({0o400, 0o600, 0o440})
-_ALLOWED_ROOT_SHARED_KEY_MODE = 0o440
-_MIN_HMAC_KEY_BYTES = 16
-_MAX_HMAC_KEY_FILE_BYTES = 4096
-_RECEIPT_HMAC_DOMAIN = "aimba-gemini-pr-review-receipt-v1"
 _RO_SQLITE_ACTIONS = frozenset({sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION})
 _DB_INIT_LOCK = threading.Lock()
 _INITIALIZED_RECEIPTS_DBS: Set[Tuple[str, int]] = set()
@@ -525,40 +522,6 @@ def dispatch_gemini_bridge_with_receipt(
         _owner_hmac.maybe_record_owner_approval_attestation_from_dispatch(session_db, session_id=session_id, prompt=prompt, reply=reply, provider="gemini", env=env, require_hmac=True, allow_missing_session_db=True)
     return session_id, "gemini", reply
 
-def _check_receipts_trust_boundary(session_db: Path, r_db: Path, *, allow_missing: bool = False) -> Tuple[bool, str]:
-    if r_db.parent.is_symlink() or r_db.is_symlink() or Path(f"{r_db}-wal").is_symlink() or Path(f"{r_db}-shm").is_symlink():
-        return False, f"gemini receipts directory/DB/sidecar must not be a symlink: {r_db}"
-    try:
-        base_uid = session_db.stat().st_uid
-    except OSError as exc:
-        return False, f"gemini receipts stat error: {exc}"
-    for target, expect_dir, label in ((r_db.parent, True, "directory"), (r_db, False, "DB")):
-        try:
-            st = target.lstat()
-        except FileNotFoundError:
-            if allow_missing:
-                continue
-            return False, f"gemini receipts DB absent at {r_db}"
-        except OSError as exc:
-            return False, f"gemini receipts stat error: {exc}"
-        if (expect_dir and not stat.S_ISDIR(st.st_mode)) or (not expect_dir and not stat.S_ISREG(st.st_mode)):
-            return False, f"gemini receipts {label} has invalid file type: {target}"
-        if st.st_uid != base_uid:
-            return False, "gemini receipts UID mismatch against session_db authority"
-        if (stat.S_IMODE(st.st_mode) & 0o077) != 0:
-            return False, "gemini receipts directory/DB permissions must be private (0700/0600)"
-    return True, "ok"
-def _read_verified_archive(r_db: Path, archive_path: str, expected_sha: str, expected_uid: int) -> Tuple[Optional[str], str]:
-    try:
-        ap = Path(archive_path).resolve(strict=True)
-        ap.relative_to((r_db.parent / ARCHIVES_DIR_NAME).resolve(strict=True))
-        st = ap.stat()
-        if st.st_uid != expected_uid or (stat.S_IMODE(st.st_mode) & 0o077) != 0:
-            return None, "gemini archive ownership/mode violates private boundary"
-        raw = ap.read_bytes()
-    except Exception as exc:
-        return None, f"gemini archive unavailable: {exc}"
-    return (raw.decode("utf-8", errors="replace"), "gemini_archive") if hashlib.sha256(raw).hexdigest() == expected_sha else (None, "gemini archive SHA256 tampered")
 def _parse_verified_owner_archive(
     r_db: Path, sid: str, release_sha: str, expected_owner: str, prompt_text: str,
     reply_sha: str, archive_path: str, archive_sha: str, base_uid: int,
@@ -635,55 +598,6 @@ def find_verified_gemini_owner_session_in_receipts(
             return parsed
     return None
 
-def _validate_hmac_key_stat(st: os.stat_result, key_path: Path, *, euid: int, egid: int, supplementary_gids: Optional[Collection[int]] = None) -> Tuple[bool, str]:
-    if not stat.S_ISREG(st.st_mode):
-        return False, f"gemini receipt HMAC key path must be a regular file: {key_path}"
-    mode = stat.S_IMODE(st.st_mode)
-    if euid == 0:
-        if st.st_uid != 0:
-            return False, f"gemini receipt HMAC key file {key_path} owner uid {st.st_uid} untrusted (expected 0)"
-        if mode not in _ALLOWED_ROOT_EUID_KEY_MODES:
-            return False, f"gemini receipt HMAC key file {key_path} permissions must be 0400, 0600, or 0440 (got {oct(mode)})"
-        return True, "ok"
-    if st.st_uid == euid:
-        return (True, "ok") if mode in _ALLOWED_SELF_KEY_MODES else (False, f"gemini receipt HMAC key file {key_path} permissions must be 0400 or 0600 (got {oct(mode)})")
-    if st.st_uid == 0:
-        if st.st_gid not in ({egid} | set(supplementary_gids or ())):
-            return False, f"gemini receipt HMAC key file {key_path} group gid {st.st_gid} untrusted (expected {egid})"
-        return (True, "ok") if mode == _ALLOWED_ROOT_SHARED_KEY_MODE else (False, f"gemini receipt HMAC key file {key_path} permissions must be 0440 for root-owned shared key (got {oct(mode)})")
-    return False, f"gemini receipt HMAC key file {key_path} owner uid {st.st_uid} untrusted (expected 0 or {euid})"
-def load_gemini_receipt_hmac_key(hmac_key_file: Optional[Path] = None) -> Tuple[Optional[bytes], str]:
-    key_path = Path((str(hmac_key_file) if hmac_key_file is not None else os.environ.get(HMAC_KEY_FILE_ENV, "").strip()) or DEFAULT_HMAC_KEY_FILE)
-    try:
-        fd = os.open(str(key_path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-    except OSError as exc:
-        return None, f"gemini receipt HMAC key unavailable at {key_path}: {exc}"
-    try:
-        st = os.fstat(fd)
-        if not (ok_st := _validate_hmac_key_stat(st, key_path, euid=os.geteuid(), egid=os.getegid(), supplementary_gids=getattr(os, "getgroups", tuple)()))[0]:
-            return None, ok_st[1]
-        if st.st_size > _MAX_HMAC_KEY_FILE_BYTES:
-            return None, f"gemini receipt HMAC key file {key_path} exceeds maximum size ({_MAX_HMAC_KEY_FILE_BYTES} bytes)"
-        chunks, total, limit = [], 0, _MAX_HMAC_KEY_FILE_BYTES + 1
-        while total < limit and (chunk := os.read(fd, limit - total)):
-            chunks.append(chunk)
-            total += len(chunk)
-        if total > _MAX_HMAC_KEY_FILE_BYTES:
-            return None, f"gemini receipt HMAC key file {key_path} exceeds maximum size ({_MAX_HMAC_KEY_FILE_BYTES} bytes)"
-    except OSError as exc:
-        return None, f"gemini receipt HMAC key read error at {key_path}: {exc}"
-    finally:
-        os.close(fd)
-    key_bytes = b"".join(chunks).rstrip(b"\r\n")
-    return (key_bytes, "ok") if len(key_bytes) >= _MIN_HMAC_KEY_BYTES else (None, f"gemini receipt HMAC key too short (minimum {_MIN_HMAC_KEY_BYTES} bytes required)")
-def compute_gemini_pr_receipt_hmac(*, key: bytes, review_id: str, repo: str, pr_number: int, head_sha: str, reviewer_slot: str, prompt_sha256: str, reply_sha256: str, created_at: str) -> str:
-    fields = [
-        _RECEIPT_HMAC_DOMAIN, review_id.strip().lower(), repo.strip().lower(), int(pr_number),
-        head_sha.strip().lower(), reviewer_slot.strip(), prompt_sha256.strip().lower(),
-        reply_sha256.strip().lower(), created_at.strip(),
-    ]
-    canonical = json.dumps(fields, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
-    return hmac.new(key, canonical, hashlib.sha256).hexdigest()
 def extract_reviewer_receipt_from_sqlite(
     con: sqlite3.Connection, db_path: Path, *, role: str, sid: str, head_sha: str,
     pr_number: Optional[int] = None, repo: Optional[str] = None, supersedes_commits: Sequence[str] = (),
@@ -830,20 +744,6 @@ def verify_review_sessions_with_providers(
         if con is not None:
             con.close()
     return True, "ok"
-def _validate_pr_target(repo: Optional[str], pr_number: Optional[int], head_sha: str, integration_commit_sha: Optional[str]) -> Tuple[Optional[Tuple[str, int, str, Optional[str]]], str]:
-    if not (clean_repo := validate_repo_slug(repo)):
-        return None, f"invalid repository {repo!r} (expected owner/name)"
-    if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
-        return None, f"pr_number must be a positive integer, got {pr_number!r}"
-    if not HEX40_RE.fullmatch(clean_head := str(head_sha or "").strip().lower()):
-        return None, f"head_sha must be a 40-char hex SHA, got {head_sha!r}"
-    clean_int = (str(integration_commit_sha).strip().lower() if isinstance(integration_commit_sha, str) else "") if integration_commit_sha is not None else None
-    if clean_int is not None and not HEX40_RE.fullmatch(clean_int):
-        return None, f"integration_commit_sha must be a 40-char hex SHA, got {integration_commit_sha!r}"
-    return (clean_repo, pr_number, clean_head, clean_int), "ok"
-def _prompt_binds_sha(prompt: str, clean_head: str, clean_int: Optional[str]) -> bool:
-    return clean_head in prompt.lower() or (clean_int is not None and clean_int in prompt.lower())
-
 def record_gemini_pr_review_receipt(
     *, session_db: Path, review_id: str, repo: str, pr_number: int, head_sha: str, reviewer_slot: str,
     prompt: str, reply: str, integration_commit_sha: Optional[str] = None,

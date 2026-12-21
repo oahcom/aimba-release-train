@@ -796,7 +796,6 @@ def parse_eleven_questions_answers(
     return {qid: "\n".join(parts).strip() for qid, parts in chunks.items()}
 
 
-extract_eleven_questions_before_approval = parse_eleven_questions_answers
 
 
 def validate_eleven_questions_reply(

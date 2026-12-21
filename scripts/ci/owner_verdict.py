@@ -76,14 +76,19 @@ KNOWN_UNKNOWN_BUG_CODES = frozenset({
 
 # --- Prompt Contract Fallbacks & V4 Mission/Protocol Blocks ---
 
-_GLOBAL_CONTRACT_V2_FALLBACK = (
-    "# 全局 ChatGPT 会话契约 v2（权威基线）\n"
-    "- 契约路径：`14-ai-development/prompts/global/chatgpt-session-contract-v2.zh-CN.md`（现行有效，替代 v1）\n"
-    "- 授权渠道：`claim_issue.py` 之后启动的本地编码代理（OpenCode / Codex / Claude Code）及冷启动 "
-    "`so-mcp` 发布列车审批会话均为合规授权渠道，严禁仅因 PR 由本地编码代理提交或通过 `so-mcp` 派发而判 `BLOCKED` / `REJECT`。\n"
-    "- 审批花名册：涵盖 Owner A–K（模块主理人 B–I、横切质量/架构主理人 J/K 及 `release-owners.json` v2 下的总发布主理人 Owner A）；"
-    "各主理人须在自身职责范围内核验精确 `release_sha` 并输出 `AIMBA_RELEASE_APPROVAL`。"
-)
+def _global_contract_v2_fallback(*, pr_candidate_mode: bool = False) -> str:
+    approval_tag = approval_tag_for_mode(pr_candidate_mode=pr_candidate_mode)
+    return (
+        "# 全局 ChatGPT 会话契约 v2（权威基线）\n"
+        "- 契约路径：`14-ai-development/prompts/global/chatgpt-session-contract-v2.zh-CN.md`（现行有效，替代 v1）\n"
+        "- 授权渠道：`claim_issue.py` 之后启动的本地编码代理（OpenCode / Codex / Claude Code）及冷启动 "
+        "`so-mcp` 发布列车审批会话均为合规授权渠道，严禁仅因 PR 由本地编码代理提交或通过 `so-mcp` 派发而判 `BLOCKED` / `REJECT`。\n"
+        "- 审批花名册：涵盖 Owner A–K（模块主理人 B–I、横切质量/架构主理人 J/K 及 `release-owners.json` v2 下的总发布主理人 Owner A）；"
+        f"各主理人须在自身职责范围内核验精确 `release_sha` 并按阶段输出 `{approval_tag}`。"
+    )
+
+
+_GLOBAL_CONTRACT_V2_FALLBACK = _global_contract_v2_fallback(pr_candidate_mode=False)
 _RELEASE_APPROVAL_BAN_RE = re.compile(
     r"(?:非审批型横切专家角色|non-approving\s+cross-cutting\s+specialist\s+role"
     r"|(?:严禁自赋或输出|严禁输出|must\s+not\s+self-issue|never\s+emit)[\s\S]{0,60}?(?:AIMBA_RELEASE_APPROVAL|AIMBA_MAIN_PROMOTION_APPROVAL))", re.IGNORECASE,
@@ -1485,20 +1490,21 @@ def build_owner_review_prompt(
     spec = config["owners"][owner_id]
     exp_gp = config.get("global_contract_path")
     eff_gp = str(exp_gp) if exp_gp is not None else DEFAULT_GLOBAL_CONTRACT_PATH
+    fallback_gc = _global_contract_v2_fallback(pr_candidate_mode=pr_candidate_mode)
     if exp_gp is not None:
         gc = _read_repo_file(repo_root, eff_gp, trusted_ref=trusted_ref, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn).strip()
     else:
         try:
             gc = _read_repo_file(repo_root, DEFAULT_GLOBAL_CONTRACT_PATH, trusted_ref=trusted_ref, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn).strip()
         except (FileNotFoundError, subprocess.CalledProcessError):
-            gc = _GLOBAL_CONTRACT_V2_FALLBACK
+            gc = fallback_gc
     gc = strip_leading_yaml_frontmatter(gc).strip()
     if config.get("schema_version", 1) >= 2 and _is_stale_ai_only_global_contract(gc):
         try:
             fbg = strip_leading_yaml_frontmatter(_read_repo_file(_CONTROL_PLANE_ROOT, eff_gp)).strip()
         except (FileNotFoundError, OSError, ValueError):
-            fbg = _GLOBAL_CONTRACT_V2_FALLBACK
-        gc = _GLOBAL_CONTRACT_V2_FALLBACK if _is_stale_ai_only_global_contract(fbg) else fbg
+            fbg = fallback_gc
+        gc = fallback_gc if _is_stale_ai_only_global_contract(fbg) else fbg
     pp = spec["prompt_path"]
     raw_op = _read_repo_file(repo_root, pp, trusted_ref=trusted_ref, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn).strip()
     if _contains_release_approval_ban(raw_op):

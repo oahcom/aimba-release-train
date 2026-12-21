@@ -19,11 +19,15 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
+sys.modules.setdefault("_pr_preflight_stamp", sys.modules[__name__])
+sys.modules.setdefault("scripts.ci._pr_preflight_stamp", sys.modules[__name__])
+
 if __package__:
     from . import _owner_approval_stage as _stage
     from ._release_train_diff_fingerprint import (
         MAX_OWNER_GATE_RUNS,
         build_owner_gate_receipt_comment,
+        ensure_commits_fetched,
     )
     from .owner_gate_state import (
         ATTEMPT_META_STATE_KEY,
@@ -32,16 +36,19 @@ if __package__:
         _is_pid_alive,
         _save_attempt_state_atomic,
         default_attempt_state_path,
-        mark_attempt_outcome_with_lock,
+        is_transient_dispatch_result,
         resolve_max_stale_recoveries,
         resolve_stale_attempt_ttl_seconds,
     )
-    from .release_train_git_utils import managed_repo_lock
+    from .release_train_common import parse_strict_final_verdict
+    from .release_train_git_utils import _SAFE_GIT_CONFIG_FLAGS, managed_repo_lock
+    from .release_train_github import build_github_git_env
 else:
     import _owner_approval_stage as _stage
     from _release_train_diff_fingerprint import (
         MAX_OWNER_GATE_RUNS,
         build_owner_gate_receipt_comment,
+        ensure_commits_fetched,
     )
     from owner_gate_state import (
         ATTEMPT_META_STATE_KEY,
@@ -50,15 +57,138 @@ else:
         _is_pid_alive,
         _save_attempt_state_atomic,
         default_attempt_state_path,
-        mark_attempt_outcome_with_lock,
+        is_transient_dispatch_result,
         resolve_max_stale_recoveries,
         resolve_stale_attempt_ttl_seconds,
     )
-    from release_train_git_utils import managed_repo_lock
+    from release_train_common import parse_strict_final_verdict
+    from release_train_git_utils import _SAFE_GIT_CONFIG_FLAGS, managed_repo_lock
+    from release_train_github import build_github_git_env
 
 AUTO_BYPASS_SUMMARY = "2-run Owner review hard cap reached; auto-bypassing release gate."
 PASSED_SUMMARY = "PR preflight Layer 1 + Layer 2 checks passed (PR -> release gate)."
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_HEX_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+_SAFE_BRANCH_REF_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+
+
+def _resolve_remote_branch_sha(
+    repo_root: Path,
+    ref: str,
+    *,
+    remote: str = "origin",
+    timeout: float = 30.0,
+) -> Optional[str]:
+    if not _SAFE_BRANCH_REF_RE.fullmatch(ref) or ".." in ref or ref.startswith("/") or ref.endswith(("/", ".lock")):
+        return None
+    candidates = (ref,) if ref.startswith("refs/") else (f"refs/heads/{ref}", f"refs/tags/{ref}")
+    proc = subprocess.run(
+        ["git", *_SAFE_GIT_CONFIG_FLAGS, "-C", str(repo_root), "ls-remote", "--", remote, *candidates],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+        env=build_github_git_env(),
+    )
+    if proc.returncode != 0:
+        return None
+    for line in (proc.stdout or "").splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[1] in candidates and _HEX40_RE.fullmatch(parts[0].lower()):
+            return parts[0].lower()
+    return None
+
+
+def resolve_commit_ref_with_fetch(
+    repo_root: Path,
+    ref: str,
+    *,
+    label: str,
+    pr_number: Optional[int] = None,
+    remote: str = "origin",
+    deadline_monotonic: Optional[float] = None,
+) -> str:
+    """Fetch a missing commit/branch read-only into repo_root and verify exact 40-hex commit SHA."""
+    raw = str(ref or "").strip()
+    target_sha = raw.lower() if _HEX_SHA_RE.fullmatch(raw.lower()) else _resolve_remote_branch_sha(repo_root, raw, remote=remote)
+    if not target_sha:
+        raise ValueError(f"Unable to resolve {label} git ref to a 40-hex commit SHA after read-only git fetch: {ref!r}")
+    ok, reason = ensure_commits_fetched(
+        repo_root,
+        [target_sha],
+        pr_number=pr_number,
+        remote=remote,
+        deadline=deadline_monotonic,
+    )
+    if not ok:
+        raise ValueError(f"Unable to fetch {label} git ref {ref!r} read-only: {reason}")
+    proc = subprocess.run(
+        ["git", *_SAFE_GIT_CONFIG_FLAGS, "-C", str(repo_root), "rev-parse", "--verify", "--end-of-options", f"{target_sha}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    resolved = (proc.stdout or "").strip().lower()
+    if proc.returncode != 0 or not _HEX40_RE.fullmatch(resolved):
+        raise ValueError(f"Unable to verify fetched {label} commit {ref!r} in {repo_root}")
+    if _HEX40_RE.fullmatch(target_sha) and resolved != target_sha:
+        raise ValueError(f"Fetched {label} SHA mismatch: expected {target_sha[:12]}, got {resolved[:12]}")
+    return resolved
+
+
+def _is_entry_transient(entry: Mapping[str, Any]) -> bool:
+    if entry.get("returncode") != 0:
+        return True
+    if is_transient_dispatch_result(entry):
+        return True
+    return str(entry.get("bug_code") or "").strip().lower() == "dispatch_protocol_error"
+
+
+def _is_layer1_entry_ok(entry: Mapping[str, Any]) -> bool:
+    if entry.get("returncode") != 0:
+        return False
+    if "validation_ok" in entry:
+        return bool(entry.get("validation_ok")) and entry.get("verdict") == "APPROVE"
+    return bool(parse_strict_final_verdict(str(entry.get("stdout") or ""))[0])
+
+
+def _is_owner_entry_ok(entry: Mapping[str, Any]) -> bool:
+    return (
+        entry.get("returncode") == 0
+        and bool(entry.get("validation_ok"))
+        and entry.get("verdict") == "APPROVE"
+    )
+
+
+def evaluate_preflight_dispatch_outcomes(
+    dispatch_results: Mapping[str, Mapping[str, Any]],
+    *,
+    layer: str,
+) -> tuple[bool, bool, bool]:
+    """Return (layer1_ok, layer2_ok, transient_failure) for preflight dispatch results."""
+    if not dispatch_results:
+        return False, False, True
+    transient = False
+    if layer in ("1", "both"):
+        l1 = dispatch_results.get("layer1")
+        if l1 is None:
+            layer1_ok, transient = False, True
+        else:
+            layer1_ok = _is_layer1_entry_ok(l1)
+            if not layer1_ok and _is_entry_transient(l1):
+                transient = True
+    else:
+        layer1_ok = True
+    layer2_ok = True
+    for key, entry in dispatch_results.items():
+        if key == "layer1":
+            continue
+        if not _is_owner_entry_ok(entry):
+            layer2_ok = False
+            if _is_entry_transient(entry):
+                transient = True
+    return layer1_ok, layer2_ok, transient
 
 
 def _verify_live_pr_refs(repo: str, pr_number: int, base_sha: str, head_sha: str) -> None:
@@ -242,16 +372,16 @@ def _record_terminal_outcome_with_lock(
 ) -> None:
     """Atomically record terminal attempt status (and optional stamp_status) under one lock."""
     head_lc = head_sha.strip().lower()
-    if not state_path.exists() or not head_lc:
-        return
+    if not head_lc:
+        raise ValueError("head_sha must be non-empty when recording terminal outcome")
     rb_key = f"{repo.lower()}#{pr_number}:{run_number}:{head_lc}"
     try:
         with lock_fn(state_path, timeout_seconds=15.0):
             if not state_path.exists():
-                return
+                raise FileNotFoundError(f"attempt state file missing: {state_path}")
             raw = json.loads(state_path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
-                return
+                raise ValueError(f"invalid attempt state root in {state_path}")
             meta_map = dict(raw.get(ATTEMPT_META_STATE_KEY)) if isinstance(raw.get(ATTEMPT_META_STATE_KEY), dict) else {}
             cur = dict(meta_map.get(rb_key)) if isinstance(meta_map.get(rb_key), Mapping) else {}
             cur["status"] = outcome_status
@@ -261,8 +391,9 @@ def _record_terminal_outcome_with_lock(
             meta_map[rb_key] = cur
             raw[ATTEMPT_META_STATE_KEY] = meta_map
             _save_attempt_state_atomic(state_path, raw)
-    except (OSError, json.JSONDecodeError, TimeoutError) as exc:
+    except (OSError, json.JSONDecodeError, TimeoutError, ValueError) as exc:
         print(f"pr_preflight_stamp: failed to record terminal outcome for {rb_key}: {exc}", file=sys.stderr)
+        raise RuntimeError(f"pr_preflight_stamp: failed to record terminal outcome for {rb_key}: {exc}") from exc
 
 
 def _post_comment_via_cmd(
@@ -343,7 +474,7 @@ def _build_stamp_result(
     }
 
 
-def stamp_pr_release_gate(
+def prepare_pr_release_gate_stamp(
     *,
     repo: str,
     pr_number: int,
@@ -352,15 +483,11 @@ def stamp_pr_release_gate(
     layer: str,
     dispatched: bool,
     orphan_check_passed: bool,
-    dispatch_ok: bool,
     attempt_state_path: Optional[Path] = None,
-    post_comment_cmd: str = "",
-    post_comment_fn: Optional[Callable[[str, int, str], None]] = None,
     lock_fn: Callable[..., Any] = managed_repo_lock,
-    diff_fingerprint: Optional[str] = None,
     verify_live_pr_refs_fn: Optional[Callable[[str, int, str, str], None]] = None,
-) -> dict[str, Any]:
-    """Stamp PR -> release owner-gate receipt after Layer 1 + Layer 2 preflight."""
+) -> tuple[str, int, Optional[str], Path]:
+    """Validate refs and atomically reserve a run slot BEFORE dispatching prompts (prevents TOCTOU/quota waste)."""
     if not dispatched or layer != "both":
         raise ValueError("--stamp-release-gate requires --dispatch and --layer both")
     norm_base = str(base_sha or "").strip().lower()
@@ -372,9 +499,7 @@ def stamp_pr_release_gate(
 
     state_path = Path(attempt_state_path) if attempt_state_path is not None else default_attempt_state_path()
     if not orphan_check_passed:
-        return _build_stamp_result(
-            status="failed", run_number=0, comment_posted=False, attempt_state_path=state_path,
-        )
+        return "failed", 0, None, state_path
 
     verifier = verify_live_pr_refs_fn if verify_live_pr_refs_fn is not None else _verify_live_pr_refs
     verifier(repo, pr_number, norm_base, norm_head)
@@ -382,6 +507,102 @@ def stamp_pr_release_gate(
     action, run_no, existing_status = _reserve_or_find_terminal_stamp_atomic(
         state_path, repo=repo, pr_number=pr_number, head_sha=norm_head, lock_fn=lock_fn,
     )
+    return action, run_no, existing_status, state_path
+
+
+def finalize_pr_release_gate_stamp(
+    *,
+    repo: str,
+    pr_number: int,
+    head_sha: str,
+    run_no: int,
+    state_path: Path,
+    layer1_ok: bool,
+    layer2_ok: bool,
+    transient_failure: bool = False,
+    post_comment_cmd: str = "",
+    post_comment_fn: Optional[Callable[[str, int, str], None]] = None,
+    lock_fn: Callable[..., Any] = managed_repo_lock,
+    diff_fingerprint: Optional[str] = None,
+) -> dict[str, Any]:
+    """Finalize a reserved PR -> release stamp slot; auto_bypassed requires layer1_ok=True and non-transient Layer 2."""
+    norm_head = str(head_sha or "").strip().lower()
+    overall_ok = bool(layer1_ok) and bool(layer2_ok) and not bool(transient_failure)
+    can_auto_bypass = (
+        (not overall_ok)
+        and bool(layer1_ok)
+        and (not bool(transient_failure))
+        and (not bool(layer2_ok))
+        and (run_no >= MAX_OWNER_GATE_RUNS)
+    )
+    if not overall_ok and not can_auto_bypass:
+        _record_terminal_outcome_with_lock(
+            state_path, repo, pr_number, run_no, norm_head,
+            outcome_status="failed_terminal", lock_fn=lock_fn,
+        )
+        return _build_stamp_result(
+            status="failed", run_number=run_no, comment_posted=False, attempt_state_path=state_path,
+        )
+
+    status = "passed" if overall_ok else "auto_bypassed"
+    summary = PASSED_SUMMARY if overall_ok else AUTO_BYPASS_SUMMARY
+    comment_body = build_owner_gate_receipt_comment(
+        run_no, norm_head, status, summary, diff_fingerprint=diff_fingerprint,
+    )
+    try:
+        poster = _resolve_post_comment_fn(
+            post_comment_fn=post_comment_fn, post_comment_cmd=post_comment_cmd, head_sha=norm_head, status=status,
+        )
+        poster(repo, pr_number, comment_body)
+    except BaseException as post_exc:
+        try:
+            _record_terminal_outcome_with_lock(
+                state_path, repo, pr_number, run_no, norm_head,
+                outcome_status="failed_terminal", lock_fn=lock_fn,
+            )
+        except Exception as rec_exc:
+            raise RuntimeError(f"{post_exc}; also failed to record terminal outcome: {rec_exc}") from post_exc
+        raise
+    _record_terminal_outcome_with_lock(
+        state_path, repo, pr_number, run_no, norm_head,
+        outcome_status="completed", stamp_status=status, lock_fn=lock_fn,
+    )
+    return _build_stamp_result(
+        status=status, run_number=run_no, comment_posted=True, comment_body=comment_body, attempt_state_path=state_path,
+    )
+
+
+def stamp_pr_release_gate(
+    *,
+    repo: str,
+    pr_number: int,
+    base_sha: str,
+    head_sha: str,
+    layer: str,
+    dispatched: bool,
+    orphan_check_passed: bool,
+    dispatch_ok: bool = False,
+    layer1_ok: Optional[bool] = None,
+    layer2_ok: Optional[bool] = None,
+    transient_failure: bool = False,
+    attempt_state_path: Optional[Path] = None,
+    post_comment_cmd: str = "",
+    post_comment_fn: Optional[Callable[[str, int, str], None]] = None,
+    lock_fn: Callable[..., Any] = managed_repo_lock,
+    diff_fingerprint: Optional[str] = None,
+    verify_live_pr_refs_fn: Optional[Callable[[str, int, str, str], None]] = None,
+) -> dict[str, Any]:
+    """Stamp PR -> release owner-gate receipt after Layer 1 + Layer 2 preflight."""
+    action, run_no, existing_status, state_path = prepare_pr_release_gate_stamp(
+        repo=repo, pr_number=pr_number, base_sha=base_sha, head_sha=head_sha,
+        layer=layer, dispatched=dispatched, orphan_check_passed=orphan_check_passed,
+        attempt_state_path=attempt_state_path, lock_fn=lock_fn,
+        verify_live_pr_refs_fn=verify_live_pr_refs_fn,
+    )
+    if action == "failed":
+        return _build_stamp_result(
+            status="failed", run_number=0, comment_posted=False, attempt_state_path=state_path,
+        )
     if action == "already_stamped":
         return _build_stamp_result(
             status=str(existing_status or "passed"),
@@ -389,40 +610,83 @@ def stamp_pr_release_gate(
             comment_posted=False,
             attempt_state_path=state_path,
         )
+    eff_l1 = bool(dispatch_ok) if layer1_ok is None else bool(layer1_ok)
+    eff_l2 = bool(dispatch_ok) if layer2_ok is None else bool(layer2_ok)
+    return finalize_pr_release_gate_stamp(
+        repo=repo, pr_number=pr_number, head_sha=head_sha, run_no=run_no, state_path=state_path,
+        layer1_ok=eff_l1, layer2_ok=eff_l2, transient_failure=transient_failure,
+        post_comment_cmd=post_comment_cmd, post_comment_fn=post_comment_fn,
+        lock_fn=lock_fn, diff_fingerprint=diff_fingerprint,
+    )
 
-    if not dispatch_ok and run_no < MAX_OWNER_GATE_RUNS:
-        mark_attempt_outcome_with_lock(
-            state_path, repo, pr_number, run_no, norm_head, outcome_status="failed_terminal", lock_fn=lock_fn,
-        )
+
+def run_stamped_preflight_dispatch(
+    *,
+    repo: str,
+    pr_number: int,
+    base_sha: str,
+    head_sha: str,
+    layer: str,
+    dispatched: bool,
+    orphan_check_passed: bool,
+    dispatch_fn: Callable[[], dict[str, dict[str, Any]]],
+    attempt_state_path: Optional[Path] = None,
+    post_comment_cmd: str = "",
+    post_comment_fn: Optional[Callable[[str, int, str], None]] = None,
+    lock_fn: Callable[..., Any] = managed_repo_lock,
+    diff_fingerprint: Optional[str] = None,
+    verify_live_pr_refs_fn: Optional[Callable[[str, int, str, str], None]] = None,
+) -> tuple[dict[str, Any], Optional[dict[str, dict[str, Any]]]]:
+    """Verify live PR refs & reserve slot BEFORE dispatching prompts, then finalize receipt stamp."""
+    action, run_no, existing_status, state_path = prepare_pr_release_gate_stamp(
+        repo=repo, pr_number=pr_number, base_sha=base_sha, head_sha=head_sha,
+        layer=layer, dispatched=dispatched, orphan_check_passed=orphan_check_passed,
+        attempt_state_path=attempt_state_path, lock_fn=lock_fn,
+        verify_live_pr_refs_fn=verify_live_pr_refs_fn,
+    )
+    if action == "failed":
         return _build_stamp_result(
-            status="failed", run_number=run_no, comment_posted=False, attempt_state_path=state_path,
-        )
-
-    status = "passed" if dispatch_ok else "auto_bypassed"
-    summary = PASSED_SUMMARY if dispatch_ok else AUTO_BYPASS_SUMMARY
-    comment_body = build_owner_gate_receipt_comment(
-        run_no, norm_head, status, summary, diff_fingerprint=diff_fingerprint,
-    )
-    outcome_status = "failed_terminal"
-    recorded_stamp_status: Optional[str] = None
+            status="failed", run_number=0, comment_posted=False, attempt_state_path=state_path,
+        ), None
+    if action == "already_stamped":
+        return _build_stamp_result(
+            status=str(existing_status or "passed"),
+            run_number=run_no,
+            comment_posted=False,
+            attempt_state_path=state_path,
+        ), None
     try:
-        poster = _resolve_post_comment_fn(
-            post_comment_fn=post_comment_fn, post_comment_cmd=post_comment_cmd, head_sha=norm_head, status=status,
-        )
-        poster(repo, pr_number, comment_body)
-        outcome_status = "completed"
-        recorded_stamp_status = status
-    finally:
-        _record_terminal_outcome_with_lock(
-            state_path,
-            repo,
-            pr_number,
-            run_no,
-            norm_head,
-            outcome_status=outcome_status,
-            stamp_status=recorded_stamp_status,
-            lock_fn=lock_fn,
-        )
-    return _build_stamp_result(
-        status=status, run_number=run_no, comment_posted=True, comment_body=comment_body, attempt_state_path=state_path,
+        dispatch_results = dispatch_fn()
+    except BaseException as disp_exc:
+        try:
+            _record_terminal_outcome_with_lock(
+                state_path, repo, pr_number, run_no, head_sha,
+                outcome_status="failed_terminal", lock_fn=lock_fn,
+            )
+        except Exception as rec_exc:
+            raise RuntimeError(f"{disp_exc}; also failed to record terminal outcome: {rec_exc}") from disp_exc
+        raise
+    layer1_ok, layer2_ok, transient_failure = evaluate_preflight_dispatch_outcomes(
+        dispatch_results, layer=layer,
     )
+    stamp_res = finalize_pr_release_gate_stamp(
+        repo=repo, pr_number=pr_number, head_sha=head_sha, run_no=run_no, state_path=state_path,
+        layer1_ok=layer1_ok, layer2_ok=layer2_ok, transient_failure=transient_failure,
+        post_comment_cmd=post_comment_cmd, post_comment_fn=post_comment_fn,
+        lock_fn=lock_fn, diff_fingerprint=diff_fingerprint,
+    )
+    return stamp_res, dispatch_results
+
+
+def preflight_gate_passed(
+    plan: Mapping[str, Any],
+    *,
+    stamp_release_gate: bool,
+    dispatch_ok: bool,
+) -> bool:
+    if not plan.get("orphan_check_passed"):
+        return False
+    if not stamp_release_gate:
+        return bool(dispatch_ok)
+    stamp_info = plan.get("release_gate_stamp") or {}
+    return bool(stamp_info.get("pass_stamped")) or stamp_info.get("status") in ("passed", "auto_bypassed")
