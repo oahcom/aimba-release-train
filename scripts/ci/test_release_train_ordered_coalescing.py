@@ -12,6 +12,7 @@ from unittest import mock
 from scripts.ci import release_train_git_utils as rtgu
 from scripts.ci._release_train_attested_replay import (
     _eject_isolated_unverified_prs,
+    enforce_replayed_pair_atomicity,
     prepare_staging_attested_batch,
     rollback_unpaired_replayed_commits,
     truncate_prepared_batch,
@@ -25,7 +26,6 @@ from scripts.ci._release_train_issue_bundle import (
     find_tail_same_issue_shas,
     normalize_prior_ejection_nodes,
 )
-from scripts.ci.release_train_convergence import enforce_replayed_pair_atomicity
 from scripts.ci.release_train_selection import _resolve_tail_pr_num
 from scripts.ci.release_train_selection_replay import (
     _initialize_and_top_up_staging_branch,
