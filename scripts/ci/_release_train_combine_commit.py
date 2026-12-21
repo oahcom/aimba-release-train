@@ -456,6 +456,19 @@ def try_upfront_combine_with_commit_replay(
         has_verified_evidence_fn=has_verified_evidence_fn, evidence_matches_fn=evidence_matches_fn,
     )
     if not ordered_members:
+        self_refs = extract_combine_with_commit_refs(
+            item,
+            has_verified_evidence_fn=has_verified_evidence_fn,
+            evidence_matches_fn=evidence_matches_fn,
+        )
+        unlanded = sorted(ref for ref in self_refs if ref not in landed_shas)
+        if unlanded:
+            _eject_combine_group(
+                item, (), "combine_with_commit_missing_target",
+                f"standalone declaring commit missing target(s) from replay/landed set: {', '.join(t[:12] for t in unlanded)}",
+                ejected, folded_shas,
+            )
+            return True
         return False
     present_shas = {a_sha} | {_item_sha(m) for m in ordered_members} | landed_shas
     missing_targets = sorted(declared_targets - present_shas)
@@ -477,7 +490,11 @@ def try_upfront_combine_with_commit_replay(
         a_sha, ordered_members, run_git, build_combined_tree_fn,
     )
     if err_reason or not (final_tree and head_sha and head_tree):
-        ejected.append({"commit": a_sha, "pr_number": item.get("pr_number"), "reason": err_reason or "combine_with_commit_git_error"})
+        _eject_combine_group(
+            item, ordered_members, err_reason or "combine_with_commit_git_error",
+            "failed to compute combined net-diff tree; ejecting entire combine group fail-closed",
+            ejected, folded_shas,
+        )
         return True
     all_items = [item, *ordered_members]
     if final_tree == head_tree:
@@ -495,7 +512,11 @@ def try_upfront_combine_with_commit_replay(
         ])
     )
     if not new_commit or getattr(run_git(["reset", "--hard", new_commit]), "returncode", 1) != 0:
-        ejected.append({"commit": a_sha, "pr_number": item.get("pr_number"), "reason": "combine_with_commit_git_error"})
+        _eject_combine_group(
+            item, ordered_members, "combine_with_commit_git_error",
+            "failed to commit or reset combined net-diff tree; ejecting entire combine group fail-closed",
+            ejected, folded_shas,
+        )
         return True
     _record_combined_members(item, all_items, new_commit, replayed, landed_shas, folded_shas)
     return True

@@ -518,6 +518,40 @@ class TestSupersedesCutoffAnd4432Guard(unittest.TestCase):
         })
         self.assertTrue(disallowed)
 
+    def test_p1_standalone_b_missing_a_and_head_conflict_eject_whole_group(self) -> None:
+        """P1-1: head conflict ejects both A and B (no solo B); P1-2: standalone B with absent A fails closed."""
+        with tempfile.TemporaryDirectory(prefix="art-p1-r2-") as td:
+            work, _ = _init_repo(Path(td))
+            _git_ok(work, "checkout", "-b", "release/2026-12-21")
+            (work / "shared.txt").write_text("from-a\n", encoding="utf-8")
+            _git_ok(work, "add", "shared.txt")
+            _git_ok(work, "commit", "-m", "feat: A")
+            sha_a = _git_ok(work, "rev-parse", "HEAD")
+            (work / "shared.txt").write_text("from-a-and-b\n", encoding="utf-8")
+            _git_ok(work, "add", "shared.txt")
+            _git_ok(work, "commit", "-m", "fix: B")
+            sha_b = _git_ok(work, "rev-parse", "HEAD")
+
+            # Diverge main on shared.txt so merge-tree onto HEAD conflicts
+            _git_ok(work, "checkout", "main")
+            (work / "shared.txt").write_text("main-conflict\n", encoding="utf-8")
+            _git_ok(work, "add", "shared.txt")
+            _git_ok(work, "commit", "-m", "hotfix: main conflict")
+
+            # P1-1: head conflict must eject BOTH A and B and replay nothing
+            item_a = _make_item(sha_a, 901, created_at=PRE_CUTOFF_TS)
+            item_b = _make_item(sha_b, 902, combine_with=[sha_a], created_at=POST_CUTOFF_TS)
+            replayed, ejected = replay_verified_commits([item_a, item_b], lambda args: _git(work, *args))
+            self.assertEqual(replayed, [])
+            self.assertEqual({e.get("commit") for e in ejected}, {sha_a, sha_b})
+            self.assertTrue(all(e.get("reason") == "combine_with_commit_head_conflict" for e in ejected))
+
+            # P1-2: standalone B when A is absent from replay list must fail closed and not land solo
+            replayed_solo, ejected_solo = replay_verified_commits([item_b], lambda args: _git(work, *args))
+            self.assertEqual(replayed_solo, [])
+            self.assertEqual([e.get("commit") for e in ejected_solo], [sha_b])
+            self.assertEqual(ejected_solo[0].get("reason"), "combine_with_commit_missing_target")
+
 
 if __name__ == "__main__":
     unittest.main()
