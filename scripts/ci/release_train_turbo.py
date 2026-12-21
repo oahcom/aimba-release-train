@@ -651,15 +651,24 @@ class TurboSupervisor:
         if outcome.blocker_kind in _turbo_helpers.STALL_BREAKER_EXEMPT_BLOCKERS:
             return None
         fp = compute_stall_fingerprint(post_identity.main_sha, post_identity.today_branch_sha, outcome.blocker_kind, str(outcome.summary.get("blocking_reason") or ""))
-        if not self._stall_breaker.record(fp):
+        bounded_threshold = _turbo_helpers.resolve_stall_breaker_threshold(outcome.blocker_kind, poll_seconds=self.permanent_poll_seconds if outcome.blocker_kind == "batch_underfilled_waiting" else outcome.retry_after_seconds)
+        if not self._stall_breaker.record(fp, threshold_override=bounded_threshold):
             return None
-        self._last_blocked_identity = post_identity
+        if outcome.blocker_kind != "batch_underfilled_waiting":
+            self._last_blocked_identity = post_identity
         _turbo_helpers.log_turbo_event(
             "same_state_stall_tripped", fingerprint=fp, streak=self._stall_breaker.streak,
             blocker_kind=outcome.blocker_kind, main_sha=post_identity.main_sha, branch_sha=post_identity.today_branch_sha,
         )
         print(f"[turbo] ALERT [STALL_CIRCUIT_OPEN] fingerprint={fp} streak={self._stall_breaker.streak} blocker_kind={outcome.blocker_kind} main_sha={post_identity.main_sha} branch_sha={post_identity.today_branch_sha}", file=sys.stderr)
         return "wait_blocked:same_state_stall", self.permanent_poll_seconds
+
+    def _resolve_transient_delay(self, outcome: CycleOutcome) -> float:
+        if outcome.blocker_kind == "rate_limit":
+            return float(max(30, min(outcome.retry_after_seconds, 3600)))
+        if outcome.blocker_kind == "batch_underfilled_waiting":
+            return float(max(1, min(outcome.retry_after_seconds, 3600)))
+        return self._next_transient_delay()
 
     def _decide_post_cycle(
         self, outcome: CycleOutcome, identity: WorkIdentity, post_tx: bool,
@@ -725,9 +734,7 @@ class TurboSupervisor:
                         cst_date=identity.cst_date,
                         error=repr(_safe_error(str(exc))),
                     )
-            delay = self._next_transient_delay()
-            if outcome.blocker_kind == "rate_limit":
-                delay = float(max(30, min(outcome.retry_after_seconds, 3600)))
+            delay = self._resolve_transient_delay(outcome)
             return f"backoff_transient:{outcome.blocker_kind}", delay
         self._transient_streak = 0
         self._stall_breaker.reset()
