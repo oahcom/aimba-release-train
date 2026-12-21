@@ -18,7 +18,7 @@ if __package__:
         validate_repo_slug, validate_reviewer_prompt_bindings, validate_session_ids, verify_review_evidence,
     )
     from .release_train_receipt_ledger import validate_combine_prompt_bindings
-    from ._release_train_combine_commit import MAX_COMBINE_UNIT_COMMITS, is_supersedes_disallowed
+    from ._release_train_combine_commit import normalize_and_check_sup_comb
 else:
     from release_train_evidence import (
         DEFAULT_SESSION_DB, HEX40_RE, LATEST_EVIDENCE_SCHEMA_VERSION, UUID_SESSION_RE,
@@ -28,7 +28,7 @@ else:
         validate_repo_slug, validate_reviewer_prompt_bindings, validate_session_ids, verify_review_evidence,
     )
     from release_train_receipt_ledger import validate_combine_prompt_bindings
-    from _release_train_combine_commit import MAX_COMBINE_UNIT_COMMITS, is_supersedes_disallowed
+    from _release_train_combine_commit import normalize_and_check_sup_comb
 
 _EVIDENCE_MARKER_PREFIX = "<!-- AIMBA_REVIEW_EVIDENCE:"
 
@@ -106,27 +106,6 @@ def _validate_gemini_slot_inputs(
         return None, f"{role} strict verdict check failed: {v_err}"
     return {"prompt_sha256": sha256_text(prompt_text), "reply_sha256": sha256_text(reply_text), "reply": reply_text}, "ok"
 
-def _normalize_and_check_sup_comb(
-    supersedes_commits: Sequence[str],
-    combine_with_commits: Sequence[str],
-    *,
-    now_utc: Optional[str],
-    supersedes_cutoff_utc: Optional[str],
-) -> Tuple[Tuple[str, ...], Tuple[str, ...], Optional[str]]:
-    sup_list = tuple(str(s).strip().lower() for s in (supersedes_commits or ()) if str(s).strip())
-    comb_list = tuple(dict.fromkeys(str(s).strip().lower() for s in (combine_with_commits or ()) if str(s).strip()))
-    if sup_list:
-        disallowed, sup_reason = is_supersedes_disallowed(now_utc, cutoff_utc=supersedes_cutoff_utc)
-        if disallowed:
-            return (), (), f"supersedes_commits rejected: {sup_reason}"
-    if comb_list:
-        bad_comb = [c for c in comb_list if not HEX40_RE.fullmatch(c)]
-        if bad_comb:
-            return (), (), f"combine_with_commits requires strict 40-char hex SHAs, got {bad_comb!r}"
-        if len(comb_list) > MAX_COMBINE_UNIT_COMMITS - 1:
-            return (), (), f"combine_with_commits count {len(comb_list)} exceeds bounded limit {MAX_COMBINE_UNIT_COMMITS - 1}"
-    return sup_list, comb_list, None
-
 def _collect_review_evidence_slots(
     db_path: Optional[Path], *, head_sha: str, worker_session: str, reviewer_1: str, reviewer_2: str,
     pr_number: Optional[int], repo: Optional[str], reviewer_1_provider: str, reviewer_2_provider: str,
@@ -142,7 +121,7 @@ def _collect_review_evidence_slots(
         return None, f"head_sha {head_sha!r} must be a 40-char hex SHA"
     g1, g2 = is_gemini_review_provider(reviewer_1_provider), is_gemini_review_provider(reviewer_2_provider)
     has_gemini, needs_sqlite = (g1 or g2), not (g1 and g2)
-    sup_list, comb_list, sc_err = _normalize_and_check_sup_comb(
+    sup_list, comb_list, sc_err = normalize_and_check_sup_comb(
         supersedes_commits, combine_with_commits, now_utc=now_utc, supersedes_cutoff_utc=supersedes_cutoff_utc,
     )
     if sc_err is not None:

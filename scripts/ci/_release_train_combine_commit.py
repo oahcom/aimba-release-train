@@ -520,3 +520,23 @@ def try_upfront_combine_with_commit_replay(
         return True
     _record_combined_members(item, all_items, new_commit, replayed, landed_shas, folded_shas)
     return True
+def normalize_and_check_sup_comb(
+    supersedes_commits: Sequence[str],
+    combine_with_commits: Sequence[str],
+    *,
+    now_utc: Optional[str],
+    supersedes_cutoff_utc: Optional[str],
+) -> Tuple[Tuple[str, ...], Tuple[str, ...], Optional[str]]:
+    sup_list = tuple(str(s).strip().lower() for s in (supersedes_commits or ()) if str(s).strip())
+    comb_list = tuple(dict.fromkeys(str(s).strip().lower() for s in (combine_with_commits or ()) if str(s).strip()))
+    if sup_list:
+        disallowed, sup_reason = is_supersedes_disallowed(now_utc, cutoff_utc=supersedes_cutoff_utc)
+        if disallowed:
+            return (), (), f"supersedes_commits rejected: {sup_reason}"
+    if comb_list:
+        bad_comb = [c for c in comb_list if not _HEX40_RE.fullmatch(c)]
+        if bad_comb:
+            return (), (), f"combine_with_commits requires strict 40-char hex SHAs, got {bad_comb!r}"
+        if len(comb_list) > MAX_COMBINE_UNIT_COMMITS - 1:
+            return (), (), f"combine_with_commits count {len(comb_list)} exceeds bounded limit {MAX_COMBINE_UNIT_COMMITS - 1}"
+    return sup_list, comb_list, None
