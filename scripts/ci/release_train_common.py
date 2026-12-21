@@ -1,18 +1,20 @@
 """Shared comment extraction, retry-bound parsing, and run-scoped lookup cache helpers."""
 from __future__ import annotations
 
-import copy
-import json
-import os
-import re
-import subprocess
-import sys
+import contextlib, copy, fcntl, json, os, re, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 sys.modules.setdefault("release_train_common", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_common", sys.modules[__name__])
+
+try:
+    from .release_train_check_runs import check_run_recency_key
+except ImportError:  # pragma: no cover
+    from release_train_check_runs import check_run_recency_key  # type: ignore[no-redef]
 
 VALID_EVAL_PROVIDERS = ("gemini_with_chatgpt_fallback", "gemini", "chatgpt")
 _LOWER_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -682,3 +684,185 @@ def parse_strict_final_verdict(reply_text: str) -> Tuple[bool, str]:
         if val.upper() != "APPROVE":
             return False, f"non-APPROVE or ambiguous verdict declaration {val!r}"
     return True, "ok"
+
+
+REQUIRED_CHECKS: Tuple[str, ...] = ("BMCP conformance suite (hard gate)", "GOV-DOC-001 structural checks", "Test reachability")
+READY_LABEL = "ready-for-release"
+EJECTED_LABEL = "release-ejected"
+BLOCKING_LABELS = (EJECTED_LABEL, "release-train-ejected", "do-not-merge", "needs-owner-triage", "owner-reject", "owner-rejected")
+REQUIRED_CHECKS_APP_ID = 15368
+CST = timezone(timedelta(hours=8))
+
+
+@dataclass
+class CandidatePR:
+    number: int
+    title: str
+    head_sha: str
+    created_at: str
+    is_draft: bool
+    labels: List[str]
+    checks: Dict[str, str] = field(default_factory=dict)
+    comments: List[str] = field(default_factory=list)
+    base_branch: str = "main"
+    body: str = ""
+    closing_issues: List[int] = field(default_factory=list)
+
+
+def evaluate_checks(check_runs: Sequence[Dict[str, Any]], required: Sequence[str] = REQUIRED_CHECKS) -> Tuple[str, List[str]]:
+    latest: Dict[str, Tuple[Tuple[int, str, int], str, str]] = {}
+    for idx, run in enumerate(check_runs or []):
+        name = run.get("name") or ""
+        if name not in required:
+            continue
+        app_info = run.get("app")
+        if not isinstance(app_info, dict) or app_info.get("id") is None or int(app_info["id"]) != REQUIRED_CHECKS_APP_ID:
+            continue
+        key, status, conclusion, prev = check_run_recency_key(run, idx), (run.get("status") or "").lower(), (run.get("conclusion") or "").lower(), latest.get(name)
+        if prev is None or key > prev[0]:
+            latest[name] = (key, status, conclusion)
+
+    missing_or_pending: List[str] = []
+    failed: List[str] = []
+    for req in required:
+        if req not in latest:
+            missing_or_pending.append(f"{req}:missing")
+            continue
+        _key, status, conclusion = latest[req]
+        if status != "completed":
+            missing_or_pending.append(f"{req}:{status or 'pending'}")
+        elif conclusion != "success":
+            failed.append(f"{req}:{conclusion or 'unknown'}")
+
+    if failed:
+        return "FAILURE", failed
+    if missing_or_pending:
+        return "PENDING", missing_or_pending
+    return "SUCCESS", []
+
+
+def sort_prs_with_p0_hotfix(prs: Sequence[Any], *, trusted_hotfix_prs: frozenset[int] = frozenset()) -> List[Any]:
+    """Sort PRs with verified P0 hotfix PRs first, then by (created_at, number)."""
+    return sorted(prs, key=lambda p: (0 if p.number in trusted_hotfix_prs else 1, p.created_at, p.number))
+
+
+_SAFE_GIT_CONFIG_FLAGS: Tuple[str, ...] = ("-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "fetch.writeCommitGraph=false")
+_THREAD_HELD_REPO_LOCKS = threading.local()
+
+
+def _lock_key(repo_dir: Path) -> str:
+    return str(Path(f"{repo_dir}.lock").resolve())
+
+
+def is_managed_repo_lock_held(repo_dir: Path) -> bool:
+    """Return True if the current thread currently holds `managed_repo_lock(repo_dir)`."""
+    held = getattr(_THREAD_HELD_REPO_LOCKS, "counts", None)
+    return bool(held) and int(held.get(_lock_key(repo_dir), 0)) > 0
+
+
+@contextlib.contextmanager
+def managed_repo_lock(repo_dir: Path, *, timeout_seconds: float = 60.0) -> Iterator[None]:
+    """Serialize concurrent access to a shared managed git clone via non-blocking fcntl.flock."""
+    lock_path = Path(f"{repo_dir}.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    key = str(lock_path.resolve())
+    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+    with open(lock_path, "a+", encoding="utf-8") as fh:
+        while True:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as exc:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Timed out after {timeout_seconds}s waiting for repo lock: {lock_path}") from exc
+                time.sleep(0.1)
+        held = getattr(_THREAD_HELD_REPO_LOCKS, "counts", None)
+        if held is None:
+            held = {}
+            _THREAD_HELD_REPO_LOCKS.counts = held
+        held[key] = int(held.get(key, 0)) + 1
+        try:
+            yield
+        finally:
+            remaining = int(held.get(key, 1)) - 1
+            if remaining <= 0:
+                held.pop(key, None)
+            else:
+                held[key] = remaining
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _is_valid_release_branch_date(branch: str) -> bool:
+    """Return whether a release branch suffix is a real YYYY-MM-DD calendar date."""
+    try:
+        datetime.strptime(branch.removeprefix("release/"), "%Y-%m-%d")
+    except ValueError:
+        return False
+    return True
+
+
+class CIQueueTimeoutError(RuntimeError):
+    """Raised Fail-Closed when required CI checks remain queued/pending past timeout."""
+
+
+def build_integration_protection_payload(required_checks: Sequence[str], *, locked: bool = False) -> Dict[str, Any]:
+    """Build the canonical protection payload for a release/* daily integration branch (strict=False)."""
+    if not required_checks:
+        raise ValueError("required_checks must not be empty")
+    return {
+        "required_status_checks": {"strict": False, "checks": [{"context": str(check), "app_id": REQUIRED_CHECKS_APP_ID} for check in required_checks]},
+        "enforce_admins": True, "required_pull_request_reviews": None, "restrictions": None,
+        "required_linear_history": True, "allow_force_pushes": False, "allow_deletions": False, "lock_branch": bool(locked),
+    }
+
+
+DEFAULT_SUPERSEDES_CUTOFF_UTC, SUPERSEDES_CUTOFF_ENV_VAR, MAX_COMBINE_UNIT_COMMITS = "2026-12-21T02:30:00Z", "AIMBA_SUPERSEDES_CUTOFF_UTC", 6
+
+
+def _parse_utc_timestamp_common(raw: Any) -> datetime:
+    cleaned = str(raw or "").strip()
+    if not cleaned:
+        raise ValueError("empty timestamp")
+    dt = datetime.fromisoformat(cleaned[:-1] + "+00:00" if cleaned.endswith(("Z", "z")) else cleaned)
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise ValueError("timezone offset is required")
+    return dt.astimezone(timezone.utc)
+
+
+def get_supersedes_cutoff_utc(cutoff_utc: Optional[str] = None) -> datetime:
+    raw = str(cutoff_utc).strip() if cutoff_utc is not None else (os.environ.get(SUPERSEDES_CUTOFF_ENV_VAR, "").strip() or DEFAULT_SUPERSEDES_CUTOFF_UTC)
+    return _parse_utc_timestamp_common(raw)
+
+
+def is_supersedes_disallowed(timestamp: Optional[str] = None, *, cutoff_utc: Optional[str] = None) -> Tuple[bool, str]:
+    """Fail-Closed check: return (True, reason) when legacy supersedes is disallowed at timestamp."""
+    try:
+        cutoff_dt = get_supersedes_cutoff_utc(cutoff_utc)
+    except ValueError as exc:
+        return True, f"invalid supersedes cutoff configuration: {exc}"
+    if timestamp is None:
+        ts_dt = datetime.now(timezone.utc)
+    else:
+        try:
+            ts_dt = _parse_utc_timestamp_common(timestamp)
+        except ValueError as exc:
+            return True, f"invalid timestamp {timestamp!r} for supersedes cutoff evaluation: {exc}"
+    if ts_dt >= cutoff_dt:
+        return True, f"Aimba-Supersedes-Commit / ours silent drop is disallowed at/after cutoff {cutoff_dt.strftime('%Y-%m-%dT%H:%M:%SZ')} (got {ts_dt.strftime('%Y-%m-%dT%H:%M:%SZ')}); use Aimba-Combine-With-Commit instead"
+    return False, "ok"
+
+
+def normalize_and_check_sup_comb(supersedes_commits: Sequence[str], combine_with_commits: Sequence[str], *, now_utc: Optional[str], supersedes_cutoff_utc: Optional[str]) -> Tuple[Tuple[str, ...], Tuple[str, ...], Optional[str]]:
+    sup_list = tuple(str(s).strip().lower() for s in (supersedes_commits or ()) if str(s).strip())
+    comb_list = tuple(dict.fromkeys(str(s).strip().lower() for s in (combine_with_commits or ()) if str(s).strip()))
+    if sup_list:
+        disallowed, sup_reason = is_supersedes_disallowed(now_utc, cutoff_utc=supersedes_cutoff_utc)
+        if disallowed:
+            return (), (), f"supersedes_commits rejected: {sup_reason}"
+    if comb_list:
+        bad_comb = [c for c in comb_list if not is_hex40(c)]
+        if bad_comb:
+            return (), (), f"combine_with_commits requires strict 40-char hex SHAs, got {bad_comb!r}"
+        if len(comb_list) > MAX_COMBINE_UNIT_COMMITS - 1:
+            return (), (), f"combine_with_commits count {len(comb_list)} exceeds bounded limit {MAX_COMBINE_UNIT_COMMITS - 1}"
+    return sup_list, comb_list, None

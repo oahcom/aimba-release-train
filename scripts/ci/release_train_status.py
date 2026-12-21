@@ -19,14 +19,14 @@ from typing import Any, Dict, List, Optional, Sequence
 try:
     from .owner_verdict import format_approval_blocking_reason
     from .gh_transient_retry import RateLimitExceededError
-    from .release_train_promotion_isolation import CIQueueTimeoutError
+    from .release_train_common import CIQueueTimeoutError
 except ImportError:
     _ci_dir = str(Path(__file__).resolve().parent)
     if _ci_dir not in sys.path:
         sys.path.insert(0, _ci_dir)
     from owner_verdict import format_approval_blocking_reason
     from gh_transient_retry import RateLimitExceededError
-    from release_train_promotion_isolation import CIQueueTimeoutError
+    from release_train_common import CIQueueTimeoutError
 
 DEFAULT_STATUS_FILE = "/var/lib/aimba-release-train/status.json"
 MAX_LOCK_HOLD_SECONDS = 12600

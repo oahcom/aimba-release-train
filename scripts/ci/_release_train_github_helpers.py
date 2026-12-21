@@ -5,7 +5,7 @@ import json
 import sys
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from release_train_selection import BLOCKING_LABELS, CandidatePR
+from release_train_common import BLOCKING_LABELS, CandidatePR
 
 
 def _extract_enabled_flag(prot: Dict[str, Any], key: str) -> Any:

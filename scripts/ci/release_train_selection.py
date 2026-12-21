@@ -7,8 +7,7 @@ import os
 import re
 import subprocess
 import sys
-from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -16,14 +15,7 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
-from release_train_common import (
-    IntegrationLookupCache,
-    REQUIRED_CHECKS_REL_PATH,
-    extract_pr_comment_bodies,
-    parse_required_checks_json,
-    read_origin_main_required_checks_raw,
-)
-from release_train_check_runs import check_run_recency_key
+from release_train_common import (BLOCKING_LABELS, CST, CandidatePR, EJECTED_LABEL, IntegrationLookupCache, READY_LABEL, REQUIRED_CHECKS, REQUIRED_CHECKS_APP_ID, REQUIRED_CHECKS_REL_PATH, evaluate_checks, extract_pr_comment_bodies, parse_required_checks_json, read_origin_main_required_checks_raw, sort_prs_with_p0_hotfix)
 from release_train_evidence import resolve_selection_commit_timestamp, verify_review_evidence
 from release_train_issue_close import make_github_issue_verifier, verify_pr_issue_binding
 from release_train_integration import (
@@ -50,14 +42,6 @@ from release_train_selection_replay import (
 from _release_train_attested_replay import _eject_isolated_unverified_prs
 from _release_train_integrated_conflict_guard import invoke_eject_replay_failures
 
-REQUIRED_CHECKS: Tuple[str, ...] = ("BMCP conformance suite (hard gate)", "GOV-DOC-001 structural checks", "Test reachability")
-
-READY_LABEL = "ready-for-release"
-EJECTED_LABEL = "release-ejected"
-BLOCKING_LABELS = (EJECTED_LABEL, "release-train-ejected", "do-not-merge", "needs-owner-triage", "owner-reject", "owner-rejected")
-REQUIRED_CHECKS_APP_ID = 15368
-
-CST = timezone(timedelta(hours=8))
 MAX_COMMITS_ENV_VAR = "AIMBA_MAX_COMMITS_PER_BATCH"
 
 
@@ -104,61 +88,6 @@ def daily_release_branches(now: Optional[datetime] = None) -> Tuple[str, str]:
 def daily_release_tag(now: Optional[datetime] = None) -> str:
     cur = (now or datetime.now(CST)).astimezone(CST)
     return f"v{cur.strftime('%Y.%m.%d')}"
-
-
-@dataclass
-class CandidatePR:
-    number: int
-    title: str
-    head_sha: str
-    created_at: str
-    is_draft: bool
-    labels: List[str]
-    checks: Dict[str, str] = field(default_factory=dict)
-    comments: List[str] = field(default_factory=list)
-    base_branch: str = "main"
-    body: str = ""
-    closing_issues: List[int] = field(default_factory=list)
-
-
-def evaluate_checks(check_runs: Sequence[Dict[str, Any]], required: Sequence[str] = REQUIRED_CHECKS) -> Tuple[str, List[str]]:
-    latest: Dict[str, Tuple[Tuple[int, str, int], str, str]] = {}
-    for idx, run in enumerate(check_runs or []):
-        name = run.get("name") or ""
-        if name not in required:
-            continue
-        app_info = run.get("app")
-        if not isinstance(app_info, dict) or app_info.get("id") is None or int(app_info["id"]) != REQUIRED_CHECKS_APP_ID:
-            continue
-        key = check_run_recency_key(run, idx)
-        status = (run.get("status") or "").lower()
-        conclusion = (run.get("conclusion") or "").lower()
-        prev = latest.get(name)
-        if prev is None or key > prev[0]:
-            latest[name] = (key, status, conclusion)
-
-    missing_or_pending: List[str] = []
-    failed: List[str] = []
-    for req in required:
-        if req not in latest:
-            missing_or_pending.append(f"{req}:missing")
-            continue
-        _key, status, conclusion = latest[req]
-        if status != "completed":
-            missing_or_pending.append(f"{req}:{status or 'pending'}")
-        elif conclusion != "success":
-            failed.append(f"{req}:{conclusion or 'unknown'}")
-
-    if failed:
-        return "FAILURE", failed
-    if missing_or_pending:
-        return "PENDING", missing_or_pending
-    return "SUCCESS", []
-
-
-def sort_prs_with_p0_hotfix(prs: Sequence[Any], *, trusted_hotfix_prs: frozenset[int] = frozenset()) -> List[Any]:
-    """Sort PRs with verified P0 hotfix PRs first, then by (created_at, number)."""
-    return sorted(prs, key=lambda p: (0 if p.number in trusted_hotfix_prs else 1, p.created_at, p.number))
 
 
 def select_eligible_prs(

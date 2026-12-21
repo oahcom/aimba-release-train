@@ -21,11 +21,10 @@ except ImportError:  # pragma: no cover
     import _release_train_integration_sync as _int_sync  # type: ignore[no-redef]
 
 from release_train_git_utils import merge_tree_conflicts as _merge_tree_conflicts, replay_verified_commits
-from release_train_common import is_positive_int
+from release_train_common import _is_valid_release_branch_date, build_integration_protection_payload, is_positive_int
 
 _is_strict_int = _int_helpers._is_strict_int
 _parse_release_branch_date = _int_helpers._parse_release_branch_date
-_is_valid_release_branch_date = _int_helpers._is_valid_release_branch_date
 _RELEASE_BRANCH_DATE_RE = _int_helpers._RELEASE_BRANCH_DATE_RE
 diagnose_nonstandard_pr_bases = _int_helpers.diagnose_nonstandard_pr_bases
 parse_retroactive_attestation_commits = _int_helpers.parse_retroactive_attestation_commits
@@ -65,27 +64,6 @@ def _append_verified_via(record: Dict[str, Any], method: str) -> None:
     if method not in methods:
         methods.append(method)
     record["verified_via"] = "+".join(methods)
-
-
-def build_integration_protection_payload(
-    required_checks: Sequence[str], *, locked: bool = False
-) -> Dict[str, Any]:
-    """Build the canonical protection payload for a release/* daily integration branch (strict=False)."""
-    if not required_checks:
-        raise ValueError("required_checks must not be empty")
-    return {
-        "required_status_checks": {
-            "strict": False,
-            "checks": [{"context": str(check), "app_id": 15368} for check in required_checks],
-        },
-        "enforce_admins": True,
-        "required_pull_request_reviews": None,
-        "restrictions": None,
-        "required_linear_history": True,
-        "allow_force_pushes": False,
-        "allow_deletions": False,
-        "lock_branch": bool(locked),
-    }
 
 
 def extract_pr_numbers_from_commits(subjects: Sequence[str]) -> List[int]:

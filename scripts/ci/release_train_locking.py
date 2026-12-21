@@ -10,8 +10,9 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
+from release_train_common import CST
 from release_train_integration import retarget_open_prs, should_keep_release_branch_locked, sync_release_branch_to_main
-from release_train_selection import CST, format_release_notes, may_unlock_release_date
+from release_train_selection import format_release_notes, may_unlock_release_date
 
 try:
     from scripts.ci._release_train_state_io import (

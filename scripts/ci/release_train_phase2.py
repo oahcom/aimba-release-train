@@ -20,6 +20,7 @@ for _p in (_REPO_ROOT, _CI_DIR):
 sys.modules.setdefault("release_train_phase2", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_phase2", sys.modules[__name__])
 
+from release_train_common import CST
 from release_train_integration import _parse_release_branch_date
 from release_train_issue_close import (
     _close_linked_issues_after_main_push,
@@ -27,7 +28,7 @@ from release_train_issue_close import (
     close_issue_if_open,
     fetch_pr_closing_issues,
 )
-from release_train_selection import CST, daily_release_branches, may_unlock_release_date
+from release_train_selection import daily_release_branches, may_unlock_release_date
 
 
 class TodayBranchSnapshotDriftError(RuntimeError):

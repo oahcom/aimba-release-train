@@ -26,13 +26,11 @@ if _REPO_ROOT not in sys.path:
 sys.modules.setdefault("release_train_main_sync", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_main_sync", sys.modules[__name__])
 
-from scripts.ci._release_train_integration_helpers import _is_valid_release_branch_date
-from scripts.ci.release_train_common import parse_ordered_status_check_rollup
+from scripts.ci.release_train_common import _is_valid_release_branch_date, managed_repo_lock, parse_ordered_status_check_rollup
 from scripts.ci.release_train_git_utils import (
     _HEX40_RE,
     _is_git_ancestor,
     has_synced_main_trailer,
-    managed_repo_lock,
 )
 from scripts.ci.release_train_github import build_github_git_env
 from scripts.ci.owner_gate_state import resolve_trusted_logins

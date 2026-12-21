@@ -13,22 +13,20 @@ if __package__:
     from .release_train_evidence import (
         DEFAULT_SESSION_DB, HEX40_RE, LATEST_EVIDENCE_SCHEMA_VERSION, UUID_SESSION_RE,
         extract_reviewer_receipt_from_sqlite, is_gemini_review_provider, make_sqlite_session_verifier,
-        normalize_review_provider, open_readonly_sqlite, parse_strict_final_verdict,
+        normalize_and_check_sup_comb, normalize_review_provider, open_readonly_sqlite, parse_strict_final_verdict,
         render_review_evidence_marker, resolve_reviewer_providers, sha256_text,
         validate_repo_slug, validate_reviewer_prompt_bindings, validate_session_ids, verify_review_evidence,
     )
     from .release_train_receipt_ledger import validate_combine_prompt_bindings
-    from ._release_train_combine_commit import normalize_and_check_sup_comb
 else:
     from release_train_evidence import (
         DEFAULT_SESSION_DB, HEX40_RE, LATEST_EVIDENCE_SCHEMA_VERSION, UUID_SESSION_RE,
         extract_reviewer_receipt_from_sqlite, is_gemini_review_provider, make_sqlite_session_verifier,
-        normalize_review_provider, open_readonly_sqlite, parse_strict_final_verdict,
+        normalize_and_check_sup_comb, normalize_review_provider, open_readonly_sqlite, parse_strict_final_verdict,
         render_review_evidence_marker, resolve_reviewer_providers, sha256_text,
         validate_repo_slug, validate_reviewer_prompt_bindings, validate_session_ids, verify_review_evidence,
     )
     from release_train_receipt_ledger import validate_combine_prompt_bindings
-    from _release_train_combine_commit import normalize_and_check_sup_comb
 
 _EVIDENCE_MARKER_PREFIX = "<!-- AIMBA_REVIEW_EVIDENCE:"
 

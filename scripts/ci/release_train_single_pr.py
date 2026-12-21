@@ -46,7 +46,7 @@ from release_train_locking import (
     _write_lock_metadata,
     resolve_repo_trusted_logins,
 )
-from release_train_selection import BLOCKING_LABELS, sort_prs_with_p0_hotfix
+from release_train_common import BLOCKING_LABELS, sort_prs_with_p0_hotfix
 from release_train_signal_guard import (
     RunCancelledError,
     ShutdownSignalGuard,

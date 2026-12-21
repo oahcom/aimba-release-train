@@ -465,3 +465,6 @@ def verify_rebased_review_evidence(
         reason = r_reason
     final_reason = str(reason or "no valid review evidence")
     return False, (f"head_sha review failed: {head_failure}; fallback failed: {final_reason}" if head_failure and head_failure not in final_reason else final_reason), ""
+
+DEFAULT_SUPERSEDES_CUTOFF_UTC, SUPERSEDES_CUTOFF_ENV_VAR, MAX_COMBINE_UNIT_COMMITS = _common.DEFAULT_SUPERSEDES_CUTOFF_UTC, _common.SUPERSEDES_CUTOFF_ENV_VAR, _common.MAX_COMBINE_UNIT_COMMITS
+get_supersedes_cutoff_utc, is_supersedes_disallowed, normalize_and_check_sup_comb = _common.get_supersedes_cutoff_utc, _common.is_supersedes_disallowed, _common.normalize_and_check_sup_comb

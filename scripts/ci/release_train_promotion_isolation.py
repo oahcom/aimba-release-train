@@ -30,18 +30,11 @@ from release_train_git_utils import (
     _run_git_cleanup,
 )
 from release_train_selection import bisect_batch
+from release_train_common import CIQueueTimeoutError
 try:
     from scripts.ci._release_train_promotion_isolation_helpers import invoke_verify_candidate_ci, resolve_active_cancel_event
 except ImportError:  # pragma: no cover
     from _release_train_promotion_isolation_helpers import invoke_verify_candidate_ci, resolve_active_cancel_event  # type: ignore[no-redef]
-
-
-class CIQueueTimeoutError(RuntimeError):
-    """Raised Fail-Closed when required CI checks remain queued/pending past timeout.
-
-    Distinct from code/test failures so bisection never splits a healthy batch or
-    multiplies GitHub Actions queue congestion during runner starvation.
-    """
 
 
 def _is_ci_queue_timeout(reasons: Sequence[str]) -> bool:

@@ -16,19 +16,11 @@ if _CI_DIR not in sys.path:
 sys.modules.setdefault("_release_train_combine_commit", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci._release_train_combine_commit", sys.modules[__name__])
 
-from release_train_common import is_hex40, is_positive_int
+from release_train_common import DEFAULT_SUPERSEDES_CUTOFF_UTC, MAX_COMBINE_UNIT_COMMITS, SUPERSEDES_CUTOFF_ENV_VAR, get_supersedes_cutoff_utc, is_hex40, is_positive_int, is_supersedes_disallowed, normalize_and_check_sup_comb
 from release_train_issue_binding import (
     _extract_repo_full_name,
     extract_linked_issue_numbers,
 )
-
-# Cutoff protecting existing pre-cutoff commits on release/2026-12-21 while hard-rejecting
-# new Aimba-Supersedes-Commit / `ours` silent drops after this timestamp.
-DEFAULT_SUPERSEDES_CUTOFF_UTC = "2026-12-21T02:30:00Z"
-SUPERSEDES_CUTOFF_ENV_VAR = "AIMBA_SUPERSEDES_CUTOFF_UTC"
-
-# Bounded anti-mega-bundle limit for a single explicit combine-with-commit unit (A + B...).
-MAX_COMBINE_UNIT_COMMITS = 6
 
 _FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _HTML_OR_INLINE_CODE_RE = re.compile(r"(<!--[\s\S]*?-->)|`[^`\n]*`")
@@ -109,42 +101,6 @@ def parse_utc_timestamp(raw: Any) -> datetime:
     if dt.tzinfo is None or dt.utcoffset() is None:
         raise ValueError("timezone offset is required")
     return dt.astimezone(timezone.utc)
-
-
-def get_supersedes_cutoff_utc(cutoff_utc: Optional[str] = None) -> datetime:
-    raw = (
-        str(cutoff_utc).strip()
-        if cutoff_utc is not None
-        else (os.environ.get(SUPERSEDES_CUTOFF_ENV_VAR, "").strip() or DEFAULT_SUPERSEDES_CUTOFF_UTC)
-    )
-    return parse_utc_timestamp(raw)
-
-
-def is_supersedes_disallowed(
-    timestamp: Optional[str] = None,
-    *,
-    cutoff_utc: Optional[str] = None,
-) -> Tuple[bool, str]:
-    """Fail-Closed check: return (True, reason) when legacy supersedes is disallowed at timestamp."""
-    try:
-        cutoff_dt = get_supersedes_cutoff_utc(cutoff_utc)
-    except ValueError as exc:
-        return True, f"invalid supersedes cutoff configuration: {exc}"
-    if timestamp is None:
-        ts_dt = datetime.now(timezone.utc)
-    else:
-        try:
-            ts_dt = parse_utc_timestamp(timestamp)
-        except ValueError as exc:
-            return True, f"invalid timestamp {timestamp!r} for supersedes cutoff evaluation: {exc}"
-    if ts_dt >= cutoff_dt:
-        return (
-            True,
-            f"Aimba-Supersedes-Commit / ours silent drop is disallowed at/after cutoff "
-            f"{cutoff_dt.strftime('%Y-%m-%dT%H:%M:%SZ')} (got {ts_dt.strftime('%Y-%m-%dT%H:%M:%SZ')}); "
-            "use Aimba-Combine-With-Commit instead",
-        )
-    return False, "ok"
 
 
 def _extract_item_timestamp(item: Mapping[str, Any]) -> Tuple[Optional[str], bool]:
@@ -533,23 +489,3 @@ def try_upfront_combine_with_commit_replay(
         return True
     _record_combined_members(item, all_items, new_commit, replayed, landed_shas, folded_shas)
     return True
-def normalize_and_check_sup_comb(
-    supersedes_commits: Sequence[str],
-    combine_with_commits: Sequence[str],
-    *,
-    now_utc: Optional[str],
-    supersedes_cutoff_utc: Optional[str],
-) -> Tuple[Tuple[str, ...], Tuple[str, ...], Optional[str]]:
-    sup_list = tuple(str(s).strip().lower() for s in (supersedes_commits or ()) if str(s).strip())
-    comb_list = tuple(dict.fromkeys(str(s).strip().lower() for s in (combine_with_commits or ()) if str(s).strip()))
-    if sup_list:
-        disallowed, sup_reason = is_supersedes_disallowed(now_utc, cutoff_utc=supersedes_cutoff_utc)
-        if disallowed:
-            return (), (), f"supersedes_commits rejected: {sup_reason}"
-    if comb_list:
-        bad_comb = [c for c in comb_list if not _HEX40_RE.fullmatch(c)]
-        if bad_comb:
-            return (), (), f"combine_with_commits requires strict 40-char hex SHAs, got {bad_comb!r}"
-        if len(comb_list) > MAX_COMBINE_UNIT_COMMITS - 1:
-            return (), (), f"combine_with_commits count {len(comb_list)} exceeds bounded limit {MAX_COMBINE_UNIT_COMMITS - 1}"
-    return sup_list, comb_list, None

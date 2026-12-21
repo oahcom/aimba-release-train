@@ -29,7 +29,6 @@ from gh_transient_retry import (
 )
 _DEFAULT_RUN_WITH_TRANSIENT_RETRY = run_with_transient_retry
 from release_train_check_runs import fetch_check_runs, wait_for_required_checks_loop
-from release_train_integration import build_integration_protection_payload
 from _release_train_github_helpers import (
     build_candidate_prs,
     build_enrichment_plan,
@@ -37,9 +36,9 @@ from _release_train_github_helpers import (
     relock_after_brief_unlock,
 )
 from release_train_issue_close import _extract_enrichment_issue_fields
-from release_train_selection import (
+from release_train_common import (
     BLOCKING_LABELS, CandidatePR, EJECTED_LABEL, READY_LABEL,
-    REQUIRED_CHECKS, REQUIRED_CHECKS_APP_ID, evaluate_checks,
+    REQUIRED_CHECKS, REQUIRED_CHECKS_APP_ID, build_integration_protection_payload, evaluate_checks,
 )
 try:
     from scripts.ci.release_train_signal_guard import get_active_signal_guard, run_cancellable_subprocess

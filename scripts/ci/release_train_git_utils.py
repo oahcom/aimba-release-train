@@ -28,16 +28,11 @@ except ImportError:  # pragma: no cover
     )
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
-_SAFE_GIT_CONFIG_FLAGS: Tuple[str, ...] = (
-    "-c", "gc.auto=0",
-    "-c", "maintenance.auto=false",
-    "-c", "fetch.writeCommitGraph=false",
-)
 
 try:
-    from scripts.ci.release_train_common import _LOWER_HEX40_RE as _HEX40_RE, is_hex40, is_positive_int
+    from scripts.ci.release_train_common import _LOWER_HEX40_RE as _HEX40_RE, _SAFE_GIT_CONFIG_FLAGS, _THREAD_HELD_REPO_LOCKS, _lock_key, is_hex40, is_managed_repo_lock_held, is_positive_int, managed_repo_lock
 except ImportError:  # pragma: no cover
-    from release_train_common import _LOWER_HEX40_RE as _HEX40_RE, is_hex40, is_positive_int  # type: ignore[no-redef]
+    from release_train_common import _LOWER_HEX40_RE as _HEX40_RE, _SAFE_GIT_CONFIG_FLAGS, _THREAD_HELD_REPO_LOCKS, _lock_key, is_hex40, is_managed_repo_lock_held, is_positive_int, managed_repo_lock  # type: ignore[no-redef]
 try:
     from scripts.ci._release_train_issue_bundle import _build_combined_bundle_tree, try_fold_same_issue_bundle_after_conflict
     from scripts.ci._release_train_combine_commit import try_upfront_combine_with_commit_replay
@@ -90,17 +85,6 @@ try:
     from scripts.ci._release_train_issue_bundle import collect_squash_preserved_markers
 except ImportError:  # pragma: no cover
     from _release_train_issue_bundle import collect_squash_preserved_markers  # type: ignore[no-redef]
-_THREAD_HELD_REPO_LOCKS = threading.local()
-
-def _lock_key(repo_dir: Path) -> str:
-    return str(Path(f"{repo_dir}.lock").resolve())
-
-def is_managed_repo_lock_held(repo_dir: Path) -> bool:
-    """Return True if the current thread currently holds `managed_repo_lock(repo_dir)`."""
-    held = getattr(_THREAD_HELD_REPO_LOCKS, "counts", None)
-    if not held:
-        return False
-    return int(held.get(_lock_key(repo_dir), 0)) > 0
 
 def _require_hex40(value: str, label: str) -> str:
     clean = str(value or "").strip().lower()
@@ -166,37 +150,6 @@ def has_synced_main_trailer(
         if is_hex40(commit_sha) and verify_commit_trusted_fn(commit_sha):
             return True
     return False
-
-@contextlib.contextmanager
-def managed_repo_lock(repo_dir: Path, *, timeout_seconds: float = 60.0) -> Iterator[None]:
-    """Serialize concurrent access to a shared managed git clone via non-blocking fcntl.flock."""
-    lock_path = Path(f"{repo_dir}.lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    key = str(lock_path.resolve())
-    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
-    with open(lock_path, "a+", encoding="utf-8") as fh:
-        while True:
-            try:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError as exc:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"Timed out after {timeout_seconds}s waiting for repo lock: {lock_path}") from exc
-                time.sleep(0.1)
-        held = getattr(_THREAD_HELD_REPO_LOCKS, "counts", None)
-        if held is None:
-            held = {}
-            _THREAD_HELD_REPO_LOCKS.counts = held
-        held[key] = int(held.get(key, 0)) + 1
-        try:
-            yield
-        finally:
-            remaining = int(held.get(key, 1)) - 1
-            if remaining <= 0:
-                held.pop(key, None)
-            else:
-                held[key] = remaining
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 def _collect_exclude_refs(
     repo_dir: str,
