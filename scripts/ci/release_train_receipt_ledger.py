@@ -463,7 +463,6 @@ def _init_receipts_db(db_file: Path) -> sqlite3.Connection:
                     "BEGIN SELECT RAISE(ABORT, 'gemini pr review receipt is immutable'); END",
                     "CREATE TRIGGER IF NOT EXISTS trg_gemini_pr_review_receipts_no_delete BEFORE DELETE ON gemini_pr_review_receipts "
                     "BEGIN SELECT RAISE(ABORT, 'gemini pr review receipt cannot be deleted'); END",
-                    *_owner_hmac.OWNER_APPROVAL_ATTESTATIONS_DDL,
                 ):
                     con.execute(ddl)
                 con.commit()

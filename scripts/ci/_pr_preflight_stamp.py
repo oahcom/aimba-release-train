@@ -9,6 +9,7 @@ never satisfies release -> main / AIMBA_MAIN_PROMOTION_APPROVAL).
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -31,14 +32,13 @@ if __package__:
     )
     from .owner_gate_state import (
         ATTEMPT_META_STATE_KEY,
-        STALE_RECOVERIES_STATE_KEY,
         _entry_run_int,
         _is_pid_alive,
         _save_attempt_state_atomic,
         default_attempt_state_path,
         is_transient_dispatch_result,
-        resolve_max_stale_recoveries,
-        resolve_stale_attempt_ttl_seconds,
+        release_reserved_attempt_with_lock,
+        try_reserve_attempt_with_lock,
     )
     from .release_train_common import parse_strict_final_verdict
     from .release_train_git_utils import _SAFE_GIT_CONFIG_FLAGS, managed_repo_lock
@@ -52,14 +52,13 @@ else:
     )
     from owner_gate_state import (
         ATTEMPT_META_STATE_KEY,
-        STALE_RECOVERIES_STATE_KEY,
         _entry_run_int,
         _is_pid_alive,
         _save_attempt_state_atomic,
         default_attempt_state_path,
         is_transient_dispatch_result,
-        resolve_max_stale_recoveries,
-        resolve_stale_attempt_ttl_seconds,
+        release_reserved_attempt_with_lock,
+        try_reserve_attempt_with_lock,
     )
     from release_train_common import parse_strict_final_verdict
     from release_train_git_utils import _SAFE_GIT_CONFIG_FLAGS, managed_repo_lock
@@ -227,29 +226,6 @@ def _load_attempt_state_locked(path: Path) -> dict[str, Any]:
     return raw
 
 
-def _stale_reason_for_meta(
-    meta: Any,
-    *,
-    cur_pid: int,
-    now_ts: float,
-    stale_ttl: int,
-    is_pid_alive_fn: Callable[[int], bool],
-) -> Optional[str]:
-    if not isinstance(meta, Mapping):
-        return "legacy_missing_metadata"
-    rec_pid = _entry_run_int(meta.get("pid"))
-    try:
-        rec_at = float(meta.get("reserved_at"))
-    except (TypeError, ValueError):
-        rec_at = 0.0
-    if rec_pid > 0 and rec_pid != cur_pid and not is_pid_alive_fn(rec_pid):
-        return f"dead_pid:{rec_pid}"
-    if rec_at <= 0.0 or (now_ts - rec_at) >= stale_ttl:
-        age = max(0.0, now_ts - rec_at) if rec_at > 0.0 else float(stale_ttl)
-        return f"ttl_expired:{age:.0f}s>={stale_ttl}s"
-    return None
-
-
 def _find_terminal_stamp(
     same_head: list[Mapping[str, Any]],
     *,
@@ -263,9 +239,8 @@ def _find_terminal_stamp(
         meta = meta_map.get(rb_key)
         if isinstance(meta, Mapping) and meta.get("status") == "completed":
             stamp_status = str(meta.get("stamp_status") or "").strip()
-            if stamp_status not in ("passed", "auto_bypassed"):
-                stamp_status = "auto_bypassed" if run_no >= MAX_OWNER_GATE_RUNS else "passed"
-            return run_no, stamp_status
+            if stamp_status in ("passed", "auto_bypassed"):
+                return run_no, stamp_status
     return None
 
 
@@ -285,6 +260,11 @@ def _find_in_flight_run(
     return None
 
 
+@contextlib.contextmanager
+def _noop_lock(*_args: Any, **_kwargs: Any) -> Any:
+    yield
+
+
 def _reserve_or_find_terminal_stamp_atomic(
     state_path: Path,
     *,
@@ -297,11 +277,9 @@ def _reserve_or_find_terminal_stamp_atomic(
     is_pid_alive_fn: Callable[[int], bool] = _is_pid_alive,
     env: Optional[Mapping[str, Any]] = None,
 ) -> tuple[str, int, Optional[str]]:
-    """Atomically check terminal stamp, recover stale in_flight, or reserve next run under one lock."""
+    """Atomically check terminal stamp or delegate slot reservation to owner_gate_state under one lock."""
     head_lc = head_sha.strip().lower()
     key = f"{repo.lower()}#{pr_number}"
-    stale_ttl = resolve_stale_attempt_ttl_seconds(env=env)
-    max_stale_recoveries = resolve_max_stale_recoveries(env=env)
 
     with lock_fn(state_path, timeout_seconds=15.0):
         state = _load_attempt_state_locked(state_path)
@@ -310,7 +288,6 @@ def _reserve_or_find_terminal_stamp_atomic(
             raise ValueError(f"invalid attempt entries for {key} in {state_path}")
         entries: list[Any] = list(raw_entries) if isinstance(raw_entries, list) else []
         meta_map: dict[str, Any] = dict(state.get(ATTEMPT_META_STATE_KEY)) if isinstance(state.get(ATTEMPT_META_STATE_KEY), dict) else {}
-        sr_map: dict[str, int] = dict(state.get(STALE_RECOVERIES_STATE_KEY)) if isinstance(state.get(STALE_RECOVERIES_STATE_KEY), dict) else {}
 
         same_head = [
             e for e in entries
@@ -320,42 +297,36 @@ def _reserve_or_find_terminal_stamp_atomic(
         if terminal is not None:
             return "already_stamped", terminal[0], terminal[1]
 
-        now_ts, cur_pid = float(now_fn()), int(pid_fn())
         in_flight = _find_in_flight_run(same_head, key=key, head_lc=head_lc, meta_map=meta_map)
         if in_flight is not None:
-            run_no, rb_key, meta = in_flight
-            stale_reason = _stale_reason_for_meta(
-                meta, cur_pid=cur_pid, now_ts=now_ts, stale_ttl=stale_ttl, is_pid_alive_fn=is_pid_alive_fn,
-            )
-            if stale_reason is None:
-                raise RuntimeError(f"release-gate attempt run={run_no} for {key}@{head_lc[:12]} is already in_flight")
-            raw_sr = sr_map.get(rb_key, 0)
-            prior_sr = raw_sr if (isinstance(raw_sr, int) and not isinstance(raw_sr, bool) and raw_sr >= 0) else max_stale_recoveries
-            if prior_sr >= max_stale_recoveries:
-                raise RuntimeError(f"stale recovery cap reached ({prior_sr}/{max_stale_recoveries}) for {rb_key}")
-            sr_map[rb_key] = prior_sr + 1
-            meta_map[rb_key] = {"status": "in_flight", "pid": cur_pid, "reserved_at": now_ts}
-            state[STALE_RECOVERIES_STATE_KEY] = sr_map
-            state[ATTEMPT_META_STATE_KEY] = meta_map
-            _save_attempt_state_atomic(state_path, state)
-            return "reserved", run_no, None
-
-        prior_runs = len({_entry_run_int(e.get("run")) for e in same_head if _entry_run_int(e.get("run")) > 0})
-        if prior_runs >= MAX_OWNER_GATE_RUNS:
-            run_no = MAX_OWNER_GATE_RUNS
+            target_run = in_flight[0]
         else:
-            max_total_per_pr = max(MAX_OWNER_GATE_RUNS * 10, 20)
-            if len(entries) >= max_total_per_pr:
-                raise RuntimeError(f"per-PR attempt cap reached ({len(entries)}/{max_total_per_pr}) for {key}")
-            run_no = prior_runs + 1
-            entries.append({"run": run_no, "head": head_lc})
-            state[key] = entries
+            existing_runs = {_entry_run_int(e.get("run")) for e in same_head if _entry_run_int(e.get("run")) > 0}
+            next_run = max(existing_runs, default=0) + 1
+            if next_run > MAX_OWNER_GATE_RUNS:
+                raise RuntimeError(
+                    f"release-gate attempt cap reached or terminal failure recorded for {key}@{head_lc[:12]} (fail-closed)"
+                )
+            target_run = next_run
 
-        rb_key = f"{key}:{run_no}:{head_lc}"
-        meta_map[rb_key] = {"status": "in_flight", "pid": cur_pid, "reserved_at": now_ts}
-        state[ATTEMPT_META_STATE_KEY] = meta_map
-        _save_attempt_state_atomic(state_path, state)
-        return "reserved", run_no, None
+        reserved = try_reserve_attempt_with_lock(
+            state_path,
+            repo,
+            pr_number,
+            target_run,
+            head_lc,
+            lock_fn=_noop_lock,
+            max_runs=MAX_OWNER_GATE_RUNS,
+            now_fn=now_fn,
+            pid_fn=pid_fn,
+            is_pid_alive_fn=is_pid_alive_fn,
+            env=env,
+        )
+        if not reserved:
+            raise RuntimeError(
+                f"release-gate attempt run={target_run} for {key}@{head_lc[:12]} could not be reserved (fail-closed)"
+            )
+        return "reserved", target_run, None
 
 
 def _record_terminal_outcome_with_lock(
@@ -525,20 +496,21 @@ def finalize_pr_release_gate_stamp(
     lock_fn: Callable[..., Any] = managed_repo_lock,
     diff_fingerprint: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Finalize a reserved PR -> release stamp slot; auto_bypassed requires layer1_ok=True and non-transient Layer 2."""
+    """Finalize a reserved PR -> release stamp slot; release slot on transient or Layer 1 failure."""
     norm_head = str(head_sha or "").strip().lower()
-    overall_ok = bool(layer1_ok) and bool(layer2_ok) and not bool(transient_failure)
-    can_auto_bypass = (
-        (not overall_ok)
-        and bool(layer1_ok)
-        and (not bool(transient_failure))
-        and (not bool(layer2_ok))
-        and (run_no >= MAX_OWNER_GATE_RUNS)
-    )
+    if bool(transient_failure) or not bool(layer1_ok):
+        release_reserved_attempt_with_lock(
+            state_path, repo, pr_number, run_no, norm_head, lock_fn=lock_fn,
+        )
+        return _build_stamp_result(
+            status="failed", run_number=run_no, comment_posted=False, attempt_state_path=state_path,
+        )
+    overall_ok = bool(layer1_ok) and bool(layer2_ok)
+    can_auto_bypass = (not overall_ok) and (run_no >= MAX_OWNER_GATE_RUNS)
     if not overall_ok and not can_auto_bypass:
         _record_terminal_outcome_with_lock(
             state_path, repo, pr_number, run_no, norm_head,
-            outcome_status="failed_terminal", lock_fn=lock_fn,
+            outcome_status="completed", stamp_status="rejected", lock_fn=lock_fn,
         )
         return _build_stamp_result(
             status="failed", run_number=run_no, comment_posted=False, attempt_state_path=state_path,
@@ -659,12 +631,11 @@ def run_stamped_preflight_dispatch(
         dispatch_results = dispatch_fn()
     except BaseException as disp_exc:
         try:
-            _record_terminal_outcome_with_lock(
-                state_path, repo, pr_number, run_no, head_sha,
-                outcome_status="failed_terminal", lock_fn=lock_fn,
+            release_reserved_attempt_with_lock(
+                state_path, repo, pr_number, run_no, head_sha, lock_fn=lock_fn,
             )
-        except Exception as rec_exc:
-            raise RuntimeError(f"{disp_exc}; also failed to record terminal outcome: {rec_exc}") from disp_exc
+        except Exception as rel_exc:
+            raise RuntimeError(f"{disp_exc}; also failed to release reserved attempt: {rel_exc}") from disp_exc
         raise
     layer1_ok, layer2_ok, transient_failure = evaluate_preflight_dispatch_outcomes(
         dispatch_results, layer=layer,

@@ -562,7 +562,9 @@ class TestOwnerGateStateAndDispatchContract(unittest.TestCase):
                 con.execute(
                     "CREATE TABLE IF NOT EXISTS gemini_owner_receipts ("
                     "session_id TEXT, prompt_text TEXT, prompt_sha256 TEXT, "
-                    "reply_sha256 TEXT, archive_path TEXT, archive_sha256 TEXT, created_at TEXT)"
+                    "reply_sha256 TEXT, archive_path TEXT, archive_sha256 TEXT, "
+                    "archive_size INTEGER, provider TEXT, model TEXT, mode TEXT, "
+                    "bridge_url TEXT, bridge_chat_id TEXT, created_at TEXT)"
                 )
                 con.execute(
                     "INSERT INTO gemini_owner_receipts "

@@ -515,7 +515,9 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
             gcon.execute(
                 "CREATE TABLE IF NOT EXISTS gemini_owner_receipts ("
                 "session_id TEXT PRIMARY KEY, prompt_text TEXT, prompt_sha256 TEXT, "
-                "reply_sha256 TEXT, archive_path TEXT, archive_sha256 TEXT, created_at TEXT)"
+                "reply_sha256 TEXT, archive_path TEXT, archive_sha256 TEXT, "
+                "archive_size INTEGER, provider TEXT, model TEXT, mode TEXT, "
+                "bridge_url TEXT, bridge_chat_id TEXT, created_at TEXT)"
             )
             gsid_bad = "77777777-7777-4777-8777-777777777777"
             g_bad_reply = bad_reply.replace(sid_bad, gsid_bad)

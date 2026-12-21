@@ -2,6 +2,8 @@
 """Stage-separated HMAC-SHA256 anti-forgery attestation for release-train Owner approvals."""
 from __future__ import annotations
 
+import errno
+import fcntl
 import hashlib
 import hmac
 import json
@@ -10,15 +12,17 @@ import re
 import sqlite3
 import stat
 import sys
-from contextlib import closing
+import threading
+from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterator, Mapping, Optional, Tuple
 
 if __package__:
     from . import _owner_approval_stage as _stage
 else:
     import _owner_approval_stage as _stage
 
+OWNER_APPROVAL_ATTESTATIONS_DB_NAME = "owner_approval_attestations.sqlite3"
 OWNER_APPROVAL_ATTESTATIONS_TABLE = "owner_approval_attestations"
 OWNER_RELEASE_APPROVAL_HMAC_DOMAIN = "aimba-release-owner-approval-v1"
 OWNER_MAIN_PROMOTION_HMAC_DOMAIN = "aimba-main-promotion-approval-v1"
@@ -27,6 +31,8 @@ OWNER_APPROVAL_HMAC_KEY_FILE_ENV = "AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE"
 DEFAULT_OWNER_APPROVAL_HMAC_KEY_FILE = "/etc/aimba/owner-approval-hmac.key"
 _MIN_OWNER_HMAC_KEY_BYTES = 16
 _MAX_OWNER_HMAC_KEY_FILE_BYTES = 4096
+_ATTESTATION_DB_MODE = 0o644
+_ATTESTATION_WRITE_LOCK = threading.Lock()
 
 _OWNER_ID_RE = re.compile(r"^[A-K]$")
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -55,6 +61,11 @@ def _ledger_mod() -> Any:
             else __import__("release_train_receipt_ledger")
         )
     return mod
+
+
+def resolve_owner_attestation_db_path(session_db: Path) -> Path:
+    """Return the dedicated root-writable attestation SQLite path sibling to session_db."""
+    return Path(session_db).with_name(OWNER_APPROVAL_ATTESTATIONS_DB_NAME)
 
 
 def _validate_owner_hmac_key_stat(st: os.stat_result, key_path: Path, *, euid: int) -> Tuple[bool, str]:
@@ -119,41 +130,126 @@ def load_owner_approval_hmac_key(
     return key_bytes, "ok"
 
 
-def _validate_receipts_path(target: Path, *, expect_dir: bool) -> Optional[os.stat_result]:
-    """Fail-closed lstat check rejecting symlinks and unexpected file types on receipts paths."""
+def _validate_attestation_path(target: Path, *, expect_dir: bool) -> Optional[os.stat_result]:
+    """Fail-closed lstat check rejecting symlinks and unexpected file types on attestation paths."""
     try:
         st = target.lstat()
     except FileNotFoundError:
         return None
     if stat.S_ISLNK(st.st_mode):
-        raise RuntimeError(f"refusing symlink in receipts path: {target}")
+        raise RuntimeError(f"refusing symlink in owner attestation path: {target}")
     if expect_dir:
         if not stat.S_ISDIR(st.st_mode):
-            raise RuntimeError(f"receipts parent path must be a directory: {target}")
+            raise RuntimeError(f"owner attestation parent path must be a directory: {target}")
     elif not stat.S_ISREG(st.st_mode):
-        raise RuntimeError(f"receipts file path must be a regular file: {target}")
+        raise RuntimeError(f"owner attestation file path must be a regular file: {target}")
     return st
 
 
-def _sync_receipts_owner_if_root(db_path: Path, r_db: Path) -> None:
-    """When privileged root signs attestations, preserve session_db UID/GID on receipts files."""
-    if os.geteuid() != 0 or not db_path.is_file():
-        return
-    base_st = db_path.stat()
-    if base_st.st_uid == 0:
-        return
-    uid, gid = base_st.st_uid, base_st.st_gid
+def _check_attestation_db_trust_boundary(
+    db_path: Path, att_db: Path, *, allow_missing: bool = False,
+) -> Tuple[bool, str]:
+    """Fail-Closed trust-boundary check for the isolated owner_approval_attestations.sqlite3 DB."""
+    lock_path = att_db.with_name(f".{att_db.name}.lock")
     for target, expect_dir in (
-        (r_db.parent, True),
-        (r_db, False),
-        (Path(f"{r_db}-wal"), False),
-        (Path(f"{r_db}-shm"), False),
+        (att_db.parent, True),
+        (att_db, False),
+        (Path(f"{att_db}-journal"), False),
+        (Path(f"{att_db}-wal"), False),
+        (Path(f"{att_db}-shm"), False),
+        (lock_path, False),
     ):
-        st = _validate_receipts_path(target, expect_dir=expect_dir)
-        if st is None:
-            continue
-        if st.st_uid != uid or st.st_gid != gid:
-            os.chown(target, uid, gid, follow_symlinks=False)
+        try:
+            _validate_attestation_path(target, expect_dir=expect_dir)
+        except (OSError, RuntimeError) as exc:
+            return False, str(exc)
+    try:
+        st = att_db.lstat()
+    except FileNotFoundError:
+        if allow_missing:
+            return True, "ok"
+        return False, f"owner approval attestation DB absent at {att_db}"
+    except OSError as exc:
+        return False, f"owner approval attestation DB stat error: {exc}"
+    if (stat.S_IMODE(st.st_mode) & 0o022) != 0:
+        return False, f"owner approval attestation DB {att_db} must not be group/world writable (got {oct(stat.S_IMODE(st.st_mode))})"
+    euid = os.geteuid()
+    if euid == 0:
+        if st.st_uid != 0:
+            return False, f"owner approval attestation DB {att_db} owner uid {st.st_uid} untrusted (expected 0)"
+    else:
+        allowed_uids = {0, euid}
+        try:
+            if db_path.is_file():
+                allowed_uids.add(db_path.stat().st_uid)
+        except OSError:
+            pass
+        if st.st_uid not in allowed_uids:
+            return False, f"owner approval attestation DB {att_db} owner uid {st.st_uid} untrusted"
+    return True, "ok"
+
+
+@contextmanager
+def _attestation_write_lock(att_db: Path) -> Iterator[None]:
+    """Serialize writes to owner_approval_attestations.sqlite3 across threads and processes via flock."""
+    with _ATTESTATION_WRITE_LOCK:
+        _validate_attestation_path(att_db.parent, expect_dir=True)
+        att_db.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = att_db.with_name(f".{att_db.name}.lock")
+        _validate_attestation_path(lock_path, expect_dir=False)
+        try:
+            lock_fd = os.open(
+                str(lock_path),
+                os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise RuntimeError(f"refusing symlink in owner attestation lock path: {lock_path}") from exc
+            raise
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+
+def _open_attestation_db_rw(att_db: Path) -> sqlite3.Connection:
+    """Open owner_approval_attestations.sqlite3 with O_NOFOLLOW, mode 0644, and journal_mode=DELETE."""
+    _validate_attestation_path(att_db.parent, expect_dir=True)
+    for target in (att_db, Path(f"{att_db}-journal"), Path(f"{att_db}-wal"), Path(f"{att_db}-shm")):
+        _validate_attestation_path(target, expect_dir=False)
+    try:
+        fd = os.open(
+            str(att_db),
+            os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+            _ATTESTATION_DB_MODE,
+        )
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise RuntimeError(f"refusing symlink in owner attestation path: {att_db}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"owner attestation file path must be a regular file: {att_db}")
+        if stat.S_IMODE(st.st_mode) != _ATTESTATION_DB_MODE:
+            os.fchmod(fd, _ATTESTATION_DB_MODE)
+    finally:
+        os.close(fd)
+    con = sqlite3.connect(str(att_db), timeout=15.0)
+    try:
+        con.execute("PRAGMA busy_timeout=15000")
+        con.execute("PRAGMA journal_mode=DELETE")
+        ensure_owner_approval_attestations_schema(con)
+        con.commit()
+    except Exception:
+        con.close()
+        raise
+    return con
 
 
 def hmac_domain_for_approval_tag(approval_tag: str) -> str:
@@ -211,22 +307,16 @@ def record_owner_approval_attestation(
     env: Optional[Mapping[str, str]] = None,
     created_at: Optional[str] = None, allow_missing_session_db: bool = False,
 ) -> Dict[str, Any]:
-    """Record an immutable HMAC-signed Owner approval attestation in receipts.sqlite3."""
+    """Record an immutable HMAC-signed Owner approval attestation in owner_approval_attestations.sqlite3."""
     ledger = _ledger_mod()
     norm_sid, norm_tag, norm_owner, norm_sha, norm_psha, norm_rsha = _validate_attestation_fields(
         session_id=session_id, approval_tag=approval_tag, owner=owner,
         release_sha=release_sha, prompt_sha256=prompt_sha256, reply_sha256=reply_sha256,
     )
     db_path = Path(session_db)
-    r_db = ledger.receipts_db_path_for(db_path)
-    for sidecar in (Path(f"{r_db}-wal"), Path(f"{r_db}-shm")):
-        _validate_receipts_path(sidecar, expect_dir=False)
-    if db_path.is_file():
-        tb_ok, tb_err = ledger._check_receipts_trust_boundary(db_path, r_db, allow_missing=True)
-        if not tb_ok:
-            raise ValueError(tb_err)
-    elif not allow_missing_session_db:
+    if not db_path.is_file() and not allow_missing_session_db:
         raise ValueError(f"session provenance DB missing at {db_path}")
+    att_db = resolve_owner_attestation_db_path(db_path)
     hmac_key, key_err = load_owner_approval_hmac_key(hmac_key_file, env=env)
     if hmac_key is None:
         raise ValueError(key_err)
@@ -236,20 +326,24 @@ def record_owner_approval_attestation(
         key=hmac_key, approval_tag=norm_tag, session_id=norm_sid, owner=norm_owner,
         release_sha=norm_sha, prompt_sha256=norm_psha, reply_sha256=norm_rsha, created_at=ts,
     )
-    with closing(ledger._init_receipts_db(r_db)) as con:
-        ensure_owner_approval_attestations_schema(con)
-        con.execute(
-            "INSERT INTO owner_approval_attestations "
-            "(session_id,approval_tag,owner,release_sha,prompt_sha256,reply_sha256,provider,created_at,receipt_hmac) "
-            "VALUES (?,?,?,?,?,?,?,?,?)",
-            (norm_sid, norm_tag, norm_owner, norm_sha, norm_psha, norm_rsha, norm_provider, ts, sig),
-        )
-        con.commit()
-    _sync_receipts_owner_if_root(db_path, r_db)
+    with _attestation_write_lock(att_db):
+        tb_ok, tb_err = _check_attestation_db_trust_boundary(db_path, att_db, allow_missing=True)
+        if not tb_ok:
+            if "symlink" in tb_err.lower():
+                raise RuntimeError(tb_err)
+            raise ValueError(tb_err)
+        with closing(_open_attestation_db_rw(att_db)) as con:
+            con.execute(
+                "INSERT INTO owner_approval_attestations "
+                "(session_id,approval_tag,owner,release_sha,prompt_sha256,reply_sha256,provider,created_at,receipt_hmac) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (norm_sid, norm_tag, norm_owner, norm_sha, norm_psha, norm_rsha, norm_provider, ts, sig),
+            )
+            con.commit()
     return {
         "session_id": norm_sid, "approval_tag": norm_tag, "owner": norm_owner, "release_sha": norm_sha,
         "prompt_sha256": norm_psha, "reply_sha256": norm_rsha, "provider": norm_provider,
-        "created_at": ts, "receipt_hmac": sig, "receipts_db": str(r_db),
+        "created_at": ts, "receipt_hmac": sig, "attestation_db": str(att_db), "receipts_db": str(att_db),
     }
 
 
@@ -282,8 +376,8 @@ def maybe_record_owner_approval_attestation_from_dispatch(
     norm_sid = str(session_id or "").strip().lower()
     if not (owner and release_sha and norm_sid and reply):
         return False, "missing_owner_sha_session_or_reply"
-    r_db = ledger.receipts_db_path_for(Path(session_db))
-    if _attestation_already_exists(r_db, norm_sid, ledger):
+    att_db = resolve_owner_attestation_db_path(Path(session_db))
+    if _attestation_already_exists(att_db, norm_sid, ledger):
         return True, "already_recorded"
     eff_env = os.environ if env is None else env
     key, key_err = load_owner_approval_hmac_key(hmac_key_file, env=eff_env)
@@ -318,7 +412,7 @@ def verify_owner_approval_attestation(
     session_db: Path, *, session_id: str, approval_tag: str, owner: str,
     release_sha: str, prompt_sha256: str, reply_sha256: str, hmac_key_file: Optional[Path] = None,
 ) -> Tuple[bool, str]:
-    """Fail-Closed verification of release-train-only HMAC attestation in receipts.sqlite3."""
+    """Fail-Closed verification of release-train-only HMAC attestation in owner_approval_attestations.sqlite3."""
     ledger = _ledger_mod()
     try:
         norm_sid, norm_tag, norm_owner, norm_sha, norm_psha, norm_rsha = _validate_attestation_fields(
@@ -330,14 +424,14 @@ def verify_owner_approval_attestation(
     db_path = Path(session_db)
     if not db_path.is_file():
         return False, f"session provenance DB missing at {db_path}"
-    r_db = ledger.receipts_db_path_for(db_path)
-    tb_ok, tb_err = ledger._check_receipts_trust_boundary(db_path, r_db)
+    att_db = resolve_owner_attestation_db_path(db_path)
+    tb_ok, tb_err = _check_attestation_db_trust_boundary(db_path, att_db)
     if not tb_ok:
         return False, f"owner session {norm_sid} {tb_err}"
     hmac_key, key_err = load_owner_approval_hmac_key(hmac_key_file)
     if hmac_key is None:
         return False, f"owner session {norm_sid} {key_err}"
-    row, row_err = _fetch_attestation_row(r_db, norm_sid, ledger)
+    row, row_err = _fetch_attestation_row(att_db, norm_sid, ledger)
     if row is None:
         return False, row_err
     r_tag, r_owner, r_sha, r_psha, r_rsha, r_created, r_hmac = row
