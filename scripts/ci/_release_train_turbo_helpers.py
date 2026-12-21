@@ -273,6 +273,8 @@ def classify_retry_outcome_impl(
         return "idle", 120, "none"
     if _is_lock_contention_signal(reason_l, error_type=error_type, ejected=ejected):
         return "blocked_transient", 60, "lock_contention"
+    if "batch_underfilled_waiting" in reason_l or status == "waiting_for_batch_fill":
+        return "blocked_transient", max(1, int(wait_seconds or 60)), "batch_underfilled_waiting"
     if norm_status in ("failed", "aborted", "interrupted"):
         return "fatal", 60, "infra_error"
     if norm_status == "blocked":
@@ -353,7 +355,7 @@ def compute_transient_backoff(streak: int, base_seconds: float, max_seconds: flo
 
 STALL_BREAKER_THRESHOLD_ENV = "AIMBA_STALL_BREAKER_THRESHOLD"
 DEFAULT_STALL_BREAKER_THRESHOLD = 2
-STALL_BREAKER_EXEMPT_BLOCKERS = frozenset({"ci_timeout", "rate_limit", "lock_contention"})
+STALL_BREAKER_EXEMPT_BLOCKERS = frozenset({"ci_timeout", "rate_limit", "lock_contention", "batch_underfilled_waiting"})
 _STALL_NOISE_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?|\bpid\s*[:=]?\s*\d+\b|\b\d{10,13}\b", re.IGNORECASE)
 
 

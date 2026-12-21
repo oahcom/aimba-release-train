@@ -59,6 +59,10 @@ REQUIRED_CHECKS_APP_ID = 15368
 
 CST = timezone(timedelta(hours=8))
 MAX_COMMITS_ENV_VAR = "AIMBA_MAX_COMMITS_PER_BATCH"
+from _release_train_batch_floor import (
+    MIN_COMMITS_ENV_VAR, TAIL_DRAIN_SECONDS_ENV_VAR,
+    resolve_min_commits, resolve_tail_drain_seconds,
+)
 
 
 def resolve_max_commits(max_commits: Optional[int] = None, *, env_value: Optional[str] = None) -> int:
