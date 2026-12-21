@@ -484,6 +484,7 @@ def dispatch_gemini_bridge_with_receipt(
     clock_fn: Callable[[], float] = time.monotonic, sleep_fn: Callable[[float], None] = time.sleep,
     jitter_fn: Callable[[float, float], float] = random.uniform,
     abort_event: Optional[threading.Event] = None,
+    record_owner_attestation: bool = True,
 ) -> Tuple[str, str, str]:
     healthy_nodes = _collect_unique_healthy_bridges(parse_gemini_bridge_urls(env), probe_fn=probe_fn)
     model = (env.get("AIMBA_GEMINI_MODEL") or "Neon").strip() or "Neon"
@@ -520,7 +521,8 @@ def dispatch_gemini_bridge_with_receipt(
     finally:
         if con is not None:
             con.close()
-    _owner_hmac.maybe_record_owner_approval_attestation_from_dispatch(session_db, session_id=session_id, prompt=prompt, reply=reply, provider="gemini", env=env, allow_missing_session_db=True)
+    if record_owner_attestation:
+        _owner_hmac.maybe_record_owner_approval_attestation_from_dispatch(session_db, session_id=session_id, prompt=prompt, reply=reply, provider="gemini", env=env, require_hmac=True, allow_missing_session_db=True)
     return session_id, "gemini", reply
 
 def _check_receipts_trust_boundary(session_db: Path, r_db: Path, *, allow_missing: bool = False) -> Tuple[bool, str]:

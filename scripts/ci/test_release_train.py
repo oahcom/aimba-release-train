@@ -557,11 +557,11 @@ class ReleaseTrainTests(unittest.TestCase):
                 create_test_hmac_key_file,
             )
             _test_hmac_key = create_test_hmac_key_file(root)
-            _prev_hmac_env = os.environ.get("AIMBA_GEMINI_RECEIPT_HMAC_KEY_FILE")
-            os.environ["AIMBA_GEMINI_RECEIPT_HMAC_KEY_FILE"] = str(_test_hmac_key)
+            _prev_hmac_env = os.environ.get("AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE")
+            os.environ["AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE"] = str(_test_hmac_key)
             self.addCleanup(
-                lambda: os.environ.__setitem__("AIMBA_GEMINI_RECEIPT_HMAC_KEY_FILE", _prev_hmac_env)
-                if _prev_hmac_env is not None else os.environ.pop("AIMBA_GEMINI_RECEIPT_HMAC_KEY_FILE", None)
+                lambda: os.environ.__setitem__("AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE", _prev_hmac_env)
+                if _prev_hmac_env is not None else os.environ.pop("AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE", None)
             )
 
             def _insert_owner(db: Path, sid: str, owner: str, sha: str, reply_txt: str, fname: str, *, prior_approvals=None, prompt_suffix: str = "") -> None:

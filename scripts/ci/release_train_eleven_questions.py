@@ -42,7 +42,7 @@ DEFAULT_TARGET_REPO = "oahcom/AiMemoryBrainArchitecture"
 
 ELEVEN_QUESTIONS_PROMPT_BLOCK = (
     f"## 强制十一问发布审计（{ELEVEN_QUESTIONS_MARKER}）\n"
-    "在输出 `AIMBA_RELEASE_APPROVAL:` 之前，必须独立核查包含的 PR、其关联 Issue、原始 diff 和真实测试/CI 日志，"
+    "在输出最终审批块之前，必须独立核查包含的 PR、其关联 Issue、原始 diff 和真实测试/CI 日志，"
     "并逐条用具体、可验证的发现回答以下全部 11 个问题"
     "（每题一行，使用 `Q1:` 至 `Q11:`；空白或敷衍回答将触发 Fail-Closed 拒收）：\n"
     + "".join(f"- {qid}: {qtext}\n" for qid, qtext in ELEVEN_QUESTIONS)
@@ -726,7 +726,6 @@ _Q_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 _MD_HEADING_RE = re.compile(r"^\s*#{1,6}\s+")
-_APPROVAL_HEADER_RE = re.compile(r"AIMBA_RELEASE_APPROVAL\s*:", re.IGNORECASE)
 _BOILERPLATE_ANSWERS = frozenset({
     "ok", "lgtm", "yes", "no", "none", "na", "n/a", "pass", "passed", "good", "fine",
     "是", "否", "无", "没有", "通过", "正常", "没问题", "已验证", "已完成", "符合",

@@ -475,7 +475,7 @@ class TestDirectGeminiNeonReceiptLedger(unittest.TestCase):
                     prompt, session_db=db,
                     env={
                         "AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391,http://127.0.0.1:3392",
-                        "AIMBA_GEMINI_RECEIPT_HMAC_KEY_FILE": str(key_path),
+                        "AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE": str(key_path),
                     },
                     probe_fn=fake_probe, send_fn=fake_send,
                 )
@@ -551,7 +551,10 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
             sid, prov, rep = gr.dispatch_gemini_bridge_with_receipt(
                 prompt,
                 session_db=session_db,
-                env={"AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391,http://127.0.0.1:3392"},
+                env={
+                    "AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391,http://127.0.0.1:3392",
+                    "AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE": str(__import__("scripts.ci.pr_preflight_receipt_reuse_helpers", fromlist=["create_test_hmac_key_file"]).create_test_hmac_key_file(root)),
+                },
                 probe_fn=fake_probe,
                 send_fn=fake_send,
             )
@@ -691,7 +694,10 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
                 return gr.dispatch_gemini_bridge_with_receipt(
                     prompt,
                     session_db=session_db,
-                    env={"AIMBA_GEMINI_BRIDGE_URLS": ",".join(inst_map.keys())},
+                    env={
+                        "AIMBA_GEMINI_BRIDGE_URLS": ",".join(inst_map.keys()),
+                        "AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE": str(__import__("scripts.ci.pr_preflight_receipt_reuse_helpers", fromlist=["create_test_hmac_key_file"]).create_test_hmac_key_file(Path(td))),
+                    },
                     probe_fn=lambda u: {"url": u, "instanceId": inst_map[u], "liveClients": 5, "idleClients": 5, "inFlight": 0},
                     send_fn=concurrent_send,
                 )
@@ -750,7 +756,10 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
             _sid, prov, _rep = gr.dispatch_gemini_bridge_with_receipt(
                 prompt,
                 session_db=session_db,
-                env={"AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391,http://127.0.0.1:3392"},
+                env={
+                    "AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391,http://127.0.0.1:3392",
+                    "AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE": str(__import__("scripts.ci.pr_preflight_receipt_reuse_helpers", fromlist=["create_test_hmac_key_file"]).create_test_hmac_key_file(Path(td))),
+                },
                 probe_fn=lambda u: {"url": u, "instanceId": u, "liveClients": 2, "idleClients": 2, "inFlight": 0},
                 send_fn=refuse_then_ok,
             )
@@ -796,7 +805,10 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
             sid, _, _ = gr.dispatch_gemini_bridge_with_receipt(
                 prompt,
                 session_db=session_db,
-                env={"AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391"},
+                env={
+                    "AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391",
+                    "AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE": str(__import__("scripts.ci.pr_preflight_receipt_reuse_helpers", fromlist=["create_test_hmac_key_file"]).create_test_hmac_key_file(Path(td))),
+                },
                 probe_fn=lambda u: {"url": u, "instanceId": "i1", "liveClients": 2, "idleClients": 2, "inFlight": 0},
                 send_fn=lambda u, **_kw: {
                     "ok": True,

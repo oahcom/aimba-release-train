@@ -5,8 +5,10 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import re
 import sqlite3
+import stat
 import sys
 from contextlib import closing
 from pathlib import Path
@@ -21,6 +23,10 @@ OWNER_APPROVAL_ATTESTATIONS_TABLE = "owner_approval_attestations"
 OWNER_RELEASE_APPROVAL_HMAC_DOMAIN = "aimba-release-owner-approval-v1"
 OWNER_MAIN_PROMOTION_HMAC_DOMAIN = "aimba-main-promotion-approval-v1"
 REQUIRE_OWNER_HMAC_ENV = "AIMBA_REQUIRE_OWNER_HMAC"
+OWNER_APPROVAL_HMAC_KEY_FILE_ENV = "AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE"
+DEFAULT_OWNER_APPROVAL_HMAC_KEY_FILE = "/etc/aimba/owner-approval-hmac.key"
+_MIN_OWNER_HMAC_KEY_BYTES = 16
+_MAX_OWNER_HMAC_KEY_FILE_BYTES = 4096
 
 _OWNER_ID_RE = re.compile(r"^[A-K]$")
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -49,6 +55,85 @@ def _ledger_mod() -> Any:
             else __import__("release_train_receipt_ledger")
         )
     return mod
+
+
+def _validate_owner_hmac_key_stat(st: os.stat_result, key_path: Path, *, euid: int) -> Tuple[bool, str]:
+    if not stat.S_ISREG(st.st_mode):
+        return False, f"owner approval HMAC key path must be a regular file: {key_path}"
+    mode = stat.S_IMODE(st.st_mode)
+    if (mode & 0o077) != 0:
+        return (
+            False,
+            f"owner approval HMAC key file {key_path} must not grant group/other permissions "
+            f"(got {oct(mode)}, expected 0400 or 0600)",
+        )
+    if euid == 0:
+        if st.st_uid != 0:
+            return False, f"owner approval HMAC key file {key_path} owner uid {st.st_uid} untrusted (expected 0)"
+    elif st.st_uid != euid:
+        return False, f"owner approval HMAC key file {key_path} owner uid {st.st_uid} untrusted (expected {euid})"
+    return True, "ok"
+
+
+def load_owner_approval_hmac_key(
+    hmac_key_file: Optional[Path] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> Tuple[Optional[bytes], str]:
+    """Load the dedicated owner-approval HMAC key with strict 0400/0600 regular-file checks.
+
+    Never falls back to AIMBA_GEMINI_RECEIPT_HMAC_KEY_FILE or /etc/aimba/gemini-receipt-hmac.key.
+    """
+    if hmac_key_file is not None:
+        key_path = Path(hmac_key_file)
+    else:
+        env_map = os.environ if env is None else env
+        env_val = str(env_map.get(OWNER_APPROVAL_HMAC_KEY_FILE_ENV) or "").strip()
+        key_path = Path(env_val or DEFAULT_OWNER_APPROVAL_HMAC_KEY_FILE)
+    try:
+        fd = os.open(str(key_path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError as exc:
+        return None, f"owner approval HMAC key unavailable at {key_path}: {exc}"
+    try:
+        st = os.fstat(fd)
+        ok_st, st_err = _validate_owner_hmac_key_stat(st, key_path, euid=os.geteuid())
+        if not ok_st:
+            return None, st_err
+        if st.st_size > _MAX_OWNER_HMAC_KEY_FILE_BYTES:
+            return None, f"owner approval HMAC key file {key_path} exceeds maximum size ({_MAX_OWNER_HMAC_KEY_FILE_BYTES} bytes)"
+        chunks, total, limit = [], 0, _MAX_OWNER_HMAC_KEY_FILE_BYTES + 1
+        while total < limit and (chunk := os.read(fd, limit - total)):
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > _MAX_OWNER_HMAC_KEY_FILE_BYTES:
+            return None, f"owner approval HMAC key file {key_path} exceeds maximum size ({_MAX_OWNER_HMAC_KEY_FILE_BYTES} bytes)"
+    except OSError as exc:
+        return None, f"owner approval HMAC key read error at {key_path}: {exc}"
+    finally:
+        os.close(fd)
+    key_bytes = b"".join(chunks).rstrip(b"\r\n")
+    if not key_bytes:
+        return None, f"owner approval HMAC key file {key_path} is empty"
+    if len(key_bytes) < _MIN_OWNER_HMAC_KEY_BYTES:
+        return None, f"owner approval HMAC key too short (minimum {_MIN_OWNER_HMAC_KEY_BYTES} bytes required)"
+    return key_bytes, "ok"
+
+
+def _sync_receipts_owner_if_root(db_path: Path, r_db: Path) -> None:
+    """When privileged root signs attestations, preserve session_db UID/GID on receipts files."""
+    if os.geteuid() != 0 or not db_path.is_file():
+        return
+    base_st = db_path.stat()
+    if base_st.st_uid == 0:
+        return
+    uid, gid = base_st.st_uid, base_st.st_gid
+    for target in (r_db.parent, r_db, Path(f"{r_db}-wal"), Path(f"{r_db}-shm")):
+        try:
+            st = target.lstat()
+        except FileNotFoundError:
+            continue
+        if st.st_uid != uid or st.st_gid != gid:
+            os.chown(target, uid, gid)
 
 
 def hmac_domain_for_approval_tag(approval_tag: str) -> str:
@@ -103,6 +188,7 @@ def record_owner_approval_attestation(
     session_db: Path, *, session_id: str, approval_tag: str, owner: str,
     release_sha: str, prompt_sha256: str, reply_sha256: str,
     provider: str = "unknown", hmac_key_file: Optional[Path] = None,
+    env: Optional[Mapping[str, str]] = None,
     created_at: Optional[str] = None, allow_missing_session_db: bool = False,
 ) -> Dict[str, Any]:
     """Record an immutable HMAC-signed Owner approval attestation in receipts.sqlite3."""
@@ -119,7 +205,7 @@ def record_owner_approval_attestation(
             raise ValueError(tb_err)
     elif not allow_missing_session_db:
         raise ValueError(f"session provenance DB missing at {db_path}")
-    hmac_key, key_err = ledger.load_gemini_receipt_hmac_key(hmac_key_file)
+    hmac_key, key_err = load_owner_approval_hmac_key(hmac_key_file, env=env)
     if hmac_key is None:
         raise ValueError(key_err)
     ts = str(created_at or "").strip() or ledger._now_iso()
@@ -137,6 +223,7 @@ def record_owner_approval_attestation(
             (norm_sid, norm_tag, norm_owner, norm_sha, norm_psha, norm_rsha, norm_provider, ts, sig),
         )
         con.commit()
+    _sync_receipts_owner_if_root(db_path, r_db)
     return {
         "session_id": norm_sid, "approval_tag": norm_tag, "owner": norm_owner, "release_sha": norm_sha,
         "prompt_sha256": norm_psha, "reply_sha256": norm_rsha, "provider": norm_provider,
@@ -159,7 +246,7 @@ def _attestation_already_exists(r_db: Path, norm_sid: str, ledger: Any) -> bool:
 def maybe_record_owner_approval_attestation_from_dispatch(
     session_db: Path, *, session_id: str, prompt: str, reply: str,
     provider: str = "unknown", env: Optional[Mapping[str, str]] = None,
-    hmac_key_file: Optional[Path] = None, require_hmac: bool = False,
+    hmac_key_file: Optional[Path] = None, require_hmac: bool = True,
     allow_missing_session_db: bool = False,
 ) -> Tuple[bool, str]:
     """Sign and store an owner approval attestation when dispatching an Owner prompt."""
@@ -176,20 +263,17 @@ def maybe_record_owner_approval_attestation_from_dispatch(
     r_db = ledger.receipts_db_path_for(Path(session_db))
     if _attestation_already_exists(r_db, norm_sid, ledger):
         return True, "already_recorded"
-    eff_env = env or {}
-    env_key = str(eff_env.get(ledger.HMAC_KEY_FILE_ENV) or "").strip()
-    eff_key_file = hmac_key_file if hmac_key_file is not None else (Path(env_key) if env_key else None)
-    key, key_err = ledger.load_gemini_receipt_hmac_key(eff_key_file)
+    eff_env = os.environ if env is None else env
+    key, key_err = load_owner_approval_hmac_key(hmac_key_file, env=eff_env)
     if key is None:
         must_fail = require_hmac or str(eff_env.get(REQUIRE_OWNER_HMAC_ENV) or "").strip().lower() in ("1", "true", "yes")
         if must_fail:
             raise RuntimeError(f"Fail-Closed owner approval HMAC attestation unavailable: {key_err}")
-        print(f"WARNING: skipping owner approval HMAC attestation ({key_err})", file=sys.stderr)
         return False, key_err
     record_owner_approval_attestation(
         Path(session_db), session_id=norm_sid, approval_tag=tag, owner=owner, release_sha=release_sha,
         prompt_sha256=ledger.sha256_text(prompt), reply_sha256=ledger.sha256_text(reply),
-        provider=provider, hmac_key_file=eff_key_file, allow_missing_session_db=allow_missing_session_db,
+        provider=provider, hmac_key_file=hmac_key_file, env=eff_env, allow_missing_session_db=allow_missing_session_db,
     )
     return True, "ok"
 
@@ -228,7 +312,7 @@ def verify_owner_approval_attestation(
     tb_ok, tb_err = ledger._check_receipts_trust_boundary(db_path, r_db)
     if not tb_ok:
         return False, f"owner session {norm_sid} {tb_err}"
-    hmac_key, key_err = ledger.load_gemini_receipt_hmac_key(hmac_key_file)
+    hmac_key, key_err = load_owner_approval_hmac_key(hmac_key_file)
     if hmac_key is None:
         return False, f"owner session {norm_sid} {key_err}"
     row, row_err = _fetch_attestation_row(r_db, norm_sid, ledger)

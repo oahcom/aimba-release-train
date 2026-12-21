@@ -58,9 +58,10 @@ def _make_approval_reply(owner: str = "B", sha: str = SHA, sid: str = SID, verdi
 def _init_chatgpt_jobs_db(db_path: Path, rows: list[tuple[str, str, str, str, str]]) -> None:
     import json as _json
     import re as _re
+    from scripts.ci import _owner_approval_hmac as _ohmac
     key_path = create_test_hmac_key_file(db_path.parent)
-    if not os.environ.get(gr.HMAC_KEY_FILE_ENV) or not Path(os.environ[gr.HMAC_KEY_FILE_ENV]).is_file():
-        os.environ[gr.HMAC_KEY_FILE_ENV] = str(key_path)
+    if not os.environ.get(_ohmac.OWNER_APPROVAL_HMAC_KEY_FILE_ENV) or not Path(os.environ[_ohmac.OWNER_APPROVAL_HMAC_KEY_FILE_ENV]).is_file():
+        os.environ[_ohmac.OWNER_APPROVAL_HMAC_KEY_FILE_ENV] = str(key_path)
     conn = sqlite3.connect(str(db_path))
     try:
         conn.execute(
@@ -101,13 +102,15 @@ def _noop_lock(_path, **_kw):
 
 class TestOwnerGateStateAndDispatchContract(unittest.TestCase):
     def setUp(self) -> None:
-        self._prev_hmac_key_env = os.environ.get(gr.HMAC_KEY_FILE_ENV)
+        from scripts.ci import _owner_approval_hmac as _ohmac
+        self._hmac_env_key = _ohmac.OWNER_APPROVAL_HMAC_KEY_FILE_ENV
+        self._prev_hmac_key_env = os.environ.get(self._hmac_env_key)
 
     def tearDown(self) -> None:
         if self._prev_hmac_key_env is None:
-            os.environ.pop(gr.HMAC_KEY_FILE_ENV, None)
+            os.environ.pop(self._hmac_env_key, None)
         else:
-            os.environ[gr.HMAC_KEY_FILE_ENV] = self._prev_hmac_key_env
+            os.environ[self._hmac_env_key] = self._prev_hmac_key_env
 
     def test_chatgpt_jobs_sqlite_canonical_scanner_and_verifier(self) -> None:
         prompt = f"Review release_sha={SHA} for owner B."

@@ -41,17 +41,17 @@ def create_test_hmac_key_file(
 
 @contextlib.contextmanager
 def scoped_owner_hmac_env(root: Path, *, secret: bytes = DEFAULT_TEST_OWNER_HMAC_SECRET):
-    """Context manager setting AIMBA_GEMINI_RECEIPT_HMAC_KEY_FILE to a temp 0600 key."""
+    """Context manager setting AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE to a temp 0600 key."""
     key_path = create_test_hmac_key_file(root, secret=secret)
-    prev = os.environ.get(rtgr.HMAC_KEY_FILE_ENV)
-    os.environ[rtgr.HMAC_KEY_FILE_ENV] = str(key_path)
+    prev = os.environ.get(rtoh.OWNER_APPROVAL_HMAC_KEY_FILE_ENV)
+    os.environ[rtoh.OWNER_APPROVAL_HMAC_KEY_FILE_ENV] = str(key_path)
     try:
         yield key_path
     finally:
         if prev is None:
-            os.environ.pop(rtgr.HMAC_KEY_FILE_ENV, None)
+            os.environ.pop(rtoh.OWNER_APPROVAL_HMAC_KEY_FILE_ENV, None)
         else:
-            os.environ[rtgr.HMAC_KEY_FILE_ENV] = prev
+            os.environ[rtoh.OWNER_APPROVAL_HMAC_KEY_FILE_ENV] = prev
 
 
 def attest_test_owner_session(
@@ -177,16 +177,16 @@ class PreflightReceiptReuseTestBase(unittest.TestCase):
         self.repo = self.root / "repo"
         self.repo.mkdir()
         self.session_db = self.root / "isolated" / "work-items.sqlite3"
-        self._prev_hmac_key_env = os.environ.get(rtgr.HMAC_KEY_FILE_ENV)
+        self._prev_hmac_key_env = os.environ.get(rtoh.OWNER_APPROVAL_HMAC_KEY_FILE_ENV)
         self.hmac_key_file = create_test_hmac_key_file(self.root)
-        os.environ[rtgr.HMAC_KEY_FILE_ENV] = str(self.hmac_key_file)
+        os.environ[rtoh.OWNER_APPROVAL_HMAC_KEY_FILE_ENV] = str(self.hmac_key_file)
         self.owners_cfg, self.base_sha = self._init_real_git_repo()
 
     def tearDown(self) -> None:
         if self._prev_hmac_key_env is None:
-            os.environ.pop(rtgr.HMAC_KEY_FILE_ENV, None)
+            os.environ.pop(rtoh.OWNER_APPROVAL_HMAC_KEY_FILE_ENV, None)
         else:
-            os.environ[rtgr.HMAC_KEY_FILE_ENV] = self._prev_hmac_key_env
+            os.environ[rtoh.OWNER_APPROVAL_HMAC_KEY_FILE_ENV] = self._prev_hmac_key_env
         self._tmp.cleanup()
 
     def _init_real_git_repo(self) -> tuple[dict, str]:

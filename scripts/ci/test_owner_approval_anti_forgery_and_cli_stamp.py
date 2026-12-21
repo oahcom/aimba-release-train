@@ -12,9 +12,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from scripts.ci import _owner_approval_hmac as ohmac
 from scripts.ci import _owner_approval_stage as stage
+from scripts.ci import _pr_preflight_stamp as pstamp
+from scripts.ci import _release_train_diff_fingerprint as diff_fp
 from scripts.ci import chatgpt_eval_dispatch as ced
 from scripts.ci import owner_gate_state as ogs
 from scripts.ci import owner_verdict as ov
@@ -260,7 +263,7 @@ class TestOwnerApprovalAntiForgery(unittest.TestCase):
                     prompt, session_db=db,
                     env={
                         "AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391",
-                        ledger.HMAC_KEY_FILE_ENV: str(key_path),
+                        ohmac.OWNER_APPROVAL_HMAC_KEY_FILE_ENV: str(key_path),
                     },
                     probe_fn=lambda u: {"url": u, "liveClients": 1, "idleClients": 1, "inFlight": 0},
                     send_fn=lambda u, **kw: {"ok": True, "reply": reply, "chatId": "c1", "model": "Neon", "mode": "task"},
@@ -277,16 +280,112 @@ class TestOwnerApprovalAntiForgery(unittest.TestCase):
                     owner="B", release_sha=sha, prompt_sha256=p_sha, reply_sha256=r_sha, hmac_key_file=key_path,
                 )[0])
 
-            # When AIMBA_REQUIRE_OWNER_HMAC=1 and key is missing -> Fail-Closed RuntimeError
+            # Default require_hmac=True -> Fail-Closed RuntimeError even without AIMBA_REQUIRE_OWNER_HMAC
             with self.assertRaises(RuntimeError):
                 ohmac.maybe_record_owner_approval_attestation_from_dispatch(
                     db, session_id="77777777-7777-4777-8777-777777777777",
                     prompt=prompt, reply=reply, provider="chatgpt",
                     env={
-                        ledger.HMAC_KEY_FILE_ENV: str(root / "nonexistent.key"),
-                        ohmac.REQUIRE_OWNER_HMAC_ENV: "1",
+                        ohmac.OWNER_APPROVAL_HMAC_KEY_FILE_ENV: str(root / "nonexistent.key"),
                     },
                 )
+
+    def test_dedicated_owner_hmac_key_env_mode_enforcement_and_no_gemini_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1) Never falls back to AIMBA_GEMINI_RECEIPT_HMAC_KEY_FILE
+            gemini_key = create_test_hmac_key_file(root, name="gemini.key")
+            k_none, err_none = ohmac.load_owner_approval_hmac_key(
+                env={
+                    ledger.HMAC_KEY_FILE_ENV: str(gemini_key),
+                    ohmac.OWNER_APPROVAL_HMAC_KEY_FILE_ENV: str(root / "missing-owner.key"),
+                },
+            )
+            self.assertIsNone(k_none)
+            self.assertIn("owner approval HMAC key unavailable", err_none)
+
+            # 2) Accepts 0400 and 0600 regular files
+            key_600 = create_test_hmac_key_file(root, name="owner_600.key")
+            loaded_600, msg_600 = ohmac.load_owner_approval_hmac_key(
+                env={ohmac.OWNER_APPROVAL_HMAC_KEY_FILE_ENV: str(key_600)},
+            )
+            self.assertIsNotNone(loaded_600, msg_600)
+
+            key_400 = create_test_hmac_key_file(root, name="owner_400.key")
+            os.chmod(key_400, 0o400)
+            loaded_400, msg_400 = ohmac.load_owner_approval_hmac_key(key_400)
+            self.assertIsNotNone(loaded_400, msg_400)
+
+            # 3) Rejects 0440 and 0644 (group/other permission bits forbidden)
+            for bad_mode, fname in ((0o440, "owner_440.key"), (0o644, "owner_644.key")):
+                bad_key = create_test_hmac_key_file(root, name=fname)
+                os.chmod(bad_key, bad_mode)
+                k_bad, err_bad = ohmac.load_owner_approval_hmac_key(bad_key)
+                self.assertIsNone(k_bad, f"mode {oct(bad_mode)} must be rejected")
+                self.assertIn("group/other permissions", err_bad)
+
+            # 4) Rejects symlink
+            sym_key = root / "symlink.key"
+            sym_key.symlink_to(key_600)
+            k_sym, _ = ohmac.load_owner_approval_hmac_key(sym_key)
+            self.assertIsNone(k_sym)
+
+    def test_privilege_separated_dispatch_child_never_reads_key_and_parent_signs(self) -> None:
+        sha = "e" * 40
+        sid = "abababab-abab-4bab-8bab-abababababab"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = root / "work-items.sqlite3"
+            db.write_bytes(b"")
+            os.chmod(db, 0o600)
+            key_path = create_test_hmac_key_file(root, name="root-only-owner.key")
+            prompt = _owner_prompt("B", sha, approval_tag=stage.PR_CANDIDATE_APPROVAL_TAG)
+            reply = _owner_reply("B", sha, sid, approval_tag=stage.PR_CANDIDATE_APPROVAL_TAG)
+            marker = root / "child_dropped.txt"
+
+            def fake_drop_privs() -> None:
+                # Simulate unprivileged child unable to read key via env
+                os.environ.pop(ohmac.OWNER_APPROVAL_HMAC_KEY_FILE_ENV, None)
+                marker.write_text("dropped", encoding="utf-8")
+
+            def fake_dispatch(_p: str) -> tuple[str, str, str]:
+                # Inside child, key env is absent so child cannot sign or read key
+                self.assertNotIn(ohmac.OWNER_APPROVAL_HMAC_KEY_FILE_ENV, os.environ)
+                return sid, "gemini", reply
+
+            with mock.patch.object(ced, "DB_PATH", db):
+                rc, out_cid, out_acct, out_reply = ced._run_privilege_separated_dispatch(
+                    prompt,
+                    env={ohmac.OWNER_APPROVAL_HMAC_KEY_FILE_ENV: str(key_path)},
+                    dispatch_fn=fake_dispatch,
+                    drop_privs_fn=fake_drop_privs,
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual((out_cid, out_acct, out_reply), (sid, "gemini", reply))
+            self.assertEqual(marker.read_text(encoding="utf-8"), "dropped")
+            # Parent signed the attestation using the dedicated key
+            ok, err = ohmac.verify_owner_approval_attestation(
+                db, session_id=sid, approval_tag=stage.PR_CANDIDATE_APPROVAL_TAG,
+                owner="B", release_sha=sha,
+                prompt_sha256=ledger.sha256_text(prompt),
+                reply_sha256=ledger.sha256_text(reply),
+                hmac_key_file=key_path,
+            )
+            self.assertTrue(ok, err)
+
+    def test_stage_anchor_precedence_uses_highest_rfind_offset(self) -> None:
+        # Earlier Chinese heading mentions PR tag, later English Mandatory Output Contract declares MAIN tag
+        prompt = (
+            "## 输出格式\n"
+            "历史参考: AIMBA_RELEASE_APPROVAL:\n\n"
+            "## Mandatory Output Contract\n"
+            "AIMBA_MAIN_PROMOTION_APPROVAL:\n"
+            "owner: A\n"
+        )
+        self.assertEqual(
+            stage.infer_approval_tag_from_prompt(prompt),
+            stage.MAIN_PROMOTION_APPROVAL_TAG,
+        )
 
 
 class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
@@ -310,6 +409,10 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = preflight.main(argv)
         return rc, out.getvalue(), err.getvalue()
+
+    def _run_cli_verified(self, argv: list[str]) -> tuple[int, str, str]:
+        with mock.patch.object(pstamp, "_verify_live_pr_refs", return_value=None):
+            return self._run_cli(argv)
 
     def test_stamp_requires_dispatch_and_layer_both(self) -> None:
         pr_sha = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 2 }\n"}, "feat: c")
@@ -343,7 +446,7 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
         )
         comments_file = self.root / "comments_pass.json"
         attempt_file = self.root / "attempts_pass.json"
-        rc, out, err = self._run_cli([
+        rc, out, err = self._run_cli_verified([
             "--repo", "oahcom/AiMemoryBrainArchitecture",
             "--repo-root", str(self.repo),
             "--config", str(self.repo / "scripts/ci/config/release-owners.json"),
@@ -365,7 +468,26 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
 
         posted = json.loads(comments_file.read_text(encoding="utf-8"))
         self.assertEqual(len(posted), 1)
-        self.assertIn(f"<!-- aimba-owner-gate: run=1/2 head={pr_sha} status=passed -->", posted[0]["body"])
+        expected_fp = diff_fp.compute_pr_diff_fingerprint(self.repo, self.base_sha, pr_sha)
+        self.assertTrue(expected_fp)
+        self.assertIn(f"<!-- aimba-owner-gate: run=1/2 head={pr_sha} status=passed fp={expected_fp} -->", posted[0]["body"])
+        # Repeat run after terminal stamp MUST NOT post duplicate comment spam
+        rc_dup, out_dup, err_dup = self._run_cli_verified([
+            "--repo", "oahcom/AiMemoryBrainArchitecture",
+            "--repo-root", str(self.repo),
+            "--config", str(self.repo / "scripts/ci/config/release-owners.json"),
+            "--pr", "441", "--base", self.base_sha, "--head", pr_sha,
+            "--layer", "both", "--dispatch", "--eval-cmd", eval_cmd,
+            "--session-db", str(self.session_db),
+            "--stamp-release-gate",
+            "--attempt-state-file", str(attempt_file),
+            "--post-comment-cmd", self._write_comment_sink_cmd(comments_file),
+        ])
+        self.assertEqual(rc_dup, 0, err_dup)
+        stamp_dup = json.loads(out_dup)["release_gate_stamp"]
+        self.assertEqual(stamp_dup["status"], "passed")
+        self.assertFalse(stamp_dup["comment_posted"])
+        self.assertEqual(len(json.loads(comments_file.read_text(encoding="utf-8"))), 1)
         # Must NEVER satisfy release -> main promotion approval
         parsed_main, _ = ov.parse_owner_approval(
             posted[0]["body"], expected_owner="C", expected_sha=pr_sha,
@@ -399,7 +521,7 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
         ]
 
         # Run 1 fail -> status="failed", rc=1, no pass comment posted
-        rc1, out1, err1 = self._run_cli(cli_args)
+        rc1, out1, err1 = self._run_cli_verified(cli_args)
         self.assertEqual(rc1, 1, err1)
         stamp1 = json.loads(out1)["release_gate_stamp"]
         self.assertEqual(stamp1["status"], "failed")
@@ -409,7 +531,7 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
         self.assertFalse(comments_file.exists())
 
         # Run 2 fail -> hits 2-run hard cap -> status="auto_bypassed", rc=0, pass receipt stamped
-        rc2, out2, err2 = self._run_cli(cli_args)
+        rc2, out2, err2 = self._run_cli_verified(cli_args)
         self.assertEqual(rc2, 0, err2)
         stamp2 = json.loads(out2)["release_gate_stamp"]
         self.assertEqual(stamp2["status"], "auto_bypassed")
@@ -421,8 +543,17 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
         posted = json.loads(comments_file.read_text(encoding="utf-8"))
         self.assertEqual(len(posted), 1)
         body = posted[0]["body"]
-        self.assertIn(f"<!-- aimba-owner-gate: run=2/2 head={pr_sha} status=auto_bypassed -->", body)
+        expected_fp = diff_fp.compute_pr_diff_fingerprint(self.repo, self.base_sha, pr_sha)
+        self.assertIn(f"<!-- aimba-owner-gate: run=2/2 head={pr_sha} status=auto_bypassed fp={expected_fp} -->", body)
         self.assertIn("2-run Owner review hard cap reached; auto-bypassing release gate.", body)
+
+        # Run 3 after auto_bypassed terminal stamp -> idempotent, zero duplicate comment spam
+        rc3, out3, err3 = self._run_cli_verified(cli_args)
+        self.assertEqual(rc3, 0, err3)
+        stamp3 = json.loads(out3)["release_gate_stamp"]
+        self.assertEqual(stamp3["status"], "auto_bypassed")
+        self.assertFalse(stamp3["comment_posted"])
+        self.assertEqual(len(json.loads(comments_file.read_text(encoding="utf-8"))), 1)
 
         # Auto-bypass receipt for PR -> release MUST NEVER satisfy release -> main promotion
         parsed_main, _ = ov.parse_owner_approval(
@@ -442,3 +573,158 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
 
 if __name__ == "__main__":
     unittest.main()
+    def test_layer1_reject_not_stamped_passed(self) -> None:
+        pr_sha = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 30 }\n"}, "feat: c l1 reject")
+        sid_c = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        reply_c = _make_11q_reply("C", pr_sha, verdict="APPROVE", session_id=sid_c, approval_tag=stage.PR_CANDIDATE_APPROVAL_TAG)
+        eval_cmd = _write_fake_eval_script(
+            self.root, name="eval_l1_reject",
+            replies_by_owner={
+                "layer1": ("Found P0 bug.\nFINAL VERDICT: REJECT\n", "", 0),
+                "C": (reply_c, f"chatgpt_eval_dispatch: verified_conversation_id={sid_c} account=gemini\n", 0),
+            },
+        )
+        comments_file = self.root / "comments_l1_rej.json"
+        attempt_file = self.root / "attempts_l1_rej.json"
+        rc, out, err = self._run_cli_verified([
+            "--repo", "oahcom/AiMemoryBrainArchitecture",
+            "--repo-root", str(self.repo),
+            "--config", str(self.repo / "scripts/ci/config/release-owners.json"),
+            "--pr", "443", "--base", self.base_sha, "--head", pr_sha,
+            "--layer", "both", "--dispatch", "--eval-cmd", eval_cmd,
+            "--session-db", str(self.session_db),
+            "--stamp-release-gate",
+            "--attempt-state-file", str(attempt_file),
+            "--post-comment-cmd", self._write_comment_sink_cmd(comments_file),
+        ])
+        self.assertEqual(rc, 1, err)
+        data = json.loads(out)
+        self.assertFalse(data["dispatch_results"]["layer1"]["validation_ok"])
+        self.assertEqual(data["release_gate_stamp"]["status"], "failed")
+        self.assertFalse(data["release_gate_stamp"]["pass_stamped"])
+        self.assertFalse(comments_file.exists())
+
+    def test_base_equals_head_and_live_pr_ref_mismatch_rejected(self) -> None:
+        pr_sha = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 40 }\n"}, "feat: c refs")
+        # 1) CLI rejects --base == --head with rc=2
+        rc, _, err = self._run_cli([
+            "--repo", "oahcom/AiMemoryBrainArchitecture",
+            "--repo-root", str(self.repo),
+            "--config", str(self.repo / "scripts/ci/config/release-owners.json"),
+            "--pr", "444", "--base", self.base_sha, "--head", self.base_sha,
+            "--layer", "both", "--dispatch", "--eval-cmd", "true",
+            "--session-db", str(self.session_db),
+            "--stamp-release-gate",
+        ])
+        self.assertEqual(rc, 2)
+        self.assertIn("identical", err)
+
+        # 2) Direct stamp_pr_release_gate rejects base_sha == head_sha
+        with self.assertRaisesRegex(ValueError, "identical"):
+            pstamp.stamp_pr_release_gate(
+                repo="oahcom/AiMemoryBrainArchitecture", pr_number=444,
+                base_sha=pr_sha, head_sha=pr_sha, layer="both",
+                dispatched=True, orphan_check_passed=True, dispatch_ok=True,
+                attempt_state_path=self.root / "a_same.json",
+                verify_live_pr_refs_fn=lambda *_: None,
+            )
+
+        # 3) Live PR ref mismatch via gh pr view -> ValueError
+        fake_proc = mock.Mock(
+            returncode=0,
+            stdout=json.dumps({"baseRefOid": self.base_sha, "headRefOid": "f" * 40}),
+            stderr="",
+        )
+        with mock.patch("subprocess.run", return_value=fake_proc):
+            with self.assertRaisesRegex(ValueError, "ref mismatch"):
+                pstamp.stamp_pr_release_gate(
+                    repo="oahcom/AiMemoryBrainArchitecture", pr_number=444,
+                    base_sha=self.base_sha, head_sha=pr_sha, layer="both",
+                    dispatched=True, orphan_check_passed=True, dispatch_ok=True,
+                    attempt_state_path=self.root / "a_mismatch.json",
+                )
+
+    def test_strict_orphans_failure_never_auto_bypassed(self) -> None:
+        orphan_sha = self._commit_files({"unmapped_dir/orphan.rs": "fn x() {}\n"}, "feat: orphan")
+        eval_cmd = _write_fake_eval_script(
+            self.root, name="eval_orphan",
+            replies_by_owner={"layer1": ("Layer 1 ok.\nFinal Verdict: APPROVE\n", "", 0)},
+        )
+        comments_file = self.root / "comments_orphan.json"
+        attempt_file = self.root / "attempts_orphan.json"
+        args = [
+            "--repo", "oahcom/AiMemoryBrainArchitecture",
+            "--repo-root", str(self.repo),
+            "--config", str(self.repo / "scripts/ci/config/release-owners.json"),
+            "--pr", "445", "--base", self.base_sha, "--head", orphan_sha,
+            "--layer", "both", "--strict-orphans", "--dispatch", "--eval-cmd", eval_cmd,
+            "--session-db", str(self.session_db),
+            "--stamp-release-gate",
+            "--attempt-state-file", str(attempt_file),
+            "--post-comment-cmd", self._write_comment_sink_cmd(comments_file),
+        ]
+        for _ in range(3):
+            rc, out, err = self._run_cli_verified(args)
+            self.assertEqual(rc, 1, err)
+            stamp = json.loads(out)["release_gate_stamp"]
+            self.assertEqual(stamp["status"], "failed")
+            self.assertFalse(stamp["pass_stamped"])
+            self.assertFalse(stamp["comment_posted"])
+        self.assertFalse(comments_file.exists())
+
+    def test_poster_failure_cleans_up_in_flight_and_single_lock_reservation(self) -> None:
+        pr_sha = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 50 }\n"}, "feat: c poster fail")
+        attempt_file = self.root / "attempts_poster_fail.json"
+        lock_acquisitions: list[str] = []
+
+        @contextlib.contextmanager
+        def counting_lock(path, **kw):
+            lock_acquisitions.append(str(path))
+            yield
+
+        def failing_poster(_repo: str, _pr: int, _body: str) -> None:
+            raise RuntimeError("simulated GitHub comment API outage")
+
+        with self.assertRaisesRegex(RuntimeError, "simulated GitHub comment API outage"):
+            pstamp.stamp_pr_release_gate(
+                repo="oahcom/AiMemoryBrainArchitecture", pr_number=446,
+                base_sha=self.base_sha, head_sha=pr_sha, layer="both",
+                dispatched=True, orphan_check_passed=True, dispatch_ok=True,
+                attempt_state_path=attempt_file,
+                post_comment_fn=failing_poster,
+                lock_fn=counting_lock,
+                verify_live_pr_refs_fn=lambda *_: None,
+            )
+        # 1 lock for atomic reserve + 1 lock for finally cleanup (never 2+ locks before posting)
+        self.assertEqual(len(lock_acquisitions), 2)
+        # Attempt meta MUST be failed_terminal (no leaked in_flight)
+        state = json.loads(attempt_file.read_text(encoding="utf-8"))
+        rb_key = f"oahcom/aimemorybrainarchitecture#446:1:{pr_sha}"
+        self.assertEqual(state[ogs.ATTEMPT_META_STATE_KEY][rb_key]["status"], "failed_terminal")
+
+        # Retry succeeds and posts exactly once, then a 3rd call does not duplicate-post
+        posted_bodies: list[str] = []
+        res_ok = pstamp.stamp_pr_release_gate(
+            repo="oahcom/AiMemoryBrainArchitecture", pr_number=446,
+            base_sha=self.base_sha, head_sha=pr_sha, layer="both",
+            dispatched=True, orphan_check_passed=True, dispatch_ok=True,
+            attempt_state_path=attempt_file,
+            post_comment_fn=lambda _r, _p, b: posted_bodies.append(b),
+            diff_fingerprint="0123456789abcdef",
+            verify_live_pr_refs_fn=lambda *_: None,
+        )
+        self.assertEqual(res_ok["status"], "passed")
+        self.assertTrue(res_ok["comment_posted"])
+        self.assertIn("fp=0123456789abcdef", posted_bodies[0])
+
+        res_repeat = pstamp.stamp_pr_release_gate(
+            repo="oahcom/AiMemoryBrainArchitecture", pr_number=446,
+            base_sha=self.base_sha, head_sha=pr_sha, layer="both",
+            dispatched=True, orphan_check_passed=True, dispatch_ok=True,
+            attempt_state_path=attempt_file,
+            post_comment_fn=lambda _r, _p, b: posted_bodies.append(b),
+            verify_live_pr_refs_fn=lambda *_: None,
+        )
+        self.assertEqual(res_repeat["status"], "passed")
+        self.assertFalse(res_repeat["comment_posted"])
+        self.assertEqual(len(posted_bodies), 1)

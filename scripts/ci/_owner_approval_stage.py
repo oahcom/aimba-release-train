@@ -58,12 +58,8 @@ def infer_approval_tag_from_prompt(
     text = prompt or ""
     if not text:
         return default
-    tail = text
-    for anchor in _OUTPUT_SECTION_ANCHORS:
-        idx = text.rfind(anchor)
-        if idx >= 0:
-            tail = text[idx:]
-            break
+    best_idx = max((text.rfind(anchor) for anchor in _OUTPUT_SECTION_ANCHORS), default=-1)
+    tail = text[best_idx:] if best_idx >= 0 else text
     has_main, has_pr = _detect_tag_in_slice(tail)
     if has_main or has_pr:
         return _select_unique_tag(has_main, has_pr)

@@ -50,11 +50,12 @@ from scripts.ci.owner_scope_roster import (
     load_release_owners,
     resolve_impacted_owners,
 )
-from scripts.ci.release_train_common import VALID_EVAL_PROVIDERS
+from scripts.ci.release_train_common import VALID_EVAL_PROVIDERS, parse_strict_final_verdict
 from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
 from scripts.ci.release_train_evidence import DEFAULT_SESSION_DB, _owner_prompt_matches
 from scripts.ci.release_train_receipt_ledger import receipts_db_path_for
 from scripts.ci._release_train_auto_merge_helpers import _resolve_bounded_int
+from scripts.ci._release_train_diff_fingerprint import compute_pr_diff_fingerprint
 from scripts.ci.owner_gate_state import (
     PreDispatchBudgetExhaustedError,
     _DISPATCH_SESSION_RE,
@@ -619,6 +620,27 @@ def _validate_owner_dispatch(
     return out
 
 
+def _validate_layer1_dispatch(*, returncode: int, stdout: str) -> dict[str, Any]:
+    """Fail-Closed validation of Layer 1 PR review stdout via parse_strict_final_verdict."""
+    if returncode != 0:
+        return {"validation_ok": False, "validation_reason": f"Layer 1: eval_cmd exited with status {returncode}", "verdict": VERDICT_UNKNOWN}
+    if not (stdout or "").strip():
+        return {"validation_ok": False, "validation_reason": "Layer 1: empty output (Fail-Closed)", "verdict": VERDICT_UNKNOWN}
+    ok, reason = parse_strict_final_verdict(stdout)
+    if ok:
+        return {"validation_ok": True, "validation_reason": reason, "verdict": VERDICT_APPROVE}
+    verdict = "REJECT" if "reject" in reason.lower() else VERDICT_UNKNOWN
+    return {"validation_ok": False, "validation_reason": f"Layer 1: {reason}", "verdict": verdict}
+
+
+def _validate_dispatch_entry(*, key: str, entry: Mapping[str, Any], prompt_text: str, head_sha: str, chief_owner: str, returncode: int, stdout: str, session_id: str | None) -> dict[str, Any]:
+    if "owner" in entry:
+        return _validate_owner_dispatch(entry=entry, prompt_text=prompt_text, head_sha=head_sha, chief_owner=chief_owner, returncode=returncode, stdout=stdout, session_id=session_id)
+    if key == "layer1":
+        return _validate_layer1_dispatch(returncode=returncode, stdout=stdout)
+    return {}
+
+
 def _acquire_semaphore_interruptible(
     semaphore: Any,
     *,
@@ -776,13 +798,7 @@ def dispatch_preflight_prompts(
             "returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr[:2000],
             "verified_conversation_id": sid, "receipt_persisted": False,
         }
-        if "owner" in entry:
-            result.update(
-                _validate_owner_dispatch(
-                    entry=entry, prompt_text=prompt_text, head_sha=head_sha,
-                    chief_owner=chief_owner, returncode=proc.returncode, stdout=proc.stdout, session_id=sid,
-                )
-            )
+        result.update(_validate_dispatch_entry(key=key, entry=entry, prompt_text=prompt_text, head_sha=head_sha, chief_owner=chief_owner, returncode=proc.returncode, stdout=proc.stdout, session_id=sid))
         return result
 
     effective_workers = resolve_preflight_max_workers(max_workers, env=proc_env)
@@ -828,13 +844,16 @@ def dispatch_preflight_prompts(
 def _dispatch_succeeded(dispatch_results: Mapping[str, Mapping[str, Any]]) -> bool:
     if not dispatch_results:
         return False
-    for entry in dispatch_results.values():
+    for key, entry in dispatch_results.items():
         if entry.get("returncode") != 0:
             return False
-        if "validation_ok" in entry and (
-            not entry.get("validation_ok") or entry.get("verdict") != "APPROVE"
-        ):
-            return False
+        if "validation_ok" in entry:
+            if not entry.get("validation_ok") or entry.get("verdict") != "APPROVE":
+                return False
+        elif key == "layer1":
+            ok, _ = parse_strict_final_verdict(str(entry.get("stdout") or ""))
+            if not ok:
+                return False
     return True
 
 
@@ -895,6 +914,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
+    if args.stamp_release_gate and base_sha == head_sha:
+        print("ERROR: --stamp-release-gate rejected: --base and --head must not be identical", file=sys.stderr)
+        return 2
     cfg = load_release_owners(Path(args.config))
 
     plan = build_preflight_plan(
@@ -932,17 +954,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             from ._pr_preflight_stamp import stamp_pr_release_gate
         else:
             from _pr_preflight_stamp import stamp_pr_release_gate
+        diff_fp = compute_pr_diff_fingerprint(repo_root, base_sha, head_sha) if _has_local_git_repo(repo_root) else None
         try:
             plan["release_gate_stamp"] = stamp_pr_release_gate(
-                repo=args.repo,
-                pr_number=args.pr,
-                head_sha=head_sha,
-                layer=args.layer,
-                dispatched=bool(args.dispatch),
-                orphan_check_passed=bool(plan["orphan_check_passed"]),
-                dispatch_ok=dispatch_ok,
+                repo=args.repo, pr_number=args.pr, base_sha=base_sha, head_sha=head_sha, layer=args.layer,
+                dispatched=bool(args.dispatch), orphan_check_passed=bool(plan["orphan_check_passed"]), dispatch_ok=dispatch_ok,
                 attempt_state_path=Path(args.attempt_state_file) if args.attempt_state_file else None,
-                post_comment_cmd=args.post_comment_cmd,
+                post_comment_cmd=args.post_comment_cmd, diff_fingerprint=diff_fp,
             )
         except (OSError, ValueError, RuntimeError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
@@ -953,7 +971,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             entry.pop("prompt", None)
 
     print(json.dumps(plan, ensure_ascii=False, indent=2))
-    gate_passed = (plan["orphan_check_passed"] and dispatch_ok) or (plan.get("release_gate_stamp", {}).get("status") == "auto_bypassed")
+    gate_passed = bool(plan["orphan_check_passed"]) and (
+        dispatch_ok or plan.get("release_gate_stamp", {}).get("status") == "auto_bypassed"
+    )
     return 0 if gate_passed else 1
 
 
