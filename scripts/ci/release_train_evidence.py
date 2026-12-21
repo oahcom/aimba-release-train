@@ -170,10 +170,17 @@ def _ev_str(obj: Mapping[str, Any], key: str, *, strip: bool = True) -> str:
     val = str(obj.get(key) or "")
     return val.strip() if strip else val
 
+def _extract_combine_shas(obj: Mapping[str, Any]) -> List[str]:
+    raw_comb = obj.get("combine_with_commits")
+    if not isinstance(raw_comb, Sequence) or isinstance(raw_comb, (str, bytes, bytearray)):
+        return []
+    return [str(x).strip().lower() for x in raw_comb if str(x or "").strip()]
+
 def build_session_verifier_evidence(
     obj: Mapping[str, Any], *, worker: str, rev1: str, rev2: str,
     pr_number: Optional[int], repo: Optional[str], sup_shas: Sequence[str],
     integration_commit_sha: Optional[str],
+    combine_shas: Sequence[str] = (),
 ) -> Dict[str, Any]:
     ev: Dict[str, Any] = {
         "worker_session": worker, "reviewer_1": rev1, "reviewer_2": rev2,
@@ -185,6 +192,7 @@ def build_session_verifier_evidence(
         "reviewer_2_reply": _ev_str(obj, "reviewer_2_reply", strip=False),
         "pr_number": str(pr_number) if pr_number is not None else "",
         "repo": repo or "", "supersedes_commits": list(sup_shas or ()),
+        "combine_with_commits": list(combine_shas or ()),
         "integration_commit_sha": (integration_commit_sha or "").strip(),
     }
     for key in ("head_sha", "verdict", "review_provider", "reviewer_1_provider", "reviewer_2_provider"):
@@ -254,6 +262,7 @@ def verify_review_evidence(
             ev_payload = build_session_verifier_evidence(
                 obj, worker=worker, rev1=rev1, rev2=rev2, pr_number=pr_number,
                 repo=repo, sup_shas=(), integration_commit_sha=integration_commit_sha,
+                combine_shas=_extract_combine_shas(obj),
             )
             ok_s, s_reason = session_verifier(ev_payload, verify_sha)
             if not ok_s:

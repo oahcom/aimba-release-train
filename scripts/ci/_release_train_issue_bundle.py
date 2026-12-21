@@ -34,6 +34,9 @@ _ATTESTATION_OPEN_RE = re.compile(
 _SUPERSEDES_HTML_RE = re.compile(r"<!--\s*aimba-supersedes-commit\s*:[\s\S]*?-->", re.IGNORECASE)
 _SUPERSEDES_HTML_OPEN_RE = re.compile(r"<!--\s*aimba-supersedes-commit\b", re.IGNORECASE)
 _SUPERSEDES_TRAILER_RE = re.compile(r"(?im)^(?:Aimba-)?Supersedes-Commit:\s*\S.*$")
+_COMBINE_HTML_RE = re.compile(r"<!--\s*aimba-combine-with-commit\s*:[\s\S]*?-->", re.IGNORECASE)
+_COMBINE_HTML_OPEN_RE = re.compile(r"<!--\s*aimba-combine-with-commit\b", re.IGNORECASE)
+_COMBINE_TRAILER_RE = re.compile(r"(?im)^Aimba-Combine-With-Commit:\s*\S.*$")
 
 
 def _norm_sha(value: Any) -> str:
@@ -476,11 +479,15 @@ def collect_squash_preserved_markers(repo_dir: str, base_sha: str, head_sha: str
             raise RuntimeError(f"Fail-Closed: unclosed aimba-retroactive-attestation marker in commit {sha[:12]}")
         if _SUPERSEDES_HTML_OPEN_RE.search(_SUPERSEDES_HTML_RE.sub(" ", code_stripped)):
             raise RuntimeError(f"Fail-Closed: unclosed aimba-supersedes-commit marker in commit {sha[:12]}")
+        if _COMBINE_HTML_OPEN_RE.search(_COMBINE_HTML_RE.sub(" ", code_stripped)):
+            raise RuntimeError(f"Fail-Closed: unclosed aimba-combine-with-commit marker in commit {sha[:12]}")
         prose = _strip_markdown_non_prose(body)
         for pat, source in (
             (_ATTESTATION_MARKER_RE, code_stripped),
             (_SUPERSEDES_HTML_RE, code_stripped),
             (_SUPERSEDES_TRAILER_RE, prose),
+            (_COMBINE_HTML_RE, code_stripped),
+            (_COMBINE_TRAILER_RE, prose),
         ):
             for match in pat.findall(source):
                 text = match.strip()

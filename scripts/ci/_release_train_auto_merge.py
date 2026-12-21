@@ -406,6 +406,12 @@ def _prepare_and_validate_merge_body(
             (),
             sorted(actual_attested),
         )
+    from _release_train_combine_commit import validate_auto_merge_combine_and_supersedes
+    guard_err = validate_auto_merge_combine_and_supersedes(
+        pr, subject=subject, pr_body=pr_body, merge_body=merge_body, expected_attested=expected_attested,
+    )
+    if guard_err:
+        return _abort(guard_err, sorted(expected_attested), sorted(actual_attested))
     return merge_body, None
 
 

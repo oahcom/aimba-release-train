@@ -215,6 +215,7 @@ class TestCanonicalPublisherE2E(unittest.TestCase):
                 reviewer_1=REV1_UUID,
                 reviewer_2=REV2_UUID,
                 supersedes_commits=[old_sha],
+                now_utc="2026-12-20T00:00:00Z",
                 dry_run=False,
                 post_comment_fn=lambda r, n, b: (posted.append((r, n, b)) or "https://github.com/example/comment/1"),
             )
@@ -522,6 +523,7 @@ class TestNonRetroactiveSchemaCutoff(unittest.TestCase):
                 reviewer_1=REV1_UUID,
                 reviewer_2=REV2_UUID,
                 supersedes_commits=[old_sha],
+                now_utc="2026-12-20T00:00:00Z",
             )
             gate_payload = pr_gate._extract_evidence([comment_body], head_sha, 110)
             self.assertEqual(gate_payload["head_ref_oid"], head_sha)

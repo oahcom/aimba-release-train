@@ -449,6 +449,9 @@ def _build_verified_review_evidence(
         sup_list = verified_marker.get("supersedes_commits")
         if isinstance(sup_list, Sequence) and not isinstance(sup_list, (str, bytes, bytearray)):
             out["supersedes_commits"] = [str(x).strip().lower() for x in sup_list if str(x or "").strip()]
+        comb_list = verified_marker.get("combine_with_commits")
+        if isinstance(comb_list, Sequence) and not isinstance(comb_list, (str, bytes, bytearray)):
+            out["combine_with_commits"] = [str(x).strip().lower() for x in comb_list if str(x or "").strip()]
         return out
     return out
 

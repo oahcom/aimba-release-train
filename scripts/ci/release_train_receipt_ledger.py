@@ -113,6 +113,15 @@ def validate_supersedes_prompt_bindings(prompt_text: str, supersedes_commits: Se
         if not re.search(rf"(?<![0-9a-f]){re.escape(sup)}(?![0-9a-f])", prompt_text.lower()):
             return False, f"{role} {sid} prompt is not cryptographically bound to supersedes_commit {sup}"
     return True, "ok"
+def validate_combine_prompt_bindings(prompt_text: str, combine_with_commits: Sequence[str], *, role: str, sid: str) -> Tuple[bool, str]:
+    """Fail-Closed: every declared combine_with_commit must appear inside the verified reviewer prompt."""
+    for raw_comb in (combine_with_commits or ()):
+        comb = str(raw_comb or "").strip().lower()
+        if not comb:
+            continue
+        if not re.search(rf"(?<![0-9a-f]){re.escape(comb)}(?![0-9a-f])", prompt_text.lower()):
+            return False, f"{role} {sid} prompt is not cryptographically bound to combine_with_commit {comb}"
+    return True, "ok"
 def validate_reviewer_prompt_bindings(prompt_text: str, *, role: str, sid: str, pr_number: Optional[int] = None, repo: Optional[str] = None) -> Tuple[bool, str]:
     if not REVIEW_PROMPT_INTENT_RE.search(prompt_text):
         return False, f"{role} {sid} prompt lacks PR review/audit instructions (Fail-Closed)"
@@ -651,6 +660,7 @@ def compute_gemini_pr_receipt_hmac(*, key: bytes, review_id: str, repo: str, pr_
 def extract_reviewer_receipt_from_sqlite(
     con: sqlite3.Connection, db_path: Path, *, role: str, sid: str, head_sha: str,
     pr_number: Optional[int] = None, repo: Optional[str] = None, supersedes_commits: Sequence[str] = (),
+    combine_with_commits: Sequence[str] = (),
     integration_commit_sha: Optional[str] = None, expected_prompt_sha256: str = "", expected_reply_sha256: str = "",
     inline_reply: str = "", strict_verdict_fn: Optional[Callable[[str], Tuple[bool, str]]] = parse_strict_final_verdict,
 ) -> Tuple[Optional[Dict[str, str]], str]:
@@ -673,6 +683,9 @@ def extract_reviewer_receipt_from_sqlite(
     ok_s, s_err = validate_supersedes_prompt_bindings(prompt_text, supersedes_commits, role=role, sid=sid)
     if not ok_s:
         return None, s_err
+    ok_c, c_err = validate_combine_prompt_bindings(prompt_text, combine_with_commits, role=role, sid=sid)
+    if not ok_c:
+        return None, c_err
     actual_p_sha, r_sha, d_err = validate_reviewer_receipt_digests(
         prompt_text, res_obj, role=role, sid=sid,
         expected_prompt_sha256=expected_prompt_sha256, expected_reply_sha256=expected_reply_sha256,
@@ -689,6 +702,31 @@ def extract_reviewer_receipt_from_sqlite(
     if not ok_v:
         return None, f"{role} {sid} strict verdict check failed: {v_err}"
     return {"session_id": sid, "prompt_sha256": actual_p_sha, "reply_sha256": r_sha, "reply": reply_text}, "ok"
+
+def _make_gemini_prompt_binding_fn(combine_refs: Sequence[str]) -> Callable[..., Tuple[bool, str]]:
+    def _bind(pt: str, **bkw: Any) -> Tuple[bool, str]:
+        ok_b, b_err = validate_reviewer_prompt_bindings(pt, **bkw)
+        if not ok_b:
+            return False, b_err
+        return validate_combine_prompt_bindings(pt, combine_refs, role=bkw["role"], sid=bkw["sid"])
+    return _bind
+
+def _augment_sqlite_extract_kwargs(
+    extract_sqlite_fn: Any,
+    ext_kw: Dict[str, Any],
+    *,
+    strict_verdict_fn: Any,
+    combine_refs: Sequence[str],
+) -> None:
+    try:
+        params = inspect.signature(extract_sqlite_fn).parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if "strict_verdict_fn" in params or has_varkw:
+            ext_kw["strict_verdict_fn"] = strict_verdict_fn
+        if "combine_with_commits" in params or has_varkw:
+            ext_kw["combine_with_commits"] = combine_refs
+    except (TypeError, ValueError):
+        pass
 
 def verify_review_sessions_with_providers(
     evidence: Mapping[str, Any], head_sha: str, *, db_path: Path, repo: Optional[str],
@@ -744,16 +782,15 @@ def verify_review_sessions_with_providers(
             )
             if is_gem:
                 receipt, reason = verify_gemini_pr_review_receipt(
-                    db_path=db_path, strict_verdict_fn=strict_verdict_fn, prompt_binding_fn=validate_reviewer_prompt_bindings, **kw,
+                    db_path=db_path, strict_verdict_fn=strict_verdict_fn,
+                    prompt_binding_fn=_make_gemini_prompt_binding_fn(evidence.get("combine_with_commits") or ()), **kw,
                 )
             else:
                 ext_kw = dict(kw)
-                try:
-                    params = inspect.signature(extract_sqlite_fn).parameters
-                    if "strict_verdict_fn" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-                        ext_kw["strict_verdict_fn"] = strict_verdict_fn
-                except (TypeError, ValueError):
-                    pass
+                _augment_sqlite_extract_kwargs(
+                    extract_sqlite_fn, ext_kw, strict_verdict_fn=strict_verdict_fn,
+                    combine_refs=evidence.get("combine_with_commits") or (),
+                )
                 receipt, reason = extract_sqlite_fn(con, db_path, supersedes_commits=evidence.get("supersedes_commits") or (), **ext_kw)
             if receipt is None:
                 return False, reason

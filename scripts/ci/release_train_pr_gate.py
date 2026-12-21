@@ -202,6 +202,12 @@ def _attach_supersedes_and_body_sha(obj: dict[str, Any], payload: dict[str, str 
     _attach_supersedes_and_body_sha(obj, payload)
 
 
+def _attach_combine_commits(obj: dict[str, Any], payload: dict[str, str | int | list[str]]) -> None:
+    raw_comb = obj.get("combine_with_commits")
+    if isinstance(raw_comb, list) and raw_comb:
+        payload["combine_with_commits"] = [str(x).strip().lower() for x in raw_comb if str(x or "").strip()]
+
+
 def _extract_evidence(comments: list[str], head_sha: str,
                       number: int) -> dict[str, str | int]:
     matching: list[dict[str, Any]] = []
@@ -233,7 +239,7 @@ def _extract_evidence(comments: list[str], head_sha: str,
         raise GateError(first_error or "EVIDENCE_MISSING")
     obj = matching[0]
     _optional = {
-        "supersedes_commits", "schema_version", "pr_body_sha256", "verified_pr_body_sha256",
+        "supersedes_commits", "combine_with_commits", "schema_version", "pr_body_sha256", "verified_pr_body_sha256",
         "reviewer_1_reply_sha256", "reviewer_2_reply_sha256",
         "review_provider", "reviewer_1_provider", "reviewer_2_provider",
     }
@@ -261,6 +267,7 @@ def _extract_evidence(comments: list[str], head_sha: str,
     raw_sup = obj.get("supersedes_commits")
     if isinstance(raw_sup, list) and raw_sup:
         payload["supersedes_commits"] = [str(x).strip().lower() for x in raw_sup if str(x or "").strip()]
+    _attach_combine_commits(obj, payload)
     body_sha = str(obj.get("verified_pr_body_sha256") or obj.get("pr_body_sha256") or "").strip().lower()
     if body_sha:
         if not re.fullmatch(r"[0-9a-f]{64}", body_sha):
