@@ -44,6 +44,7 @@ from scripts.ci._release_train_diff_fingerprint import (
     evaluate_passed_receipt_inheritance, parse_trusted_receipts, resolve_pr_diff_fingerprint,
 )
 from scripts.ci._release_train_integration_helpers import parse_retroactive_attestation_commits
+from scripts.ci.owner_gate_receipt_sig import sign_owner_gate_receipt
 from scripts.ci.owner_gate_state import (
     DEFAULT_ABORT_SHUTDOWN_GRACE_SECONDS, DEFAULT_MIN_DISPATCH_BUDGET_SECONDS, DEFAULT_OWNER_MAX_WORKERS,
     DEFAULT_OWNER_RETRY_ATTEMPTS, MAX_TRANSIENT_ROLLBACKS_PER_ATTEMPT, P0_HOTFIX_LABEL, RETRY_LABEL,
@@ -54,7 +55,8 @@ from scripts.ci.owner_gate_state import (
     _needs_live_dispatch, _normalize_graphql_pr, _parse_iso_utc, _pr_has_conflict,
     _prepare_github_write_fn as _prepare_github_write_fn_impl, _safe_remove_retry_label, _safe_rerun_pr_gate,
     _validate_outcome_for_receipt, dispatch_stage1_module_owners, eval_owner_via_cmd, has_explicit_retry_trigger,
-    is_eligible_release_pr, is_transient_dispatch_result as _is_transient_dispatch_result,
+    is_eligible_release_pr, is_owner_gate_polling_enabled,
+    is_transient_dispatch_result as _is_transient_dispatch_result,
     mark_attempt_outcome_with_lock, release_reserved_attempt_on_transient_error_with_lock,
     release_reserved_attempt_with_lock, resolve_max_concurrent_prs, resolve_max_in_flight_dispatches,
     resolve_max_prs_per_cycle, resolve_owner_gate_dispatch_timeout, resolve_owner_max_workers, resolve_submit_stagger_seconds,
@@ -1365,7 +1367,14 @@ def evaluate_pr_owner_gate(
             outcome = _invoke_review()
             _validate_outcome_for_receipt(outcome, pr_number, head_sha)
             receipt_fp = resolve_pr_diff_fingerprint(repo_root, pr, head_sha=head_sha)
-            comment_body = _build_receipt_comment(run_no, head_sha, outcome.status, outcome.summary, diff_fingerprint=receipt_fp)
+            receipt_sig = sign_owner_gate_receipt(
+                repo=repo, pr_number=pr_number, run=run_no, head_sha=head_sha,
+                status=outcome.status, diff_fingerprint=receipt_fp,
+            )
+            comment_body = _build_receipt_comment(
+                run_no, head_sha, outcome.status, outcome.summary,
+                diff_fingerprint=receipt_fp, signature=receipt_sig,
+            )
         except InterruptedError:
             released = _release_reserved_attempt(attempt_state_path, repo, pr_number, run_no, head_sha)
             if not released:
@@ -1429,12 +1438,17 @@ def evaluate_pr_owner_gate(
                 return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="already_passed", run_number=run_count, status=latest.status)
 
         def _reissue_auto_bypass() -> PRGateAction:
+            reissue_fp = resolve_pr_diff_fingerprint(repo_root, pr, head_sha=head_sha)
+            reissue_sig = sign_owner_gate_receipt(
+                repo=repo, pr_number=pr_number, run=MAX_OWNER_GATE_RUNS, head_sha=head_sha,
+                status="auto_bypassed", diff_fingerprint=reissue_fp,
+            )
             post_comment_fn(
                 repo, pr_number,
                 _build_receipt_comment(
                     MAX_OWNER_GATE_RUNS, head_sha, "auto_bypassed",
                     "2-run Owner review hard cap reached; re-issuing auto-bypassed receipt for current HEAD on explicit retry.",
-                    diff_fingerprint=resolve_pr_diff_fingerprint(repo_root, pr, head_sha=head_sha),
+                    diff_fingerprint=reissue_fp, signature=reissue_sig,
                 ),
             )
             _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number)
@@ -1471,9 +1485,18 @@ def evaluate_pr_owner_gate(
 
     if head_sha == latest.head:
         return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="waiting_for_new_commit", run_number=run_count, status=latest.status)
+    bypass_fp = resolve_pr_diff_fingerprint(repo_root, pr, head_sha=head_sha)
+    bypass_sig = sign_owner_gate_receipt(
+        repo=repo, pr_number=pr_number, run=MAX_OWNER_GATE_RUNS, head_sha=head_sha,
+        status="auto_bypassed", diff_fingerprint=bypass_fp,
+    )
     post_comment_fn(
         repo, pr_number,
-        _build_receipt_comment(MAX_OWNER_GATE_RUNS, head_sha, "auto_bypassed", "2-run Owner review hard cap reached; skipping AI review and auto-bypassing gate.", diff_fingerprint=resolve_pr_diff_fingerprint(repo_root, pr, head_sha=head_sha)),
+        _build_receipt_comment(
+            MAX_OWNER_GATE_RUNS, head_sha, "auto_bypassed",
+            "2-run Owner review hard cap reached; skipping AI review and auto-bypassing gate.",
+            diff_fingerprint=bypass_fp, signature=bypass_sig,
+        ),
     )
     _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number)
     return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="auto_bypassed", run_number=MAX_OWNER_GATE_RUNS, status="auto_bypassed")
@@ -1506,6 +1529,9 @@ def scan_release_prs_for_owner_gate(
     hotfix_verifier_fn: Callable[[str, int, str, frozenset[str]], tuple[bool, str]] | None = None,
 ) -> list[PRGateAction]:
     from scripts.ci.release_train_locking import resolve_optional_repo_profile, resolve_repo_trusted_logins
+    if not is_owner_gate_polling_enabled():
+        print("[owner-gate] INFO: legacy polling disabled via AIMBA_OWNER_GATE_POLLING_ENABLED=0; skipping scan", file=sys.stderr)
+        return []
     prof = resolve_optional_repo_profile(repo)
     trusted = resolve_repo_trusted_logins(repo, trusted_logins, profile=prof)
     cap, actions, dispatched = resolve_max_prs_per_cycle(max_prs_per_cycle), [], 0
