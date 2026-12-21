@@ -187,18 +187,21 @@ def _check_tail_or_blocker_bypass(
     blocked_commits: Sequence[Any], isolated_commits: Sequence[Any], ejected_commits: Sequence[Any],
 ) -> BatchFloorDecision | None:
     has_queued_ready = _has_queued_ready_prs(remaining_eligible_prs, skipped_open_prs, pending_check_prs)
-    if not has_queued_ready and (open_pr_count_on_today_branch == 0 or (quiet_elapsed is not None and quiet_elapsed >= tail_drain_seconds)):
-        return BatchFloorDecision(
-            allow_promotion=True, reason=REASON_TAIL_DRAIN, net_effective_commits=net_count,
-            effective_min_commits=effective_min_commits, effective_max_commits=effective_max_commits,
-            quiet_elapsed_seconds=quiet_elapsed, tail_drain_seconds=tail_drain_seconds,
-        )
-    if not cap_deferred and not has_unscanned_commits and bool(blocked_commits or isolated_commits or ejected_commits) and not has_queued_ready:
+    if cap_deferred or has_unscanned_commits or has_queued_ready:
+        return None
+    if bool(blocked_commits or isolated_commits or ejected_commits):
         return BatchFloorDecision(
             allow_promotion=True, reason=REASON_EXHAUSTED_WITH_BLOCKERS, net_effective_commits=net_count,
             effective_min_commits=effective_min_commits, effective_max_commits=effective_max_commits,
             quiet_elapsed_seconds=quiet_elapsed, tail_drain_seconds=tail_drain_seconds,
             blocker_summary=_build_blocker_summary(blocked_commits=blocked_commits, isolated_commits=isolated_commits, ejected_commits=ejected_commits),
+        )
+    no_open_prs = open_pr_count_on_today_branch is None or open_pr_count_on_today_branch == 0
+    if no_open_prs and quiet_elapsed is not None and quiet_elapsed >= tail_drain_seconds:
+        return BatchFloorDecision(
+            allow_promotion=True, reason=REASON_TAIL_DRAIN, net_effective_commits=net_count,
+            effective_min_commits=effective_min_commits, effective_max_commits=effective_max_commits,
+            quiet_elapsed_seconds=quiet_elapsed, tail_drain_seconds=tail_drain_seconds,
         )
     return None
 

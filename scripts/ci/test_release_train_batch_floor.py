@@ -33,6 +33,7 @@ from _release_train_batch_floor import (
 from _release_train_turbo_helpers import (
     STALL_BREAKER_BOUNDED_THRESHOLDS,
     STALL_BREAKER_EXEMPT_BLOCKERS,
+    resolve_stall_breaker_threshold,
     SameStateStallBreaker,
     classify_retry_outcome_impl,
 )
@@ -133,21 +134,49 @@ class TestBatchFloorEvaluation(unittest.TestCase):
         self.assertTrue(d_integrated.allow_promotion)
         self.assertEqual(d_integrated.reason, REASON_PRIORITY_HOTFIX)
 
-    def test_tail_drain_when_zero_open_prs_and_fail_closed_when_none(self) -> None:
-        d_zero = evaluate_batch_floor(
+    def test_tail_drain_requires_both_zero_open_prs_and_quiet_window(self) -> None:
+        # Zero open PRs but quiet_elapsed < tail_drain_seconds -> MUST defer (no premature drain)
+        d_fresh = evaluate_batch_floor(
             effective_max_commits=30, effective_min_commits=30,
             integrated_prs=_prs(4), open_pr_count_on_today_branch=0,
+            latest_commit_timestamp=1000, now_epoch=1010, tail_drain_seconds=300,
         )
-        self.assertTrue(d_zero.allow_promotion)
-        self.assertEqual(d_zero.reason, REASON_TAIL_DRAIN)
+        self.assertFalse(d_fresh.allow_promotion)
+        self.assertEqual(d_fresh.reason, REASON_UNDERFILLED_WAITING)
 
+        # Zero open PRs + quiet_elapsed is None (git log failed) -> MUST fail-closed
         d_none = evaluate_batch_floor(
             effective_max_commits=30, effective_min_commits=30,
-            integrated_prs=_prs(4), open_pr_count_on_today_branch=None,
+            integrated_prs=_prs(4), open_pr_count_on_today_branch=0,
             latest_commit_timestamp=None,
         )
         self.assertFalse(d_none.allow_promotion)
         self.assertEqual(d_none.reason, REASON_UNDERFILLED_WAITING)
+
+        # Zero open PRs + quiet_elapsed >= tail_drain_seconds -> tail_drain
+        d_quiet = evaluate_batch_floor(
+            effective_max_commits=30, effective_min_commits=30,
+            integrated_prs=_prs(4), open_pr_count_on_today_branch=0,
+            latest_commit_timestamp=1000, now_epoch=1305, tail_drain_seconds=300,
+        )
+        self.assertTrue(d_quiet.allow_promotion)
+        self.assertEqual(d_quiet.reason, REASON_TAIL_DRAIN)
+
+        # Even with quiet_elapsed >= tail_drain_seconds, prefix_truncated or cap_deferred MUST block tail_drain
+        d_trunc = evaluate_batch_floor(
+            effective_max_commits=30, effective_min_commits=30,
+            integrated_prs=_prs(4), open_pr_count_on_today_branch=0,
+            latest_commit_timestamp=1000, now_epoch=1500, tail_drain_seconds=300,
+            has_unscanned_commits=True,
+        )
+        self.assertFalse(d_trunc.allow_promotion)
+        d_cap = evaluate_batch_floor(
+            effective_max_commits=30, effective_min_commits=30,
+            integrated_prs=_prs(4), open_pr_count_on_today_branch=0,
+            latest_commit_timestamp=1000, now_epoch=1500, tail_drain_seconds=300,
+            cap_deferred=True,
+        )
+        self.assertFalse(d_cap.allow_promotion)
 
     def test_exhausted_with_blockers_allows_and_reports_diagnostics(self) -> None:
         d = evaluate_batch_floor(
@@ -204,7 +233,8 @@ class TestRunBatchFloorWiring(unittest.TestCase):
                 ejected=[],
             )
         self.assertTrue(dec.allow_promotion)
-        self.assertIn(dec.reason, (REASON_TAIL_DRAIN, REASON_EXHAUSTED_WITH_BLOCKERS))
+        self.assertEqual(dec.reason, REASON_EXHAUSTED_WITH_BLOCKERS)
+        self.assertEqual(dec.blocker_summary.get("blocked_count"), 1)
 
     def test_pending_head_checks_pr_defers_underfilled_batch(self) -> None:
         skipped = [(30, "pr head checks not all green: Fast-Track Unit Tests (pending)")]
@@ -246,8 +276,8 @@ class TestRunBatchFloorWiring(unittest.TestCase):
                 batch_state={"prefix_truncated": True, "deferred_issue_bundle_commits": [{"sha": "c" * 40}]},
                 ejected=[SimpleNamespace(number=3)],
             )
-        self.assertTrue(dec.allow_promotion)
-        self.assertEqual(dec.reason, REASON_TAIL_DRAIN)
+        self.assertFalse(dec.allow_promotion)
+        self.assertEqual(dec.reason, REASON_UNDERFILLED_WAITING)
 
     def test_classify_run_and_stub_contract(self) -> None:
         dec = evaluate_batch_floor(
@@ -283,6 +313,9 @@ class TestRunBatchFloorWiring(unittest.TestCase):
         for _ in range(cap - 1):
             self.assertFalse(breaker.record("fp-batch-floor", threshold_override=cap))
         self.assertTrue(breaker.record("fp-batch-floor", threshold_override=cap))
+        with mock.patch.dict(os.environ, {"AIMBA_BATCH_TAIL_DRAIN_SECONDS": "1800"}, clear=False):
+            dyn_cap = resolve_stall_breaker_threshold(BATCH_FLOOR_BLOCKER_KIND, poll_seconds=60)
+            self.assertGreaterEqual(dyn_cap or 0, 33)
 
 
 if __name__ == "__main__":

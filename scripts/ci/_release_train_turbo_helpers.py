@@ -357,6 +357,13 @@ STALL_BREAKER_THRESHOLD_ENV = "AIMBA_STALL_BREAKER_THRESHOLD"
 DEFAULT_STALL_BREAKER_THRESHOLD = 2
 STALL_BREAKER_EXEMPT_BLOCKERS = frozenset({"ci_timeout", "rate_limit", "lock_contention"})
 STALL_BREAKER_BOUNDED_THRESHOLDS: dict[str, int] = {"batch_underfilled_waiting": 10}
+
+
+def resolve_stall_breaker_threshold(blocker_kind: str, *, poll_seconds: int = 60) -> Optional[int]:
+    if blocker_kind != "batch_underfilled_waiting":
+        return STALL_BREAKER_BOUNDED_THRESHOLDS.get(blocker_kind)
+    from _release_train_batch_floor import resolve_tail_drain_seconds
+    return max(STALL_BREAKER_BOUNDED_THRESHOLDS[blocker_kind], math.ceil(resolve_tail_drain_seconds() / max(1, poll_seconds)) + 3)
 _STALL_NOISE_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?|\bpid\s*[:=]?\s*\d+\b|\b\d{10,13}\b", re.IGNORECASE)
 
 
