@@ -16,6 +16,8 @@ from scripts.ci.release_train_phase2 import TodayBranchSnapshotDriftError, run_p
 from scripts.ci.release_train_selection import CST  # noqa: E402
 
 
+from scripts.ci._test_daily_batch_profile_helpers import patch_daily_batch_ff_profile
+
 class _StubGH:
     def __init__(self, m: str, t: str) -> None:
         self.m, self.t, self.last = m, t, "main"
@@ -49,6 +51,7 @@ class _StubGH:
 
 class Phase1LockDecoupleUnitTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.enterContext(patch_daily_batch_ff_profile())
         self.tmp = tempfile.TemporaryDirectory(prefix="aimba-pr50a-")
         self.root = Path(self.tmp.name)
         self.today, self.nxt = "release/2026-12-09", "release/2026-12-10"

@@ -4,27 +4,32 @@
   "enabled": true,
   "default_branch": "main",
   "merge_strategy": {
-    "mode": "daily_batch_ff",
-    "target_branch_pattern": "^release/\\d{4}-\\d{2}-\\d{2}$",
+    "mode": "single_pr_squash",
+    "target_branch_pattern": "^main$",
     "max_diff_bytes": null,
-    "max_commits_per_batch": 30,
-    "require_linked_issue": true
+    "max_commits_per_batch": 1,
+    "require_linked_issue": false
   },
   "review_gate": {
-    "provider": "owner_gate_and_review_evidence",
-    "owners_config_path": "scripts/ci/config/release-owners.json",
+    "provider": "gemini_receipts",
+    "owners_config_path": null,
     "eval_provider": "gemini_with_chatgpt_fallback",
+    "allow_chatgpt_fallback": true,
     "require_review_evidence": true,
-    "clean_review_rounds": 0,
-    "reviews_per_round": 0,
-    "gemini_hmac_key_path": null,
+    "clean_review_rounds": 1,
+    "reviews_per_round": 2,
+    "gemini_hmac_key_path": "/etc/aimba/gemini-receipt-hmac.key",
     "baseline_mode": "aimba_digest",
     "trusted_logins": ["oahcom", "oahcom0831-design"]
   },
   "required_ci": {
-    "source": "repo_origin_main_file",
-    "file_path": "scripts/ci/config/main-required-contexts.json",
-    "checks": []
+    "source": "inline_checks",
+    "file_path": null,
+    "checks": [
+      {"context": "BMCP conformance suite (hard gate)", "app_id": 15368},
+      {"context": "GOV-DOC-001 structural checks", "app_id": 15368},
+      {"context": "Test reachability", "app_id": 15368}
+    ]
   },
   "branch_protection": {
     "lock_main": true,
@@ -35,11 +40,11 @@
     "allow_deletions": false,
     "required_linear_history": false,
     "required_conversation_resolution": false,
-    "reconcile_daily_release_branches": true
+    "reconcile_daily_release_branches": false
   },
   "post_merge_deploy": {
     "deploy_service": null,
-    "circuit_breaker_path": null,
+    "circuit_breaker_path": "/var/lib/aimba-release-train/circuit-open-oahcom_2fAiMemoryBrainArchitecture.json",
     "deploy_unit_globs": [],
     "lockfile_globs": []
   },

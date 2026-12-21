@@ -29,6 +29,8 @@ from scripts.ci.release_train_selection import (
 from scripts.ci.test_git_gh_helpers_support import commit_files, run_git
 
 
+from scripts.ci._test_daily_batch_profile_helpers import patch_daily_batch_ff_profile
+
 class LocalGit:
     def __init__(self, cwd: Path):
         self.cwd = cwd
@@ -101,6 +103,10 @@ class FakeBatchGitHub:
 
 
 class ResolveMaxCommitsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.enterContext(patch_daily_batch_ff_profile())
+
     def test_defaults_and_env_override(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):
             self.assertEqual(resolve_max_commits(), 0)

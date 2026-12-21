@@ -19,7 +19,13 @@ import release_train_phase2 as rtp2
 import release_train_selection_replay as rtsr
 
 
+from scripts.ci._test_daily_batch_profile_helpers import patch_daily_batch_ff_profile
+
 class PrefixTruncatedVsIsolatedTests(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.enterContext(patch_daily_batch_ff_profile())
+
     def test_slice_preserves_batch_state_schema_and_isolation_preserves_prefix_truncated(self) -> None:
         gh = mock.MagicMock()
         gh._run.return_value = "2"
@@ -162,6 +168,10 @@ class PrefixTruncatedVsIsolatedTests(unittest.TestCase):
 
 
 class BlockedExitCodeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.enterContext(patch_daily_batch_ff_profile())
+
     def test_main_distinguishes_blocked_exit_2_from_failed_exit_1_and_success_0(self) -> None:
         cases = [
             ({"status": "blocked", "blocked": True}, False, rt.BLOCKED_EXIT_CODE),

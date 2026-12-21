@@ -48,6 +48,8 @@ from release_train_selection_replay import _top_up_replayed_slots
 from test_git_gh_helpers_support import run_git
 
 
+from scripts.ci._test_daily_batch_profile_helpers import patch_daily_batch_ff_profile
+
 def _git(cwd: Path, *args: str, env: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess[str]:
     return run_git(cwd, *args, env=env)
 
@@ -58,6 +60,10 @@ def _git_ok(cwd: Path, *args: str, env: Optional[Dict[str, str]] = None) -> str:
 
 class TestMainExit2StormGuard(unittest.TestCase):
     """Verify release_train.main exits with code 2 on CIQueueTimeoutError and RateLimitExceededError."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.enterContext(patch_daily_batch_ff_profile())
 
     def test_main_exits_2_with_json_on_ci_queue_timeout(self) -> None:
         buf = io.StringIO()
@@ -638,6 +644,10 @@ class TestSelectionReplayAndGitUtilsFixes(unittest.TestCase):
 
 class TestPhase2RecoveryAndExecutePropagation(unittest.TestCase):
     """Verify today_branch_converged/issue_close_summary propagation, recovery closure, and blocked flock unwind."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.enterContext(patch_daily_batch_ff_profile())
 
     def test_execute_path_propagates_today_branch_converged_and_issue_close_summary(self) -> None:
         main_sha = "1" * 40

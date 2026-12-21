@@ -45,6 +45,8 @@ from scripts.ci.release_train_selection import bisect_batch
 _REPO = "oahcom/AiMemoryBrainArchitecture"
 
 
+from scripts.ci._test_daily_batch_profile_helpers import patch_daily_batch_ff_profile
+
 class _RunCancelledError(BaseException):
     """Simulated BaseException cancellation signal that must never be swallowed."""
 
@@ -232,6 +234,10 @@ class TestRetryClassifierAndBackoff(unittest.TestCase):
 
 
 class TestRateLimitRecoveryAndBudget(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.enterContext(patch_daily_batch_ff_profile())
+
     def test_reset_aware_wait_long_reset_fail_fast_and_cumulative_budget(self) -> None:
         sleeps: list[float] = []
         logs: list[str] = []

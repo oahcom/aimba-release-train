@@ -20,7 +20,13 @@ import release_train_phase2 as rtp2  # noqa: E402
 import release_train_status as rts  # noqa: E402
 
 
+from scripts.ci._test_daily_batch_profile_helpers import patch_daily_batch_ff_profile
+
 class DailyBranchProtectionFailClosedTests(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.enterContext(patch_daily_batch_ff_profile())
+
     def _make_watchdog_gh(
         self,
         *,
