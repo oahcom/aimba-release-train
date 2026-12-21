@@ -141,7 +141,7 @@ def _extract_item_timestamp(item: Mapping[str, Any]) -> Tuple[Optional[str], boo
         "state" in pr_meta or "mergedAt" in pr_meta or "createdAt" in pr_meta or "created_at" in pr_meta
     )
     if isinstance(pr_meta, Mapping):
-        for key in ("createdAt", "created_at", "mergedAt", "merged_at"):
+        for key in ("mergedAt", "merged_at", "updatedAt", "updated_at", "createdAt", "created_at"):
             val = str(pr_meta.get(key) or "").strip()
             if val:
                 return val, looks_real
@@ -151,7 +151,7 @@ def _extract_item_timestamp(item: Mapping[str, Any]) -> Tuple[Optional[str], boo
             val = str(commit.get(key) or "").strip()
             if val:
                 return val, looks_real
-    for key in ("createdAt", "created_at"):
+    for key in ("mergedAt", "merged_at", "updatedAt", "updated_at", "createdAt", "created_at"):
         val = str(item.get(key) or "").strip()
         if val:
             return val, looks_real
@@ -214,7 +214,7 @@ def validate_auto_merge_combine_and_supersedes(
     cutoff_utc: Optional[str] = None,
 ) -> Optional[str]:
     """Validate #4432 retroactive attestation scope, post-cutoff supersedes ban, and combine marker integrity."""
-    raw_ts = str(pr.get("createdAt") or pr.get("created_at") or "").strip() or None
+    raw_ts = next((v for k in ("updatedAt", "updated_at", "mergedAt", "merged_at", "createdAt", "created_at") if (v := str(pr.get(k) or "").strip())), None)
     post_cutoff, cutoff_reason = is_supersedes_disallowed(raw_ts, cutoff_utc=cutoff_utc)
     if expected_attested:
         base_ref = str(pr.get("baseRefName") or pr.get("base_ref") or "").strip()
@@ -375,6 +375,27 @@ def _record_combined_members(
                 folded_shas.add(msha)
 
 
+def _eject_combine_group(
+    item: Mapping[str, Any],
+    ordered_members: Sequence[Mapping[str, Any]],
+    reason: str,
+    detail: str,
+    ejected: List[Dict[str, Any]],
+    folded_shas: set[str],
+) -> None:
+    for member in (item, *ordered_members):
+        msha = _item_sha(member)
+        if msha:
+            ejected.append({
+                "commit": msha,
+                "pr_number": member.get("pr_number"),
+                "reason": reason,
+                "detail": detail,
+            })
+            if member is not item:
+                folded_shas.add(msha)
+
+
 def _compute_combined_final_tree(
     a_sha: str,
     ordered_members: Sequence[Mapping[str, Any]],
@@ -436,13 +457,21 @@ def try_upfront_combine_with_commit_replay(
     )
     if not ordered_members:
         return False
+    present_shas = {a_sha} | {_item_sha(m) for m in ordered_members} | landed_shas
+    missing_targets = sorted(declared_targets - present_shas)
+    if missing_targets:
+        _eject_combine_group(
+            item, ordered_members, "combine_with_commit_missing_target",
+            f"declared Aimba-Combine-With-Commit target(s) missing from replay window: {', '.join(t[:12] for t in missing_targets)}",
+            ejected, folded_shas,
+        )
+        return True
     if unit_span > max_combine_commits:
-        ejected.append({
-            "commit": a_sha,
-            "pr_number": item.get("pr_number"),
-            "reason": "combine_with_commit_bundle_too_large",
-            "detail": f"explicit combine unit size {unit_span} exceeds max_combine_commits={max_combine_commits}",
-        })
+        _eject_combine_group(
+            item, ordered_members, "combine_with_commit_bundle_too_large",
+            f"explicit combine unit size {unit_span} exceeds max_combine_commits={max_combine_commits}",
+            ejected, folded_shas,
+        )
         return True
     final_tree, head_sha, head_tree, err_reason = _compute_combined_final_tree(
         a_sha, ordered_members, run_git, build_combined_tree_fn,

@@ -458,6 +458,66 @@ class TestSupersedesCutoffAnd4432Guard(unittest.TestCase):
             self.assertIn(f"Aimba-Combine-With-Commit: {target_sha}", markers)
             self.assertIn(f"<!-- aimba-combine-with-commit: {target_sha} -->", markers)
 
+    def test_p1_missing_target_and_over_limit_eject_whole_group_and_updated_at_cutoff(self) -> None:
+        """P1-1: missing target Z fails closed; P1-2: over-limit blocks B solo replay; P1-3: updatedAt/mergedAt blocks pre-cutoff createdAt bypass."""
+        with tempfile.TemporaryDirectory(prefix="art-p1-missing-") as td:
+            work, _ = _init_repo(Path(td))
+            _git_ok(work, "checkout", "-b", "release/2026-12-21")
+            (work / "a.txt").write_text("a\n", encoding="utf-8")
+            _git_ok(work, "add", "a.txt")
+            _git_ok(work, "commit", "-m", "feat: A")
+            sha_a = _git_ok(work, "rev-parse", "HEAD")
+            (work / "a.txt").write_text("b\n", encoding="utf-8")
+            _git_ok(work, "add", "a.txt")
+            _git_ok(work, "commit", "-m", "fix: B")
+            sha_b = _git_ok(work, "rev-parse", "HEAD")
+            _git_ok(work, "checkout", "main")
+
+            missing_z = "9" * 40
+            item_a = _make_item(sha_a, 801, created_at=PRE_CUTOFF_TS)
+            item_b = _make_item(sha_b, 802, combine_with=[sha_a, missing_z], created_at=POST_CUTOFF_TS)
+            replayed, ejected = replay_verified_commits([item_a, item_b], lambda args: _git(work, *args))
+            self.assertEqual(replayed, [])
+            self.assertEqual({e.get("commit") for e in ejected}, {sha_a, sha_b})
+            self.assertTrue(all(e.get("reason") == "combine_with_commit_missing_target" for e in ejected))
+
+            item_b2 = _make_item(sha_b, 803, combine_with=[sha_a], created_at=POST_CUTOFF_TS)
+            from _release_train_combine_commit import try_upfront_combine_with_commit_replay
+            from _release_train_issue_bundle import _build_combined_bundle_tree
+            from release_train_git_utils import _evidence_matches_item, _has_verifiable_non_retroactive_evidence
+            rep_list: list = []
+            ej_list: list = []
+            landed: set = set()
+            folded: set = set()
+            handled = try_upfront_combine_with_commit_replay(
+                item_a, [item_a, item_b2], 0, lambda args: _git(work, *args),
+                rep_list, ej_list, landed, folded,
+                has_verified_evidence_fn=_has_verifiable_non_retroactive_evidence,
+                evidence_matches_fn=_evidence_matches_item,
+                build_combined_tree_fn=_build_combined_bundle_tree,
+                max_combine_commits=1,
+            )
+            self.assertTrue(handled)
+            self.assertIn(sha_b, folded)
+            self.assertEqual({e.get("commit") for e in ej_list}, {sha_a, sha_b})
+
+        pr_edited = {
+            "baseRefName": "release/2026-12-21",
+            "title": "fix: sneaky edit",
+            "body": f"Aimba-Supersedes-Commit: {'a' * 40}\n",
+            "createdAt": PRE_CUTOFF_TS,
+            "updatedAt": POST_CUTOFF_TS,
+        }
+        _, abort_ed = _prepare_and_validate_merge_body(804, "b" * 40, pr_edited, subject="fix: sneaky edit")
+        self.assertIsNotNone(abort_ed)
+        self.assertIn("SUPERSEDES_CUTOFF_ABORT", abort_ed)
+
+        from _release_train_combine_commit import is_item_supersedes_disallowed
+        disallowed, _ = is_item_supersedes_disallowed({
+            "pr_meta": {"createdAt": PRE_CUTOFF_TS, "mergedAt": POST_CUTOFF_TS, "state": "MERGED"},
+        })
+        self.assertTrue(disallowed)
+
 
 if __name__ == "__main__":
     unittest.main()
