@@ -357,12 +357,17 @@ def evaluate_run_batch_floor(
         except Exception:
             latest_ts = None
     rem_elig = [p for p in eligible if p not in surviving_prs] if prefix_truncated else []
-    skip_open = [{"number": n, "reason": r} for n, r in skipped]
+    _non_ready = ("draft", "disallowed base branch:", "blocked by label:", "missing label ")
+    pending_ready = [
+        {"number": n, "reason": r, "labels": [READY_FOR_RELEASE_LABEL]}
+        for n, r in skipped if not str(r).startswith(_non_ready)
+    ]
+    skip_other = [{"number": n, "reason": r} for n, r in skipped if str(r).startswith(_non_ready)]
     dec = evaluate_batch_floor(
         effective_max_commits=effective_max_commits, effective_min_commits=effective_min_commits,
         integrated_prs=integrated_prs, surviving_prs=surviving_prs, candidate_prs=eligible,
-        remaining_eligible_prs=rem_elig, skipped_open_prs=skip_open,
-        open_pr_count_on_today_branch=len(rem_elig) + len(skip_open),
+        remaining_eligible_prs=rem_elig, skipped_open_prs=skip_other, pending_check_prs=pending_ready,
+        open_pr_count_on_today_branch=len(rem_elig) + len(pending_ready) + len(skip_other),
         latest_commit_timestamp=latest_ts, tail_drain_seconds=tail_drain_seconds,
         cap_deferred=bool(batch_state.get("cap_deferred_commits")),
         has_unscanned_commits=bool(batch_state.get("prefix_truncated")),

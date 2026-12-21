@@ -316,66 +316,54 @@ def run_release_train(
                 _mark_promotion_started = unlock_guard.mark_promotion_started
                 phase2_meta: Dict[str, Any] = {}
                 floor_decision = evaluate_run_batch_floor(
-                    gh, tmpdir, today_branch, today_branch_exists,
-                    effective_max_commits=effective_max_commits, effective_min_commits=effective_min_commits,
-                    tail_drain_seconds=tail_drain_seconds, integrated_prs=integrated_prs,
-                    surviving_prs=surviving_prs, eligible=eligible, skipped=skipped,
-                    prefix_truncated=prefix_truncated, batch_state=batch_state, ejected=ejected,
+                    gh, tmpdir, today_branch, today_branch_exists, effective_max_commits=effective_max_commits,
+                    effective_min_commits=effective_min_commits, tail_drain_seconds=tail_drain_seconds,
+                    integrated_prs=integrated_prs, surviving_prs=surviving_prs, eligible=eligible,
+                    skipped=skipped, prefix_truncated=prefix_truncated, batch_state=batch_state, ejected=ejected,
                 )
                 if not floor_decision.allow_promotion:
-                    accepted, approval_decision, approval_diagnostics = [], None, []
-                    impacted_module_owners, chief_owner, release_tag, promoted = [], None, None, False
+                    accepted, approval_decision, approval_diagnostics, impacted_module_owners, chief_owner, release_tag, promoted = [], None, [], [], None, None, False
                     promotion = deferred_promotion_stub()
                 else:
-                  if require_review_evidence:
-                      preverified_sha = integration_base_sha if (integrated_prs and not defer_ci_to_promotion) else ""
-                      aligned_conv_ref = partial_convergence_refs[0] if (partial_convergence_refs and partial_batch and not surviving_prs) else None
-                      (
-                          last_good_sha, accepted, approval_decision, approval_diagnostics,
-                          impacted_module_owners, chief_owner, release_tag, promoted,
-                      ) = run_decoupled_promotion_with_owner_gate(
-                          gh, repo=repo, repo_dir=tmpdir, lock_path=lock_path, today_branch=today_branch,
-                          staging_branch=staging_branch, tag_base=tag_base, main_sha=main_sha,
-                          last_good_sha=last_good_sha, integrated_prs=integrated_prs, surviving_prs=surviving_prs,
-                          active_required=active_required, timeout_per_pr=timeout_per_pr, batch_size=batch_size,
-                          target_now=target_now, chatgpt_eval_cmd=chatgpt_eval_cmd, approval_issue=approval_issue,
-                          session_db=session_db, ejected=ejected, push_staging_fn=_push_staging_branch,
-                          skipped=skipped, partial_batch=partial_batch,
-                          integrated_commit_shas=integrated_commit_shas,
-                          preverified_ci_shas=(preverified_sha,) if preverified_sha else (),
-                          convergence_ref_override=aligned_conv_ref, phase2_meta_out=phase2_meta,
-                          wait_for_checks_fn=wait_for_required_checks, verify_review_evidence_fn=verify_review_evidence,
-                          session_verifier=sess_verifier, verify_owner_session_fn=verify_owner_session_in_sqlite,
-                          run_owner_approval_gate_fn=run_owner_approval_gate, on_promotion_started=_mark_promotion_started,
-                          write_tx_checkpoint_fn=_write_tx_checkpoint, clear_tx_checkpoint_fn=_clear_tx_checkpoint,
-                          run_phase2_promotion_fn=run_phase2_promotion, promote_fn=promote_approved_candidates,
-                      )
-                  else:
-                      (
-                          last_good_sha, accepted, approval_decision,
-                          approval_diagnostics, impacted_module_owners, chief_owner,
-                      ) = run_owner_approval_gate(
-                          gh, repo, tmpdir, main_sha, integration_base_sha, last_good_sha,
-                          today_branch, staging_branch, integrated_prs, surviving_prs,
-                          active_required, timeout_per_pr=timeout_per_pr,
-                          chatgpt_eval_cmd=chatgpt_eval_cmd, approval_issue=approval_issue,
-                          session_db=session_db, push_staging_fn=_push_staging_branch,
-                          wait_for_checks_fn=wait_for_required_checks, ejected=ejected,
-                          verify_owner_session_fn=verify_owner_session_in_sqlite, partial_batch=partial_batch,
-                      )
-                      release_tag, promoted = None, False
-                      approval = ApprovalStageResult(
-                          last_good_sha, tuple(accepted), approval_decision, tuple(approval_diagnostics),
-                          tuple(impacted_module_owners), chief_owner, bool(promoted), release_tag,
-                          today_branch_converged=(False if branch_sel.selection_status == "branch_missing" else bool(phase2_meta.get("today_branch_converged", False))),
-                          issue_close_summary=dict(phase2_meta.get("issue_close_summary") or {}),
-                      )
-                      promotion = stage_promotion_and_rotation(
-                          preflight, audit_ctx, approval,
-                          on_promotion_started=unlock_guard.mark_promotion_started,
-                          ejected=ejected, rt=_THIS_MODULE,
-                      )
-                      unlock_guard.promoted = promotion.promoted
+                    if require_review_evidence:
+                        preverified_sha = integration_base_sha if (integrated_prs and not defer_ci_to_promotion) else ""
+                        aligned_conv_ref = partial_convergence_refs[0] if (partial_convergence_refs and partial_batch and not surviving_prs) else None
+                        last_good_sha, accepted, approval_decision, approval_diagnostics, impacted_module_owners, chief_owner, release_tag, promoted = run_decoupled_promotion_with_owner_gate(
+                            gh, repo=repo, repo_dir=tmpdir, lock_path=lock_path, today_branch=today_branch,
+                            staging_branch=staging_branch, tag_base=tag_base, main_sha=main_sha,
+                            last_good_sha=last_good_sha, integrated_prs=integrated_prs, surviving_prs=surviving_prs,
+                            active_required=active_required, timeout_per_pr=timeout_per_pr, batch_size=batch_size,
+                            target_now=target_now, chatgpt_eval_cmd=chatgpt_eval_cmd, approval_issue=approval_issue,
+                            session_db=session_db, ejected=ejected, push_staging_fn=_push_staging_branch,
+                            skipped=skipped, partial_batch=partial_batch, integrated_commit_shas=integrated_commit_shas,
+                            preverified_ci_shas=(preverified_sha,) if preverified_sha else (),
+                            convergence_ref_override=aligned_conv_ref, phase2_meta_out=phase2_meta,
+                            wait_for_checks_fn=wait_for_required_checks, verify_review_evidence_fn=verify_review_evidence,
+                            session_verifier=sess_verifier, verify_owner_session_fn=verify_owner_session_in_sqlite,
+                            run_owner_approval_gate_fn=run_owner_approval_gate, on_promotion_started=_mark_promotion_started,
+                            write_tx_checkpoint_fn=_write_tx_checkpoint, clear_tx_checkpoint_fn=_clear_tx_checkpoint,
+                            run_phase2_promotion_fn=run_phase2_promotion, promote_fn=promote_approved_candidates,
+                        )
+                    else:
+                        last_good_sha, accepted, approval_decision, approval_diagnostics, impacted_module_owners, chief_owner = run_owner_approval_gate(
+                            gh, repo, tmpdir, main_sha, integration_base_sha, last_good_sha, today_branch, staging_branch,
+                            integrated_prs, surviving_prs, active_required, timeout_per_pr=timeout_per_pr,
+                            chatgpt_eval_cmd=chatgpt_eval_cmd, approval_issue=approval_issue, session_db=session_db,
+                            push_staging_fn=_push_staging_branch, wait_for_checks_fn=wait_for_required_checks,
+                            ejected=ejected, verify_owner_session_fn=verify_owner_session_in_sqlite, partial_batch=partial_batch,
+                        )
+                        release_tag, promoted = None, False
+                    approval = ApprovalStageResult(
+                        last_good_sha, tuple(accepted), approval_decision, tuple(approval_diagnostics),
+                        tuple(impacted_module_owners), chief_owner, bool(promoted), release_tag,
+                        today_branch_converged=(False if branch_sel.selection_status == "branch_missing" else bool(phase2_meta.get("today_branch_converged", False))),
+                        issue_close_summary=dict(phase2_meta.get("issue_close_summary") or {}),
+                    )
+                    promotion = stage_promotion_and_rotation(
+                        preflight, audit_ctx, approval, on_promotion_started=unlock_guard.mark_promotion_started,
+                        ejected=ejected, rt=_THIS_MODULE,
+                    )
+                    unlock_guard.promoted = promotion.promoted
             finally:
                 staging_guard.close()
 
