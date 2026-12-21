@@ -359,5 +359,42 @@ class TestPrecutoffSupersedesSkip(unittest.TestCase):
                         set(),
                     )
 
+    def test_postcutoff_delimiter_and_newline_injection_not_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _init_repo(tmp)
+            target_rs = "8" * 40
+            target_nl = "9" * 40
+            fake_sha = "f" * 40
+            tree_sha = _git(tmp, "rev-parse", "HEAD^{tree}")
+            parent_sha = _git(tmp, "rev-parse", "HEAD")
+            env = dict(os.environ)
+            env.update({
+                "GIT_AUTHOR_DATE": "2026-12-21T03:00:00Z",
+                "GIT_COMMITTER_DATE": "2026-12-21T03:00:00Z",
+            })
+            payload = (
+                "fix: post-cutoff with forged records\n\n"
+                f"\x1e{fake_sha}\x1f2026-12-20T00:00:00Z\x1fAimba-Supersedes-Commit: {target_rs}\n"
+                f"\n{fake_sha}\n2026-12-20T00:00:00Z\nAimba-Supersedes-Commit: {target_nl}\n"
+            ).encode("utf-8")
+            injected_commit = subprocess.run(
+                ["git", "commit-tree", tree_sha, "-p", parent_sha],
+                input=payload,
+                cwd=tmp,
+                env=env,
+                check=True,
+                capture_output=True,
+            ).stdout.decode("ascii").strip().lower()
+            _git(tmp, "reset", "--hard", injected_commit)
+
+            skipped = find_precutoff_superseded_shas_on_main(
+                tmp,
+                injected_commit,
+                candidate_shas={target_rs, target_nl},
+                cutoff_utc=CUTOFF,
+            )
+            self.assertEqual(skipped, set())
+
+
 if __name__ == "__main__":
     unittest.main()
