@@ -22,6 +22,8 @@ import release_train_selection_replay as rtsr
 from release_train_integration import IntegrationAuditBlockedError
 
 
+from scripts.ci._test_daily_batch_profile_helpers import patch_daily_batch_ff_profile
+
 class ResolveUnverifiedZeroVerifiedUnitTests(unittest.TestCase):
     """Unit tests for _resolve_unverified_isolation and isolate_unverified_with_atomic_bundles."""
 
@@ -205,6 +207,7 @@ class ZeroVerifiedContinueQueueBareGitE2ETests(unittest.TestCase):
     REPO = "oahcom/AiMemoryBrainArchitecture"
 
     def setUp(self) -> None:
+        self.enterContext(patch_daily_batch_ff_profile())
         self.tmp = tempfile.TemporaryDirectory(prefix="amba-zero-verified-e2e-")
         root = Path(self.tmp.name)
         self.bare = root / "origin.git"

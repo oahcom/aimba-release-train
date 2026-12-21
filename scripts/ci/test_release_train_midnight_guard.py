@@ -17,7 +17,13 @@ if str(REPO_ROOT) not in sys.path:
 import scripts.ci.release_train as rt  # noqa: E402
 
 
+from scripts.ci._test_daily_batch_profile_helpers import patch_daily_batch_ff_profile
+
 class MidnightReleaseGuardTests(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.enterContext(patch_daily_batch_ff_profile())
+
     def test_historical_locks_use_real_cst_date_even_without_lock_file(self) -> None:
         today = datetime(2026, 12, 8, 2, tzinfo=timezone.utc)
         calls = []

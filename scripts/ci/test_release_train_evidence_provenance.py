@@ -27,6 +27,8 @@ from scripts.ci.release_train import (
 from scripts.ci.test_release_train import _ev_comment
 
 
+from scripts.ci._test_daily_batch_profile_helpers import patch_daily_batch_ff_profile
+
 class ReleaseTrainEvidenceProvenanceTests(unittest.TestCase):
     def test_verify_review_evidence_accepts_distinct_3_sessions_and_rejects_self_review_or_stale_sha(self) -> None:
         ok, _ = verify_review_evidence([_ev_comment("abcdef123456")], "abcdef1234567890")
@@ -413,6 +415,10 @@ class ReleaseTrainReviewProvenanceTests(unittest.TestCase):
 
 
 class ReleaseTrainDispatcherProvenanceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.enterContext(patch_daily_batch_ff_profile())
+
     def test_r15a_p1_02_dispatcher_path_enforces_sqlite_provenance_fail_closed(self) -> None:
         import hashlib, sqlite3, subprocess, tempfile
         from pathlib import Path

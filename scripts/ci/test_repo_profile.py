@@ -59,12 +59,25 @@ def test_load_checked_in_profiles_and_selectors() -> None:
     }
 
     amba = get_repo_profile("oahcom/AiMemoryBrainArchitecture")
-    assert amba.enabled and amba.merge_strategy.mode == "daily_batch_ff"
-    assert amba.merge_strategy.target_branch_pattern == r"^release/\d{4}-\d{2}-\d{2}$"
-    assert amba.merge_strategy.max_commits_per_batch == 30
-    assert amba.review_gate.provider == "owner_gate_and_review_evidence"
-    assert amba.branch_protection.reconcile_daily_release_branches is True
+    assert amba.enabled and amba.merge_strategy.mode == "single_pr_squash"
+    assert amba.merge_strategy.target_branch_pattern == r"^main$"
+    assert amba.merge_strategy.max_diff_bytes is None and amba.merge_strategy.max_commits_per_batch == 1
+    assert amba.merge_strategy.require_linked_issue is False
+    assert amba.review_gate.provider == "gemini_receipts"
+    assert amba.review_gate.eval_provider == "gemini_with_chatgpt_fallback"
+    assert amba.review_gate.allow_chatgpt_fallback is True
+    assert amba.review_gate.clean_review_rounds == 1 and amba.review_gate.reviews_per_round == 2
+    assert amba.review_gate.gemini_hmac_key_path == "/etc/aimba/gemini-receipt-hmac.key"
+    assert amba.required_ci.source == "inline_checks"
+    assert [(c.context, c.app_id) for c in amba.required_ci.checks] == [
+        ("BMCP conformance suite (hard gate)", 15368),
+        ("GOV-DOC-001 structural checks", 15368),
+        ("Test reachability", 15368),
+    ]
+    assert amba.branch_protection.reconcile_daily_release_branches is False
     assert amba.post_merge_deploy.deploy_service is None
+    assert amba.post_merge_deploy.circuit_breaker_path == "/var/lib/aimba-release-train/circuit-open-oahcom_2fAiMemoryBrainArchitecture.json"
+    assert amba.state_isolation.lock_file == "/var/lib/aimba-release-train/release-train.lock"
     assert amba.hotfix_priority.enabled and amba.hotfix_priority.label == "priority:p0-hotfix" and amba.hotfix_priority.trusted_only
 
     cso = get_repo_profile("oahcom/chatgpt-session-ops")

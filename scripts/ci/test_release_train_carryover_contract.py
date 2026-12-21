@@ -22,11 +22,17 @@ from scripts.ci.release_train_selection import CST
 from scripts.ci.test_git_gh_helpers_support import run_git
 
 
+from scripts.ci._test_daily_batch_profile_helpers import patch_daily_batch_ff_profile
+
 def _git(cwd: Path, *args: str) -> str:
     return run_git(cwd, *args, check=True).stdout.strip()
 
 
 class TestBaselineDigestAndCarryoverContract(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.enterContext(patch_daily_batch_ff_profile())
+
     def test_verify_baseline_digest_max_age_validation_and_optional_expected_sha(self) -> None:
         sha = "a" * 40
         valid = {"head_sha": sha, "required_contexts": ["pytest"], "architecture_red_lines": ["fc"]}

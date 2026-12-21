@@ -17,12 +17,18 @@ from scripts.ci.release_train import (
 )
 
 
+from scripts.ci._test_daily_batch_profile_helpers import patch_daily_batch_ff_profile
+
 def _ev_comment(sha: str, w: str = "s-worker", r1: str = "s-rev1", r2: str = "s-rev2", v: str = "APPROVE_2X") -> str:
     payload = json.dumps({"head_sha": sha, "worker_session": w, "reviewer_1": r1, "reviewer_2": r2, "verdict": v})
     return f"Review complete\n<!-- AIMBA_REVIEW_EVIDENCE: {payload} -->"
 
 
 class ReleaseTrainTests(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.enterContext(patch_daily_batch_ff_profile())
+
     def test_list_ready_prs_uses_lightweight_list_then_per_pr_enrichment_for_57_plus(self) -> None:
         from unittest import mock
         from scripts.ci.release_train import GitHubCLI

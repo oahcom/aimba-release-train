@@ -9,6 +9,10 @@ R = Path(__file__).resolve().parents[2]
 if str(R) not in sys.path: sys.path.insert(0, str(R))
 from scripts.ci import release_train as rt, release_train_receipt_ledger as gpr, release_train_single_pr as sp
 from scripts.ci.repo_profile import DEFAULT_REPO_PROFILES_DIR as PDIR, get_repo_profile
+from scripts.ci._test_daily_batch_profile_helpers import (
+    make_daily_batch_ff_profile,
+    write_daily_batch_ff_profiles_dir,
+)
 
 CSO, CHK = "oahcom/chatgpt-session-ops", [c.context for c in get_repo_profile("oahcom/chatgpt-session-ops").required_ci.checks]
 
@@ -83,7 +87,8 @@ def test_safety_circuit_breaker_and_lock(tmp_path):
     for bad in ("oahcom/vm43-ops", "OAHCOM/VM43-OPS"):
         with pytest.raises(RuntimeError, match="forbidden repo"): sp.run_single_pr_squash(bad)
     with pytest.raises(RuntimeError, match="enabled is false"): sp.run_single_pr_squash("oahcom/aimba-release-train")
-    with pytest.raises(RuntimeError, match="mode is 'daily_batch_ff'"): sp.run_single_pr_squash("oahcom/AiMemoryBrainArchitecture")
+    daily_dir = write_daily_batch_ff_profiles_dir(tmp_path / "daily_profiles", "oahcom/daily-batch-fixture")
+    with pytest.raises(RuntimeError, match="mode is 'daily_batch_ff'"): sp.run_single_pr_squash("oahcom/daily-batch-fixture", profiles_dir=daily_dir)
     cb = tmp_path / "cb.json"; cb.write_text('{"open": true}', "utf-8"); dep, (gh, st) = [], _gh([])
     assert sp.run_single_pr_squash(CSO, circuit_breaker_path=str(cb), github_cli_cls=gh, deploy_runner_fn=lambda c: dep.append(c)) == {"mode": "single_pr_squash", "repo": CSO, "status": "circuit_open", "promoted": False, "retry_class": "blocked_permanent", "retry_after_seconds": 300, "blocker_kind": "circuit_open", "circuit_breaker_path": str(cb)} and not st["calls"] and not st["locks"] and not dep
     cbl = tmp_path / "cb-link.json"; os.symlink(tmp_path / "missing.json", cbl)
@@ -288,12 +293,7 @@ def test_r2_unlock_failure_attempts_idempotent_relock_and_never_merges(tmp_path)
 
 
 def test_r2_daily_batch_ff_disabled_profile_fail_closed(monkeypatch):
-    import dataclasses
-
-    disabled_amba = dataclasses.replace(
-        get_repo_profile("oahcom/AiMemoryBrainArchitecture"),
-        enabled=False,
-    )
+    disabled_amba = make_daily_batch_ff_profile("oahcom/AiMemoryBrainArchitecture", enabled=False)
     monkeypatch.setattr(rt, "resolve_optional_repo_profile", lambda repo: disabled_amba)
     with pytest.raises(RuntimeError, match="repo profile disabled"):
         rt.main(["--repo", "oahcom/AiMemoryBrainArchitecture", "--dry-run"])
