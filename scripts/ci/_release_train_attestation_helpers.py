@@ -13,9 +13,11 @@ sys.modules.setdefault("scripts.ci._release_train_attestation_helpers", sys.modu
 try:
     from scripts.ci.release_train_common import extract_pr_label_names as _extract_pr_label_names, is_hex40, is_positive_int, owner_reject_isolation_comment_state as _owner_reject_isolation_comment_state
     from scripts.ci.release_train_convergence import HARD_NON_CONVERGEABLE_LABELS as _HARD_NON_CONVERGEABLE_LABELS
+    from scripts.ci._release_train_combine_commit import parse_combine_with_commit_refs
 except ImportError:  # pragma: no cover
     from release_train_common import extract_pr_label_names as _extract_pr_label_names, is_hex40, is_positive_int, owner_reject_isolation_comment_state as _owner_reject_isolation_comment_state  # type: ignore[no-redef]
     from release_train_convergence import HARD_NON_CONVERGEABLE_LABELS as _HARD_NON_CONVERGEABLE_LABELS  # type: ignore[no-redef]
+    from _release_train_combine_commit import parse_combine_with_commit_refs  # type: ignore[no-redef]
 
 _FENCED_CODE_RE = re.compile(r"(?ms)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?^[ \t]*\1[ \t]*$")
 _INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
@@ -221,7 +223,11 @@ def parse_supersedes_commit_refs(carrier: Any) -> frozenset[str]:
 
 
 def _extract_main_verified_commit_refs(message: Optional[str]) -> frozenset[str]:
-    return (parse_retroactive_attestation_commits(message) | parse_supersedes_commit_refs(message)) if isinstance(message, str) and message else frozenset()
+    return (
+        parse_retroactive_attestation_commits(message)
+        | parse_supersedes_commit_refs(message)
+        | parse_combine_with_commit_refs(message)
+    ) if isinstance(message, str) and message else frozenset()
 
 
 def _compute_git_patch_id(repo_dir: str, commit_sha: str) -> Optional[str]:

@@ -200,6 +200,10 @@ def select_conflict_reconciliation_strategy(
                 matched_external = True
     if matching_later is None:
         return None
+    from _release_train_combine_commit import is_item_supersedes_disallowed
+    sup_disallowed, _sup_reason = is_item_supersedes_disallowed(matching_later)
+    if sup_disallowed:
+        return None
     supersedes_sha = _item_commit_sha(matching_later)
     if not supersedes_sha:
         return None
