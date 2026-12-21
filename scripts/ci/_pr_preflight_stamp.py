@@ -14,6 +14,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
@@ -227,30 +228,41 @@ def _reserve_or_find_terminal_stamp_atomic(
         return "reserved", run_no, None
 
 
-def _record_stamp_status_with_lock(
+def _record_terminal_outcome_with_lock(
     state_path: Path,
     repo: str,
     pr_number: int,
     run_number: int,
     head_sha: str,
     *,
-    stamp_status: str,
+    outcome_status: str,
+    stamp_status: Optional[str] = None,
     lock_fn: Callable[..., Any],
+    now_fn: Callable[[], float] = time.time,
 ) -> None:
+    """Atomically record terminal attempt status (and optional stamp_status) under one lock."""
     head_lc = head_sha.strip().lower()
+    if not state_path.exists() or not head_lc:
+        return
     rb_key = f"{repo.lower()}#{pr_number}:{run_number}:{head_lc}"
-    with lock_fn(state_path, timeout_seconds=15.0):
-        if not state_path.exists():
-            return
-        raw = json.loads(state_path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            return
-        meta_map = dict(raw.get(ATTEMPT_META_STATE_KEY)) if isinstance(raw.get(ATTEMPT_META_STATE_KEY), dict) else {}
-        cur = dict(meta_map.get(rb_key)) if isinstance(meta_map.get(rb_key), Mapping) else {}
-        cur["stamp_status"] = stamp_status
-        meta_map[rb_key] = cur
-        raw[ATTEMPT_META_STATE_KEY] = meta_map
-        _save_attempt_state_atomic(state_path, raw)
+    try:
+        with lock_fn(state_path, timeout_seconds=15.0):
+            if not state_path.exists():
+                return
+            raw = json.loads(state_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return
+            meta_map = dict(raw.get(ATTEMPT_META_STATE_KEY)) if isinstance(raw.get(ATTEMPT_META_STATE_KEY), dict) else {}
+            cur = dict(meta_map.get(rb_key)) if isinstance(meta_map.get(rb_key), Mapping) else {}
+            cur["status"] = outcome_status
+            cur["finished_at"] = float(now_fn())
+            if stamp_status is not None:
+                cur["stamp_status"] = stamp_status
+            meta_map[rb_key] = cur
+            raw[ATTEMPT_META_STATE_KEY] = meta_map
+            _save_attempt_state_atomic(state_path, raw)
+    except (OSError, json.JSONDecodeError, TimeoutError) as exc:
+        print(f"pr_preflight_stamp: failed to record terminal outcome for {rb_key}: {exc}", file=sys.stderr)
 
 
 def _post_comment_via_cmd(
@@ -392,22 +404,25 @@ def stamp_pr_release_gate(
         run_no, norm_head, status, summary, diff_fingerprint=diff_fingerprint,
     )
     outcome_status = "failed_terminal"
-    posted_ok = False
+    recorded_stamp_status: Optional[str] = None
     try:
         poster = _resolve_post_comment_fn(
             post_comment_fn=post_comment_fn, post_comment_cmd=post_comment_cmd, head_sha=norm_head, status=status,
         )
         poster(repo, pr_number, comment_body)
         outcome_status = "completed"
-        posted_ok = True
+        recorded_stamp_status = status
     finally:
-        mark_attempt_outcome_with_lock(
-            state_path, repo, pr_number, run_no, norm_head, outcome_status=outcome_status, lock_fn=lock_fn,
+        _record_terminal_outcome_with_lock(
+            state_path,
+            repo,
+            pr_number,
+            run_no,
+            norm_head,
+            outcome_status=outcome_status,
+            stamp_status=recorded_stamp_status,
+            lock_fn=lock_fn,
         )
-        if posted_ok:
-            _record_stamp_status_with_lock(
-                state_path, repo, pr_number, run_no, norm_head, stamp_status=status, lock_fn=lock_fn,
-            )
     return _build_stamp_result(
         status=status, run_number=run_no, comment_posted=True, comment_body=comment_body, attempt_state_path=state_path,
     )

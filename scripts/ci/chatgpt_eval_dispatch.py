@@ -819,6 +819,7 @@ def _run_privilege_separated_dispatch(
     chunks: list[bytes] = []
     max_pipe_bytes = MAX_ARCHIVE_REPLY_BYTES + 131072
     total = 0
+    status = 0
     try:
         while True:
             chunk = os.read(r_fd, 65536)
@@ -829,8 +830,10 @@ def _run_privilege_separated_dispatch(
                 raise RuntimeError("chatgpt_eval_dispatch: child payload exceeded maximum size")
             chunks.append(chunk)
     finally:
-        os.close(r_fd)
-    _, status = os.waitpid(pid, 0)
+        try:
+            os.close(r_fd)
+        finally:
+            _, status = os.waitpid(pid, 0)
     if not os.WIFEXITED(status):
         return 1, "", "", ""
     exit_code = os.WEXITSTATUS(status)
@@ -889,13 +892,6 @@ def main() -> int:
         if not reply_text:
             print(f"chatgpt_eval_dispatch: empty assistant reply for {cid}", file=sys.stderr)
             return 3
-
-    print(f"chatgpt_eval_dispatch: verified_conversation_id={cid} account={acct}", file=sys.stderr)
-    sys.stdout.write(reply_text)
-    return 0
-    if not reply_text:
-        print(f"chatgpt_eval_dispatch: empty assistant reply for {cid}", file=sys.stderr)
-        return 3
 
     print(f"chatgpt_eval_dispatch: verified_conversation_id={cid} account={acct}", file=sys.stderr)
     sys.stdout.write(reply_text)

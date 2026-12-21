@@ -571,8 +571,6 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
         self.assertFalse(ok_main_att)
 
 
-if __name__ == "__main__":
-    unittest.main()
     def test_layer1_reject_not_stamped_passed(self) -> None:
         pr_sha = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 30 }\n"}, "feat: c l1 reject")
         sid_c = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -728,3 +726,43 @@ if __name__ == "__main__":
         self.assertEqual(res_repeat["status"], "passed")
         self.assertFalse(res_repeat["comment_posted"])
         self.assertEqual(len(posted_bodies), 1)
+
+    def test_sync_receipts_owner_if_root_rejects_symlinked_wal_and_shm(self) -> None:
+        self.session_db.parent.mkdir(parents=True, exist_ok=True)
+        self.session_db.write_bytes(b"")
+        victim = self.root / "victim_target.txt"
+        victim.write_text("do-not-chown", encoding="utf-8")
+        r_db = ledger.receipts_db_path_for(self.session_db)
+        r_db.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        r_db.write_bytes(b"")
+        r_db.chmod(0o600)
+
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(f"{r_db}{suffix}")
+            if sidecar.exists() or sidecar.is_symlink():
+                sidecar.unlink()
+            sidecar.symlink_to(victim)
+            try:
+                with mock.patch("os.geteuid", return_value=0), mock.patch("os.chown") as mock_chown:
+                    with self.assertRaisesRegex(RuntimeError, "symlink"):
+                        ohmac._sync_receipts_owner_if_root(self.session_db, r_db)
+                    mock_chown.assert_not_called()
+
+                with self.assertRaisesRegex(RuntimeError, "symlink"):
+                    ohmac.record_owner_approval_attestation(
+                        self.session_db,
+                        session_id="bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                        approval_tag=stage.PR_CANDIDATE_APPROVAL_TAG,
+                        owner="C",
+                        release_sha="a" * 40,
+                        prompt_sha256="b" * 64,
+                        reply_sha256="c" * 64,
+                        hmac_key_file=self.hmac_key_file,
+                    )
+            finally:
+                if sidecar.is_symlink():
+                    sidecar.unlink()
+
+
+if __name__ == "__main__":
+    unittest.main()

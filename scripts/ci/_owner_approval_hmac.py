@@ -119,6 +119,22 @@ def load_owner_approval_hmac_key(
     return key_bytes, "ok"
 
 
+def _validate_receipts_path(target: Path, *, expect_dir: bool) -> Optional[os.stat_result]:
+    """Fail-closed lstat check rejecting symlinks and unexpected file types on receipts paths."""
+    try:
+        st = target.lstat()
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        raise RuntimeError(f"refusing symlink in receipts path: {target}")
+    if expect_dir:
+        if not stat.S_ISDIR(st.st_mode):
+            raise RuntimeError(f"receipts parent path must be a directory: {target}")
+    elif not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(f"receipts file path must be a regular file: {target}")
+    return st
+
+
 def _sync_receipts_owner_if_root(db_path: Path, r_db: Path) -> None:
     """When privileged root signs attestations, preserve session_db UID/GID on receipts files."""
     if os.geteuid() != 0 or not db_path.is_file():
@@ -127,13 +143,17 @@ def _sync_receipts_owner_if_root(db_path: Path, r_db: Path) -> None:
     if base_st.st_uid == 0:
         return
     uid, gid = base_st.st_uid, base_st.st_gid
-    for target in (r_db.parent, r_db, Path(f"{r_db}-wal"), Path(f"{r_db}-shm")):
-        try:
-            st = target.lstat()
-        except FileNotFoundError:
+    for target, expect_dir in (
+        (r_db.parent, True),
+        (r_db, False),
+        (Path(f"{r_db}-wal"), False),
+        (Path(f"{r_db}-shm"), False),
+    ):
+        st = _validate_receipts_path(target, expect_dir=expect_dir)
+        if st is None:
             continue
         if st.st_uid != uid or st.st_gid != gid:
-            os.chown(target, uid, gid)
+            os.chown(target, uid, gid, follow_symlinks=False)
 
 
 def hmac_domain_for_approval_tag(approval_tag: str) -> str:
@@ -199,6 +219,8 @@ def record_owner_approval_attestation(
     )
     db_path = Path(session_db)
     r_db = ledger.receipts_db_path_for(db_path)
+    for sidecar in (Path(f"{r_db}-wal"), Path(f"{r_db}-shm")):
+        _validate_receipts_path(sidecar, expect_dir=False)
     if db_path.is_file():
         tb_ok, tb_err = ledger._check_receipts_trust_boundary(db_path, r_db, allow_missing=True)
         if not tb_ok:

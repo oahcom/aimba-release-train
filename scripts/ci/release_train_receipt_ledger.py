@@ -526,8 +526,8 @@ def dispatch_gemini_bridge_with_receipt(
     return session_id, "gemini", reply
 
 def _check_receipts_trust_boundary(session_db: Path, r_db: Path, *, allow_missing: bool = False) -> Tuple[bool, str]:
-    if r_db.parent.is_symlink() or r_db.is_symlink():
-        return False, f"gemini receipts directory/DB must not be a symlink: {r_db}"
+    if r_db.parent.is_symlink() or r_db.is_symlink() or Path(f"{r_db}-wal").is_symlink() or Path(f"{r_db}-shm").is_symlink():
+        return False, f"gemini receipts directory/DB/sidecar must not be a symlink: {r_db}"
     try:
         base_uid = session_db.stat().st_uid
     except OSError as exc:
