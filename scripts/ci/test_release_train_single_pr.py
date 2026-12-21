@@ -1263,3 +1263,91 @@ def test_phase2a_chatgpt_fallback_fail_closed_and_provenance(tmp_path):
     gh_stale, _ = _gh_with_comments([_mk_comment(old_sha)])
     r_stale = sp.run_single_pr_squash(CSO, dry_run=True, profiles_dir=pd_fb, session_db=str(db), github_cli_cls=gh_stale)
     assert r_stale["status"] == "no_eligible_prs" and "chatgpt_fallback:missing valid AIMBA_REVIEW_EVIDENCE" in r_stale["skipped_prs"][0]["reason"]
+
+
+def test_checked_in_amba_profile_single_pr_squash_skips_deploy_no_diff_cap_and_chatgpt_fallback(tmp_path):
+    import hashlib
+
+    amba = "oahcom/AiMemoryBrainArchitecture"
+    prof = get_repo_profile(amba, PDIR)
+    assert prof.merge_strategy.mode == "single_pr_squash"
+    assert prof.merge_strategy.max_diff_bytes is None
+    assert prof.post_merge_deploy.deploy_service is None
+    assert prof.review_gate.allow_chatgpt_fallback is True
+
+    sha, msha = "e" * 40, "f" * 40
+    pr_num = 4200
+    w_id = "11111111-1111-4111-8111-111111111111"
+    r1_id = "22222222-2222-4222-8222-222222222222"
+    r2_id = "33333333-3333-4333-8333-333333333333"
+    r1_txt = "Independent AMBA audit 1.\nFINAL VERDICT: APPROVE\n"
+    r2_txt = "Independent AMBA audit 2.\nFINAL VERDICT: APPROVE\n"
+    p1_txt = f"Audit {amba} PR #{pr_num} head {sha} slot reviewer_1"
+    p2_txt = f"Audit {amba} PR #{pr_num} head {sha} slot reviewer_2"
+    p1_sha = hashlib.sha256(p1_txt.encode()).hexdigest()
+    p2_sha = hashlib.sha256(p2_txt.encode()).hexdigest()
+    r1_sha = hashlib.sha256(r1_txt.encode()).hexdigest()
+    r2_sha = hashlib.sha256(r2_txt.encode()).hexdigest()
+
+    db = tmp_path / "amba-work-items.sqlite3"
+    con = sqlite3.connect(str(db))
+    con.execute("CREATE TABLE chatgpt_jobs (conversation_id TEXT, operation TEXT, status TEXT, arguments_json TEXT, result_json TEXT)")
+    con.execute("INSERT INTO chatgpt_jobs VALUES (?, 'session.send', 'succeeded', '{}', '{}')", (w_id,))
+    for sid, ptxt, rsha in ((r1_id, p1_txt, r1_sha), (r2_id, p2_txt, r2_sha)):
+        con.execute("INSERT INTO chatgpt_jobs VALUES (?, 'session.create', 'succeeded', '{}', '{}')", (sid,))
+        con.execute(
+            "INSERT INTO chatgpt_jobs VALUES (?, 'session.send', 'succeeded', ?, ?)",
+            (sid, json.dumps({"prompt": ptxt}), json.dumps({"reply_state": "captured", "receipt_durable": True, "reply_sha256": rsha})),
+        )
+    con.commit()
+    con.close()
+    os.chmod(db, 0o600)
+
+    ev = {
+        "schema_version": 2,
+        "head_sha": sha,
+        "worker_session": w_id,
+        "reviewer_1": r1_id,
+        "reviewer_2": r2_id,
+        "verdict": "APPROVE_2X",
+        "review_provider": "chatgpt",
+        "reviewer_1_prompt_sha256": p1_sha,
+        "reviewer_2_prompt_sha256": p2_sha,
+        "reviewer_1_reply": r1_txt,
+        "reviewer_2_reply": r2_txt,
+    }
+    comment_body = f"<!-- AIMBA_REVIEW_EVIDENCE: {json.dumps(ev)} -->"
+    amba_checks = [
+        {"id": i + 1, "name": c.context, "status": "completed", "conclusion": "success", "app": {"id": c.app_id}, "created_at": "2026-12-20T00:00:00Z"}
+        for i, c in enumerate(prof.required_ci.checks)
+    ]
+    base_gh, st = _gh([_pr(pr_num, sha, "2026-12-20T00:00:00Z")], checks={sha: amba_checks}, msha=msha)
+
+    class GHAmba(base_gh):
+        def _run_with_transient_retry(self, args, *, input_text=None, **kw):
+            if any(f"/issues/{pr_num}/comments" in a for a in args):
+                st["calls"].append(list(args))
+                return json.dumps([[{"body": comment_body}]])
+            return super()._run_with_transient_retry(args, input_text=input_text, **kw)
+
+    deploy_calls: list[object] = []
+    res = sp.run_single_pr_squash(
+        amba,
+        dry_run=False,
+        lock_file=str(tmp_path / "amba.lock"),
+        circuit_breaker_path=str(tmp_path / "amba-cb.json"),
+        session_db=str(db),
+        github_cli_cls=GHAmba,
+        deploy_runner_fn=lambda c: deploy_calls.append(c),
+    )
+    assert res["status"] == "merged"
+    assert res["promoted"] is True
+    assert res["repo"] == amba
+    assert res["pr_number"] == pr_num
+    assert res["merge_sha"] == msha
+    assert res["deploy_service"] is None
+    assert res["deployed"] is False
+    assert deploy_calls == []
+    assert st["diffs"] == []
+    assert st["locks"] == [False, True]
+    assert any(f"/issues/{pr_num}/comments" in " ".join(c) for c in st["calls"])

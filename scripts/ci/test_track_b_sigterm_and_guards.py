@@ -18,6 +18,10 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.ci._test_daily_batch_profile_helpers import write_daily_batch_ff_profiles_dir
 
 
 def _write_executable(path: Path, content: str) -> None:
@@ -61,6 +65,31 @@ def test_release_train_sigterm_unlocks_branch_emits_cancelled_json_and_reaps_gra
     lock_file = tmp_path / "rt.lock"
     session_db = tmp_path / "work-items.sqlite3"
     session_db.write_text("", encoding="utf-8")
+    daily_profiles_dir = write_daily_batch_ff_profiles_dir(
+        tmp_path / "daily_profiles",
+        "oahcom/AiMemoryBrainArchitecture",
+        lock_file=str(lock_file),
+    )
+    site_override = tmp_path / "site_override"
+    site_override.mkdir()
+    (site_override / "sitecustomize.py").write_text(
+        f"""import sys
+from pathlib import Path
+
+_override = Path({str(daily_profiles_dir)!r})
+_ci_dir = {str(REPO_ROOT / "scripts" / "ci")!r}
+_repo_root = {str(REPO_ROOT)!r}
+if _ci_dir not in sys.path:
+    sys.path.insert(0, _ci_dir)
+import repo_profile
+repo_profile.DEFAULT_REPO_PROFILES_DIR = _override
+if _repo_root not in sys.path:
+    sys.path.append(_repo_root)
+import scripts.ci.repo_profile as _pkg_repo_profile
+_pkg_repo_profile.DEFAULT_REPO_PROFILES_DIR = _override
+""",
+        encoding="utf-8",
+    )
 
     fake_gh = fake_bin / "gh"
     _write_executable(
@@ -110,6 +139,8 @@ print("[]")
 
     env = os.environ.copy()
     env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{site_override}{os.pathsep}{existing_pp}" if existing_pp else str(site_override)
     env["PYTHONUNBUFFERED"] = "1"
     env["AIMBA_SHUTDOWN_CLEANUP_BUDGET_SECONDS"] = "8"
 
