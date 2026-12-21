@@ -17,7 +17,6 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import scripts.ci.release_train as rt  # noqa: E402
-from scripts.ci._test_daily_batch_profile_helpers import patch_daily_batch_ff_profile  # noqa: E402
 from scripts.ci.test_git_gh_helpers_support import run_git  # noqa: E402
 
 _FROZEN_SAME_DAY_CST = datetime(2026, 12, 8, 10, 0, tzinfo=rt.CST)
@@ -113,10 +112,6 @@ def _add_pr_ref(bare: Path, work: Path, pr_number: int) -> str:
 
 
 class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
-    def setUp(self) -> None:
-        super().setUp()
-        self.enterContext(patch_daily_batch_ff_profile())
-
     def test_no_changes_and_missing_today_branch_never_creates_or_protects_next_branch(self) -> None:
         today, nxt = "release/2026-12-08", "release/2026-12-09"
         with tempfile.TemporaryDirectory() as td:

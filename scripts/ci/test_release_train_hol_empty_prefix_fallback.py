@@ -22,8 +22,6 @@ from release_train_selection import CST, REQUIRED_CHECKS, CandidatePR
 from test_git_gh_helpers_support import run_git
 
 
-from scripts.ci._test_daily_batch_profile_helpers import patch_daily_batch_ff_profile
-
 def _git(cwd: Path, *args: str) -> str:
     return run_git(cwd, *args, check=True).stdout.strip()
 
@@ -150,7 +148,6 @@ class TestHolEmptyPrefixFallback(unittest.TestCase):
     """Real-git E2E tests verifying HOL deadlock recovery without weakening any gate."""
 
     def setUp(self) -> None:
-        self.enterContext(patch_daily_batch_ff_profile())
         self._tmp = tempfile.TemporaryDirectory(prefix="art-hol-fallback-")
         self.root = Path(self._tmp.name)
         self.bare = self.root / "origin.git"

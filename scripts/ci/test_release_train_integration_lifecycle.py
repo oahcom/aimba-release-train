@@ -12,13 +12,7 @@ from unittest import mock
 from scripts.ci import release_train as rt
 
 
-from scripts.ci._test_daily_batch_profile_helpers import patch_daily_batch_ff_profile
-
 class IntegrationWatchdogTests(unittest.TestCase):
-    def setUp(self) -> None:
-        super().setUp()
-        self.enterContext(patch_daily_batch_ff_profile())
-
     def test_watchdog_keeps_main_locked_but_today_and_next_writable_before_promotion(self) -> None:
         now = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
         today, nxt = rt.daily_release_branches(now)
@@ -57,10 +51,6 @@ class IntegrationWatchdogTests(unittest.TestCase):
 
 
 class ReleaseTrainLockLifecycleTests(unittest.TestCase):
-    def setUp(self) -> None:
-        super().setUp()
-        self.enterContext(patch_daily_batch_ff_profile())
-
     def test_dry_run_scans_existing_today_branch_without_freezing_it(self) -> None:
         today, nxt = "release/2026-12-05", "release/2026-12-06"
         with tempfile.TemporaryDirectory() as td:

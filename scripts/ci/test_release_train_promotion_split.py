@@ -28,11 +28,8 @@ from scripts.ci.release_train_promotion_split import (
 from scripts.ci.release_train_selection import CST
 
 
-from scripts.ci._test_daily_batch_profile_helpers import patch_daily_batch_ff_profile
-
 class PromotionSplitIntegrationTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.enterContext(patch_daily_batch_ff_profile())
         self.temp = tempfile.TemporaryDirectory(prefix="aimba-promo-split-")
         self.root = Path(self.temp.name)
         self.bare = self.root / "origin.git"

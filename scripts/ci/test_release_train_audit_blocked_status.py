@@ -23,8 +23,6 @@ from release_train_integration import IntegrationAuditBlockedError
 from release_train_evidence import UnsupportedGitVersionError
 
 
-from scripts.ci._test_daily_batch_profile_helpers import patch_daily_batch_ff_profile
-
 def _git(cwd: Path, *args: str) -> str:
     return subprocess.run(
         ["git", *args], cwd=cwd, check=True, text=True, capture_output=True
@@ -79,10 +77,6 @@ def _local_remote_run(bare: Path):
 
 
 class ReleaseTrainAuditBlockedStatusTests(unittest.TestCase):
-    def setUp(self) -> None:
-        super().setUp()
-        self.enterContext(patch_daily_batch_ff_profile())
-
     def test_is_non_success_state_recognizes_blocked_and_failed(self) -> None:
         self.assertTrue(rts.is_non_success_state("blocked"))
         self.assertTrue(rts.is_non_success_state("BLOCKED"))

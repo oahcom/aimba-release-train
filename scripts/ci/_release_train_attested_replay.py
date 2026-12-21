@@ -21,6 +21,10 @@ try:
         extract_pr_issue_bundle_keys,
         find_tail_same_issue_shas,
     )
+    from scripts.ci.release_train_convergence import (
+        bundle_attested_convergence_pairs,
+        enforce_replayed_pair_atomicity,
+    )
 except ImportError:  # pragma: no cover
     from _release_train_attestation_helpers import (  # type: ignore[no-redef]
         _collect_verified_attestors,
@@ -33,151 +37,10 @@ except ImportError:  # pragma: no cover
         extract_pr_issue_bundle_keys,
         find_tail_same_issue_shas,
     )
-
-
-def _prune_orphaned_attested_items(
-    active: List[Dict[str, Any]],
-    extra_by_pr: Dict[int, Dict[str, Any]],
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[int, Dict[str, Any]]]:
-    """Iteratively defer items whose attestor PR is missing from both active and extra pools."""
-    deferred: List[Dict[str, Any]] = []
-    active_by_pr: Dict[int, Dict[str, Any]] = {}
-    while True:
-        active_by_pr = {
-            int(item["pr_number"]): item for item in active if is_positive_int(item.get("pr_number"))
-        }
-        next_active: List[Dict[str, Any]] = []
-        changed = False
-        for item in active:
-            attestor_pr = item.get("attested_by_pr")
-            if not is_positive_int(attestor_pr) or attestor_pr in active_by_pr or attestor_pr in extra_by_pr:
-                next_active.append(item)
-            else:
-                deferred.append(item)
-                changed = True
-        for pr_num in list(extra_by_pr):
-            attestor_pr = extra_by_pr[pr_num].get("attested_by_pr")
-            if is_positive_int(attestor_pr) and attestor_pr not in active_by_pr and attestor_pr not in extra_by_pr:
-                extra_by_pr.pop(pr_num, None)
-                changed = True
-        active = next_active
-        if not changed:
-            break
-    return active, deferred, active_by_pr
-
-
-def bundle_attested_convergence_pairs(
-    batch_verified: Sequence[Mapping[str, Any]],
-    extra_verified: Sequence[Mapping[str, Any]] = (),
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Ensure every retroactively attested commit A is bundled atomically with its attestor B."""
-    extra_by_pr = {
-        int(item["pr_number"]): dict(item)
-        for item in extra_verified
-        if is_positive_int(item.get("pr_number"))
-    }
-    active, deferred, active_by_pr = _prune_orphaned_attested_items(
-        [dict(item) for item in batch_verified], extra_by_pr,
+    from release_train_convergence import (  # type: ignore[no-redef]
+        bundle_attested_convergence_pairs,
+        enforce_replayed_pair_atomicity,
     )
-    kept: List[Dict[str, Any]] = list(active)
-    pulled_prs: List[int] = []
-    queue: List[Dict[str, Any]] = list(active)
-    while queue:
-        item = queue.pop(0)
-        attestor_pr = item.get("attested_by_pr")
-        if (
-            is_positive_int(attestor_pr)
-            and attestor_pr not in active_by_pr
-            and attestor_pr in extra_by_pr
-            and attestor_pr not in pulled_prs
-        ):
-            pulled_prs.append(attestor_pr)
-            queue.append(extra_by_pr[attestor_pr])
-    for pr_num in pulled_prs:
-        kept.append(extra_by_pr[pr_num])
-    return kept, deferred
-
-
-def _rollback_entry(item: Mapping[str, Any], reason: str) -> Dict[str, Any]:
-    commit_obj = item.get("commit")
-    csha = str(commit_obj.get("sha") if isinstance(commit_obj, Mapping) else commit_obj or "")
-    entry: Dict[str, Any] = {
-        "number": item.get("pr_number"),
-        "commit": csha,
-        "reason": reason,
-        "transient": True,
-    }
-    attestor = item.get("attested_by_pr")
-    if is_positive_int(attestor):
-        entry["attested_by_pr"] = attestor
-    return entry
-
-
-def _collect_broken_atomic_units(
-    replayed_integrated: Sequence[Mapping[str, Any]],
-    replay_ejections: Sequence[Mapping[str, Any]],
-    expected_units: Optional[Mapping[str, Collection[str]]],
-    landed_shas: Optional[Collection[str]],
-) -> set[str]:
-    if not expected_units:
-        return set()
-    replayed_shas = {
-        str((item.get("commit") or {}).get("sha") if isinstance(item.get("commit"), Mapping) else "").strip().lower()
-        for item in replayed_integrated
-    }
-    replayed_shas.discard("")
-    effective_landed = replayed_shas | {str(s).strip().lower() for s in (landed_shas or ()) if str(s).strip()}
-    ejected_shas = {
-        str(e.get("commit") or "").strip().lower()
-        for e in replay_ejections
-        if str(e.get("commit") or "").strip()
-    }
-    broken: set[str] = set()
-    for unit_id, members in expected_units.items():
-        norm_members = {str(s).strip().lower() for s in members if str(s).strip()}
-        if any(m in ejected_shas or m not in effective_landed for m in norm_members):
-            broken.add(unit_id)
-    return broken
-
-
-def enforce_replayed_pair_atomicity(
-    replayed_integrated: Sequence[Mapping[str, Any]],
-    replay_ejections: Sequence[Mapping[str, Any]],
-    *,
-    expected_units: Optional[Mapping[str, Collection[str]]] = None,
-    landed_shas: Optional[Collection[str]] = None,
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]:
-    """Ensure atomic (A, B) and unified atomic_unit_id replay in a single fixed-point step."""
-    replayed_prs = {
-        int(item["pr_number"]) for item in replayed_integrated if is_positive_int(item.get("pr_number"))
-    }
-    ejected_prs = {
-        int(item["number"]) for item in replay_ejections if is_positive_int(item.get("number"))
-    }
-    ejected_a_attestors = {
-        int(item["attested_by_pr"]): item.get("number")
-        for item in replay_ejections
-        if is_positive_int(item.get("attested_by_pr"))
-    }
-    broken_units = _collect_broken_atomic_units(replayed_integrated, replay_ejections, expected_units, landed_shas)
-    safe: List[Dict[str, Any]] = []
-    extra_ejections: List[Dict[str, Any]] = []
-    for item in replayed_integrated:
-        attestor_pr = item.get("attested_by_pr")
-        item_pr = item.get("pr_number")
-        unit_id = str(item.get("atomic_unit_id") or "").strip()
-        if is_positive_int(attestor_pr) and (attestor_pr in ejected_prs or attestor_pr not in replayed_prs):
-            extra_ejections.append(_rollback_entry(item, f"attested_pair_ejected_atomic_rollback:#{attestor_pr}"))
-            continue
-        if is_positive_int(item_pr) and item_pr in ejected_a_attestors:
-            src_a = ejected_a_attestors[item_pr]
-            extra_ejections.append(_rollback_entry(item, f"attested_pair_a_ejected_atomic_rollback:#{src_a or 'bare'}"))
-            continue
-        if unit_id and unit_id in broken_units:
-            extra_ejections.append(_rollback_entry(item, f"atomic_unit_sibling_failed_rollback:{unit_id}"))
-            continue
-        safe.append(dict(item))
-    return safe, extra_ejections, bool(extra_ejections)
 
 
 def _normalize_sha(value: Any) -> str:
