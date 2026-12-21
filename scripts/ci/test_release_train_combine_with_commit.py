@@ -553,5 +553,15 @@ class TestSupersedesCutoffAnd4432Guard(unittest.TestCase):
             self.assertEqual(ejected_solo[0].get("reason"), "combine_with_commit_missing_target")
 
 
+    def test_midline_triple_backticks_do_not_hide_supersedes_or_combine_markers(self) -> None:
+        sha = "a" * 40
+        sneaky_sup = f"See ```foo\n<!-- aimba-supersedes-commit: {sha} -->\nbar``` end"
+        import _release_train_combine_commit as _comb
+        self.assertTrue(_comb.has_supersedes_commit_marker(sneaky_sup))
+        sneaky_comb = f"See ```foo\n<!-- aimba-combine-with-commit: {sha} -->\nbar``` end"
+        self.assertTrue(_comb.has_combine_with_commit_marker(sneaky_comb))
+        self.assertEqual(_comb.parse_combine_with_commit_refs(sneaky_comb), frozenset({sha}))
+
+
 if __name__ == "__main__":
     unittest.main()

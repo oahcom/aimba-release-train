@@ -30,8 +30,8 @@ SUPERSEDES_CUTOFF_ENV_VAR = "AIMBA_SUPERSEDES_CUTOFF_UTC"
 # Bounded anti-mega-bundle limit for a single explicit combine-with-commit unit (A + B...).
 MAX_COMBINE_UNIT_COMMITS = 6
 
-_FENCED_CODE_RE = re.compile(r"```[\s\S]*?```|~~~[\s\S]*?~~~")
-_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_HTML_OR_INLINE_CODE_RE = re.compile(r"(<!--[\s\S]*?-->)|`[^`\n]*`")
 _HEX40_RE = re.compile(r"[0-9a-f]{40}")
 
 _COMBINE_HTML_RE = re.compile(
@@ -52,7 +52,20 @@ _SUPERSEDES_DETECT_RE = re.compile(
 
 
 def _strip_code(text: str) -> str:
-    return _INLINE_CODE_RE.sub("", _FENCED_CODE_RE.sub("", text))
+    kept: List[str] = []
+    fence_char: Optional[str] = None
+    fence_len = 0
+    for line in (text or "").splitlines():
+        if fence_char is not None:
+            if re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line):
+                fence_char, fence_len = None, 0
+            continue
+        m = _FENCE_OPEN_RE.match(line)
+        if m:
+            fence_char, fence_len = m.group(1)[0], len(m.group(1))
+            continue
+        kept.append(line)
+    return _HTML_OR_INLINE_CODE_RE.sub(lambda match: match.group(1) or " ", "\n".join(kept))
 
 
 def has_combine_with_commit_marker(text: Any) -> bool:
