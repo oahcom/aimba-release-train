@@ -1322,10 +1322,11 @@ def _try_acquire_owner_gate_inflight(repo: str, pr_number: int, head_sha: str, a
                 if fd is not None:
                     os.close(fd)
                 return False
-            except OSError:
+            except OSError as exc:
                 if fd is not None:
                     os.close(fd)
-                    fd = None
+                print(f"[owner-gate] ERROR: inflight lock failed for {lock_path}: {type(exc).__name__}: {exc}", file=sys.stderr)
+                return False
         _INFLIGHT_OWNER_GATE_FDS[key] = fd
         return True
 

@@ -436,3 +436,24 @@ def test_cross_process_inflight_flock_dedupes_parent_and_child(tmp_path: Path) -
         holder.terminate()
         holder.wait(timeout=5)
     assert pog.is_owner_gate_inflight(repo, 999, sha, attempt_state_path=state_path) is False
+
+
+def test_inflight_flock_fails_closed_on_oserror(tmp_path: Path) -> None:
+    from scripts.ci import pr_owner_gate as pog
+
+    # Create a regular file where 'inflight' directory would be created -> OSError must fail closed (False)
+    blocker = tmp_path / "inflight"
+    blocker.write_text("not-a-dir", encoding="utf-8")
+    state_path = tmp_path / "owner_gate_attempts.json"
+    assert pog._try_acquire_owner_gate_inflight("oahcom/AiMemoryBrainArchitecture", 4527, "e" * 40, state_path) is False
+
+
+def test_from_env_rejects_unpinned_jwks_url_and_receipt_re_accepts_rejected() -> None:
+    from scripts.ci._release_train_diff_fingerprint import RECEIPT_RE
+
+    with pytest.raises(ValueError, match="pinned"):
+        trig.OwnerGateHttpTriggerConfig.from_env({"AIMBA_OWNER_GATE_OIDC_JWKS_URL": "https://evil.example/jwks"})
+    for st in ("rejected", "owner_reject", "owner_rejected"):
+        line = f"<!-- aimba-owner-gate: run=1/2 head={'a'*40} status={st} sig={'b'*128} -->"
+        m = RECEIPT_RE.search(line)
+        assert m is not None and m.group("status") == st and m.group("sig") == "b" * 128

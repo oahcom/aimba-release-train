@@ -39,6 +39,13 @@ _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
 
+def _validate_pinned_jwks_url(raw: str | None) -> str:
+    val = (raw or DEFAULT_JWKS_URL).strip()
+    if val != DEFAULT_JWKS_URL:
+        raise ValueError(f"AIMBA_OWNER_GATE_OIDC_JWKS_URL must be pinned to {DEFAULT_JWKS_URL}, got {val!r}")
+    return val
+
+
 def is_http_trigger_enabled(env: Mapping[str, str] | None = None) -> bool:
     return ((os.environ if env is None else env).get("AIMBA_OWNER_GATE_HTTP_TRIGGER_ENABLED") or "").strip().lower() in _TRUTHY
 
@@ -87,7 +94,7 @@ class OwnerGateHttpTriggerConfig:
         aud = (eff.get("AIMBA_OWNER_GATE_OIDC_AUDIENCE") or "https://so-mcp.oachom0831.xyz/v1/owner-gate/trigger").strip()
         return cls(
             host=host, port=port, audience=aud, allowed_repository=repo, allowed_owner=owner,
-            allowed_workflow_path=wf, jwks_url=(eff.get("AIMBA_OWNER_GATE_OIDC_JWKS_URL") or DEFAULT_JWKS_URL).strip(),
+            allowed_workflow_path=wf, jwks_url=_validate_pinned_jwks_url(eff.get("AIMBA_OWNER_GATE_OIDC_JWKS_URL")),
             max_workers=max(1, int((eff.get("AIMBA_OWNER_GATE_HTTP_MAX_WORKERS") or "4").strip())),
             max_queue_size=max(1, int((eff.get("AIMBA_OWNER_GATE_HTTP_MAX_QUEUE") or "64").strip())),
         )

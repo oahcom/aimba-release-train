@@ -1016,6 +1016,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             http_trigger.start()
         except Exception as exc:
+            polling_disabled = (os.environ.get("AIMBA_OWNER_GATE_POLLING_ENABLED") or "1").strip().lower() in ("0", "false", "no", "off")
+            if polling_disabled:
+                print(f"[owner-gate-http] FATAL: failed to start embedded HTTP trigger ({type(exc).__name__}: {exc}) while polling is disabled", file=sys.stderr)
+                sup.close()
+                return 1
             print(f"[owner-gate-http] ERROR: failed to start embedded HTTP trigger ({type(exc).__name__}: {exc}); continuing in polling-only mode", file=sys.stderr)
             http_trigger = None
 
