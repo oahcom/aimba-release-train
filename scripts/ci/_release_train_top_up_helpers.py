@@ -14,8 +14,16 @@ sys.modules.setdefault("scripts.ci._release_train_top_up_helpers", sys.modules[_
 
 try:
     from scripts.ci.release_train_common import is_positive_int
+    from scripts.ci._release_train_issue_bundle import (
+        normalize_prior_ejection_nodes,
+        partition_top_up_atomic_units,
+    )
 except ImportError:  # pragma: no cover
     from release_train_common import is_positive_int  # type: ignore[no-redef]
+    from _release_train_issue_bundle import (  # type: ignore[no-redef]
+        normalize_prior_ejection_nodes,
+        partition_top_up_atomic_units,
+    )
 
 
 def _item_sha(item: Any) -> str:
@@ -59,6 +67,7 @@ class TopUpIsolationState:
         }
         self.blocked_files: set[str] = set()
         self.files_indeterminate: bool = False
+        self.has_cross_chunk_isolation: bool = False
         self._files_cache: Dict[str, Optional[frozenset[str]]] = {}
 
     def commit_files(
@@ -182,5 +191,62 @@ def isolate_top_up_cross_chunk_attested(
     kept = [items[i] for i in range(len(items)) if i not in isolated_idx]
     isolated = [dict(items[i]) for i in range(len(items)) if i in isolated_idx]
     if isolated:
+        state.has_cross_chunk_isolation = True
         state.record_deferred(isolated, run_git, track_files=True)
     return kept, isolated
+
+
+def isolate_and_partition_top_up_chunk(
+    more_verified: Sequence[Dict[str, Any]],
+    more_unverified: Sequence[Any],
+    replayed: Sequence[Mapping[str, Any]],
+    blocking_pool: List[Any],
+    state: TopUpIsolationState,
+    run_git: Optional[Callable[[Sequence[str]], Any]],
+    *,
+    prior_ejections: Sequence[Any],
+    tail_shas: Sequence[str],
+    need: int,
+    repo_name: str,
+    resolve_pr_num: Optional[Callable[[str], Optional[int]]],
+    get_pr_meta: Optional[Callable[[int], Any]],
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """Run cross-chunk attestation/file isolation and atomic-unit partitioning to a fixed point."""
+    candidates: List[Dict[str, Any]] = list(more_verified)
+    deferred_any = False
+    for _ in range(len(candidates) + 1):
+        if not candidates:
+            break
+        candidates, cross_chunk_deferred = isolate_top_up_cross_chunk_attested(
+            candidates, replayed, state, run_git,
+        )
+        if cross_chunk_deferred:
+            deferred_any = True
+            blocking_pool.extend(cross_chunk_deferred)
+        if not candidates:
+            break
+        pool_shas = {
+            _item_sha(it) for it in blocking_pool if isinstance(it, Mapping)
+        }
+        prior_ej = normalize_prior_ejection_nodes(
+            prior_ejections, resolve_pr_num, exclude_shas=pool_shas,
+        )
+        kept_more, deferred_more = partition_top_up_atomic_units(
+            candidates,
+            [*more_unverified, *blocking_pool, *prior_ej],
+            tail_shas,
+            need=need,
+            repo_name=repo_name,
+            resolve_pr_num=resolve_pr_num,
+            get_pr_meta=get_pr_meta,
+        )
+        if not deferred_more:
+            candidates = kept_more
+            break
+        deferred_any = True
+        blocking_pool.extend(deferred_more)
+        state.record_deferred(
+            deferred_more, run_git, track_files=state.has_cross_chunk_isolation,
+        )
+        candidates = kept_more
+    return candidates, deferred_any

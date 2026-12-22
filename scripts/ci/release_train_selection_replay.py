@@ -59,10 +59,10 @@ except ImportError:  # pragma: no cover
     from _release_train_tree_prefix_skip import _compute_verbatim_patch_id, _find_tree_equivalent_squash_prefix_shas  # type: ignore[no-redef]
 try:
     from scripts.ci._release_train_issue_bundle import check_top_up_atomic_units, collect_expected_atomic_units, normalize_prior_ejection_nodes, partition_top_up_atomic_units
-    from scripts.ci._release_train_top_up_helpers import TopUpIsolationState, isolate_top_up_cross_chunk_attested
+    from scripts.ci._release_train_top_up_helpers import TopUpIsolationState, isolate_and_partition_top_up_chunk, isolate_top_up_cross_chunk_attested
 except ImportError:  # pragma: no cover
     from _release_train_issue_bundle import check_top_up_atomic_units, collect_expected_atomic_units, normalize_prior_ejection_nodes, partition_top_up_atomic_units  # type: ignore[no-redef]
-    from _release_train_top_up_helpers import TopUpIsolationState, isolate_top_up_cross_chunk_attested  # type: ignore[no-redef]
+    from _release_train_top_up_helpers import TopUpIsolationState, isolate_and_partition_top_up_chunk, isolate_top_up_cross_chunk_attested  # type: ignore[no-redef]
 
 from release_train_common import IntegrationLookupCache, extract_pr_comment_bodies
 from release_train_evidence import normalize_timestamp_field
@@ -769,24 +769,22 @@ def _top_up_replayed_slots(
             run_audit_fn, chunk, pending[cursor:],
         )
         if more_verified:
-            more_verified, cross_chunk_deferred = isolate_top_up_cross_chunk_attested(
-                more_verified, replayed, top_up_iso, run_git,
+            more_verified, chunk_deferred = isolate_and_partition_top_up_chunk(
+                more_verified,
+                more_unverified,
+                replayed,
+                blocking_pool,
+                top_up_iso,
+                run_git,
+                prior_ejections=(*replay_ejections, *(ejected or ())),
+                tail_shas=pending[cursor:],
+                need=need,
+                repo_name=repo_name,
+                resolve_pr_num=resolve_pr_num,
+                get_pr_meta=get_pr_meta,
             )
-            if cross_chunk_deferred:
+            if chunk_deferred:
                 deferred_any = True
-                blocking_pool.extend(cross_chunk_deferred)
-        if more_verified:
-            pool_shas = {str((it.get("commit") or {}).get("sha") or "").strip().lower() for it in blocking_pool if isinstance(it, Mapping)}
-            prior_ej = normalize_prior_ejection_nodes((*replay_ejections, *(ejected or ())), resolve_pr_num, exclude_shas=pool_shas)
-            kept_more, deferred_more = partition_top_up_atomic_units(
-                more_verified, [*more_unverified, *blocking_pool, *prior_ej], pending[cursor:],
-                need=need, repo_name=repo_name, resolve_pr_num=resolve_pr_num, get_pr_meta=get_pr_meta,
-            )
-            if deferred_more:
-                deferred_any = True
-                blocking_pool.extend(deferred_more)
-                top_up_iso.record_deferred(deferred_more, run_git, track_files=bool(cross_chunk_deferred or top_up_iso.blocked_files or top_up_iso.files_indeterminate))
-            more_verified = kept_more
             if batch_verified is not None:
                 batch_verified.extend(more_verified)
             if expected_units is not None:

@@ -357,6 +357,150 @@ class TestTopUpCrossChunkAttestedIsolation(unittest.TestCase):
             self.assertFalse((repo / "sib.txt").exists())
             self.assertFalse((repo / "b.txt").exists())
 
+    def test_6_same_chunk_issue_bundle_deferred_sibling_blocks_file_dependent_pr(self) -> None:
+        """Fixed point within one chunk: deferred Issue-Bundle sibling blocks downstream file-overlap PR."""
+        with tempfile.TemporaryDirectory(prefix="art-cc-6-") as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            sib_baseline = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n"
+            base = _commit(repo, {"sib.txt": sib_baseline}, "chore: add sib baseline")
+            _ok(repo, "checkout", "-b", "release/2026-12-22", base)
+            c_prefix = _commit(repo, {"base.txt": "prefix\n"}, "feat: prefix (#8000)")
+            c_a = _commit(repo, {"a.txt": "A\n"}, "feat: A (#8001)")
+            c_sib = _commit(
+                repo,
+                {"sib.txt": "l1-from-sib\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n"},
+                "feat: sibling edits sib.txt line 1 (#8002)",
+            )
+            c_dep = _commit(
+                repo,
+                {"sib.txt": "l1-from-sib\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10-from-dep\n"},
+                "feat: dependent edits sib.txt line 10 (#8003)",
+            )
+            c_b = _commit(repo, {"b.txt": "B\n"}, "chore: attestor (#8099)")
+
+            _ok(repo, "checkout", "-B", "staging/cc-6", base)
+            run_git = lambda args: _git(repo, *args)
+
+            repo_name = "oahcom/test"
+            meta_map = {
+                8000: _pr_meta(8000, c_prefix, [499], repo_name),
+                8001: _pr_meta(8001, c_a, [500], repo_name),
+                8002: _pr_meta(8002, c_sib, [500], repo_name),
+                8003: _pr_meta(8003, c_dep, [501], repo_name),
+                8099: _pr_meta(8099, c_b, [], repo_name),
+            }
+            sha_to_pr = {c_a: 8001, c_sib: 8002, c_dep: 8003, c_b: 8099}
+            verified_by_sha = {
+                c_a: {"commit": {"sha": c_a}, "pr_number": 8001, "attested_by_pr": 8099, "pr_meta": meta_map[8001]},
+                c_sib: {"commit": {"sha": c_sib}, "pr_number": 8002, "pr_meta": meta_map[8002]},
+                c_dep: {"commit": {"sha": c_dep}, "pr_number": 8003, "pr_meta": meta_map[8003]},
+                c_b: {"commit": {"sha": c_b}, "pr_number": 8099, "pr_meta": meta_map[8099]},
+            }
+
+            replayed: List[Dict[str, Any]] = []
+            replay_ej: List[Dict[str, Any]] = [{"number": 8000, "commit": c_prefix, "reason": "conflict"}]
+
+            def _audit(shas: Sequence[str], *, tail_shas: Optional[Sequence[str]] = None):
+                return [dict(verified_by_sha[s]) for s in shas if s in verified_by_sha], []
+
+            batch_state: Dict[str, Any] = {}
+            new_head = _top_up_replayed_slots(
+                None, str(repo), [c_prefix, c_a, c_sib, c_dep, c_b], set(), 1,
+                replayed, replay_ej,
+                effective_max=3, convergence_ref="refs/heads/release/2026-12-22",
+                run_audit_fn=_audit, run_git=run_git, batch_state=batch_state,
+                isolate_unverified=True, ejected=[],
+                staging_branch="staging/cc-6", main_sha=base,
+                initialize_staging_branch_fn=rti.initialize_staging_branch,
+                init_kwargs={},
+                repo_name=repo_name,
+                get_pr_meta=lambda n: meta_map.get(n),
+                resolve_pr_num=lambda s: sha_to_pr.get(s),
+            )
+
+            self.assertIsNone(new_head)
+            self.assertEqual(replayed, [])
+            self.assertTrue(batch_state.get("partial_batch"))
+            self.assertEqual((repo / "sib.txt").read_text(encoding="utf-8"), sib_baseline)
+            self.assertFalse((repo / "a.txt").exists())
+            self.assertFalse((repo / "b.txt").exists())
+
+    def test_7_zero_file_cross_chunk_attested_tracks_later_chunk_sibling_files(self) -> None:
+        """0-file cross-chunk attested commit sets has_cross_chunk_isolation=True so chunk 2 sibling files block chunk 3."""
+        with tempfile.TemporaryDirectory(prefix="art-cc-7-") as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            sib_baseline = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n"
+            base = _commit(repo, {"sib.txt": sib_baseline}, "chore: add sib baseline")
+            _ok(repo, "checkout", "-b", "release/2026-12-22", base)
+            c_prefix = _commit(repo, {"base.txt": "prefix\n"}, "feat: prefix (#9000)")
+            _ok(repo, "commit", "--allow-empty", "-m", "chore: zero-file attested A (#9001)")
+            c_a = _ok(repo, "rev-parse", "HEAD")
+            c_sib = _commit(
+                repo,
+                {"sib.txt": "l1-from-sib\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n"},
+                "feat: sibling edits sib.txt line 1 (#9002)",
+            )
+            c_dep = _commit(
+                repo,
+                {"sib.txt": "l1-from-sib\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10-from-dep\n"},
+                "feat: dependent edits sib.txt line 10 (#9003)",
+            )
+            c_b = _commit(repo, {"b.txt": "B\n"}, "chore: attestor (#9099)")
+            c_clean = _commit(repo, {"clean.txt": "clean\n"}, "feat: clean independent (#9004)")
+
+            _ok(repo, "checkout", "-B", "staging/cc-7", base)
+            run_git = lambda args: _git(repo, *args)
+
+            repo_name = "oahcom/test"
+            meta_map = {
+                9000: _pr_meta(9000, c_prefix, [699], repo_name),
+                9001: _pr_meta(9001, c_a, [700], repo_name),
+                9002: _pr_meta(9002, c_sib, [700], repo_name),
+                9003: _pr_meta(9003, c_dep, [701], repo_name),
+                9004: _pr_meta(9004, c_clean, [702], repo_name),
+                9099: _pr_meta(9099, c_b, [], repo_name),
+            }
+            sha_to_pr = {c_a: 9001, c_sib: 9002, c_dep: 9003, c_b: 9099, c_clean: 9004}
+            verified_by_sha = {
+                c_a: {"commit": {"sha": c_a}, "pr_number": 9001, "attested_by_pr": 9099, "pr_meta": meta_map[9001]},
+                c_sib: {"commit": {"sha": c_sib}, "pr_number": 9002, "pr_meta": meta_map[9002]},
+                c_dep: {"commit": {"sha": c_dep}, "pr_number": 9003, "pr_meta": meta_map[9003]},
+                c_b: {"commit": {"sha": c_b}, "pr_number": 9099, "pr_meta": meta_map[9099]},
+                c_clean: {"commit": {"sha": c_clean}, "pr_number": 9004, "pr_meta": meta_map[9004]},
+            }
+            audit_chunks: List[List[str]] = []
+
+            def _audit(shas: Sequence[str], *, tail_shas: Optional[Sequence[str]] = None):
+                audit_chunks.append(list(shas))
+                return [dict(verified_by_sha[s]) for s in shas if s in verified_by_sha], []
+
+            replayed: List[Dict[str, Any]] = []
+            replay_ej: List[Dict[str, Any]] = [{"number": 9000, "commit": c_prefix, "reason": "conflict"}]
+            batch_state: Dict[str, Any] = {}
+            new_head = _top_up_replayed_slots(
+                None, str(repo), [c_prefix, c_a, c_sib, c_dep, c_b, c_clean], set(), 1,
+                replayed, replay_ej,
+                effective_max=1, convergence_ref="refs/heads/release/2026-12-22",
+                run_audit_fn=_audit, run_git=run_git, batch_state=batch_state,
+                isolate_unverified=True, ejected=[],
+                staging_branch="staging/cc-7", main_sha=base,
+                initialize_staging_branch_fn=rti.initialize_staging_branch,
+                init_kwargs={},
+                repo_name=repo_name,
+                get_pr_meta=lambda n: meta_map.get(n),
+                resolve_pr_num=lambda s: sha_to_pr.get(s),
+            )
+
+            self.assertIsNotNone(new_head)
+            self.assertEqual(audit_chunks, [[c_a], [c_sib], [c_dep], [c_b], [c_clean]])
+            self.assertEqual([it["pr_number"] for it in replayed], [9004])
+            self.assertTrue(batch_state.get("partial_batch"))
+            self.assertEqual((repo / "sib.txt").read_text(encoding="utf-8"), sib_baseline)
+            self.assertFalse((repo / "b.txt").exists())
+            self.assertTrue((repo / "clean.txt").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
