@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
+import sys
 import socket
 import subprocess
 import threading
@@ -457,3 +459,174 @@ def test_from_env_rejects_unpinned_jwks_url_and_receipt_re_accepts_rejected() ->
         line = f"<!-- aimba-owner-gate: run=1/2 head={'a'*40} status={st} sig={'b'*128} -->"
         m = RECEIPT_RE.search(line)
         assert m is not None and m.group("status") == st and m.group("sig") == "b" * 128
+
+
+def test_inflight_flock_gc_reaps_stale_unlocked_and_preserves_live_locked(tmp_path: Path) -> None:
+    """P2-1 #1: cleanup_stale_inflight_locks unlinks only stale unlocked locks and never touches held or fresh locks."""
+    attempt_state = tmp_path / "attempts.json"
+    inflight_dir = tmp_path / "inflight"
+    inflight_dir.mkdir(parents=True, exist_ok=True)
+
+    stale_lock = inflight_dir / "stale.lock"
+    fresh_lock = inflight_dir / "fresh.lock"
+    stale_lock.write_text("", encoding="utf-8")
+    fresh_lock.write_text("", encoding="utf-8")
+    old_ts = time.time() - 100000.0
+    os.utime(stale_lock, (old_ts, old_ts))
+
+    # Hold a real cross-process flock on a stale-mtime lock file
+    live_lock = inflight_dir / "live.lock"
+    live_lock.write_text("", encoding="utf-8")
+    os.utime(live_lock, (old_ts, old_ts))
+    holder = subprocess.Popen(
+        [
+            sys.executable, "-c",
+            "import fcntl, os, sys, time; fd = os.open(sys.argv[1], os.O_RDWR); "
+            "fcntl.flock(fd, fcntl.LOCK_EX); print('LOCKED', flush=True); time.sleep(30)",
+            str(live_lock),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None and holder.stdout.readline().strip() == "LOCKED"
+        removed = gate_mod.cleanup_stale_inflight_locks(
+            attempt_state, max_age_seconds=86400.0, min_interval_seconds=0.0,
+        )
+        assert removed == 1
+        assert not stale_lock.exists()
+        assert fresh_lock.exists()
+        assert live_lock.exists()
+
+        # Verify throttling skips immediate second run when min_interval_seconds > 0
+        stale2 = inflight_dir / "stale2.lock"
+        stale2.write_text("", encoding="utf-8")
+        os.utime(stale2, (old_ts, old_ts))
+        assert gate_mod.cleanup_stale_inflight_locks(
+            attempt_state, max_age_seconds=86400.0, min_interval_seconds=600.0,
+        ) == 0
+        assert stale2.exists()
+    finally:
+        holder.terminate()
+        holder.wait(timeout=5)
+
+
+def test_http_trigger_stop_drains_full_queue_with_shared_deadline(tmp_path: Path) -> None:
+    """P2-1 #2: stop() drains unstarted queued items and enforces a single shared monotonic deadline across workers."""
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _slow_dispatch(repo: str, pr_num: int, sha: str) -> dict[str, Any]:
+        entered.set()
+        release.wait(timeout=5.0)
+        return {"status": "evaluated"}
+
+    cfg = trig.OwnerGateHttpTriggerConfig(
+        host="127.0.0.1", port=0, max_workers=2, max_queue_size=2,
+        attempt_state_path=tmp_path / "attempts.json",
+    )
+    srv = trig.OwnerGateHttpTriggerServer(cfg, dispatch_fn=_slow_dispatch)
+    srv.start()
+    try:
+        for i in range(4):
+            srv.enqueue("oahcom/AiMemoryBrainArchitecture", 100 + i, f"{i:040x}")
+        assert entered.wait(timeout=2.0)
+        t0 = time.monotonic()
+        srv.stop(timeout_seconds=0.35, deadline_monotonic=t0 + 0.35)
+        elapsed = time.monotonic() - t0
+        # Shared deadline must NOT multiply by worker count (2 * 0.35 = 0.70s+)
+        assert elapsed < 0.65, f"stop() took {elapsed:.2f}s (expected shared deadline ~0.35s)"
+    finally:
+        release.set()
+
+
+def test_http_trigger_server_uses_injected_attempt_state_path_for_dedup(tmp_path: Path) -> None:
+    """P2-1 #3: enqueue() dedup checks the server's injected attempt_state_path rather than global default."""
+    custom_state = tmp_path / "isolated" / "attempts.json"
+    repo = "oahcom/AiMemoryBrainArchitecture"
+    sha = "a" * 40
+    assert gate_mod._try_acquire_owner_gate_inflight(repo, 999, sha, attempt_state_path=custom_state)
+    try:
+        # Hold flock in a child process to test cross-process path matching too (release in-process fd first)
+        pass
+    finally:
+        gate_mod._release_owner_gate_inflight(repo, 999, sha)
+
+    lock_path = gate_mod._owner_gate_inflight_lock_path((repo.lower(), 999, sha), custom_state)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    holder = subprocess.Popen(
+        [
+            sys.executable, "-c",
+            "import fcntl, os, sys, time; fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600); "
+            "fcntl.flock(fd, fcntl.LOCK_EX); print('LOCKED', flush=True); time.sleep(30)",
+            str(lock_path),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None and holder.stdout.readline().strip() == "LOCKED"
+        cfg = trig.OwnerGateHttpTriggerConfig(host="127.0.0.1", port=0, attempt_state_path=custom_state)
+        srv = trig.OwnerGateHttpTriggerServer(cfg, dispatch_fn=lambda *a: {"status": "evaluated"})
+        code, body = srv.enqueue(repo, 999, sha)
+        assert code == 202
+        assert body["status"] == "in_progress"
+        assert body["deduped"] is True
+    finally:
+        holder.terminate()
+        holder.wait(timeout=5)
+
+
+def test_dispatch_single_pr_rejects_future_and_non_active_release_branches_and_forwards_deadline(tmp_path: Path) -> None:
+    """P2-1 #4: dispatch_single_pr_owner_gate enforces active_release_branch, blocks future release/*, and forwards shutdown_deadline_fn."""
+    head_sha = "b" * 40
+    base_pr = {
+        "number": 5001, "title": "test", "state": "OPEN", "isDraft": False,
+        "baseRefName": "release/2026-12-23", "baseRefOid": "1" * 40,
+        "headRefName": "feat/x", "headRefOid": head_sha,
+        "isCrossRepository": False, "author": {"login": "oahcom"}, "labels": [],
+    }
+    # 1) active_release_branch=None must still reject future release/2026-12-23 when today is 2026-12-22
+    res_future = trig.dispatch_single_pr_owner_gate(
+        repo="oahcom/AiMemoryBrainArchitecture", pr_number=5001, head_sha=head_sha,
+        repo_root=tmp_path, eval_cmd="/bin/true", attempt_state_path=tmp_path / "a.json",
+        trusted_logins=["oahcom"], active_release_branch=None,
+        current_cst_date_fn=lambda: "2026-12-22",
+        fetch_pr_fn=lambda r, n: base_pr,
+    )
+    assert res_future["status"] == "ineligible_pr"
+
+    # 2) active_release_branch="release/2026-12-22" rejects PR targeting release/2026-12-21
+    pr_old = dict(base_pr, baseRefName="release/2026-12-21")
+    res_old = trig.dispatch_single_pr_owner_gate(
+        repo="oahcom/AiMemoryBrainArchitecture", pr_number=5001, head_sha=head_sha,
+        repo_root=tmp_path, eval_cmd="/bin/true", attempt_state_path=tmp_path / "a.json",
+        trusted_logins=["oahcom"], active_release_branch="release/2026-12-22",
+        fetch_pr_fn=lambda r, n: pr_old,
+    )
+    assert res_old["status"] == "ineligible_pr"
+
+    # 3) Matching active_release_branch forwards shutdown_deadline_fn & abort_grace_seconds to evaluate_pr_owner_gate
+    seen_kw: dict[str, Any] = {}
+    pr_ok = dict(base_pr, baseRefName="release/2026-12-22")
+
+    def _capture_review(repo: str, pr: Any, **kw: Any) -> OwnerReviewOutcome:
+        seen_kw.update(kw)
+        return OwnerReviewOutcome(status="passed", summary="ok")
+
+    dl_fn = lambda: 12345.0
+    res_ok = trig.dispatch_single_pr_owner_gate(
+        repo="oahcom/AiMemoryBrainArchitecture", pr_number=5001, head_sha=head_sha,
+        repo_root=tmp_path, eval_cmd="/bin/true", attempt_state_path=tmp_path / "a.json",
+        trusted_logins=["oahcom"], active_release_branch="release/2026-12-22",
+        shutdown_deadline_fn=dl_fn, abort_grace_seconds=12.5,
+        fetch_pr_fn=lambda r, n: pr_ok,
+        get_comments_fn=lambda r, n: [],
+        run_owner_review_fn=_capture_review,
+        post_comment_fn=lambda *a: None,
+        rerun_pr_gate_fn=lambda *a, **kw: 0,
+        remove_retry_label_fn=lambda *a: None,
+    )
+    assert res_ok["status"] == "evaluated"
+    assert seen_kw.get("shutdown_deadline_fn") is dl_fn
+    assert seen_kw.get("abort_grace_seconds") == 12.5
