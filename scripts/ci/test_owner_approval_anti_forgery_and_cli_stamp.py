@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -1933,6 +1934,195 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
         self.assertEqual(act_fix.action, "auto_bypassed")
         self.assertEqual(len(posted), 1)
         self.assertIn("status=auto_bypassed", posted[0])
+
+    def test_finalize_stamp_bridges_ed25519_receipt_signature_when_module_present(self) -> None:
+        repo = "oahcom/AiMemoryBrainArchitecture"
+        fake_sig = "ab" * 64
+        sha1 = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 99 }\n"}, "feat: c sig bridge")
+        fp1 = diff_fp.compute_pr_diff_fingerprint(self.repo, self.base_sha, sha1)
+        self.assertTrue(fp1)
+
+        cases = [
+            ("passed", 1, True, True),
+            ("changes_requested", 1, True, False),
+            ("auto_bypassed", 2, True, False),
+        ]
+        for expected_status, run_no, l1_ok, l2_ok in cases:
+            with self.subTest(receipt_status=expected_status):
+                attempt_file = self.root / f"attempts_sig_{expected_status}.json"
+                self.assertTrue(
+                    ogs.try_reserve_attempt_with_lock(
+                        attempt_file, repo, 478, run_no, sha1, lock_fn=pstamp.managed_repo_lock, max_runs=2
+                    )
+                )
+                sign_calls: list[dict[str, object]] = []
+                comment_calls: list[dict[str, object]] = []
+                posted: list[str] = []
+
+                fake_mod = types.ModuleType("scripts.ci.owner_gate_receipt_sig")
+
+                def _fake_sign(**kwargs: object) -> str:
+                    sign_calls.append(dict(kwargs))
+                    return fake_sig
+
+                fake_mod.maybe_sign_owner_gate_receipt = _fake_sign  # type: ignore[attr-defined]
+
+                def _capture_build_comment(
+                    run: int,
+                    head_sha: str,
+                    status: str,
+                    summary: str,
+                    *,
+                    diff_fingerprint: str | None = None,
+                    signature: str | None = None,
+                ) -> str:
+                    comment_calls.append(
+                        {
+                            "run": run,
+                            "head_sha": head_sha,
+                            "status": status,
+                            "diff_fingerprint": diff_fingerprint,
+                            "signature": signature,
+                        }
+                    )
+                    return (
+                        f"<!-- aimba-owner-gate: run={run}/2 head={head_sha} status={status} "
+                        f"fp={diff_fingerprint} sig={signature} -->\n{summary}\n"
+                    )
+
+                with (
+                    mock.patch.dict(sys.modules, {"scripts.ci.owner_gate_receipt_sig": fake_mod}),
+                    mock.patch.object(pstamp, "build_owner_gate_receipt_comment", side_effect=_capture_build_comment),
+                ):
+                    res = pstamp.finalize_pr_release_gate_stamp(
+                        repo=repo,
+                        pr_number=478,
+                        head_sha=sha1,
+                        run_no=run_no,
+                        state_path=attempt_file,
+                        layer1_ok=l1_ok,
+                        layer2_ok=l2_ok,
+                        transient_failure=False,
+                        post_comment_fn=lambda _r, _p, b: posted.append(b),
+                        diff_fingerprint=fp1,
+                    )
+
+                self.assertTrue(res["comment_posted"])
+                self.assertEqual(len(sign_calls), 1)
+                self.assertEqual(
+                    sign_calls[0],
+                    {
+                        "repo": repo,
+                        "pr_number": 478,
+                        "run": run_no,
+                        "head_sha": sha1,
+                        "status": expected_status,
+                        "diff_fingerprint": fp1,
+                    },
+                )
+                self.assertEqual(len(comment_calls), 1)
+                self.assertEqual(comment_calls[0]["signature"], fake_sig)
+                self.assertEqual(len(posted), 1)
+                self.assertIn(f"sig={fake_sig}", posted[0])
+
+        # Layer 1 failure (aimba-layer1-gate) must NOT invoke owner-gate receipt signing
+        l1_attempt_file = self.root / "attempts_sig_l1_fail.json"
+        self.assertTrue(
+            ogs.try_reserve_attempt_with_lock(
+                l1_attempt_file, repo, 478, 1, sha1, lock_fn=pstamp.managed_repo_lock, max_runs=2
+            )
+        )
+        l1_sign_calls: list[dict[str, object]] = []
+        l1_posted: list[str] = []
+        fake_l1_mod = types.ModuleType("scripts.ci.owner_gate_receipt_sig")
+        fake_l1_mod.maybe_sign_owner_gate_receipt = lambda **kw: (l1_sign_calls.append(kw) or fake_sig)  # type: ignore[attr-defined]
+        with mock.patch.dict(sys.modules, {"scripts.ci.owner_gate_receipt_sig": fake_l1_mod}):
+            res_l1 = pstamp.finalize_pr_release_gate_stamp(
+                repo=repo,
+                pr_number=478,
+                head_sha=sha1,
+                run_no=1,
+                state_path=l1_attempt_file,
+                layer1_ok=False,
+                layer2_ok=True,
+                transient_failure=False,
+                post_comment_fn=lambda _r, _p, b: l1_posted.append(b),
+                diff_fingerprint=fp1,
+            )
+        self.assertEqual(l1_sign_calls, [])
+        self.assertTrue(res_l1["comment_posted"])
+        self.assertIn("<!-- aimba-layer1-gate:", l1_posted[0])
+
+    def test_finalize_stamp_fail_closed_and_rolls_back_slot_on_signing_error(self) -> None:
+        repo = "oahcom/AiMemoryBrainArchitecture"
+        attempt_file = self.root / "attempts_sig_require_fail_closed.json"
+        sha1 = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 100 }\n"}, "feat: c sig fail closed")
+        fp1 = diff_fp.compute_pr_diff_fingerprint(self.repo, self.base_sha, sha1)
+        self.assertTrue(fp1)
+
+        action, run_no, existing_status, state_path = pstamp.prepare_pr_release_gate_stamp(
+            repo=repo,
+            pr_number=479,
+            base_sha=self.base_sha,
+            head_sha=sha1,
+            layer="both",
+            dispatched=True,
+            orphan_check_passed=True,
+            attempt_state_path=attempt_file,
+            diff_fingerprint=fp1,
+            verify_live_pr_refs_fn=lambda *_: None,
+        )
+        self.assertEqual(action, "reserved")
+        self.assertEqual(run_no, 1)
+        self.assertIsNone(existing_status)
+
+        fake_mod = types.ModuleType("scripts.ci.owner_gate_receipt_sig")
+
+        def _fail_require_signing(**_kwargs: object) -> str:
+            raise RuntimeError(
+                "AIMBA_OWNER_GATE_REQUIRE_SIGNING=1 requires AIMBA_OWNER_GATE_SIGNING_KEY_PATH to be set"
+            )
+
+        fake_mod.maybe_sign_owner_gate_receipt = _fail_require_signing  # type: ignore[attr-defined]
+        posted: list[str] = []
+
+        with mock.patch.dict(sys.modules, {"scripts.ci.owner_gate_receipt_sig": fake_mod}):
+            with self.assertRaisesRegex(RuntimeError, "AIMBA_OWNER_GATE_REQUIRE_SIGNING=1"):
+                pstamp.finalize_pr_release_gate_stamp(
+                    repo=repo,
+                    pr_number=479,
+                    head_sha=sha1,
+                    run_no=run_no,
+                    state_path=state_path,
+                    layer1_ok=True,
+                    layer2_ok=True,
+                    transient_failure=False,
+                    post_comment_fn=lambda _r, _p, b: posted.append(b),
+                    diff_fingerprint=fp1,
+                )
+
+        self.assertEqual(posted, [])
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        key = f"{repo.lower()}#479"
+        self.assertEqual(state.get(key, []), [])
+        meta_map = state.get(ogs.ATTEMPT_META_STATE_KEY, {})
+        self.assertNotIn(f"{key}:1:{sha1}", meta_map)
+
+        # Slot must be cleanly reusable on retry once signing key is configured
+        retry_action, retry_run, _, _ = pstamp.prepare_pr_release_gate_stamp(
+            repo=repo,
+            pr_number=479,
+            base_sha=self.base_sha,
+            head_sha=sha1,
+            layer="both",
+            dispatched=True,
+            orphan_check_passed=True,
+            attempt_state_path=attempt_file,
+            diff_fingerprint=fp1,
+            verify_live_pr_refs_fn=lambda *_: None,
+        )
+        self.assertEqual(retry_action, "reserved")
+        self.assertEqual(retry_run, 1)
 
 
 if __name__ == "__main__":

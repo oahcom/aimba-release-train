@@ -10,6 +10,7 @@ never satisfies release -> main / AIMBA_MAIN_PROMOTION_APPROVAL).
 from __future__ import annotations
 
 import contextlib
+import importlib
 import json
 import os
 import re
@@ -572,6 +573,45 @@ def _build_stamp_result(
     }
 
 
+def _maybe_sign_stamp_receipt(
+    *,
+    repo: str,
+    pr_number: int,
+    run_no: int,
+    head_sha: str,
+    status: str,
+    diff_fingerprint: Optional[str] = None,
+) -> Optional[str]:
+    """Lazily bridge Ed25519 receipt signing when owner_gate_receipt_sig is present."""
+    names = (
+        (f"{__package__}.owner_gate_receipt_sig", "owner_gate_receipt_sig")
+        if __package__
+        else ("owner_gate_receipt_sig",)
+    )
+    signer: Optional[Callable[..., Optional[str]]] = None
+    for mod_name in names:
+        try:
+            mod = importlib.import_module(mod_name)
+        except ModuleNotFoundError as exc:
+            if exc.name == mod_name:
+                continue
+            raise
+        cand = getattr(mod, "maybe_sign_owner_gate_receipt", None)
+        if callable(cand):
+            signer = cand
+            break
+    if signer is None:
+        return None
+    return signer(
+        repo=repo,
+        pr_number=pr_number,
+        run=run_no,
+        head_sha=head_sha,
+        status=status,
+        diff_fingerprint=diff_fingerprint,
+    )
+
+
 def prepare_pr_release_gate_stamp(
     *,
     repo: str,
@@ -660,9 +700,29 @@ def finalize_pr_release_gate_stamp(
         receipt_status, result_status, summary = "auto_bypassed", "auto_bypassed", AUTO_BYPASS_SUMMARY
     else:
         receipt_status, result_status, summary = "changes_requested", "failed", CHANGES_REQUESTED_SUMMARY
-    comment_body = build_owner_gate_receipt_comment(
-        run_no, norm_head, receipt_status, summary, diff_fingerprint=diff_fingerprint,
-    )
+    try:
+        receipt_sig = _maybe_sign_stamp_receipt(
+            repo=repo,
+            pr_number=pr_number,
+            run_no=run_no,
+            head_sha=norm_head,
+            status=receipt_status,
+            diff_fingerprint=diff_fingerprint,
+        )
+        comment_kwargs: dict[str, Any] = {"diff_fingerprint": diff_fingerprint}
+        if receipt_sig:
+            comment_kwargs["signature"] = receipt_sig
+        comment_body = build_owner_gate_receipt_comment(
+            run_no, norm_head, receipt_status, summary, **comment_kwargs,
+        )
+    except BaseException as sign_exc:
+        try:
+            release_reserved_attempt_with_lock(
+                state_path, repo, pr_number, run_no, norm_head, lock_fn=lock_fn,
+            )
+        except Exception as rel_exc:
+            raise RuntimeError(f"{sign_exc}; also failed to release reserved attempt: {rel_exc}") from sign_exc
+        raise
     try:
         poster = _resolve_post_comment_fn(
             post_comment_fn=post_comment_fn, post_comment_cmd=post_comment_cmd, head_sha=norm_head, status=receipt_status,
