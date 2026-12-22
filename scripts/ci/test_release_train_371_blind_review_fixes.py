@@ -446,8 +446,9 @@ class TestPR371BlindReviewFixes(unittest.TestCase):
                 initialize_staging_branch_fn=rti.initialize_staging_branch,
                 init_kwargs={},
             )
-            # remaining_tail is passed so A is recognized as attested, then deferred without ejecting A or landing B.
-            self.assertEqual(seen_tail_args, [[c_b]])
+            # remaining_tail is passed so A is recognized as attested, then deferred without ejecting A or landing B;
+            # top-up continues scanning chunk 2 ([c_b]) and isolates orphan attestor B (#200) atomically.
+            self.assertEqual(seen_tail_args, [[c_b], None])
             self.assertEqual([x["pr_number"] for x in replayed], [199])
             self.assertEqual(replay_ej, [])
             self.assertTrue(batch_state.get("partial_batch"))
@@ -1106,8 +1107,8 @@ class TestPR371BlindReviewFixes(unittest.TestCase):
                 init_kwargs={},
             )
             # tail_shas=[c_b] must be passed so A is recognized as attested_by_pr=200,
-            # then deferred atomically: A is NOT permanently ejected and B does NOT land alone.
-            self.assertEqual(seen_tail_args, [[c_b]])
+            # then deferred atomically: A is NOT permanently ejected and B is isolated when chunk 2 is scanned.
+            self.assertEqual(seen_tail_args, [[c_b], None])
             self.assertEqual([x["pr_number"] for x in replayed], [199])
             self.assertEqual(replay_ej, [])
             self.assertEqual(ejected, [])
