@@ -49,7 +49,7 @@ _SIG_HEX_RE = re.compile(r"^[0-9a-f]{128}$")
 RECEIPT_RE = re.compile(
     r"(?m)^[ \t]*<!--\s*aimba-owner-gate:\s*run=(?P<run>[12])/2\s+"
     r"head=(?P<head>[0-9a-fA-F]{40})\s+"
-    r"status=(?P<status>passed|changes_requested|auto_bypassed)"
+    r"status=(?P<status>passed|changes_requested|auto_bypassed|rejected|owner_reject|owner_rejected)"
     r"(?:\s+fp=(?P<fp>[0-9a-fA-F]{16,64}))?"
     r"(?:\s+sig=(?P<sig>[0-9a-fA-F]{128}))?\s*-->[ \t]*$"
 )

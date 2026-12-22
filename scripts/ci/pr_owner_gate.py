@@ -12,6 +12,10 @@ from __future__ import annotations
 import concurrent.futures
 import functools
 import hashlib
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 import inspect
 import json
 import os
@@ -1261,6 +1265,86 @@ def _mark_attempt_outcome(
         diff_fingerprint=diff_fingerprint, lock_fn=managed_repo_lock,
     )
 
+_INFLIGHT_OWNER_GATE_LOCK = threading.Lock()
+_INFLIGHT_OWNER_GATE_FDS: dict[tuple[str, int, str], int | None] = {}
+
+
+def _owner_gate_inflight_key(repo: str, pr_number: int, head_sha: str) -> tuple[str, int, str]:
+    return (str(repo or "").strip().lower(), int(pr_number), str(head_sha or "").strip().lower())
+
+
+def _owner_gate_inflight_lock_path(key: tuple[str, int, str], attempt_state_path: Path | None) -> Path:
+    from scripts.ci.owner_gate_state import default_attempt_state_path as _default_state_path
+    base = (attempt_state_path if attempt_state_path is not None else _default_state_path()).parent / "inflight"
+    digest = hashlib.sha256(f"{key[0]}#{key[1]}@{key[2]}".encode("utf-8")).hexdigest()[:32]
+    return base / f"{digest}.lock"
+
+
+def is_owner_gate_inflight(repo: str, pr_number: int, head_sha: str, *, attempt_state_path: Path | None = None) -> bool:
+    key = _owner_gate_inflight_key(repo, pr_number, head_sha)
+    with _INFLIGHT_OWNER_GATE_LOCK:
+        if key in _INFLIGHT_OWNER_GATE_FDS:
+            return True
+    if fcntl is None or attempt_state_path is None:
+        return False
+    lock_path = _owner_gate_inflight_lock_path(key, attempt_state_path)
+    if not lock_path.exists():
+        return False
+    try:
+        fd = os.open(str(lock_path), os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _try_acquire_owner_gate_inflight(repo: str, pr_number: int, head_sha: str, attempt_state_path: Path | None = None) -> bool:
+    key = _owner_gate_inflight_key(repo, pr_number, head_sha)
+    with _INFLIGHT_OWNER_GATE_LOCK:
+        if key in _INFLIGHT_OWNER_GATE_FDS:
+            return False
+        fd: int | None = None
+        if fcntl is not None and attempt_state_path is not None:
+            lock_path = _owner_gate_inflight_lock_path(key, attempt_state_path)
+            try:
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if fd is not None:
+                    os.close(fd)
+                return False
+            except OSError as exc:
+                if fd is not None:
+                    os.close(fd)
+                print(f"[owner-gate] ERROR: inflight lock failed for {lock_path}: {type(exc).__name__}: {exc}", file=sys.stderr)
+                return False
+        _INFLIGHT_OWNER_GATE_FDS[key] = fd
+        return True
+
+
+def _release_owner_gate_inflight(repo: str, pr_number: int, head_sha: str) -> None:
+    key = _owner_gate_inflight_key(repo, pr_number, head_sha)
+    with _INFLIGHT_OWNER_GATE_LOCK:
+        fd = _INFLIGHT_OWNER_GATE_FDS.pop(key, None)
+    if fd is not None:
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+
 def evaluate_pr_owner_gate(
     repo: str, pr: Mapping[str, Any], *, comments: Sequence[Mapping[str, Any]], trusted_logins: frozenset[str],
     eval_cmd: str = "", repo_root: Path = Path(_REPO_ROOT), attempt_state_path: Path | None = None,
@@ -1280,6 +1364,39 @@ def evaluate_pr_owner_gate(
         return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="skipped_invalid_head")
     if stop_requested_fn is not None and stop_requested_fn():
         return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="stopped")
+    if not _try_acquire_owner_gate_inflight(repo, pr_number, head_sha, attempt_state_path):
+        return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="in_progress_deduped")
+    try:
+        return _evaluate_pr_owner_gate_locked(
+            repo, pr, comments=comments, trusted_logins=trusted_logins,
+            eval_cmd=eval_cmd, repo_root=repo_root, attempt_state_path=attempt_state_path,
+            run_owner_review_fn=run_owner_review_fn, post_comment_fn=post_comment_fn,
+            rerun_pr_gate_fn=rerun_pr_gate_fn, remove_retry_label_fn=remove_retry_label_fn,
+            stop_requested_fn=stop_requested_fn, session_db=session_db,
+            dispatch_semaphore=dispatch_semaphore, submit_stagger_fn=submit_stagger_fn,
+            cycle_deadline=cycle_deadline, min_dispatch_budget_seconds=min_dispatch_budget_seconds,
+            clock_fn=clock_fn, shutdown_deadline_fn=shutdown_deadline_fn,
+            abort_grace_seconds=abort_grace_seconds,
+        )
+    finally:
+        _release_owner_gate_inflight(repo, pr_number, head_sha)
+
+
+def _evaluate_pr_owner_gate_locked(
+    repo: str, pr: Mapping[str, Any], *, comments: Sequence[Mapping[str, Any]], trusted_logins: frozenset[str],
+    eval_cmd: str = "", repo_root: Path = Path(_REPO_ROOT), attempt_state_path: Path | None = None,
+    run_owner_review_fn: Callable[..., OwnerReviewOutcome] = _default_run_owner_review,
+    post_comment_fn: Callable[[str, int, str], None] = _default_post_pr_comment,
+    rerun_pr_gate_fn: Callable[..., int] = _default_rerun_failed_pr_gate,
+    remove_retry_label_fn: Callable[[str, int], None] = _default_remove_retry_label,
+    stop_requested_fn: Callable[[], bool] | None = None, session_db: Path | str | None = None,
+    dispatch_semaphore: Any = None, submit_stagger_fn: Callable[[], None] | None = None,
+    cycle_deadline: float | None = None, min_dispatch_budget_seconds: float | None = None,
+    clock_fn: Callable[[], float] | None = None, shutdown_deadline_fn: Callable[[], float | None] | None = None,
+    abort_grace_seconds: float | None = None,
+) -> PRGateAction:
+    pr_number = int(pr["number"])
+    head_sha = str(pr.get("headRefOid") or "").strip().lower()
 
     def _invoke_review() -> OwnerReviewOutcome:
         params = inspect.signature(run_owner_review_fn).parameters

@@ -1,5 +1,5 @@
 {
-  "prod_total_sloc": 39876,
+  "prod_total_sloc": 40165,
   "prod_file_count": 76,
   "max_function_cc": 25,
   "max_function_depth": 5,
@@ -44,7 +44,7 @@
     "owner_verdict.py:verify_all_owner_approvals": 78,
     "pr_owner_gate.py:_default_run_owner_review": 47,
     "pr_owner_gate.py:_evaluate_dispatch_results": 36,
-    "pr_owner_gate.py:evaluate_pr_owner_gate": 53,
+    "pr_owner_gate.py:_evaluate_pr_owner_gate_locked": 50,
     "pr_owner_gate.py:pr_scan_priority_key": 26,
     "pr_owner_gate.py:scan_release_prs_for_owner_gate": 75,
     "pr_preflight_cli.py:build_preflight_plan": 35,

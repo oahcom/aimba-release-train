@@ -986,6 +986,44 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ),
     )
 
+    http_trigger = None
+    from scripts.ci.owner_gate_http_trigger import (
+        OwnerGateHttpTriggerConfig,
+        OwnerGateHttpTriggerServer,
+        dispatch_single_pr_owner_gate,
+        is_http_trigger_enabled,
+    )
+    if is_http_trigger_enabled():
+        def _resolve_trigger_repo_root(target_repo: str) -> Path:
+            conv_dir = (os.environ.get("AIMBA_CONVERGENCE_REPO_DIR") or "").strip()
+            if conv_dir:
+                return Path(conv_dir)
+            return _turbo_helpers.ensure_managed_target_repo(target_repo)
+
+        try:
+            trigger_cfg = OwnerGateHttpTriggerConfig.from_env()
+            http_trigger = OwnerGateHttpTriggerServer(
+                trigger_cfg,
+                dispatch_fn=lambda r, pr_num, sha: dispatch_single_pr_owner_gate(
+                    repo=r,
+                    pr_number=pr_num,
+                    head_sha=sha,
+                    repo_root=_resolve_trigger_repo_root(r),
+                    eval_cmd=args.chatgpt_eval_cmd or "",
+                    session_db=args.session_db,
+                    stop_requested_fn=lambda: sup._stop_requested,
+                ),
+            )
+            http_trigger.start()
+        except Exception as exc:
+            polling_disabled = (os.environ.get("AIMBA_OWNER_GATE_POLLING_ENABLED") or "1").strip().lower() in ("0", "false", "no", "off")
+            if polling_disabled:
+                print(f"[owner-gate-http] FATAL: failed to start embedded HTTP trigger ({type(exc).__name__}: {exc}) while polling is disabled", file=sys.stderr)
+                sup.close()
+                return 1
+            print(f"[owner-gate-http] ERROR: failed to start embedded HTTP trigger ({type(exc).__name__}: {exc}); continuing in polling-only mode", file=sys.stderr)
+            http_trigger = None
+
     def _handle_signal(signum: int, _frame: Any) -> None:
         sup.request_stop(signum)
 
@@ -994,6 +1032,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         return sup.run_forever(max_cycles=args.max_cycles, close_on_exit=False)
     finally:
+        if http_trigger is not None:
+            http_trigger.stop(timeout_seconds=5.0)
         signal.signal(signal.SIGTERM, prev_sigterm)
         signal.signal(signal.SIGINT, prev_sigint)
         sup.close()
