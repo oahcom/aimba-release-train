@@ -1285,7 +1285,7 @@ def is_owner_gate_inflight(repo: str, pr_number: int, head_sha: str, *, attempt_
     with _INFLIGHT_OWNER_GATE_LOCK:
         if key in _INFLIGHT_OWNER_GATE_FDS:
             return True
-    if fcntl is None:
+    if fcntl is None or attempt_state_path is None:
         return False
     lock_path = _owner_gate_inflight_lock_path(key, attempt_state_path)
     if not lock_path.exists():
@@ -1312,7 +1312,7 @@ def _try_acquire_owner_gate_inflight(repo: str, pr_number: int, head_sha: str, a
         if key in _INFLIGHT_OWNER_GATE_FDS:
             return False
         fd: int | None = None
-        if fcntl is not None:
+        if fcntl is not None and attempt_state_path is not None:
             lock_path = _owner_gate_inflight_lock_path(key, attempt_state_path)
             try:
                 lock_path.parent.mkdir(parents=True, exist_ok=True)
