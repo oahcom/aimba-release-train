@@ -44,7 +44,7 @@ from scripts.ci._release_train_diff_fingerprint import (
     evaluate_passed_receipt_inheritance, parse_trusted_receipts, resolve_pr_diff_fingerprint,
 )
 from scripts.ci._release_train_integration_helpers import parse_retroactive_attestation_commits
-from scripts.ci.owner_gate_receipt_sig import sign_owner_gate_receipt
+from scripts.ci.owner_gate_receipt_sig import maybe_sign_owner_gate_receipt
 from scripts.ci.owner_gate_state import (
     DEFAULT_ABORT_SHUTDOWN_GRACE_SECONDS, DEFAULT_MIN_DISPATCH_BUDGET_SECONDS, DEFAULT_OWNER_MAX_WORKERS,
     DEFAULT_OWNER_RETRY_ATTEMPTS, MAX_TRANSIENT_ROLLBACKS_PER_ATTEMPT, P0_HOTFIX_LABEL, RETRY_LABEL,
@@ -1367,7 +1367,7 @@ def evaluate_pr_owner_gate(
             outcome = _invoke_review()
             _validate_outcome_for_receipt(outcome, pr_number, head_sha)
             receipt_fp = resolve_pr_diff_fingerprint(repo_root, pr, head_sha=head_sha)
-            receipt_sig = sign_owner_gate_receipt(
+            receipt_sig = maybe_sign_owner_gate_receipt(
                 repo=repo, pr_number=pr_number, run=run_no, head_sha=head_sha,
                 status=outcome.status, diff_fingerprint=receipt_fp,
             )
@@ -1439,7 +1439,7 @@ def evaluate_pr_owner_gate(
 
         def _reissue_auto_bypass() -> PRGateAction:
             reissue_fp = resolve_pr_diff_fingerprint(repo_root, pr, head_sha=head_sha)
-            reissue_sig = sign_owner_gate_receipt(
+            reissue_sig = maybe_sign_owner_gate_receipt(
                 repo=repo, pr_number=pr_number, run=MAX_OWNER_GATE_RUNS, head_sha=head_sha,
                 status="auto_bypassed", diff_fingerprint=reissue_fp,
             )
@@ -1486,7 +1486,7 @@ def evaluate_pr_owner_gate(
     if head_sha == latest.head:
         return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="waiting_for_new_commit", run_number=run_count, status=latest.status)
     bypass_fp = resolve_pr_diff_fingerprint(repo_root, pr, head_sha=head_sha)
-    bypass_sig = sign_owner_gate_receipt(
+    bypass_sig = maybe_sign_owner_gate_receipt(
         repo=repo, pr_number=pr_number, run=MAX_OWNER_GATE_RUNS, head_sha=head_sha,
         status="auto_bypassed", diff_fingerprint=bypass_fp,
     )
@@ -1508,6 +1508,12 @@ def _prepare_github_write_fn(
         fn, abort_event=abort_event, serialize_custom=serialize_custom,
         built_in_fns=(_default_post_pr_comment, _default_remove_retry_label, _default_rerun_failed_pr_gate),
     )
+
+
+def _resolve_hotfix_config(prof: Any) -> tuple[bool, str]:
+    if prof is None:
+        return True, P0_HOTFIX_LABEL
+    return prof.hotfix_priority.enabled, prof.hotfix_priority.label
 
 def scan_release_prs_for_owner_gate(
     repo: str, *, active_release_branch: str | None = None, eval_cmd: str = "",
@@ -1571,8 +1577,7 @@ def scan_release_prs_for_owner_gate(
         _hotfix_memo[key] = res
         return res
 
-    hotfix_enabled = prof.hotfix_priority.enabled if prof is not None else True
-    hotfix_label = prof.hotfix_priority.label if prof is not None else P0_HOTFIX_LABEL
+    hotfix_enabled, hotfix_label = _resolve_hotfix_config(prof)
     eligible_prs = sort_eligible_prs_for_owner_gate(
         eligible_prs, repo=repo, trusted_logins=trusted, attempt_state_path=attempt_state_path,
         hotfix_verifier_fn=_memoized_hotfix_verifier, hotfix_label=hotfix_label, hotfix_enabled=hotfix_enabled,

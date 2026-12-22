@@ -63,7 +63,7 @@ def _validate_trigger_inputs(repo: str, pr_number: int, head_sha: str) -> tuple[
 def _default_fetch_single_pr(repo: str, pr_number: int) -> dict[str, Any]:
     fields = (
         "number,title,url,state,isDraft,baseRefName,baseRefOid,"
-        "headRefName,headRefOid,author,labels,mergeable,mergeStateStatus"
+        "headRefName,headRefOid,isCrossRepository,author,labels,mergeable,mergeStateStatus"
     )
     proc = subprocess.run(
         ["gh", "pr", "view", str(pr_number), "--repo", repo, "--json", fields],
@@ -129,7 +129,7 @@ def trigger_single_pr_owner_gate(
             }
 
         pr = dict(fetch_pr_fn(clean_repo, clean_pr))
-        pr_state = str(pr.get("state") or "OPEN").strip().upper()
+        pr_state = str(pr.get("state") or "").strip().upper()
         if pr_state != "OPEN":
             return {
                 "repo": clean_repo,

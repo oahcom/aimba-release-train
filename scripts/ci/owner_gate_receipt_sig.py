@@ -20,11 +20,23 @@ SIGNING_KEY_PATH_ENV = "AIMBA_OWNER_GATE_SIGNING_KEY_PATH"
 SIGNING_PUBKEY_ENV = "AIMBA_OWNER_GATE_SIGNING_PUBKEY"
 REQUIRE_SIGNING_ENV = "AIMBA_OWNER_GATE_REQUIRE_SIGNING"
 
+_REPO_RE = re.compile(r"^[a-z0-9_.-]+/[a-z0-9_.-]+$")
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX128_RE = re.compile(r"^[0-9a-f]{128}$")
 _FP_RE = re.compile(r"^[0-9a-f]{16,64}$")
 _RECEIPT_DOMAIN = "aimba-owner-gate-receipt-v1"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+__all__ = [
+    "REQUIRE_SIGNING_ENV",
+    "SIGNING_KEY_PATH_ENV",
+    "SIGNING_PUBKEY_ENV",
+    "canonical_owner_gate_receipt_payload",
+    "maybe_sign_owner_gate_receipt",
+    "normalize_public_key_pem",
+    "sign_owner_gate_receipt",
+    "verify_owner_gate_receipt_signature",
+]
 
 
 def _is_truthy(val: str | None) -> bool:
@@ -42,7 +54,7 @@ def canonical_owner_gate_receipt_payload(
 ) -> bytes:
     """Build deterministic canonical UTF-8 payload bound to repo, PR, run, head, status, and fp."""
     norm_repo = str(repo or "").strip().lower()
-    if "/" not in norm_repo or " " in norm_repo:
+    if not _REPO_RE.fullmatch(norm_repo):
         raise ValueError(f"Invalid repo for receipt signing: {repo!r}")
     if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
         raise ValueError(f"Invalid pr_number for receipt signing: {pr_number!r}")
@@ -91,17 +103,20 @@ def _sign_ed25519_bytes(payload: bytes, private_key_pem: bytes) -> bytes:
         key_file.write_bytes(private_key_pem)
         os.chmod(key_file, 0o600)
         msg_file.write_bytes(payload)
-        proc = subprocess.run(
-            [
-                "openssl", "pkeyutl", "-sign",
-                "-inkey", str(key_file),
-                "-rawin", "-in", str(msg_file),
-                "-out", str(sig_file),
-            ],
-            capture_output=True,
-            timeout=10,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [
+                    "openssl", "pkeyutl", "-sign",
+                    "-inkey", str(key_file),
+                    "-rawin", "-in", str(msg_file),
+                    "-out", str(sig_file),
+                ],
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(f"openssl Ed25519 signing failed: {exc}") from exc
         if proc.returncode != 0 or not sig_file.is_file():
             err = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
             raise RuntimeError(f"openssl Ed25519 signing failed: {err}")
@@ -145,6 +160,8 @@ def _verify_ed25519_bytes(payload: bytes, sig_bytes: bytes, public_key_pem: byte
             return False
     except ImportError:
         pass
+    except Exception:
+        return False
 
     with tempfile.TemporaryDirectory(prefix="aimba_verify_") as tmp:
         pub_file = Path(tmp) / "pub.pem"
@@ -153,17 +170,20 @@ def _verify_ed25519_bytes(payload: bytes, sig_bytes: bytes, public_key_pem: byte
         pub_file.write_bytes(public_key_pem)
         msg_file.write_bytes(payload)
         sig_file.write_bytes(sig_bytes)
-        proc = subprocess.run(
-            [
-                "openssl", "pkeyutl", "-verify",
-                "-pubin", "-inkey", str(pub_file),
-                "-rawin", "-in", str(msg_file),
-                "-sigfile", str(sig_file),
-            ],
-            capture_output=True,
-            timeout=10,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [
+                    "openssl", "pkeyutl", "-verify",
+                    "-pubin", "-inkey", str(pub_file),
+                    "-rawin", "-in", str(msg_file),
+                    "-sigfile", str(sig_file),
+                ],
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
         return proc.returncode == 0
 
 
@@ -210,6 +230,35 @@ def sign_owner_gate_receipt(
     return sig_bytes.hex()
 
 
+def maybe_sign_owner_gate_receipt(
+    *,
+    repo: str,
+    pr_number: int,
+    run: int,
+    head_sha: str,
+    status: str,
+    diff_fingerprint: str | None = None,
+    private_key_path: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Public shared signing helper for pr_owner_gate and _pr_preflight_stamp.
+
+    Returns a 128-char lowercase hex Ed25519 signature when a key is configured,
+    returns None when signing is unconfigured and optional, and raises RuntimeError
+    fail-closed when AIMBA_OWNER_GATE_REQUIRE_SIGNING=1 is set without a readable key.
+    """
+    return sign_owner_gate_receipt(
+        repo=repo,
+        pr_number=pr_number,
+        run=run,
+        head_sha=head_sha,
+        status=status,
+        diff_fingerprint=diff_fingerprint,
+        private_key_path=private_key_path,
+        env=env,
+    )
+
+
 def verify_owner_gate_receipt_signature(
     *,
     repo: str,
@@ -231,11 +280,17 @@ def verify_owner_gate_receipt_signature(
         raw_pub = (eff_env.get(SIGNING_PUBKEY_ENV) or "").strip()
         if not raw_pub:
             return False
-        pub_bytes = normalize_public_key_pem(raw_pub)
+        try:
+            pub_bytes = normalize_public_key_pem(raw_pub)
+        except ValueError:
+            return False
     elif isinstance(public_key_pem, bytes):
         pub_bytes = public_key_pem
     else:
-        pub_bytes = normalize_public_key_pem(public_key_pem)
+        try:
+            pub_bytes = normalize_public_key_pem(public_key_pem)
+        except ValueError:
+            return False
     try:
         payload = canonical_owner_gate_receipt_payload(
             repo=repo,

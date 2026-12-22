@@ -141,3 +141,98 @@ def test_require_signing_fails_closed_when_key_missing() -> None:
                 status="passed",
                 private_key_path=missing,
             )
+
+
+def test_maybe_sign_owner_gate_receipt_optional_and_required(tmp_path: Path) -> None:
+    assert sig_mod.maybe_sign_owner_gate_receipt(
+        repo=REPO, pr_number=4445, run=2, head_sha=SHA_1, status="auto_bypassed", env={},
+    ) is None
+
+    with pytest.raises(RuntimeError, match="AIMBA_OWNER_GATE_REQUIRE_SIGNING=1"):
+        sig_mod.maybe_sign_owner_gate_receipt(
+            repo=REPO,
+            pr_number=4445,
+            run=2,
+            head_sha=SHA_1,
+            status="auto_bypassed",
+            env={sig_mod.REQUIRE_SIGNING_ENV: "1"},
+        )
+
+    priv, pub_pem = _generate_ed25519_keypair(tmp_path)
+    sig_hex = sig_mod.maybe_sign_owner_gate_receipt(
+        repo=REPO,
+        pr_number=4445,
+        run=2,
+        head_sha=SHA_1,
+        status="auto_bypassed",
+        diff_fingerprint=FP_1,
+        env={sig_mod.SIGNING_KEY_PATH_ENV: str(priv), sig_mod.REQUIRE_SIGNING_ENV: "1"},
+    )
+    assert sig_hex is not None
+    assert sig_mod.verify_owner_gate_receipt_signature(
+        repo=REPO,
+        pr_number=4445,
+        run=2,
+        head_sha=SHA_1,
+        status="auto_bypassed",
+        signature_hex=sig_hex,
+        diff_fingerprint=FP_1,
+        public_key_pem=pub_pem,
+    )
+
+
+def test_canonical_payload_matches_amba_verifier_byte_for_byte() -> None:
+    payload = sig_mod.canonical_owner_gate_receipt_payload(
+        repo="  OAHCOM/AiMemoryBrainArchitecture  ",
+        pr_number=4447,
+        run=1,
+        head_sha="A" * 40,
+        status="PASSED",
+        diff_fingerprint=FP_1.upper(),
+    )
+    expected = (
+        "aimba-owner-gate-receipt-v1\n"
+        "repo=oahcom/aimemorybrainarchitecture\n"
+        "pr=4447\n"
+        "run=1/2\n"
+        f"head={'a' * 40}\n"
+        "status=passed\n"
+        f"fp={FP_1}"
+    ).encode("utf-8")
+    assert payload == expected
+
+    payload_no_fp = sig_mod.canonical_owner_gate_receipt_payload(
+        repo=REPO,
+        pr_number=4447,
+        run=2,
+        head_sha=SHA_1,
+        status="auto_bypassed",
+        diff_fingerprint=None,
+    )
+    assert payload_no_fp.endswith(b"\nfp=")
+
+    with pytest.raises(ValueError, match="Invalid repo"):
+        sig_mod.canonical_owner_gate_receipt_payload(
+            repo="oahcom/repo\npr=1",
+            pr_number=4447,
+            run=1,
+            head_sha=SHA_1,
+            status="passed",
+        )
+
+
+def test_verify_returns_false_on_malformed_pubkey(tmp_path: Path) -> None:
+    priv, _ = _generate_ed25519_keypair(tmp_path)
+    sig_hex = sig_mod.sign_owner_gate_receipt(
+        repo=REPO, pr_number=4445, run=1, head_sha=SHA_1, status="passed", private_key_path=priv,
+    )
+    assert sig_hex is not None
+    assert not sig_mod.verify_owner_gate_receipt_signature(
+        repo=REPO, pr_number=4445, run=1, head_sha=SHA_1, status="passed",
+        signature_hex=sig_hex, public_key_pem="not-a-valid-key",
+    )
+    assert not sig_mod.verify_owner_gate_receipt_signature(
+        repo=REPO, pr_number=4445, run=1, head_sha=SHA_1, status="passed",
+        signature_hex=sig_hex,
+        public_key_pem="-----BEGIN PUBLIC KEY-----\ncorrupt\n-----END PUBLIC KEY-----\n",
+    )

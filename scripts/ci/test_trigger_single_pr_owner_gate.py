@@ -124,3 +124,57 @@ def test_legacy_polling_disabled_via_env_short_circuits_scan(monkeypatch: pytest
         list_prs_fn=lambda r, b: (_ for _ in ()).throw(AssertionError("list_prs_fn must not run when polling disabled")),
     )
     assert actions == []
+
+
+@pytest.mark.parametrize("pr_state", ["CLOSED", "MERGED", "", None])
+def test_single_pr_trigger_fails_closed_on_non_open_or_missing_state(tmp_path: Path, pr_state: str | None) -> None:
+    pr_payload = _make_pr(4445, SHA_1)
+    if pr_state is None:
+        pr_payload.pop("state")
+    else:
+        pr_payload["state"] = pr_state
+    res = trig_mod.trigger_single_pr_owner_gate(
+        repo=REPO,
+        pr_number=4445,
+        head_sha=SHA_1,
+        lock_dir=tmp_path / "locks",
+        fetch_pr_fn=lambda r, n: pr_payload,
+        get_comments_fn=lambda r, n: (_ for _ in ()).throw(AssertionError("must not fetch comments for non-open PR")),
+    )
+    assert res["status"] == "skipped_not_open"
+    assert res["deduped"] is False
+
+
+@pytest.mark.parametrize("base_ref,is_draft", [("main", False), ("release/not-a-date", False), ("release/2026-12-21", True)])
+def test_single_pr_trigger_skips_ineligible_base_or_draft(tmp_path: Path, base_ref: str, is_draft: bool) -> None:
+    pr_payload = _make_pr(4445, SHA_1, is_draft=is_draft)
+    pr_payload["baseRefName"] = base_ref
+    res = trig_mod.trigger_single_pr_owner_gate(
+        repo=REPO,
+        pr_number=4445,
+        head_sha=SHA_1,
+        lock_dir=tmp_path / "locks",
+        fetch_pr_fn=lambda r, n: pr_payload,
+        get_comments_fn=lambda r, n: (_ for _ in ()).throw(AssertionError("must not fetch comments for ineligible PR")),
+    )
+    assert res["status"] == "ineligible_pr"
+    assert res["deduped"] is False
+
+
+@pytest.mark.parametrize(
+    "repo,pr_number,head_sha",
+    [
+        ("bad repo", 1, SHA_1),
+        (REPO, 0, SHA_1),
+        (REPO, True, SHA_1),
+        (REPO, 1, "not-a-sha"),
+    ],
+)
+def test_single_pr_trigger_rejects_invalid_inputs(tmp_path: Path, repo: str, pr_number: int, head_sha: str) -> None:
+    with pytest.raises(ValueError):
+        trig_mod.trigger_single_pr_owner_gate(
+            repo=repo,
+            pr_number=pr_number,
+            head_sha=head_sha,
+            lock_dir=tmp_path / "locks",
+        )
