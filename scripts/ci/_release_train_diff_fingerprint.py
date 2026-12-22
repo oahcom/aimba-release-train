@@ -45,11 +45,13 @@ _GIT_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _FP_DOMAIN_PREFIX = b"aimba-pr-diff-fingerprint-v1\n"
 MAX_OWNER_GATE_RUNS = 2
+_SIG_HEX_RE = re.compile(r"^[0-9a-f]{128}$")
 RECEIPT_RE = re.compile(
     r"(?m)^[ \t]*<!--\s*aimba-owner-gate:\s*run=(?P<run>[12])/2\s+"
     r"head=(?P<head>[0-9a-fA-F]{40})\s+"
     r"status=(?P<status>passed|changes_requested|auto_bypassed)"
-    r"(?:\s+fp=(?P<fp>[0-9a-fA-F]{16,64}))?\s*-->[ \t]*$"
+    r"(?:\s+fp=(?P<fp>[0-9a-fA-F]{16,64}))?"
+    r"(?:\s+sig=(?P<sig>[0-9a-fA-F]{128}))?\s*-->[ \t]*$"
 )
 
 
@@ -700,8 +702,9 @@ def format_owner_gate_receipt(
     status: str,
     *,
     diff_fingerprint: str | None = None,
+    signature: str | None = None,
 ) -> str:
-    """Format an HTML comment owner-gate receipt, optionally embedding `fp=<hex>`."""
+    """Format an HTML comment owner-gate receipt, optionally embedding `fp=<hex>` and `sig=<128-hex>`."""
     norm_head = head_sha.strip().lower()
     if not _HEX40_RE.fullmatch(norm_head):
         raise ValueError(f"Invalid 40-hex head_sha: {head_sha!r}")
@@ -715,7 +718,13 @@ def format_owner_gate_receipt(
         if not norm_fp:
             raise ValueError(f"Invalid diff_fingerprint: {diff_fingerprint!r}")
         fp_part = f" fp={norm_fp}"
-    return f"<!-- aimba-owner-gate: run={run}/2 head={norm_head} status={status}{fp_part} -->"
+    sig_part = ""
+    if signature is not None and str(signature).strip():
+        norm_sig = str(signature).strip().lower()
+        if not _SIG_HEX_RE.fullmatch(norm_sig):
+            raise ValueError(f"Invalid 128-hex receipt signature: {signature!r}")
+        sig_part = f" sig={norm_sig}"
+    return f"<!-- aimba-owner-gate: run={run}/2 head={norm_head} status={status}{fp_part}{sig_part} -->"
 
 
 def build_owner_gate_receipt_comment(
@@ -725,9 +734,12 @@ def build_owner_gate_receipt_comment(
     summary: str,
     *,
     diff_fingerprint: str | None = None,
+    signature: str | None = None,
 ) -> str:
     """Render full owner-gate PR comment body with structured receipt header."""
-    receipt = format_owner_gate_receipt(run, head_sha, status, diff_fingerprint=diff_fingerprint)
+    receipt = format_owner_gate_receipt(
+        run, head_sha, status, diff_fingerprint=diff_fingerprint, signature=signature
+    )
     titles = {
         "passed": f"### AIMBA Owner Gate — Passed (Run {run}/{MAX_OWNER_GATE_RUNS})",
         "changes_requested": f"### AIMBA Owner Gate — Changes Requested (Run {run}/{MAX_OWNER_GATE_RUNS})",
@@ -760,6 +772,7 @@ def parse_trusted_receipts(
                     author=_comment_author_login(comment),
                     comment_index=idx,
                     fp=(m.group("fp") or "").lower(),
+                    sig=(m.group("sig") or "").lower(),
                 )
             )
     return receipts
