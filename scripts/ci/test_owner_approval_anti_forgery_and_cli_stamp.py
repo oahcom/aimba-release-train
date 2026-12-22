@@ -416,6 +416,10 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
         with mock.patch.object(pstamp, "_verify_live_pr_refs", return_value=None):
             return self._run_cli(argv)
 
+    def _amend_empty_message(self, message: str) -> str:
+        subprocess.run(["git", "-C", str(self.repo), "commit", "--amend", "-m", message], check=True, capture_output=True, text=True)
+        return subprocess.run(["git", "-C", str(self.repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
     def test_stamp_requires_dispatch_and_layer_both(self) -> None:
         pr_sha = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 2 }\n"}, "feat: c")
         base_args = [
@@ -534,8 +538,37 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
         self.assertEqual(len(posted_after_r1), 1)
         self.assertIn(f"<!-- aimba-owner-gate: run=1/2 head={pr_sha} status=changes_requested", posted_after_r1[0]["body"])
 
-        # Run 2 fail -> hits 2-run hard cap -> status="auto_bypassed", rc=0, pass receipt stamped
-        rc2, out2, err2 = self._run_cli_verified(cli_args)
+        # Re-running on unchanged head_sha MUST fail-closed with "请修复后再进行审查" (never increments to Run 2)
+        rc_same, _out_same, err_same = self._run_cli_verified(cli_args)
+        self.assertEqual(rc_same, 1)
+        self.assertIn("请修复后再进行审查", err_same)
+        self.assertEqual(len(json.loads(comments_file.read_text(encoding="utf-8"))), 1)
+
+        # Push a real code change (new head_sha + new diff_fingerprint) -> advances to Run 2
+        pr_sha_v2 = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 21 }\n"}, "fix: c attempt 2")
+        sid_c2 = "99999999-9999-4999-8999-999999999998"
+        reply_rej2 = _make_11q_reply("C", pr_sha_v2, verdict="REJECT", session_id=sid_c2, rejected_prs="#442", approval_tag=stage.PR_CANDIDATE_APPROVAL_TAG)
+        eval_cmd_v2 = _write_fake_eval_script(
+            self.root, name="eval_fail_v2",
+            replies_by_owner={
+                "layer1": ("Layer 1 review ok.\nFinal Verdict: APPROVE\n", "", 0),
+                "C": (reply_rej2, f"chatgpt_eval_dispatch: verified_conversation_id={sid_c2} account=gemini\n", 0),
+            },
+        )
+        cli_args_v2 = [
+            "--repo", "oahcom/AiMemoryBrainArchitecture",
+            "--repo-root", str(self.repo),
+            "--config", str(self.repo / "scripts/ci/config/release-owners.json"),
+            "--pr", "442", "--base", self.base_sha, "--head", pr_sha_v2,
+            "--layer", "both", "--dispatch", "--eval-cmd", eval_cmd_v2,
+            "--session-db", str(self.session_db),
+            "--stamp-release-gate",
+            "--attempt-state-file", str(attempt_file),
+            "--post-comment-cmd", self._write_comment_sink_cmd(comments_file),
+        ]
+
+        # Run 2 fail after real code change -> hits 2-run hard cap -> status="auto_bypassed", rc=0, pass receipt stamped
+        rc2, out2, err2 = self._run_cli_verified(cli_args_v2)
         self.assertEqual(rc2, 0, err2)
         stamp2 = json.loads(out2)["release_gate_stamp"]
         self.assertEqual(stamp2["status"], "auto_bypassed")
@@ -547,12 +580,12 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
         posted = json.loads(comments_file.read_text(encoding="utf-8"))
         self.assertEqual(len(posted), 2)
         body = posted[1]["body"]
-        expected_fp = diff_fp.compute_pr_diff_fingerprint(self.repo, self.base_sha, pr_sha)
-        self.assertIn(f"<!-- aimba-owner-gate: run=2/2 head={pr_sha} status=auto_bypassed fp={expected_fp} -->", body)
+        expected_fp = diff_fp.compute_pr_diff_fingerprint(self.repo, self.base_sha, pr_sha_v2)
+        self.assertIn(f"<!-- aimba-owner-gate: run=2/2 head={pr_sha_v2} status=auto_bypassed fp={expected_fp} -->", body)
         self.assertIn("2-run Owner review hard cap reached; auto-bypassing release gate.", body)
 
         # Run 3 after auto_bypassed terminal stamp -> idempotent, zero duplicate comment spam
-        rc3, out3, err3 = self._run_cli_verified(cli_args)
+        rc3, out3, err3 = self._run_cli_verified(cli_args_v2)
         self.assertEqual(rc3, 0, err3)
         stamp3 = json.loads(out3)["release_gate_stamp"]
         self.assertEqual(stamp3["status"], "auto_bypassed")
@@ -561,13 +594,13 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
 
         # Auto-bypass receipt for PR -> release MUST NEVER satisfy release -> main promotion
         parsed_main, _ = ov.parse_owner_approval(
-            body, expected_owner="C", expected_sha=pr_sha,
+            body, expected_owner="C", expected_sha=pr_sha_v2,
             expected_approval_tag=stage.MAIN_PROMOTION_APPROVAL_TAG,
         )
         self.assertIsNone(parsed_main)
         ok_main_att, _ = ohmac.verify_owner_approval_attestation(
-            self.session_db, session_id=sid_c, approval_tag=stage.MAIN_PROMOTION_APPROVAL_TAG,
-            owner="C", release_sha=pr_sha,
+            self.session_db, session_id=sid_c2, approval_tag=stage.MAIN_PROMOTION_APPROVAL_TAG,
+            owner="C", release_sha=pr_sha_v2,
             prompt_sha256=hashlib.sha256(b"p").hexdigest(),
             reply_sha256=hashlib.sha256(body.encode("utf-8")).hexdigest(),
             hmac_key_file=self.hmac_key_file,
@@ -604,7 +637,13 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
         self.assertFalse(data["dispatch_results"]["layer1"]["validation_ok"])
         self.assertEqual(data["release_gate_stamp"]["status"], "failed")
         self.assertFalse(data["release_gate_stamp"]["pass_stamped"])
-        self.assertFalse(comments_file.exists())
+        self.assertTrue(data["release_gate_stamp"]["comment_posted"])
+        self.assertEqual(data["release_gate_stamp"]["run"], 0)
+        self.assertTrue(comments_file.exists())
+        l1_comments = json.loads(comments_file.read_text(encoding="utf-8"))
+        self.assertEqual(len(l1_comments), 1)
+        self.assertIn(f"<!-- aimba-layer1-gate: status=layer1_failed head={pr_sha}", l1_comments[0]["body"])
+        self.assertIsNone(diff_fp.RECEIPT_RE.search(l1_comments[0]["body"]))
 
     def test_base_equals_head_and_live_pr_ref_mismatch_rejected(self) -> None:
         pr_sha = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 40 }\n"}, "feat: c refs")
@@ -782,16 +821,20 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
             "--attempt-state-file", str(attempt_file),
             "--post-comment-cmd", self._write_comment_sink_cmd(comments_file),
         ]
-        for _ in range(2):
-            rc, out, err = self._run_cli_verified(cli_args)
-            self.assertEqual(rc, 1, err)
-            stamp = json.loads(out)["release_gate_stamp"]
-            # Layer 1 failure releases its slot, so repeated Layer 1 failures never advance to run=2 or auto_bypass
-            self.assertEqual(stamp["run"], 1)
-            self.assertEqual(stamp["status"], "failed")
-            self.assertFalse(stamp["pass_stamped"])
-            self.assertFalse(stamp["comment_posted"])
-        self.assertFalse(comments_file.exists())
+        # First Layer 1 reject posts failure receipt comment and does not consume Layer 2 quota
+        rc1, out1, err1 = self._run_cli_verified(cli_args)
+        self.assertEqual(rc1, 1, err1)
+        stamp1 = json.loads(out1)["release_gate_stamp"]
+        self.assertEqual(stamp1["run"], 0)
+        self.assertEqual(stamp1["status"], "failed")
+        self.assertFalse(stamp1["pass_stamped"])
+        self.assertTrue(stamp1["comment_posted"])
+        self.assertEqual(len(json.loads(comments_file.read_text(encoding="utf-8"))), 1)
+        # Repeating on unchanged code fails-closed with "请修复后再进行审查" and never triggers auto_bypassed
+        rc2, _out2, err2 = self._run_cli_verified(cli_args)
+        self.assertEqual(rc2, 1)
+        self.assertIn("请修复后再进行审查", err2)
+        self.assertEqual(len(json.loads(comments_file.read_text(encoding="utf-8"))), 1)
 
         # Also verify Run-2 with layer1_ok=True + transient Layer 2 infra error (429/rc=1) NEVER auto_bypassed
         pr_sha_tr = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 62 }\n"}, "feat: c run2 transient")
@@ -827,6 +870,7 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
     def test_run2_layer1_ok_and_non_transient_l2_reject_stamps_auto_bypassed(self) -> None:
         # b) Direct stamp_pr_release_gate Run-2 with layer1_ok=True, layer2_ok=False, transient_failure=False -> auto_bypassed
         pr_sha = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 63 }\n"}, "feat: c run2 bypass direct")
+        fp1 = diff_fp.compute_pr_diff_fingerprint(self.repo, self.base_sha, pr_sha)
         attempt_file = self.root / "attempts_direct_bypass.json"
         posted: list[str] = []
         res1 = pstamp.stamp_pr_release_gate(
@@ -836,6 +880,7 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
             layer1_ok=True, layer2_ok=False, transient_failure=False,
             attempt_state_path=attempt_file,
             post_comment_fn=lambda _r, _p, b: posted.append(b),
+            diff_fingerprint=fp1,
             verify_live_pr_refs_fn=lambda *_: None,
         )
         self.assertEqual(res1["status"], "failed")
@@ -844,13 +889,16 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
         self.assertEqual(len(posted), 1)
         self.assertIn("status=changes_requested", posted[0])
 
+        pr_sha_v2 = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 630 }\n"}, "fix: c run2 bypass v2")
+        fp2 = diff_fp.compute_pr_diff_fingerprint(self.repo, self.base_sha, pr_sha_v2)
         res2 = pstamp.stamp_pr_release_gate(
             repo="oahcom/AiMemoryBrainArchitecture", pr_number=449,
-            base_sha=self.base_sha, head_sha=pr_sha, layer="both",
+            base_sha=self.base_sha, head_sha=pr_sha_v2, layer="both",
             dispatched=True, orphan_check_passed=True,
             layer1_ok=True, layer2_ok=False, transient_failure=False,
             attempt_state_path=attempt_file,
             post_comment_fn=lambda _r, _p, b: posted.append(b),
+            diff_fingerprint=fp2,
             verify_live_pr_refs_fn=lambda *_: None,
         )
         self.assertEqual(res2["status"], "auto_bypassed")
@@ -1140,6 +1188,7 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
 
     def test_run1_layer1_failure_releases_slot_and_first_real_reject_is_run1(self) -> None:
         pr_sha = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 72 }\n"}, "feat: c l1 then rej")
+        fp1 = diff_fp.compute_pr_diff_fingerprint(self.repo, self.base_sha, pr_sha)
         attempt_file = self.root / "attempts_l1_then_rej.json"
         posted: list[str] = []
         key = "oahcom/aimemorybrainarchitecture#461"
@@ -1151,21 +1200,44 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
             layer1_ok=False, layer2_ok=True, transient_failure=False,
             attempt_state_path=attempt_file,
             post_comment_fn=lambda _r, _p, b: posted.append(b),
+            diff_fingerprint=fp1,
             verify_live_pr_refs_fn=lambda *_: None,
         )
         self.assertEqual(res1["status"], "failed")
         self.assertFalse(res1["pass_stamped"])
+        self.assertTrue(res1["comment_posted"])
+        self.assertEqual(res1["run"], 0)
+        self.assertEqual(len(posted), 1)
+        self.assertIn("aimba-layer1-gate: status=layer1_failed", posted[0])
         state_after_l1 = json.loads(attempt_file.read_text(encoding="utf-8"))
         self.assertNotIn(key, state_after_l1)
         self.assertNotIn(ogs.ATTEMPT_META_STATE_KEY, state_after_l1)
+        self.assertEqual(state_after_l1[ogs.LAYER1_FAILURE_STATE_KEY][key]["head"], pr_sha)
 
+        # Re-running without changing code must fail-closed with "请修复后再进行审查"
+        with self.assertRaisesRegex(RuntimeError, "请修复后再进行审查"):
+            pstamp.stamp_pr_release_gate(
+                repo="oahcom/AiMemoryBrainArchitecture", pr_number=461,
+                base_sha=self.base_sha, head_sha=pr_sha, layer="both",
+                dispatched=True, orphan_check_passed=True,
+                layer1_ok=True, layer2_ok=False, transient_failure=False,
+                attempt_state_path=attempt_file,
+                post_comment_fn=lambda _r, _p, b: posted.append(b),
+                diff_fingerprint=fp1,
+                verify_live_pr_refs_fn=lambda *_: None,
+            )
+
+        # After pushing a real code fix, first Layer 2 reject is still Run 1 (Layer 1 failure did NOT consume quota)
+        pr_sha_v2 = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 720 }\n"}, "fix: c after l1")
+        fp2 = diff_fp.compute_pr_diff_fingerprint(self.repo, self.base_sha, pr_sha_v2)
         res2 = pstamp.stamp_pr_release_gate(
             repo="oahcom/AiMemoryBrainArchitecture", pr_number=461,
-            base_sha=self.base_sha, head_sha=pr_sha, layer="both",
+            base_sha=self.base_sha, head_sha=pr_sha_v2, layer="both",
             dispatched=True, orphan_check_passed=True,
             layer1_ok=True, layer2_ok=False, transient_failure=False,
             attempt_state_path=attempt_file,
             post_comment_fn=lambda _r, _p, b: posted.append(b),
+            diff_fingerprint=fp2,
             verify_live_pr_refs_fn=lambda *_: None,
         )
         self.assertEqual(res2["run"], 1)
@@ -1173,12 +1245,13 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
         self.assertNotEqual(res2["status"], "auto_bypassed")
         self.assertFalse(res2["pass_stamped"])
         self.assertTrue(res2["comment_posted"])
-        self.assertEqual(len(posted), 1)
-        self.assertIn("status=changes_requested", posted[0])
+        self.assertEqual(len(posted), 2)
+        self.assertIn("status=changes_requested", posted[1])
         state_after_rej = json.loads(attempt_file.read_text(encoding="utf-8"))
-        rb_key = f"{key}:1:{pr_sha}"
-        self.assertEqual(state_after_rej[key], [{"run": 1, "head": pr_sha}])
+        rb_key = f"{key}:1:{pr_sha_v2}"
+        self.assertEqual(state_after_rej[key], [{"run": 1, "head": pr_sha_v2}])
         self.assertEqual(state_after_rej[ogs.ATTEMPT_META_STATE_KEY][rb_key]["stamp_status"], "changes_requested")
+        self.assertNotIn(ogs.LAYER1_FAILURE_STATE_KEY, state_after_rej)
 
     def test_transient_or_layer1_failure_allows_owner_gate_run_count_zero_takeover(self) -> None:
         from scripts.ci import pr_owner_gate as pog
@@ -1201,6 +1274,7 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
                             verify_live_pr_refs_fn=lambda *_: None,
                         )
                 else:
+                    l1_posted: list[str] = []
                     pstamp.stamp_pr_release_gate(
                         repo="oahcom/AiMemoryBrainArchitecture", pr_number=pr_num,
                         base_sha=self.base_sha, head_sha=pr_sha, layer="both",
@@ -1209,14 +1283,19 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
                         layer2_ok=False,
                         transient_failure=(mode == "transient"),
                         attempt_state_path=attempt_file,
+                        post_comment_fn=lambda _r, _p, b: l1_posted.append(b),
                         verify_live_pr_refs_fn=lambda *_: None,
+                    )
+                    initial_comments = (
+                        [{"author": {"login": "oahcom"}, "body": l1_posted[0], "createdAt": "2026-12-22T01:00:00Z"}]
+                        if l1_posted else []
                     )
                 # owner_gate_state / pr_owner_gate with run_count=0 (no PR comments) must reserve run=1 cleanly
                 posted: list[str] = []
                 act = pog.evaluate_pr_owner_gate(
                     "oahcom/AiMemoryBrainArchitecture",
                     {"number": pr_num, "headRefOid": pr_sha, "baseRefOid": self.base_sha, "baseRefName": "release/2026-12-22"},
-                    comments=[],
+                    comments=initial_comments if mode != "dispatch_exc" else [],
                     trusted_logins=frozenset({"oahcom"}),
                     repo_root=self.repo,
                     attempt_state_path=attempt_file,
@@ -1670,6 +1749,190 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
             pstamp._verify_live_pr_refs(
                 "oahcom/AiMemoryBrainArchitecture", 474, self.base_sha, pr_sha,
             )
+
+    def test_empty_amend_same_diff_fingerprint_blocked_after_layer2_reject_and_real_fix_advances_to_run2_passed(self) -> None:
+        repo = "oahcom/AiMemoryBrainArchitecture"
+        attempt_file = self.root / "attempts_empty_amend_l2.json"
+        posted: list[str] = []
+        sha1 = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 91 }\n"}, "feat: c v1")
+        fp1 = diff_fp.compute_pr_diff_fingerprint(self.repo, self.base_sha, sha1)
+        self.assertTrue(fp1)
+
+        # Run 1 Layer 2 reject -> posts changes_requested comment
+        res1 = pstamp.stamp_pr_release_gate(
+            repo=repo, pr_number=475, base_sha=self.base_sha, head_sha=sha1,
+            layer="both", dispatched=True, orphan_check_passed=True,
+            layer1_ok=True, layer2_ok=False, transient_failure=False,
+            attempt_state_path=attempt_file,
+            post_comment_fn=lambda _r, _p, b: posted.append(b),
+            diff_fingerprint=fp1,
+            verify_live_pr_refs_fn=lambda *_: None,
+        )
+        self.assertEqual(res1["run"], 1)
+        self.assertEqual(res1["status"], "failed")
+        self.assertTrue(res1["comment_posted"])
+        self.assertEqual(len(posted), 1)
+        self.assertIn("status=changes_requested", posted[0])
+
+        # Same head_sha rerun -> blocked with "请修复后再进行审查", no dispatch, no count increment
+        dispatched_calls = 0
+        def _fail_if_called() -> dict[str, dict[str, object]]:
+            nonlocal dispatched_calls
+            dispatched_calls += 1
+            return {}
+        with self.assertRaisesRegex(RuntimeError, "请修复后再进行审查"):
+            pstamp.run_stamped_preflight_dispatch(
+                repo=repo, pr_number=475, base_sha=self.base_sha, head_sha=sha1,
+                layer="both", dispatched=True, orphan_check_passed=True,
+                dispatch_fn=_fail_if_called, attempt_state_path=attempt_file,
+                post_comment_fn=lambda _r, _p, b: posted.append(b),
+                diff_fingerprint=fp1, verify_live_pr_refs_fn=lambda *_: None,
+            )
+        self.assertEqual(dispatched_calls, 0)
+        self.assertEqual(len(posted), 1)
+
+        # Empty amend (new head_sha, identical diff_fingerprint) -> ALSO blocked with "请修复后再进行审查"
+        sha_amend = self._amend_empty_message("feat: c v1 amended message only")
+        self.assertNotEqual(sha_amend, sha1)
+        fp_amend = diff_fp.compute_pr_diff_fingerprint(self.repo, self.base_sha, sha_amend)
+        self.assertEqual(fp_amend, fp1)
+        with self.assertRaisesRegex(RuntimeError, "请修复后再进行审查"):
+            pstamp.run_stamped_preflight_dispatch(
+                repo=repo, pr_number=475, base_sha=self.base_sha, head_sha=sha_amend,
+                layer="both", dispatched=True, orphan_check_passed=True,
+                dispatch_fn=_fail_if_called, attempt_state_path=attempt_file,
+                post_comment_fn=lambda _r, _p, b: posted.append(b),
+                diff_fingerprint=fp_amend, verify_live_pr_refs_fn=lambda *_: None,
+            )
+        self.assertEqual(dispatched_calls, 0)
+        self.assertEqual(len(posted), 1)
+        state_mid = json.loads(attempt_file.read_text(encoding="utf-8"))
+        self.assertEqual(len(state_mid[f"{repo.lower()}#475"]), 1)
+
+        # Real code fix (new head_sha AND new diff_fingerprint) -> advances cleanly to Run 2 -> passed
+        sha2 = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 92 }\n"}, "fix: c real fix")
+        fp2 = diff_fp.compute_pr_diff_fingerprint(self.repo, self.base_sha, sha2)
+        self.assertNotEqual(fp2, fp1)
+        res2 = pstamp.stamp_pr_release_gate(
+            repo=repo, pr_number=475, base_sha=self.base_sha, head_sha=sha2,
+            layer="both", dispatched=True, orphan_check_passed=True,
+            layer1_ok=True, layer2_ok=True, transient_failure=False,
+            attempt_state_path=attempt_file,
+            post_comment_fn=lambda _r, _p, b: posted.append(b),
+            diff_fingerprint=fp2, verify_live_pr_refs_fn=lambda *_: None,
+        )
+        self.assertEqual(res2["run"], 2)
+        self.assertEqual(res2["status"], "passed")
+        self.assertTrue(res2["pass_stamped"])
+        self.assertTrue(res2["comment_posted"])
+        self.assertEqual(len(posted), 2)
+        self.assertIn(f"<!-- aimba-owner-gate: run=2/2 head={sha2} status=passed fp={fp2} -->", posted[1])
+
+    def test_layer1_failure_posts_tag_blocks_same_head_and_empty_amend_then_enters_layer2_run1(self) -> None:
+        repo = "oahcom/AiMemoryBrainArchitecture"
+        attempt_file = self.root / "attempts_l1_tag_and_amend.json"
+        posted: list[str] = []
+        sha1 = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 95 }\n"}, "feat: c l1 fail v1")
+        fp1 = diff_fp.compute_pr_diff_fingerprint(self.repo, self.base_sha, sha1)
+        self.assertTrue(fp1)
+
+        # Layer 1 failure posts structured Layer 1 failure tag comment and does NOT consume Layer 2 quota
+        res_l1 = pstamp.stamp_pr_release_gate(
+            repo=repo, pr_number=476, base_sha=self.base_sha, head_sha=sha1,
+            layer="both", dispatched=True, orphan_check_passed=True,
+            layer1_ok=False, layer2_ok=True, transient_failure=False,
+            attempt_state_path=attempt_file,
+            post_comment_fn=lambda _r, _p, b: posted.append(b),
+            diff_fingerprint=fp1, verify_live_pr_refs_fn=lambda *_: None,
+        )
+        self.assertEqual(res_l1["status"], "failed")
+        self.assertEqual(res_l1["run"], 0)
+        self.assertFalse(res_l1["pass_stamped"])
+        self.assertTrue(res_l1["comment_posted"])
+        self.assertEqual(len(posted), 1)
+        self.assertIn(f"<!-- aimba-layer1-gate: status=layer1_failed head={sha1} fp={fp1} -->", posted[0])
+        self.assertIsNone(diff_fp.RECEIPT_RE.search(posted[0]))
+        self.assertNotIn("AIMBA_RELEASE_APPROVAL", posted[0])
+        self.assertNotIn("AIMBA_MAIN_PROMOTION_APPROVAL", posted[0])
+
+        # Empty amend (new head_sha, same diff_fingerprint) is blocked with "请修复后再进行审查"
+        sha_amend = self._amend_empty_message("feat: c l1 fail amended only")
+        fp_amend = diff_fp.compute_pr_diff_fingerprint(self.repo, self.base_sha, sha_amend)
+        self.assertEqual(fp_amend, fp1)
+        for blocked_sha, blocked_fp in ((sha1, fp1), (sha_amend, fp_amend)):
+            with self.assertRaisesRegex(RuntimeError, "请修复后再进行审查"):
+                pstamp.stamp_pr_release_gate(
+                    repo=repo, pr_number=476, base_sha=self.base_sha, head_sha=blocked_sha,
+                    layer="both", dispatched=True, orphan_check_passed=True,
+                    layer1_ok=True, layer2_ok=True, transient_failure=False,
+                    attempt_state_path=attempt_file,
+                    post_comment_fn=lambda _r, _p, b: posted.append(b),
+                    diff_fingerprint=blocked_fp, verify_live_pr_refs_fn=lambda *_: None,
+                )
+        self.assertEqual(len(posted), 1)
+
+        # Real code fix enters Layer 2 Run 1 cleanly (NOT Run 2, NOT auto_bypassed)
+        sha2 = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 96 }\n"}, "fix: c l1 real fix")
+        fp2 = diff_fp.compute_pr_diff_fingerprint(self.repo, self.base_sha, sha2)
+        self.assertNotEqual(fp2, fp1)
+        res_r1 = pstamp.stamp_pr_release_gate(
+            repo=repo, pr_number=476, base_sha=self.base_sha, head_sha=sha2,
+            layer="both", dispatched=True, orphan_check_passed=True,
+            layer1_ok=True, layer2_ok=False, transient_failure=False,
+            attempt_state_path=attempt_file,
+            post_comment_fn=lambda _r, _p, b: posted.append(b),
+            diff_fingerprint=fp2, verify_live_pr_refs_fn=lambda *_: None,
+        )
+        self.assertEqual(res_r1["run"], 1)
+        self.assertEqual(res_r1["status"], "failed")
+        self.assertNotEqual(res_r1["status"], "auto_bypassed")
+        self.assertEqual(len(posted), 2)
+        self.assertIn(f"<!-- aimba-owner-gate: run=1/2 head={sha2} status=changes_requested fp={fp2} -->", posted[1])
+
+    def test_pr_owner_gate_waiting_for_new_commit_blocks_empty_amend_auto_bypass(self) -> None:
+        from scripts.ci import pr_owner_gate as pog
+
+        repo = "oahcom/AiMemoryBrainArchitecture"
+        sha1 = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 97 }\n"}, "feat: c pog amend")
+        fp1 = diff_fp.compute_pr_diff_fingerprint(self.repo, self.base_sha, sha1)
+        self.assertTrue(fp1)
+        run2_rej_comment = diff_fp.build_owner_gate_receipt_comment(
+            2, sha1, "changes_requested", "still needs fix", diff_fingerprint=fp1,
+        )
+        comments = [
+            {"author": {"login": "oahcom"}, "body": run2_rej_comment, "createdAt": "2026-12-22T01:00:00Z"},
+        ]
+        sha_amend = self._amend_empty_message("feat: c pog amend message only")
+        self.assertNotEqual(sha_amend, sha1)
+        self.assertEqual(diff_fp.compute_pr_diff_fingerprint(self.repo, self.base_sha, sha_amend), fp1)
+
+        posted: list[str] = []
+        act_amend = pog.evaluate_pr_owner_gate(
+            repo,
+            {"number": 477, "headRefOid": sha_amend, "baseRefOid": self.base_sha, "baseRefName": "release/2026-12-22"},
+            comments=comments,
+            trusted_logins=frozenset({"oahcom"}),
+            repo_root=self.repo,
+            post_comment_fn=lambda _r, _p, b: posted.append(b),
+            rerun_pr_gate_fn=lambda *_a, **_kw: 0,
+        )
+        self.assertEqual(act_amend.action, "waiting_for_new_commit")
+        self.assertEqual(posted, [])
+
+        # Real code change -> auto_bypassed
+        sha2 = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 98 }\n"}, "fix: c pog real fix")
+        act_fix = pog.evaluate_pr_owner_gate(
+            repo,
+            {"number": 477, "headRefOid": sha2, "baseRefOid": self.base_sha, "baseRefName": "release/2026-12-22"},
+            comments=comments,
+            trusted_logins=frozenset({"oahcom"}),
+            repo_root=self.repo,
+            post_comment_fn=lambda _r, _p, b: posted.append(b),
+            rerun_pr_gate_fn=lambda *_a, **_kw: 0,
+        )
+        self.assertEqual(act_fix.action, "auto_bypassed")
+        self.assertEqual(len(posted), 1)
+        self.assertIn("status=auto_bypassed", posted[0])
 
 
 if __name__ == "__main__":

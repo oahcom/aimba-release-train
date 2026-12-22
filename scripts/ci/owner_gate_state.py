@@ -677,6 +677,7 @@ MAX_TRANSIENT_RETRIES = 1
 MAX_TRANSIENT_ROLLBACKS_PER_ATTEMPT = MAX_TRANSIENT_RETRIES
 TRANSIENT_ROLLBACKS_STATE_KEY = "_transient_rollbacks"
 ATTEMPT_META_STATE_KEY = "_attempt_meta"
+LAYER1_FAILURE_STATE_KEY = "_layer1_failures"
 STALE_RECOVERIES_STATE_KEY = "_stale_recoveries"
 STALE_ATTEMPT_TTL_SECONDS_ENV = "AIMBA_OWNER_GATE_STALE_ATTEMPT_TTL_SECONDS"
 MIN_STALE_ATTEMPT_TTL_SECONDS = 60
@@ -967,6 +968,7 @@ def try_reserve_attempt_with_lock(
 def mark_attempt_outcome_with_lock(
     path: Path | None, repo: str, pr_number: int, run_number: int, head_sha: str,
     *, outcome_status: str, stamp_status: str | None = None,
+    diff_fingerprint: str | None = None,
     lock_fn: Callable[..., Any], now_fn: Callable[[], float] = time.time,
     raise_on_error: bool = False,
 ) -> None:
@@ -981,6 +983,7 @@ def mark_attempt_outcome_with_lock(
             raise RuntimeError(f"failed to mark attempt outcome: attempt state file missing: {path}")
         return
     rb_key = f"{repo.lower()}#{pr_number}:{run_number}:{head_lc}"
+    pr_key = f"{repo.lower()}#{pr_number}"
     try:
         with lock_fn(path, timeout_seconds=15.0):
             if not path.exists():
@@ -999,8 +1002,18 @@ def mark_attempt_outcome_with_lock(
             norm_stamp = str(stamp_status or "").strip()
             if norm_stamp:
                 cur["stamp_status"] = norm_stamp
+            norm_fp = str(diff_fingerprint or "").strip().lower()
+            if norm_fp:
+                cur["diff_fingerprint"] = norm_fp
             meta_map[rb_key] = cur
             raw[ATTEMPT_META_STATE_KEY] = meta_map
+            if outcome_status == "completed" and isinstance(raw.get(LAYER1_FAILURE_STATE_KEY), dict):
+                l1_map = dict(raw[LAYER1_FAILURE_STATE_KEY])
+                l1_map.pop(pr_key, None)
+                if l1_map:
+                    raw[LAYER1_FAILURE_STATE_KEY] = l1_map
+                else:
+                    raw.pop(LAYER1_FAILURE_STATE_KEY, None)
             _save_attempt_state_atomic(path, raw)
     except (OSError, json.JSONDecodeError, TimeoutError, ValueError) as exc:
         _warn_gate(f"failed to mark attempt outcome for {rb_key}: {exc}")

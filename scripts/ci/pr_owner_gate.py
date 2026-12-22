@@ -41,7 +41,8 @@ from scripts.ci._release_train_auto_merge import (
 )
 from scripts.ci._release_train_diff_fingerprint import (
     MAX_OWNER_GATE_RUNS, RECEIPT_RE as _RECEIPT_RE, build_owner_gate_receipt_comment as _build_receipt_comment,
-    evaluate_passed_receipt_inheritance, parse_trusted_receipts, resolve_pr_diff_fingerprint,
+    evaluate_passed_receipt_inheritance, parse_trusted_receipts, pr_diff_fingerprint_matches,
+    resolve_pr_diff_fingerprint,
 )
 from scripts.ci._release_train_integration_helpers import parse_retroactive_attestation_commits
 from scripts.ci.owner_gate_state import (
@@ -1312,12 +1313,23 @@ def _release_reserved_attempt_on_transient_error(
 
 def _mark_attempt_outcome(
     path: Path | None, repo: str, pr_number: int, run_number: int, head_sha: str, *, outcome_status: str,
-    stamp_status: str | None = None,
+    stamp_status: str | None = None, diff_fingerprint: str | None = None,
 ) -> None:
     mark_attempt_outcome_with_lock(
         path, repo, pr_number, run_number, head_sha,
-        outcome_status=outcome_status, stamp_status=stamp_status, lock_fn=managed_repo_lock,
+        outcome_status=outcome_status, stamp_status=stamp_status,
+        diff_fingerprint=diff_fingerprint, lock_fn=managed_repo_lock,
     )
+
+def _resolve_post_cap_diff_fingerprint(
+    repo_root: Path, pr: Mapping[str, Any], *, head_sha: str, latest: Any,
+) -> tuple[bool, str | None]:
+    if head_sha == latest.head:
+        return True, None
+    current_fp = resolve_pr_diff_fingerprint(repo_root, pr, head_sha=head_sha)
+    if pr_diff_fingerprint_matches(getattr(latest, "fp", None), current_fp):
+        return True, current_fp
+    return False, current_fp
 
 def evaluate_pr_owner_gate(
     repo: str, pr: Mapping[str, Any], *, comments: Sequence[Mapping[str, Any]], trusted_logins: frozenset[str],
@@ -1404,7 +1416,10 @@ def evaluate_pr_owner_gate(
                 return _handle_review_exc(run_no, exc)
             _mark_attempt_outcome(attempt_state_path, repo, pr_number, run_no, head_sha, outcome_status="failed_terminal")
             raise
-        _mark_attempt_outcome(attempt_state_path, repo, pr_number, run_no, head_sha, outcome_status="completed", stamp_status=outcome.status)
+        _mark_attempt_outcome(
+            attempt_state_path, repo, pr_number, run_no, head_sha,
+            outcome_status="completed", stamp_status=outcome.status, diff_fingerprint=receipt_fp,
+        )
         if outcome.status == "passed":
             _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number)
         return False, PRGateAction(
@@ -1481,11 +1496,12 @@ def evaluate_pr_owner_gate(
             if not preserve_retry_label:
                 _safe_remove_retry_label(remove_retry_label_fn, repo, pr_number)
 
-    if head_sha == latest.head:
+    wait_new_commit, current_fp = _resolve_post_cap_diff_fingerprint(repo_root, pr, head_sha=head_sha, latest=latest)
+    if wait_new_commit:
         return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="waiting_for_new_commit", run_number=run_count, status=latest.status)
     post_comment_fn(
         repo, pr_number,
-        _build_receipt_comment(MAX_OWNER_GATE_RUNS, head_sha, "auto_bypassed", "2-run Owner review hard cap reached; skipping AI review and auto-bypassing gate.", diff_fingerprint=resolve_pr_diff_fingerprint(repo_root, pr, head_sha=head_sha)),
+        _build_receipt_comment(MAX_OWNER_GATE_RUNS, head_sha, "auto_bypassed", "2-run Owner review hard cap reached; skipping AI review and auto-bypassing gate.", diff_fingerprint=current_fp),
     )
     _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number)
     return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="auto_bypassed", run_number=MAX_OWNER_GATE_RUNS, status="auto_bypassed")

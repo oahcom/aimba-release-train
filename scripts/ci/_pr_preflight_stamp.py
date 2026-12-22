@@ -29,12 +29,16 @@ if __package__:
         MAX_OWNER_GATE_RUNS,
         build_owner_gate_receipt_comment,
         ensure_commits_fetched,
+        normalize_diff_fingerprint,
+        pr_diff_fingerprint_matches,
     )
     from .owner_gate_state import (
         ATTEMPT_META_STATE_KEY,
+        LAYER1_FAILURE_STATE_KEY,
         TransientOwnerReviewError,
         _entry_run_int,
         _is_pid_alive,
+        _save_attempt_state_atomic,
         default_attempt_state_path,
         is_transient_dispatch_result,
         mark_attempt_outcome_with_lock,
@@ -50,12 +54,16 @@ else:
         MAX_OWNER_GATE_RUNS,
         build_owner_gate_receipt_comment,
         ensure_commits_fetched,
+        normalize_diff_fingerprint,
+        pr_diff_fingerprint_matches,
     )
     from owner_gate_state import (
         ATTEMPT_META_STATE_KEY,
+        LAYER1_FAILURE_STATE_KEY,
         TransientOwnerReviewError,
         _entry_run_int,
         _is_pid_alive,
+        _save_attempt_state_atomic,
         default_attempt_state_path,
         is_transient_dispatch_result,
         mark_attempt_outcome_with_lock,
@@ -69,6 +77,10 @@ else:
 AUTO_BYPASS_SUMMARY = "2-run Owner review hard cap reached; auto-bypassing release gate."
 PASSED_SUMMARY = "PR preflight Layer 1 + Layer 2 checks passed (PR -> release gate)."
 CHANGES_REQUESTED_SUMMARY = "PR preflight Layer 2 Owner review requested changes (PR -> release gate)."
+LAYER1_FAILED_SUMMARY = (
+    "PR preflight Layer 1 review failed (PR -> release gate; does not consume Layer 2 2-run quota). "
+    "Please fix and push a new commit before re-running review (请修复后再进行审查)."
+)
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 _SAFE_BRANCH_REF_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
@@ -239,6 +251,90 @@ def _load_attempt_state_locked(path: Path) -> dict[str, Any]:
     return raw
 
 
+def build_layer1_failure_receipt_comment(
+    head_sha: str,
+    summary: str = LAYER1_FAILED_SUMMARY,
+    *,
+    diff_fingerprint: Optional[str] = None,
+) -> str:
+    """Build a structured Layer 1 failure PR comment isolated from Layer 2 RECEIPT_RE."""
+    norm_head = head_sha.strip().lower()
+    if not _HEX40_RE.fullmatch(norm_head):
+        raise ValueError(f"Invalid 40-hex head_sha: {head_sha!r}")
+    norm_fp = normalize_diff_fingerprint(diff_fingerprint)
+    fp_part = f" fp={norm_fp}" if norm_fp else ""
+    marker = f"<!-- aimba-layer1-gate: status=layer1_failed head={norm_head}{fp_part} -->"
+    fp_line = f"\n- Diff Fingerprint: `{norm_fp}`" if norm_fp else ""
+    detail = f"\n\n{summary.strip()}" if summary and summary.strip() else ""
+    return (
+        f"{marker}\n"
+        f"### AIMBA PR Preflight — Layer 1 Review Failed\n"
+        f"- Head: `{norm_head[:12]}`"
+        f"{fp_line}"
+        f"{detail}\n"
+    )
+
+
+def _record_layer1_failure_with_lock(
+    state_path: Path,
+    repo: str,
+    pr_number: int,
+    head_sha: str,
+    *,
+    diff_fingerprint: Optional[str] = None,
+    lock_fn: Callable[..., Any] = managed_repo_lock,
+    now_fn: Callable[[], float] = time.time,
+) -> None:
+    head_lc = head_sha.strip().lower()
+    key = f"{repo.lower()}#{pr_number}"
+    norm_fp = normalize_diff_fingerprint(diff_fingerprint)
+    with lock_fn(state_path, timeout_seconds=15.0):
+        state = _load_attempt_state_locked(state_path)
+        raw_l1 = state.get(LAYER1_FAILURE_STATE_KEY)
+        l1_map: dict[str, Any] = dict(raw_l1) if isinstance(raw_l1, dict) else {}
+        l1_map[key] = {
+            "head": head_lc,
+            "diff_fingerprint": norm_fp,
+            "failed_at": float(now_fn()),
+        }
+        state[LAYER1_FAILURE_STATE_KEY] = l1_map
+        _save_attempt_state_atomic(state_path, state)
+
+
+def _find_unchanged_failed_review(
+    entries: list[Any],
+    *,
+    key: str,
+    head_lc: str,
+    norm_fp: str,
+    meta_map: Mapping[str, Any],
+    l1_rec: Any,
+) -> Optional[tuple[str, str]]:
+    """Return (stage, prev_head) if current code is unchanged since a prior failed review."""
+    for entry in reversed(entries):
+        if not isinstance(entry, Mapping):
+            continue
+        run_no = _entry_run_int(entry.get("run"))
+        entry_head = str(entry.get("head") or "").strip().lower()
+        if run_no <= 0 or not entry_head:
+            continue
+        meta = meta_map.get(f"{key}:{run_no}:{entry_head}")
+        if not isinstance(meta, Mapping) or meta.get("status") != "completed":
+            continue
+        stamp_status = str(meta.get("stamp_status") or "").strip()
+        if stamp_status in ("passed", "auto_bypassed"):
+            continue
+        entry_fp = normalize_diff_fingerprint(meta.get("diff_fingerprint"))
+        if entry_head == head_lc or pr_diff_fingerprint_matches(entry_fp, norm_fp):
+            return "layer2", entry_head
+    if isinstance(l1_rec, Mapping):
+        prev_head = str(l1_rec.get("head") or "").strip().lower()
+        prev_fp = normalize_diff_fingerprint(l1_rec.get("diff_fingerprint"))
+        if (prev_head and prev_head == head_lc) or pr_diff_fingerprint_matches(prev_fp, norm_fp):
+            return "layer1", prev_head or head_lc
+    return None
+
+
 def _find_terminal_stamp(
     same_head: list[Mapping[str, Any]],
     *,
@@ -312,6 +408,7 @@ def _reserve_or_find_terminal_stamp_atomic(
     repo: str,
     pr_number: int,
     head_sha: str,
+    diff_fingerprint: Optional[str] = None,
     lock_fn: Callable[..., Any] = managed_repo_lock,
     now_fn: Callable[[], float] = time.time,
     pid_fn: Callable[[], int] = os.getpid,
@@ -320,6 +417,7 @@ def _reserve_or_find_terminal_stamp_atomic(
 ) -> tuple[str, int, Optional[str]]:
     """Atomically check terminal stamp or delegate slot reservation to owner_gate_state under one lock."""
     head_lc = head_sha.strip().lower()
+    norm_fp = normalize_diff_fingerprint(diff_fingerprint)
     key = f"{repo.lower()}#{pr_number}"
 
     with lock_fn(state_path, timeout_seconds=15.0):
@@ -329,6 +427,7 @@ def _reserve_or_find_terminal_stamp_atomic(
             raise ValueError(f"invalid attempt entries for {key} in {state_path}")
         entries: list[Any] = list(raw_entries) if isinstance(raw_entries, list) else []
         meta_map: dict[str, Any] = dict(state.get(ATTEMPT_META_STATE_KEY)) if isinstance(state.get(ATTEMPT_META_STATE_KEY), dict) else {}
+        l1_map: Mapping[str, Any] = state.get(LAYER1_FAILURE_STATE_KEY) if isinstance(state.get(LAYER1_FAILURE_STATE_KEY), Mapping) else {}
 
         same_head = [
             e for e in entries
@@ -348,7 +447,26 @@ def _reserve_or_find_terminal_stamp_atomic(
         if in_flight is not None:
             target_run = in_flight[0]
         else:
-            existing_runs = {_entry_run_int(e.get("run")) for e in same_head if _entry_run_int(e.get("run")) > 0}
+            unchanged = _find_unchanged_failed_review(
+                entries,
+                key=key,
+                head_lc=head_lc,
+                norm_fp=norm_fp,
+                meta_map=meta_map,
+                l1_rec=l1_map.get(key),
+            )
+            if unchanged is not None:
+                fail_stage, prev_head = unchanged
+                raise RuntimeError(
+                    f"code unchanged since last failed review (stage={fail_stage}, head={head_lc[:12]}, "
+                    f"prev_head={prev_head[:12]}); please fix and push a new commit before re-running review "
+                    f"(请修复后再进行审查)"
+                )
+            existing_runs = {
+                _entry_run_int(e.get("run"))
+                for e in entries
+                if isinstance(e, Mapping) and _entry_run_int(e.get("run")) > 0
+            }
             next_run = max(existing_runs, default=0) + 1
             if next_run > MAX_OWNER_GATE_RUNS:
                 raise RuntimeError(
@@ -465,6 +583,7 @@ def prepare_pr_release_gate_stamp(
     orphan_check_passed: bool,
     attempt_state_path: Optional[Path] = None,
     lock_fn: Callable[..., Any] = managed_repo_lock,
+    diff_fingerprint: Optional[str] = None,
     verify_live_pr_refs_fn: Optional[Callable[[str, int, str, str], None]] = None,
 ) -> tuple[str, int, Optional[str], Path]:
     """Validate refs and atomically reserve a run slot BEFORE dispatching prompts (prevents TOCTOU/quota waste)."""
@@ -485,7 +604,8 @@ def prepare_pr_release_gate_stamp(
     verifier(repo, pr_number, norm_base, norm_head)
 
     action, run_no, existing_status = _reserve_or_find_terminal_stamp_atomic(
-        state_path, repo=repo, pr_number=pr_number, head_sha=norm_head, lock_fn=lock_fn,
+        state_path, repo=repo, pr_number=pr_number, head_sha=norm_head,
+        diff_fingerprint=diff_fingerprint, lock_fn=lock_fn,
     )
     return action, run_no, existing_status, state_path
 
@@ -507,12 +627,30 @@ def finalize_pr_release_gate_stamp(
 ) -> dict[str, Any]:
     """Finalize a reserved PR -> release stamp slot; release slot on transient or Layer 1 failure."""
     norm_head = str(head_sha or "").strip().lower()
-    if bool(transient_failure) or not bool(layer1_ok):
+    if bool(transient_failure):
         release_reserved_attempt_with_lock(
             state_path, repo, pr_number, run_no, norm_head, lock_fn=lock_fn,
         )
         return _build_stamp_result(
             status="failed", run_number=run_no, comment_posted=False, attempt_state_path=state_path,
+        )
+    if not bool(layer1_ok):
+        release_reserved_attempt_with_lock(
+            state_path, repo, pr_number, run_no, norm_head, lock_fn=lock_fn,
+        )
+        l1_body = build_layer1_failure_receipt_comment(
+            norm_head, LAYER1_FAILED_SUMMARY, diff_fingerprint=diff_fingerprint,
+        )
+        poster = _resolve_post_comment_fn(
+            post_comment_fn=post_comment_fn, post_comment_cmd=post_comment_cmd,
+            head_sha=norm_head, status="layer1_failed",
+        )
+        poster(repo, pr_number, l1_body)
+        _record_layer1_failure_with_lock(
+            state_path, repo, pr_number, norm_head, diff_fingerprint=diff_fingerprint, lock_fn=lock_fn,
+        )
+        return _build_stamp_result(
+            status="failed", run_number=0, comment_posted=True, comment_body=l1_body, attempt_state_path=state_path,
         )
     overall_ok = bool(layer1_ok) and bool(layer2_ok)
     can_auto_bypass = (not overall_ok) and (run_no >= MAX_OWNER_GATE_RUNS)
@@ -549,7 +687,8 @@ def finalize_pr_release_gate_stamp(
         raise
     mark_attempt_outcome_with_lock(
         state_path, repo, pr_number, run_no, norm_head,
-        outcome_status="completed", stamp_status=receipt_status, lock_fn=lock_fn, raise_on_error=True,
+        outcome_status="completed", stamp_status=receipt_status,
+        diff_fingerprint=diff_fingerprint, lock_fn=lock_fn, raise_on_error=True,
     )
     return _build_stamp_result(
         status=result_status, run_number=run_no, comment_posted=True, comment_body=comment_body, attempt_state_path=state_path,
@@ -581,6 +720,7 @@ def stamp_pr_release_gate(
         repo=repo, pr_number=pr_number, base_sha=base_sha, head_sha=head_sha,
         layer=layer, dispatched=dispatched, orphan_check_passed=orphan_check_passed,
         attempt_state_path=attempt_state_path, lock_fn=lock_fn,
+        diff_fingerprint=diff_fingerprint,
         verify_live_pr_refs_fn=verify_live_pr_refs_fn,
     )
     if action == "failed":
@@ -626,6 +766,7 @@ def run_stamped_preflight_dispatch(
         repo=repo, pr_number=pr_number, base_sha=base_sha, head_sha=head_sha,
         layer=layer, dispatched=dispatched, orphan_check_passed=orphan_check_passed,
         attempt_state_path=attempt_state_path, lock_fn=lock_fn,
+        diff_fingerprint=diff_fingerprint,
         verify_live_pr_refs_fn=verify_live_pr_refs_fn,
     )
     if action == "failed":
