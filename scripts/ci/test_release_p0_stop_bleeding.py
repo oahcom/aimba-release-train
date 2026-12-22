@@ -312,14 +312,14 @@ class TestFix2Fix3Fix4PromptContracts(unittest.TestCase):
         self.assertNotIn("<box>", prompt.lower())
         self.assertNotIn("<badge>", prompt.lower())
         self.assertIn("纯文本顶格输出", prompt)
-        self.assertIn("AIMBA_RELEASE_APPROVAL:", prompt)
+        self.assertIn("AIMBA_MAIN_PROMOTION_APPROVAL:", prompt)
 
     def test_fix5_prompt_omits_session_id_line_and_keeps_dispatcher_binding_notice(self) -> None:
         prompt = self._build_prompt()
         self.assertNotIn("session_id: NOT_AVAILABLE", prompt)
         self.assertIn("切勿编造 UUID", prompt)
         self.assertIn("可信调度器会自动绑定你的已校验 `session_id`", prompt)
-        tail = prompt.split("AIMBA_RELEASE_APPROVAL:\n", 1)[1]
+        tail = prompt.split("AIMBA_MAIN_PROMOTION_APPROVAL:\n", 1)[1]
         self.assertNotIn("session_id:", tail)
 
 
@@ -332,7 +332,7 @@ class TestFix4DecorativeWrapperTagParser(unittest.TestCase):
         summary: str = "Verified scripts/ci/release_approval.py invariants and fail-closed parser bounds.",
     ) -> list[str]:
         return [
-            "AIMBA_RELEASE_APPROVAL:",
+            "AIMBA_MAIN_PROMOTION_APPROVAL:",
             "owner: B",
             f"release_sha: {_SAMPLE_SHA}",
             f"verdict: {verdict}",
@@ -386,7 +386,7 @@ class TestFix4DecorativeWrapperTagParser(unittest.TestCase):
 
     def test_line_by_line_wrapped_in_escape_and_mixed_tags(self) -> None:
         lines = [
-            "<escape>AIMBA_RELEASE_APPROVAL:</escape>",
+            "<escape>AIMBA_MAIN_PROMOTION_APPROVAL:</escape>",
             "<escape>owner: B</escape>",
             f"<ESCAPE>release_sha: {_SAMPLE_SHA}</ESCAPE>",
             '<badge type="verdict">verdict: APPROVE</badge>',
@@ -407,7 +407,7 @@ class TestFix4DecorativeWrapperTagParser(unittest.TestCase):
 
     def test_line_by_line_wrapped_reject_parses_cleanly(self) -> None:
         lines = [
-            "<box>AIMBA_RELEASE_APPROVAL:</box>",
+            "<box>AIMBA_MAIN_PROMOTION_APPROVAL:</box>",
             "<escape>owner: B</escape>",
             f"<escape>release_sha: {_SAMPLE_SHA}</escape>",
             "<escape>verdict: REJECT</escape>",
@@ -481,7 +481,7 @@ class TestFix4DecorativeWrapperTagParser(unittest.TestCase):
 class TestFix5SessionIdParserContract(unittest.TestCase):
     def _block(self, *, session_line: str | None = None, verdict: str = "APPROVE", rejected_prs: str = "none") -> str:
         lines = [
-            "AIMBA_RELEASE_APPROVAL:",
+            "AIMBA_MAIN_PROMOTION_APPROVAL:",
             "owner: B",
             f"release_sha: {_SAMPLE_SHA}",
         ]

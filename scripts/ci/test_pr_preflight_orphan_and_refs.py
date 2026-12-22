@@ -207,7 +207,7 @@ class PreflightOrphanAndRefsE2ETest(PreflightReceiptReuseTestBase):
             "key = f'owner_{m.group(1)}' if m else 'layer1'\n"
             f"with Path({str(called_keys)!r}).open('a', encoding='utf-8') as f:\n"
             "    f.write(key + '\\n')\n"
-            "sys.stdout.write('L1_OK\\n')\n",
+            "sys.stdout.write('L1_OK\\nFinal Verdict: APPROVE\\n')\n",
             encoding="utf-8",
         )
         eval_cmd = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
@@ -463,7 +463,7 @@ class PreflightOrphanAndRefsE2ETest(PreflightReceiptReuseTestBase):
             "from pathlib import Path\n"
             "sys.stdin.read()\n"
             f"Path({str(env_capture)!r}).write_text(os.environ.get('AIMBA_EVAL_PROVIDER', ''), encoding='utf-8')\n"
-            "sys.stdout.write('L1_OK\\n')\n",
+            "sys.stdout.write('L1_OK\\nFinal Verdict: APPROVE\\n')\n",
             encoding="utf-8",
         )
         eval_cmd = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"

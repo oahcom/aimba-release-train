@@ -31,6 +31,7 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 import owner_verdict as _owner_verdict  # noqa: F401 - preload before _drop_privs() while snapshot dir is readable
+import _owner_approval_hmac as _owner_hmac
 from release_train_common import VALID_EVAL_PROVIDERS, make_outcome_unknown_retry_resolver
 from release_train_receipt_ledger import dispatch_gemini_bridge_with_receipt
 
@@ -250,8 +251,20 @@ def _preload_ci_modules_before_drop_privs() -> None:
     mod = sys.modules.get("owner_verdict") or sys.modules.get("scripts.ci.owner_verdict")
     if mod is None:
         import owner_verdict as mod  # noqa: PLC0415
+    stage_mod = sys.modules.get("_owner_approval_stage") or sys.modules.get("scripts.ci._owner_approval_stage")
+    if stage_mod is None:
+        import _owner_approval_stage as stage_mod  # noqa: PLC0415
+    reuse_mod = sys.modules.get("_owner_gate_receipt_reuse") or sys.modules.get("scripts.ci._owner_gate_receipt_reuse")
+    if reuse_mod is None:
+        import _owner_gate_receipt_reuse as reuse_mod  # noqa: PLC0415
     sys.modules.setdefault("owner_verdict", mod)
     sys.modules.setdefault("scripts.ci.owner_verdict", mod)
+    sys.modules.setdefault("_owner_approval_stage", stage_mod)
+    sys.modules.setdefault("scripts.ci._owner_approval_stage", stage_mod)
+    sys.modules.setdefault("_owner_gate_receipt_reuse", reuse_mod)
+    sys.modules.setdefault("scripts.ci._owner_gate_receipt_reuse", reuse_mod)
+    sys.modules.setdefault("_owner_approval_hmac", _owner_hmac)
+    sys.modules.setdefault("scripts.ci._owner_approval_hmac", _owner_hmac)
 
 
 def _resolve_account(env: dict[str, str]) -> str:
@@ -497,11 +510,17 @@ def _dispatch_gemini_single_turn(
     sleep_fn=time.sleep,
     max_retryable_retries: int | None = None,
     retryable_backoff_seconds: float | None = None,
+    record_owner_attestation: bool = True,
 ) -> tuple[str, str, str]:
     eff_env = dict(os.environ) if env is None else env
     if (eff_env.get("AIMBA_GEMINI_TRANSPORT") or "direct").strip().lower() != "so_mcp":
         db_path = Path(getattr(client, "database_path", DB_PATH) or DB_PATH)
-        return dispatch_gemini_bridge_with_receipt(prompt, session_db=db_path, env=eff_env)
+        return dispatch_gemini_bridge_with_receipt(
+            prompt,
+            session_db=db_path,
+            env=eff_env,
+            record_owner_attestation=record_owner_attestation,
+        )
     provider_mode = _resolve_eval_provider(eff_env)
     routing_policy = (
         "gemini_first"
@@ -586,6 +605,7 @@ def _try_gemini_primary(
     sleep_fn=time.sleep,
     max_retryable_retries: int | None = None,
     retryable_backoff_seconds: float | None = None,
+    record_owner_attestation: bool = True,
 ) -> tuple[str, str, str] | None:
     provider_mode = _resolve_eval_provider(env)
     if fixed_cid or provider_mode not in ("gemini", "gemini_with_chatgpt_fallback"):
@@ -600,6 +620,7 @@ def _try_gemini_primary(
             sleep_fn=sleep_fn,
             max_retryable_retries=max_retryable_retries,
             retryable_backoff_seconds=retryable_backoff_seconds,
+            record_owner_attestation=record_owner_attestation,
         )
     except _SoMCPCapabilityError as exc:
         # Pre-flight capability failure happens before enqueue(), so no remote job was submitted.
@@ -639,6 +660,7 @@ def _dispatch_with_retry(
     max_retryable_retries: int | None = None,
     retryable_backoff_seconds: float | None = None,
     sleep_fn=time.sleep,
+    record_owner_attestation: bool = True,
 ) -> tuple[str, str, str]:
     prompt_bytes = len(prompt.encode("utf-8"))
     if prompt_bytes > MAX_PROMPT_UTF8_BYTES:
@@ -647,6 +669,16 @@ def _dispatch_with_retry(
             f"hard limit ({prompt_bytes} >= {PROMPT_HARD_BYTE_LIMIT})"
         )
     fixed_cid = (reuse_session_id or "").strip()
+    db_path = Path(getattr(client, "database_path", DB_PATH) or DB_PATH)
+
+    def _record_owner_attestation(cid: str, acct: str, reply_text: str) -> None:
+        if not record_owner_attestation:
+            return
+        _owner_hmac.maybe_record_owner_approval_attestation_from_dispatch(
+            db_path, session_id=cid, prompt=prompt, reply=reply_text,
+            provider=acct, env=env, require_hmac=True, allow_missing_session_db=True,
+        )
+
     gemini_result = _try_gemini_primary(
         client,
         prompt,
@@ -656,8 +688,10 @@ def _dispatch_with_retry(
         sleep_fn=sleep_fn,
         max_retryable_retries=max_retryable_retries,
         retryable_backoff_seconds=retryable_backoff_seconds,
+        record_owner_attestation=record_owner_attestation,
     )
     if gemini_result is not None:
+        _record_owner_attestation(*gemini_result)
         return gemini_result
 
     retries = (
@@ -707,6 +741,7 @@ def _dispatch_with_retry(
                 poll_job_fn=_poll_job, read_reply_fn=_read_full_last_assistant_message,
                 sleep_fn=sleep_fn,
             )
+            _record_owner_attestation(cid, acct, reply_text)
             return cid, acct, reply_text
         except _OutcomeUnknownError as exc:
             if attempt >= effective_retries:
@@ -722,6 +757,117 @@ def _dispatch_with_retry(
                 sleep_fn(backoff * (attempt + 1))
 
     raise RuntimeError("so-mcp dispatch exhausted retries unexpectedly")
+
+def _execute_dispatch_session(
+    prompt: str,
+    *,
+    record_owner_attestation: bool = True,
+) -> tuple[str, str, str]:
+    os.environ.setdefault("CHATGPT_SESSION_OPS_ACCOUNTS_DIR", "/var/lib/chatgpt-session-ops/accounts")
+    os.environ.setdefault("CHATGPT_SESSION_OPS_RUNTIME_DIR", "/var/lib/so-mcp/chatgpt-session-ops")
+    sys.path.insert(0, SO_MCP_ROOT)
+    from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
+
+    env = dict(os.environ)
+    create_timeout = int(env.get("AIMBA_OWNER_CREATE_TIMEOUT_SECONDS", "1800"))
+    send_timeout = int(env.get("AIMBA_OWNER_SEND_TIMEOUT_SECONDS", "1800"))
+    reuse_session_id = (env.get("AIMBA_OWNER_SESSION_ID") or "").strip() or None
+    allow_new_session_on_retry = (env.get("AIMBA_DISPATCH_ALLOW_NEW_SESSION_ON_RETRY") or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    client = ChatGPTDirectClient.from_env(str(DB_PATH), execution_mode="gateway")
+    return _dispatch_with_retry(
+        client,
+        prompt,
+        env=env,
+        create_timeout=create_timeout,
+        send_timeout=send_timeout,
+        reuse_session_id=reuse_session_id,
+        allow_new_session_on_retry=allow_new_session_on_retry,
+        record_owner_attestation=record_owner_attestation,
+    )
+
+
+def _run_privilege_separated_dispatch(
+    prompt: str,
+    *,
+    env: dict[str, str],
+    dispatch_fn=None,
+    drop_privs_fn=None,
+) -> tuple[int, str, str, str]:
+    """Run so-mcp dispatch in a forked unprivileged child so root signs HMAC attestations."""
+    r_fd, w_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(r_fd)
+        try:
+            (drop_privs_fn or _drop_privs)()
+            fn = dispatch_fn or (lambda p: _execute_dispatch_session(p, record_owner_attestation=False))
+            cid, acct, reply_text = fn(prompt)
+            payload = json.dumps({"cid": cid, "acct": acct, "reply_text": reply_text}, ensure_ascii=False).encode("utf-8")
+            view = memoryview(payload)
+            written = 0
+            while written < len(view):
+                written += os.write(w_fd, view[written:])
+        except BaseException as exc:
+            print(f"chatgpt_eval_dispatch child error: {type(exc).__name__}: {exc}", file=sys.stderr)
+            sys.stderr.flush()
+            try:
+                os.close(w_fd)
+            except OSError:
+                pass
+            os._exit(1)
+        try:
+            os.close(w_fd)
+        except OSError:
+            pass
+        os._exit(0)
+
+    os.close(w_fd)
+    chunks: list[bytes] = []
+    max_pipe_bytes = MAX_ARCHIVE_REPLY_BYTES + 131072
+    total = 0
+    status = 0
+    try:
+        while True:
+            chunk = os.read(r_fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_pipe_bytes:
+                raise RuntimeError("chatgpt_eval_dispatch: child payload exceeded maximum size")
+            chunks.append(chunk)
+    finally:
+        try:
+            os.close(r_fd)
+        finally:
+            _, status = os.waitpid(pid, 0)
+    if not os.WIFEXITED(status):
+        return 1, "", "", ""
+    exit_code = os.WEXITSTATUS(status)
+    if exit_code != 0:
+        return exit_code, "", "", ""
+    data = json.loads(b"".join(chunks).decode("utf-8"))
+    cid = str(data.get("cid") or "")
+    acct = str(data.get("acct") or "")
+    reply_text = str(data.get("reply_text") or "")
+    if not reply_text:
+        print(f"chatgpt_eval_dispatch: empty assistant reply for {cid}", file=sys.stderr)
+        return 3, cid, acct, ""
+    _owner_hmac.maybe_record_owner_approval_attestation_from_dispatch(
+        DB_PATH,
+        session_id=cid,
+        prompt=prompt,
+        reply=reply_text,
+        provider=acct,
+        env=env,
+        require_hmac=True,
+        allow_missing_session_db=True,
+    )
+    return 0, cid, acct, reply_text
+
 
 def main() -> int:
     prompt = sys.stdin.read()
@@ -746,35 +892,16 @@ def main() -> int:
     for k in ("TMPDIR", "TEMP", "TMP"):
         os.environ.pop(k, None)
     _preload_ci_modules_before_drop_privs()
-    _drop_privs()
-
-    os.environ.setdefault("CHATGPT_SESSION_OPS_ACCOUNTS_DIR", "/var/lib/chatgpt-session-ops/accounts")
-    os.environ.setdefault("CHATGPT_SESSION_OPS_RUNTIME_DIR", "/var/lib/so-mcp/chatgpt-session-ops")
-    sys.path.insert(0, SO_MCP_ROOT)
-    from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
-
-    env = dict(os.environ)
-    create_timeout = int(env.get("AIMBA_OWNER_CREATE_TIMEOUT_SECONDS", "1800"))
-    send_timeout = int(env.get("AIMBA_OWNER_SEND_TIMEOUT_SECONDS", "1800"))
-    reuse_session_id = (env.get("AIMBA_OWNER_SESSION_ID") or "").strip() or None
-    allow_new_session_on_retry = (env.get("AIMBA_DISPATCH_ALLOW_NEW_SESSION_ON_RETRY") or "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-    )
-    client = ChatGPTDirectClient.from_env(str(DB_PATH), execution_mode="gateway")
-    cid, acct, reply_text = _dispatch_with_retry(
-        client,
-        prompt,
-        env=env,
-        create_timeout=create_timeout,
-        send_timeout=send_timeout,
-        reuse_session_id=reuse_session_id,
-        allow_new_session_on_retry=allow_new_session_on_retry,
-    )
-    if not reply_text:
-        print(f"chatgpt_eval_dispatch: empty assistant reply for {cid}", file=sys.stderr)
-        return 3
+    if os.geteuid() == 0:
+        rc_sep, cid, acct, reply_text = _run_privilege_separated_dispatch(prompt, env=dict(os.environ))
+        if rc_sep != 0:
+            return rc_sep
+    else:
+        _drop_privs()
+        cid, acct, reply_text = _execute_dispatch_session(prompt, record_owner_attestation=True)
+        if not reply_text:
+            print(f"chatgpt_eval_dispatch: empty assistant reply for {cid}", file=sys.stderr)
+            return 3
 
     print(f"chatgpt_eval_dispatch: verified_conversation_id={cid} account={acct}", file=sys.stderr)
     sys.stdout.write(reply_text)

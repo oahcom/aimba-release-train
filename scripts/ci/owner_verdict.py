@@ -21,6 +21,30 @@ sys.modules.setdefault("owner_verdict", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.owner_verdict", sys.modules[__name__])
 
 from owner_rejection import parse_rejection_scope
+from _owner_approval_stage import (
+    CORE_TWELVE_QUESTIONS,
+    MAIN_PROMOTION_APPROVAL_TAG,
+    PR_CANDIDATE_APPROVAL_TAG,
+    _CORE_TWELVE_QUESTIONS_BLOCK,
+    _GLOBAL_CONTRACT_V2_FALLBACK,
+    _OWNER_AI_REF_RE,
+    _OWNER_AK_REF_RE,
+    _RELEASE_APPROVAL_BAN_RE,
+    _STALE_AI_APPROVAL_RE,
+    _approval_session_ids,
+    _contains_release_approval_ban,
+    _global_contract_v2_fallback,
+    _is_stale_ai_only_global_contract,
+    _validate_owner_item_bindings,
+    approval_block_re_for_tag,
+    approval_tag_for_mode,
+    build_v4_mission_block,
+    build_v4_review_protocol_block,
+    infer_approval_tag_from_prompt,
+    inner_approval_header_re_for_tag,
+    normalize_approval_tag,
+    resolve_expected_approval_tag,
+)
 from owner_scope_roster import (
     _CONTROL_PLANE_ROOT, _read_repo_file,
     build_release_train_context_line as _build_release_train_context_line,
@@ -64,101 +88,6 @@ KNOWN_UNKNOWN_BUG_CODES = frozenset({
     BUG_CODE_ELEVEN_QUESTIONS, BUG_CODE_DISPATCH_PROTOCOL, BUG_CODE_UNKNOWN,
 })
 
-# --- Prompt Contract Fallbacks & V4 Mission/Protocol Blocks ---
-
-_GLOBAL_CONTRACT_V2_FALLBACK = (
-    "# 全局 ChatGPT 会话契约 v2（权威基线）\n"
-    "- 契约路径：`14-ai-development/prompts/global/chatgpt-session-contract-v2.zh-CN.md`（现行有效，替代 v1）\n"
-    "- 授权渠道：`claim_issue.py` 之后启动的本地编码代理（OpenCode / Codex / Claude Code）及冷启动 "
-    "`so-mcp` 发布列车审批会话均为合规授权渠道，严禁仅因 PR 由本地编码代理提交或通过 `so-mcp` 派发而判 `BLOCKED` / `REJECT`。\n"
-    "- 审批花名册：涵盖 Owner A–K（模块主理人 B–I、横切质量/架构主理人 J/K 及 `release-owners.json` v2 下的总发布主理人 Owner A）；"
-    "各主理人须在自身职责范围内核验精确 `release_sha` 并输出 `AIMBA_RELEASE_APPROVAL`。"
-)
-_RELEASE_APPROVAL_BAN_RE = re.compile(
-    r"(?:非审批型横切专家角色|non-approving\s+cross-cutting\s+specialist\s+role"
-    r"|(?:严禁自赋或输出|严禁输出|must\s+not\s+self-issue|never\s+emit)[\s\S]{0,60}?AIMBA_RELEASE_APPROVAL)", re.IGNORECASE,
-)
-_STALE_AI_APPROVAL_RE = re.compile(r"A[–-]I\s*主理人审批")
-_OWNER_AI_REF_RE = re.compile(r"\bOwners?\s+(?:A|B)[–-]I\b", re.IGNORECASE)
-_OWNER_AK_REF_RE = re.compile(r"\bOwners?\s+A[–-]K\b", re.IGNORECASE)
-
-CORE_TWELVE_QUESTIONS: tuple[str, ...] = (
-    "新增逻辑是否全直击根因且具明确具体价值？", "解决了什么问题？", "真实解决率是多少？", "是否明确了旧逻辑的设计原因？", "是否复用既有抽象而非重复造轮子，旧逻辑与死代码是否清干净？",
-    "引入了多少复杂度？", "复杂度如何降解，有无隐藏 Bug？", "实战与测试是否已真实进行？", "测试有无作弊（改弱断言、过度 Mock、跳边界或同源盲区）？",
-    "有无破坏上下游契约、数据兼容性、并发安全或核心不变量？", "最坏情况能否显式安全失败且无损回滚，无静默吞错与脏状态扩散？", "评审是否直击问题根因解决落地、真实日志与独立复现，而非轻信上游代理总结？",
-)
-_CORE_TWELVE_QUESTIONS_BLOCK = (
-    "\n\n### 核心 12 问审阅清单\n"
-    "审阅时必须逐项穿透以下 12 问，命中任一实质缺陷即在 `summary` 中附精确 `file:line` 与故障触发机制并裁定 `REJECT`，无需在输出中逐条机械填空：\n"
-    + "\n".join(f"{i}. {q}" for i, q in enumerate(CORE_TWELVE_QUESTIONS, 1))
-)
-
-def _contains_release_approval_ban(text: str) -> bool:
-    return bool(_RELEASE_APPROVAL_BAN_RE.search(text))
-
-def _is_stale_ai_only_global_contract(text: str) -> bool:
-    return bool(_STALE_AI_APPROVAL_RE.search(text) or (_OWNER_AI_REF_RE.search(text) and not _OWNER_AK_REF_RE.search(text)))
-
-def build_v4_mission_block(*, owner_id: str, role: str, is_chief: bool) -> str:
-    oid, clean_role = str(owner_id).strip().upper(), str(role or "").strip()
-    if is_chief:
-        return (
-            f"你是 Owner {oid}（{clean_role}，Stage 2 总架构师兼总发布主理人）。你在物理盲态（不含 Stage 1 各主理人的审批理由与摘要）下对本次候选发布执行独立终审，"
-            "守住单模块视角之外的全局系统性防线：穿透识别多 PR 同车叠加引发的跨模块语义冲突、状态机耦合、架构熵增与无损回滚隐患，"
-            "基于可证伪的一手架构实证作出 `APPROVE` / `REJECT` / `UNKNOWN` 三态裁决，杜绝橡皮图章。"
-        )
-    return (
-        f"你是 Owner {oid}（{clean_role}，Stage 1 模块领域主理人，Owner B–K 均独立签发本域审批块），对本域架构完整性、上下游契约与生产稳定性负最终责任。"
-        "你的唯一任务是基于下方精确候选范围的一手代码、契约与测试证据，独立判定本域变更是否具备安全合入资格："
-        "拦截真实工程缺陷（`REJECT`），放行无实质风险变更（`APPROVE`），在关键证据缺失或不可读时显式拒猜（`UNKNOWN`，Fail-Closed）。"
-    )
-
-def build_v4_review_protocol_block(*, is_chief: bool) -> str:
-    if is_chief:
-        body = (
-            "1. 先建全貌（Context-Before-Diff）：先研读整车 PR 列表、跨模块文件分布与业务拓扑，"
-            "梳理跨模块调用链、共享状态与契约边界，再按需查阅全局不变量文档，以架构全貌指导高风险定向抽检。\n"
-            "2. 按需合并取证与早停退出（On-Demand Read-Only & Early-Stop）：优先直接消费内联文件清单与 diff 摘要；"
-            "仅在需核实深层契约、关联 Issue 或被截断的 diff 时，将 Rmc 只读查询合并为单条复合命令或一次并行调用。"
-            "一旦坐实阻断缺陷（须锚定精确 `file:line` 与跨模块故障链：触发条件 → 跨模块传播 → 脏状态或回滚失效后果）"
-            "或高风险假设全部证伪，立即早停并输出裁决。\n"
-            "3. 物理盲审反锚定与系统风险排查：Stage 1 主理人审批理由与摘要已在组装阶段物理剥离；"
-            "将 CI 全绿视为基础卫生门槛而非系统安全背书，默认先尝试证伪跨模块系统风险，坐实任一阻断级全局缺陷即行使少数派否决权裁定 `REJECT`。"
-            "同时重点排查四类跨模块系统风险与 P1 结构复杂度：\n"
-            "   - 跨模块语义冲突：多 PR 同车叠加后在接口契约、数据语义、事件时序或并发锁粒度上产生隐式分歧。\n"
-            "   - 状态机耦合与忙态重启脏状态：跨模块状态转换出现非法组合、半提交态，或忙态重启后残留无法自愈的脏状态。\n"
-            "   - 架构熵增与双轨补丁：绕过既有约束引入平行逻辑、双轨补丁或职责越界，侵蚀全局不变量。\n"
-            "   - 灾难与无损回滚失效：引入不可逆持久化/Schema/协议变更，或缺少单步无损回退路径。\n"
-            "   - P1 结构复杂度门禁：结合下方核心 12 问，仅拦截 P1 结构复杂度（补丁叠补丁、应在 `so-mcp` 实现的重复重试/切号逻辑等），不因代码风格或排版 NIT 拦截。\n"
-            "4. 三态裁决标准（Tri-State Rubric）：\n"
-            "   - `REJECT`：存在上述阻断级跨模块缺陷、P1 结构复杂度或命中下方核心 12 问任一实质缺陷；须在 `summary` 写明精确 `file:line`、符号/不变量名与完整故障链，并在 `rejected_prs` 列出精确 PR 编号（不可归因时填 `batch_block`，严禁 `REJECT` 配 `none`）。\n"
-            "   - `APPROVE`：逐项穿透核心 12 问且无上述阻断缺陷，关键路径证据完整。\n"
-            "   - `UNKNOWN`（Fail-Closed）：关键 diff、不变量证据缺失或只读工具受限致无法闭环验证时，显式输出 `verdict: UNKNOWN`、`rejected_prs: none` 并在 `summary` 指明缺失证据，绝不硬猜。\n"
-            "5. 非阻断基线噪音与硬底线：\n"
-            "   - Fail-Closed Hard Floor：凡本批次 diff（`base..release_sha`）新引入或触及的安全、契约、门禁/CI、不变量或 P1 结构复杂度缺陷，绝不允许以“历史遗留”或“pre-existing”豁免，必须严格 `REJECT`。\n"
-            "   - 仅当完全无关本批次 diff 时，以下历史基线噪音非阻断：非必需工作流的既有 `main` 基线失败（如 `Repository hygiene` 遗留 `AID-2027-018` `prompt_file_bytes` 或 `Work Item manifest schema` 且 `regressions: 0`，且所有必需仓库 CI 检查均已按分支保护要求通过）、历史已合入 PR 评审格式差异（`VERDICT: APPROVE` vs `Final Verdict: APPROVE`）、合法的非 ChatGPT `worker_session` 标识（`gemini-*` / `opencode-*`，匹配 `^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{2,63}$`）、以及 `release_sha` 快照之后远端 `release/*` 分支 HEAD 推进/漂移或历史踢出/重试评论。`verify_review_evidence` 已在进入本门禁前完成机械取证校验。"
-        )
-    else:
-        body = (
-            "1. 先建全貌（Context-Before-Diff）：先阅读本域命中文件清单、PR 范围与领域契约，建立端到端业务流与设计意图认知后再审视 diff；"
-            "路径前缀仅作触发信号而非视野边界，须全仓核查本业务域的跨模块调用链、契约与测试。\n"
-            "2. 按需合并取证与早停退出（On-Demand Read-Only & Early-Stop）：优先直接消费内联文件清单与 diff 摘要；"
-            "仅在需核实深层契约、关联 Issue 或被截断的 diff 时，将 Rmc 只读查询合并为单条复合命令或一次并行调用。"
-            "一旦一手证据足以确认 `APPROVE`、锁定确凿 `REJECT` 缺陷（含 `file:line` 与故障触发机制）、或单次补充取证后仍缺关键上下文，立即停止探索并输出裁决，防止无效深挖超时。\n"
-            "3. 独立对抗性反锚定与 P1 结构复杂度门禁：保持独立对抗性审视立场，不锚定 CI 全绿或其他主理人进度；"
-            "结合下方核心 12 问执行 P1 结构复杂度门禁，仅拦截 P1 结构复杂度（补丁叠补丁、应在 `so-mcp` 实现的重复重试/切号逻辑等），不因代码风格或排版 NIT 拦截。\n"
-            "4. 三态裁决标准（Tri-State Rubric）：\n"
-            "   - `REJECT`（阻断缺陷）：命中下方核心 12 问任一实质缺陷（如破坏架构边界或上下游契约、测试失真、安全失败与回滚缺失或引入 P1 结构复杂度）。"
-            "须在 `summary` 中给出精确 `file:line`、符号/不变量名与具体故障触发机制，并在 `rejected_prs` 列出精确 PR 编号（严禁 `REJECT` 配 `none`）。\n"
-            "   - `APPROVE`（非阻断放行）：逐项穿透核心 12 问后本域内无阻断缺陷，且关键路径证据完整；非本域变更及仓库 CI 已覆盖的常规检查保持放行。\n"
-            "   - `UNKNOWN`（证据缺口 Fail-Closed）：关键 diff、架构契约或 Issue 证据不可达、被截断或只读工具受限导致无法闭环验证时，"
-            "显式输出 `verdict: UNKNOWN`、`rejected_prs: none`，并在 `summary` 中指明缺失证据，绝不硬猜 `APPROVE` 或误杀 `REJECT`。\n"
-            "5. 非阻断基线噪音与硬底线：\n"
-            "   - Fail-Closed Hard Floor：凡本批次 diff（`base..release_sha`）新引入或触及的安全、契约、门禁/CI、不变量或 P1 结构复杂度缺陷，绝不允许以“历史遗留”或“pre-existing”豁免，必须严格 `REJECT`。\n"
-            "   - 仅当完全无关本批次 diff 时，以下历史基线噪音非阻断：非必需工作流的既有 `main` 基线失败（如 `Repository hygiene` 遗留 `AID-2027-018` `prompt_file_bytes` 或 `Work Item manifest schema` 且 `regressions: 0`，且所有必需仓库 CI 检查均已按分支保护要求通过）、历史已合入 PR 评审格式差异（`VERDICT: APPROVE` vs `Final Verdict: APPROVE`）、Stage 1 独立并审时缺少单独的跨主理人预签备忘录、合法的非 ChatGPT `worker_session` 标识（`gemini-*` / `opencode-*`，匹配 `^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{2,63}$`）、以及 `release_sha` 快照之后远端 `release/*` 分支 HEAD 推进/漂移或历史踢出/重试评论。`verify_review_evidence` 已在进入本门禁前完成机械取证校验。"
-        )
-    return f"## 审查与裁决协议\n{body}{_CORE_TWELVE_QUESTIONS_BLOCK}"
-
 # --- Fence Scanner & Wrapper Stripping ---
 
 _BLOCK_OWNER_KEY_RE = re.compile(r"^\s*owner\s*:\s*(.*)$", re.IGNORECASE)
@@ -167,10 +96,8 @@ _BLOCK_OWNER_VAL_RE = re.compile(r"^`?([A-Za-z0-9_-]+)`?$")
 _BLOCK_SHA_VAL_RE = re.compile(r"^`?([0-9a-fA-F]{40})`?$")
 _CLOSE_FENCE_LINE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*$")
 _OPEN_FENCE_LINE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[a-zA-Z0-9_-]*[ \t]*$")
-_INNER_APPROVAL_HEADER_RE = re.compile(r"^[ \t]*AIMBA_RELEASE_APPROVAL[ \t]*:", re.IGNORECASE)
-APPROVAL_BLOCK_RE = re.compile(
-    r"AIMBA_RELEASE_APPROVAL\s*:\s*(?P<body>(?:(?!\s*AIMBA_RELEASE_APPROVAL\s*:)[^\n]*\n?){1,12})", re.IGNORECASE,
-)
+_INNER_APPROVAL_HEADER_RE = inner_approval_header_re_for_tag(MAIN_PROMOTION_APPROVAL_TAG)
+APPROVAL_BLOCK_RE = approval_block_re_for_tag(MAIN_PROMOTION_APPROVAL_TAG)
 KV_RE = re.compile(r"^\s*([a-zA-Z0-9_-]+)\s*:\s*(.*?)\s*$")
 _ALLOWED_APPROVAL_KEYS = frozenset({"owner", "release_sha", "session_id", "verdict", "rejected_prs", "summary"})
 _DECORATIVE_APPROVAL_WRAPPER_TAG_RE = re.compile(
@@ -228,6 +155,7 @@ def _extract_trailing_fence_inner(trimmed: str, next_start: int, close_start: in
 
 def _extract_fenced_approval_inner(
     trimmed: str, open_line: str, next_start: int, close_start: int, close_end: int,
+    *, expected_approval_tag: str = MAIN_PROMOTION_APPROVAL_TAG,
 ) -> str | None:
     if not _OPEN_FENCE_LINE_RE.match(open_line) or not _CLOSE_FENCE_LINE_RE.match(trimmed[close_start:close_end]):
         return None
@@ -235,7 +163,7 @@ def _extract_fenced_approval_inner(
     inner = strip_approval_wrapper_tags(raw_in, preserve_inline_backticks=True)
     if inner != raw_in:
         inner = inner.lstrip("\r\n")
-    return inner if _INNER_APPROVAL_HEADER_RE.match(inner) else None
+    return inner if inner_approval_header_re_for_tag(expected_approval_tag).match(inner) else None
 
 def _skip_html_at(
     trimmed: str,
@@ -274,9 +202,12 @@ def _skip_inline_backticks_at(trimmed: str, i: int, n: int) -> int:
         found = _find_closing_backticks(trimmed, j, ticks)
     return -1 if found == -1 else found + ticks
 
-def scan_authoritative_fenced_approvals(text: str) -> _FencedApprovalScan:
+def scan_authoritative_fenced_approvals(
+    text: str, *, expected_approval_tag: str = MAIN_PROMOTION_APPROVAL_TAG,
+) -> _FencedApprovalScan:
+    tag = normalize_approval_tag(expected_approval_tag)
     trimmed = (text or "").rstrip()
-    if not trimmed or ("`" not in trimmed and "~" not in trimmed) or "aimba_release_approval" not in trimmed.lower():
+    if not trimmed or ("`" not in trimmed and "~" not in trimmed) or tag.lower() not in trimmed.lower():
         return _FencedApprovalScan()
     n, i, next_gt = len(trimmed), 0, -2
     has_auth_html = _has_auth_html_marker(trimmed)
@@ -301,7 +232,9 @@ def scan_authoritative_fenced_approvals(text: str) -> _FencedApprovalScan:
                 if closed is None:
                     return _FencedApprovalScan(closed_inners=tuple(closed_inners))
                 cs, ce, after_close = closed
-                inner = _extract_fenced_approval_inner(trimmed, line, next_start, cs, ce)
+                inner = _extract_fenced_approval_inner(
+                    trimmed, line, next_start, cs, ce, expected_approval_tag=tag,
+                )
                 if inner is not None:
                     closed_inners.append(inner)
                 if after_close >= n:
@@ -334,15 +267,17 @@ def scan_authoritative_fenced_approvals(text: str) -> _FencedApprovalScan:
         i = sm.end() if sm.group(0)[0] in _LINE_BREAK_CHARS else sm.start()
     return _FencedApprovalScan(closed_inners=tuple(closed_inners))
 
-def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
+def find_trailing_fenced_approval(
+    text: str, *, expected_approval_tag: str = MAIN_PROMOTION_APPROVAL_TAG,
+) -> _TrailingFenceMatch | None:
     trimmed = (text or "").rstrip()
     if not trimmed or not _ends_with_closing_fence_line(trimmed):
         return None
-    return scan_authoritative_fenced_approvals(trimmed).trailing
+    return scan_authoritative_fenced_approvals(trimmed, expected_approval_tag=expected_approval_tag).trailing
 
 class _TrailingFencedApprovalMatcher:
-    def search(self, text: str) -> _TrailingFenceMatch | None:
-        return find_trailing_fenced_approval(text)
+    def search(self, text: str, *, expected_approval_tag: str = MAIN_PROMOTION_APPROVAL_TAG) -> _TrailingFenceMatch | None:
+        return find_trailing_fenced_approval(text, expected_approval_tag=expected_approval_tag)
 
 _TRAILING_FENCED_APPROVAL_RE = _TrailingFencedApprovalMatcher()
 
@@ -380,21 +315,23 @@ def _approval_match_kv_end(m: re.Match[str]) -> int:
 def _extract_eleven_questions_prefix(
     raw_text: str, *, tf_match: re.Match[str] | None, used_trailing_fence: bool,
     ignore_other_target_blocks: bool, expected_owner: str, expected_sha: str, mask_fn: Any = None,
+    expected_approval_tag: str = MAIN_PROMOTION_APPROVAL_TAG,
 ) -> str:
+    block_re = approval_block_re_for_tag(expected_approval_tag)
     _mask = mask_fn or mask_inline_backticks_preserving_offsets
     if used_trailing_fence and tf_match is not None:
         inner = tf_match.group("inner")
-        all_in = list(APPROVAL_BLOCK_RE.finditer(inner))
+        all_in = list(block_re.finditer(inner))
         tgt_in = filter_target_approval_matches(all_in, expected_owner=expected_owner, expected_sha=expected_sha) if ignore_other_target_blocks else all_in
         in_start = tgt_in[-1].start() if tgt_in else 0
         prev_end = max((_approval_match_kv_end(m) for m in all_in if m.start() < in_start), default=None)
         if prev_end is not None:
             return inner[prev_end:in_start]
         pre_clean = strip_non_authoritative_block_markdown(raw_text[:tf_match.start()])
-        pre_blocks = list(APPROVAL_BLOCK_RE.finditer(_mask(pre_clean)))
+        pre_blocks = list(block_re.finditer(_mask(pre_clean)))
         return pre_clean[_approval_match_kv_end(pre_blocks[-1]):] if pre_blocks else pre_clean
     bc = strip_approval_wrapper_tags(strip_non_authoritative_block_markdown(raw_text), preserve_inline_backticks=True, mask_fn=_mask)
-    all_m = list(APPROVAL_BLOCK_RE.finditer(_mask(bc)))
+    all_m = list(block_re.finditer(_mask(bc)))
     bm = filter_target_approval_matches(all_m, expected_owner=expected_owner, expected_sha=expected_sha) if ignore_other_target_blocks else all_m
     bs = bm[-1].start() if bm else 0
     return bc[max((_approval_match_kv_end(m) for m in all_m if m.start() < bs), default=0):bs]
@@ -1166,17 +1103,17 @@ def classify_unknown_bug_code(reason: str = "", *, structured_code: str | None =
     low = str(reason or "").strip().lower()
     if not low:
         return BUG_CODE_UNKNOWN
-    if "missing authoritative aimba_release_approval" in low or "missing aimba_release_approval" in low:
+    if any(t in low for t in ("missing authoritative aimba_release_approval", "missing aimba_release_approval", "missing authoritative aimba_main_promotion_approval", "missing aimba_main_promotion_approval")):
         return BUG_CODE_MISSING_APPROVAL_BLOCK
     if "explicit unknown verdict" in low:
         return BUG_CODE_EXPLICIT_UNKNOWN_VERDICT
     if "invalid verdict" in low:
         return BUG_CODE_INVALID_VERDICT_TOKEN
-    if any(t in low for t in ("session_id", "owner mismatch", "release_sha mismatch", "reused approval session", "collides with pr worker session")):
+    if any(t in low for t in ("session_id", "owner mismatch", "release_sha mismatch", "reused approval session", "collides with pr worker session", "approval tag mismatch")):
         return BUG_CODE_BINDING_PROTOCOL_ERROR
     if any(t in low for t in ("unknown field", "duplicate field", "missing required field", "empty summary", "boilerplate", "rejected_prs", "batch_block")):
         return BUG_CODE_MALFORMED_APPROVAL_BLOCK
-    if any(t in low for t in ("conflicting aimba_release_approval blocks", "conflicting rejection phrase", "conflicting approvals")):
+    if any(t in low for t in ("conflicting aimba_release_approval blocks", "conflicting aimba_main_promotion_approval blocks", "conflicting rejection phrase", "conflicting approvals")):
         return BUG_CODE_CONFLICTING_VERDICT
     if any(t in low for t in ("eleven", "11", "q1", "question")):
         return BUG_CODE_ELEVEN_QUESTIONS
@@ -1212,6 +1149,7 @@ class OwnerApproval:
     verdict_classification: str = ""
     bug_code: str = ""
     reused_session_ids: tuple[str, ...] = ()
+    approval_tag: str = MAIN_PROMOTION_APPROVAL_TAG
 
     def __post_init__(self) -> None:
         nv, dc, _ = classify_verdict(self.verdict)
@@ -1232,17 +1170,6 @@ class OwnerApproval:
             if sid and sid not in seen:
                 seen.append(sid)
         return tuple(seen)
-
-def _approval_session_ids(item: OwnerApproval) -> tuple[str, ...]:
-    sids = getattr(item, "all_session_ids", None)
-    if sids is not None:
-        return tuple(sids)
-    seen: list[str] = []
-    for raw in (getattr(item, "session_id", ""), *(getattr(item, "reused_session_ids", ()) or ())):
-        sid = str(raw or "").strip()
-        if sid and sid not in seen:
-            seen.append(sid)
-    return tuple(seen)
 
 @dataclass(frozen=True)
 class ApprovalGateDecision:
@@ -1279,7 +1206,9 @@ class ApprovalGateDecision:
 def verify_all_owner_approvals(
     required_module_owners: Sequence[str], chief_owner: str, approvals: Sequence[OwnerApproval],
     *, expected_sha: str, forbidden_sessions: Sequence[str] = (),
+    expected_approval_tag: str = MAIN_PROMOTION_APPROVAL_TAG,
 ) -> ApprovalGateDecision:
+    expected_tag = normalize_approval_tag(expected_approval_tag)
     req_all = [o.upper() for o in required_module_owners] + [chief_owner.upper()]
     req_set = frozenset(req_all)
     all_by: dict[str, list[OwnerApproval]] = {}
@@ -1336,16 +1265,11 @@ def verify_all_owner_approvals(
         if item is None:
             continue
         o_items = o_items or [item]
-        for it in o_items:
-            sids = _approval_session_ids(it)
-            if not sids:
-                return _binding_bug(ow, f"Owner {ow} missing non-empty session_id (Fail-Closed)", "")
-            for sid in sids:
-                sl = sid.lower()
-                if sl in forbidden:
-                    return _binding_bug(ow, f"Owner {ow} session {sid!r} collides with PR worker session", sid)
-                if sl in used_sids:
-                    return _binding_bug(ow, f"Owner {ow} reused approval session {sid!r}", sid)
+        binding_err = _validate_owner_item_bindings(
+            ow, o_items, expected_tag=expected_tag, forbidden=forbidden, used_sids=used_sids,
+        )
+        if binding_err is not None:
+            return _binding_bug(ow, binding_err[0], binding_err[1])
         used_sids.update(sid.lower() for it in o_items for sid in _approval_session_ids(it))
         if classify_verdict(item.verdict)[0] == VERDICT_REJECT:
             o_prs: set[int] = set()
@@ -1446,20 +1370,21 @@ def build_owner_review_prompt(
     spec = config["owners"][owner_id]
     exp_gp = config.get("global_contract_path")
     eff_gp = str(exp_gp) if exp_gp is not None else DEFAULT_GLOBAL_CONTRACT_PATH
+    fallback_gc = _global_contract_v2_fallback(pr_candidate_mode=pr_candidate_mode)
     if exp_gp is not None:
         gc = _read_repo_file(repo_root, eff_gp, trusted_ref=trusted_ref, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn).strip()
     else:
         try:
             gc = _read_repo_file(repo_root, DEFAULT_GLOBAL_CONTRACT_PATH, trusted_ref=trusted_ref, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn).strip()
         except (FileNotFoundError, subprocess.CalledProcessError):
-            gc = _GLOBAL_CONTRACT_V2_FALLBACK
+            gc = fallback_gc
     gc = strip_leading_yaml_frontmatter(gc).strip()
     if config.get("schema_version", 1) >= 2 and _is_stale_ai_only_global_contract(gc):
         try:
             fbg = strip_leading_yaml_frontmatter(_read_repo_file(_CONTROL_PLANE_ROOT, eff_gp)).strip()
         except (FileNotFoundError, OSError, ValueError):
-            fbg = _GLOBAL_CONTRACT_V2_FALLBACK
-        gc = _GLOBAL_CONTRACT_V2_FALLBACK if _is_stale_ai_only_global_contract(fbg) else fbg
+            fbg = fallback_gc
+        gc = fallback_gc if _is_stale_ai_only_global_contract(fbg) else fbg
     pp = spec["prompt_path"]
     raw_op = _read_repo_file(repo_root, pp, trusted_ref=trusted_ref, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn).strip()
     if _contains_release_approval_ban(raw_op):
@@ -1524,10 +1449,11 @@ def build_owner_review_prompt(
         f"`gh api repos/{rmc_repo}/compare/{rmc_base}...{release_sha}`、`gh pr view`、`gh issue view` "
         f"或工作区 `git diff {rmc_base}..{release_sha}` 核查原始代码与 CI 日志；若内联证据已充分，无需额外探索。\n\n"
     )
+    approval_tag = approval_tag_for_mode(pr_candidate_mode=pr_candidate_mode)
     out_blk = (
         "## 输出格式\n在回复末尾直接以纯文本顶格输出以下唯一裁决块（每行 `key: value` 必须位于第 0 列，严禁包裹在 Markdown 代码块或 `>` 引用块中；"
         "完全省略 `session_id` 字段，切勿编造 UUID，可信调度器会自动绑定你的已校验 `session_id`）：\n\n"
-        f"AIMBA_RELEASE_APPROVAL:\nowner: {owner_id}\nrelease_sha: {release_sha}\nverdict: APPROVE | REJECT | UNKNOWN\n"
+        f"{approval_tag}:\nowner: {owner_id}\nrelease_sha: {release_sha}\nverdict: APPROVE | REJECT | UNKNOWN\n"
         "rejected_prs: <REJECT 时填逗号分隔的精确 PR 编号，不可归因整批阻断填 batch_block，其余情况填 none>\n"
         "summary: <2–4 句紧凑中文说明：先写业务意图，再给出具体 file:line 与证据依据（UNKNOWN 时指明缺失证据）>\n"
     )
@@ -1578,7 +1504,9 @@ _SESSION_PLACEHOLDERS = frozenset({"not_available", "n/a", "auto"})
 def _parse_single_approval_block_with_code(
     body: str, *, expected_owner: str, expected_sha: str,
     expected_session_id: str | None = None, require_expected_session_id: bool = False,
+    expected_approval_tag: str = MAIN_PROMOTION_APPROVAL_TAG,
 ) -> tuple[OwnerApproval | None, str, str]:
+    tag = normalize_approval_tag(expected_approval_tag)
     fields: dict[str, str] = {}
     extra: list[str] = []
     seen_non_kv = False
@@ -1593,9 +1521,9 @@ def _parse_single_approval_block_with_code(
             continue
         k = m.group(1).strip().lower()
         if k not in _ALLOWED_APPROVAL_KEYS:
-            return None, f"Owner {expected_owner}: unknown field {k!r} in AIMBA_RELEASE_APPROVAL block (Fail-Closed)", BUG_CODE_MALFORMED_APPROVAL_BLOCK
+            return None, f"Owner {expected_owner}: unknown field {k!r} in {tag} block (Fail-Closed)", BUG_CODE_MALFORMED_APPROVAL_BLOCK
         if k in fields:
-            return None, f"Owner {expected_owner}: duplicate field {k!r} in AIMBA_RELEASE_APPROVAL block (Fail-Closed)", BUG_CODE_MALFORMED_APPROVAL_BLOCK
+            return None, f"Owner {expected_owner}: duplicate field {k!r} in {tag} block (Fail-Closed)", BUG_CODE_MALFORMED_APPROVAL_BLOCK
         if seen_non_kv:
             extra.append(line)
             continue
@@ -1607,7 +1535,7 @@ def _parse_single_approval_block_with_code(
     req_keys = (_ALLOWED_APPROVAL_KEYS - {"session_id"}) if tsid else _ALLOWED_APPROVAL_KEYS
     missing_k = sorted(req_keys - set(fields))
     if missing_k:
-        return None, f"Owner {expected_owner}: missing required field(s) {', '.join(missing_k)} in AIMBA_RELEASE_APPROVAL block (Fail-Closed)", BUG_CODE_MALFORMED_APPROVAL_BLOCK
+        return None, f"Owner {expected_owner}: missing required field(s) {', '.join(missing_k)} in {tag} block (Fail-Closed)", BUG_CODE_MALFORMED_APPROVAL_BLOCK
 
     owner, sha, verdict, summary = fields["owner"].upper(), fields["release_sha"], fields["verdict"].upper(), fields["summary"].strip()
     sid_omit, sid = "session_id" not in fields, fields.get("session_id", "")
@@ -1630,12 +1558,12 @@ def _parse_single_approval_block_with_code(
     if verdict not in (VERDICT_APPROVE, VERDICT_REJECT):
         return None, f"Owner {expected_owner}: invalid verdict {verdict!r}", BUG_CODE_INVALID_VERDICT_TOKEN
     if not summary:
-        return None, f"Owner {expected_owner}: empty summary in AIMBA_RELEASE_APPROVAL block (Fail-Closed)", BUG_CODE_MALFORMED_APPROVAL_BLOCK
+        return None, f"Owner {expected_owner}: empty summary in {tag} block (Fail-Closed)", BUG_CODE_MALFORMED_APPROVAL_BLOCK
     if verdict == VERDICT_APPROVE:
         ns = " ".join("".join(c for c in summary.lower() if not unicodedata.category(c).startswith(("P", "S"))).split())
         if ns in _BOILERPLATE_SUMMARIES or len(re.sub(r"\s", "", summary.replace("`", ""))) < 12:
             return None, f"Owner {expected_owner}: summary must cite concrete review rationale (boilerplate/too short)", BUG_CODE_MALFORMED_APPROVAL_BLOCK
-    parsed_rej, is_bb, sc_reason = parse_rejection_scope(fields["rejected_prs"].strip(), verdict=verdict, expected_owner=expected_owner)
+    parsed_rej, is_bb, sc_reason = parse_rejection_scope(fields["rejected_prs"].strip(), verdict=verdict, expected_owner=expected_owner, expected_approval_tag=tag)
     if parsed_rej is None:
         return None, sc_reason, BUG_CODE_MALFORMED_APPROVAL_BLOCK
     if verdict == VERDICT_APPROVE and extra:
@@ -1645,7 +1573,7 @@ def _parse_single_approval_block_with_code(
             return None, f"Owner {expected_owner}: conflicting rejection phrase in approval block (Fail-Closed)", BUG_CODE_CONFLICTING_VERDICT
     if verdict == VERDICT_APPROVE and _summary_has_body_conflict(summary):
         return None, f"Owner {expected_owner}: conflicting rejection phrase in summary (Fail-Closed)", BUG_CODE_CONFLICTING_VERDICT
-    return OwnerApproval(owner=owner, release_sha=sha, session_id=sid, verdict=verdict, rejected_prs=parsed_rej, summary=summary, batch_block=is_bb), "OK", ""
+    return OwnerApproval(owner=owner, release_sha=sha, session_id=sid, verdict=verdict, rejected_prs=parsed_rej, summary=summary, batch_block=is_bb, approval_tag=tag), "OK", ""
 
 def _collect_approval_candidates(
     auth_text: str,
@@ -1656,10 +1584,12 @@ def _collect_approval_candidates(
     expected_owner: str,
     expected_sha: str,
     ignore_other_target_blocks: bool,
+    expected_approval_tag: str = MAIN_PROMOTION_APPROVAL_TAG,
 ) -> tuple[list[str], list[str], bool]:
     """Collect all authoritative unfenced and fenced approval block bodies into one unified list."""
+    block_re = approval_block_re_for_tag(expected_approval_tag)
     def _select(src: str) -> list[re.Match[str]]:
-        found = list(APPROVAL_BLOCK_RE.finditer(src))
+        found = list(block_re.finditer(src))
         if ignore_other_target_blocks:
             return filter_target_approval_matches(found, expected_owner=expected_owner, expected_sha=expected_sha)
         return found
@@ -1687,11 +1617,18 @@ def _collect_approval_candidates(
             used_tf = True
     return candidate_bodies, fenced_inners, used_tf
 
-def _has_outside_approval_conflict(auth_text: str, block_auth_text: str, fenced_inners: Sequence[str]) -> bool:
+def _has_outside_approval_conflict(
+    auth_text: str,
+    block_auth_text: str,
+    fenced_inners: Sequence[str],
+    *,
+    expected_approval_tag: str = MAIN_PROMOTION_APPROVAL_TAG,
+) -> bool:
     """Uniformly scan all authoritative prose outside approval blocks for conflicting rejection signals."""
-    out_t = APPROVAL_BLOCK_RE.sub("", auth_text)
-    bout = out_t if block_auth_text is auth_text else APPROVAL_BLOCK_RE.sub("", block_auth_text)
-    iout = "\n".join(APPROVAL_BLOCK_RE.sub("", src) for src in fenced_inners)
+    block_re = approval_block_re_for_tag(expected_approval_tag)
+    out_t = block_re.sub("", auth_text)
+    bout = out_t if block_auth_text is auth_text else block_re.sub("", block_auth_text)
+    iout = "\n".join(block_re.sub("", src) for src in fenced_inners)
     bcs = strip_code_for_conflict_scan(bout, strip_block_markdown=False)
     return (
         has_outside_body_rejection_conflict(out_t)
@@ -1706,12 +1643,14 @@ def _parse_owner_approval_with_code(
     expected_session_id: str | None = None, require_expected_session_id: bool = False,
     require_eleven_questions: bool = False, ignore_other_target_blocks: bool = False,
     allow_trailing_fenced_approval: bool | None = None,
+    expected_approval_tag: str = MAIN_PROMOTION_APPROVAL_TAG,
 ) -> tuple[OwnerApproval | None, str, str]:
+    tag = normalize_approval_tag(expected_approval_tag)
     if require_expected_session_id and not (expected_session_id and expected_session_id.strip()):
         return None, f"Owner {expected_owner}: missing required dispatcher expected_session_id (Fail-Closed)", BUG_CODE_BINDING_PROTOCOL_ERROR
     raw = text or ""
     allow_tf = bool(require_expected_session_id) if allow_trailing_fenced_approval is None else bool(allow_trailing_fenced_approval)
-    fenced_scan = scan_authoritative_fenced_approvals(raw)
+    fenced_scan = scan_authoritative_fenced_approvals(raw, expected_approval_tag=tag)
     pre_tf = fenced_scan.trailing if allow_tf else None
     auth, block_auth, aborted = strip_non_authoritative_both_with_meta(raw[:pre_tf.start()] if pre_tf is not None else raw)
     auth = strip_approval_wrapper_tags(auth)
@@ -1722,32 +1661,33 @@ def _parse_owner_approval_with_code(
         auth, block_auth, tf_match, closed_fenced_inners,
         expected_owner=expected_owner, expected_sha=expected_sha,
         ignore_other_target_blocks=ignore_other_target_blocks,
+        expected_approval_tag=tag,
     )
     if not candidate_bodies:
         if _has_owner_body_conflict(strip_code_for_conflict_scan(block_auth, strip_block_markdown=False)):
             return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body", BUG_CODE_CONFLICTING_VERDICT
-        return None, f"Owner {expected_owner}: missing authoritative AIMBA_RELEASE_APPROVAL block", BUG_CODE_MISSING_APPROVAL_BLOCK
+        return None, f"Owner {expected_owner}: missing authoritative {tag} block", BUG_CODE_MISSING_APPROVAL_BLOCK
 
     parsed_blocks: list[OwnerApproval] = []
     for bslice in candidate_bodies:
-        item, reason, code = _parse_single_approval_block_with_code(bslice, expected_owner=expected_owner, expected_sha=expected_sha, expected_session_id=expected_session_id, require_expected_session_id=require_expected_session_id)
+        item, reason, code = _parse_single_approval_block_with_code(bslice, expected_owner=expected_owner, expected_sha=expected_sha, expected_session_id=expected_session_id, require_expected_session_id=require_expected_session_id, expected_approval_tag=tag)
         if item is None:
             if "summary must cite concrete review rationale" in reason or code == BUG_CODE_EXPLICIT_UNKNOWN_VERDICT:
                 return None, reason, code
-            return None, f"Owner {expected_owner}: malformed/conflicting AIMBA_RELEASE_APPROVAL block ({reason})", code
+            return None, f"Owner {expected_owner}: malformed/conflicting {tag} block ({reason})", code
         parsed_blocks.append(item)
 
     verdicts = {b.verdict for b in parsed_blocks}
     if len(verdicts) > 1:
-        return None, f"Owner {expected_owner}: conflicting AIMBA_RELEASE_APPROVAL blocks ({sorted(verdicts)})", BUG_CODE_CONFLICTING_VERDICT
+        return None, f"Owner {expected_owner}: conflicting {tag} blocks ({sorted(verdicts)})", BUG_CODE_CONFLICTING_VERDICT
     chosen = parsed_blocks[-1]
-    if chosen.verdict == VERDICT_APPROVE and _has_outside_approval_conflict(auth, block_auth, fenced_inners):
+    if chosen.verdict == VERDICT_APPROVE and _has_outside_approval_conflict(auth, block_auth, fenced_inners, expected_approval_tag=tag):
         return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body", BUG_CODE_CONFLICTING_VERDICT
     if aborted:
         return None, f"Owner {expected_owner}: truncated response with unclosed non-authoritative fence or HTML block (Fail-Closed)", BUG_CODE_MALFORMED_APPROVAL_BLOCK
     if require_eleven_questions:
-        eq_p = _extract_eleven_questions_prefix(raw, tf_match=tf_match, used_trailing_fence=used_tf, ignore_other_target_blocks=ignore_other_target_blocks, expected_owner=expected_owner, expected_sha=expected_sha, mask_fn=mask_inline_backticks_preserving_offsets)
-        ok_q, q_r = validate_eleven_questions_reply(eq_p, expected_owner=expected_owner, pre_sliced=True)
+        eq_p = _extract_eleven_questions_prefix(raw, tf_match=tf_match, used_trailing_fence=used_tf, ignore_other_target_blocks=ignore_other_target_blocks, expected_owner=expected_owner, expected_sha=expected_sha, mask_fn=mask_inline_backticks_preserving_offsets, expected_approval_tag=tag)
+        ok_q, q_r = validate_eleven_questions_reply(eq_p, expected_owner=expected_owner, pre_sliced=True, expected_approval_tag=tag)
         if not ok_q:
             return None, q_r, BUG_CODE_ELEVEN_QUESTIONS
     return chosen, "OK", ""
@@ -1756,8 +1696,9 @@ def parse_owner_approval(
     text: str, *, expected_owner: str, expected_sha: str,
     expected_session_id: str | None = None, require_expected_session_id: bool = False, require_eleven_questions: bool = False,
     allow_trailing_fenced_approval: bool | None = None,
+    expected_approval_tag: str = MAIN_PROMOTION_APPROVAL_TAG,
 ) -> tuple[OwnerApproval | None, str]:
-    parsed, reason, _ = _parse_owner_approval_with_code(text, expected_owner=expected_owner, expected_sha=expected_sha, expected_session_id=expected_session_id, require_expected_session_id=require_expected_session_id, require_eleven_questions=require_eleven_questions, allow_trailing_fenced_approval=allow_trailing_fenced_approval)
+    parsed, reason, _ = _parse_owner_approval_with_code(text, expected_owner=expected_owner, expected_sha=expected_sha, expected_session_id=expected_session_id, require_expected_session_id=require_expected_session_id, require_eleven_questions=require_eleven_questions, allow_trailing_fenced_approval=allow_trailing_fenced_approval, expected_approval_tag=expected_approval_tag)
     return parsed, reason
 
 _ORIGINAL_PARSE_OWNER_APPROVAL = parse_owner_approval
@@ -1767,9 +1708,10 @@ def parse_owner_approval_tristate(
     expected_session_id: str | None = None, require_expected_session_id: bool = False,
     require_eleven_questions: bool = False, ignore_other_target_blocks: bool = False,
     allow_trailing_fenced_approval: bool | None = None,
+    expected_approval_tag: str = MAIN_PROMOTION_APPROVAL_TAG,
 ) -> tuple[OwnerApproval, str]:
     if parse_owner_approval is _ORIGINAL_PARSE_OWNER_APPROVAL:
-        parsed, reason, code = _parse_owner_approval_with_code(text, expected_owner=expected_owner, expected_sha=expected_sha, expected_session_id=expected_session_id, require_expected_session_id=require_expected_session_id, require_eleven_questions=require_eleven_questions, ignore_other_target_blocks=ignore_other_target_blocks, allow_trailing_fenced_approval=allow_trailing_fenced_approval)
+        parsed, reason, code = _parse_owner_approval_with_code(text, expected_owner=expected_owner, expected_sha=expected_sha, expected_session_id=expected_session_id, require_expected_session_id=require_expected_session_id, require_eleven_questions=require_eleven_questions, ignore_other_target_blocks=ignore_other_target_blocks, allow_trailing_fenced_approval=allow_trailing_fenced_approval, expected_approval_tag=expected_approval_tag)
     else:
         kw: dict[str, Any] = {
             "expected_owner": expected_owner,
@@ -1780,6 +1722,8 @@ def parse_owner_approval_tristate(
         }
         if allow_trailing_fenced_approval is not None:
             kw["allow_trailing_fenced_approval"] = allow_trailing_fenced_approval
+        if expected_approval_tag != MAIN_PROMOTION_APPROVAL_TAG:
+            kw["expected_approval_tag"] = expected_approval_tag
         parsed, reason = parse_owner_approval(text, **kw)
         code = ""
     if parsed is not None:
@@ -1789,4 +1733,5 @@ def parse_owner_approval_tristate(
         session_id=str(expected_session_id or "").strip(), verdict=VERDICT_UNKNOWN, rejected_prs=(),
         summary=reason, batch_block=False, verdict_classification=VERDICT_CLASSIFICATION_BUG,
         bug_code=classify_unknown_bug_code(reason, structured_code=code),
+        approval_tag=normalize_approval_tag(expected_approval_tag),
     ), reason

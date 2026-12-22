@@ -20,7 +20,7 @@ def _approval_block(
     summary: str = "all checks clean",
 ) -> str:
     return (
-        "AIMBA_RELEASE_APPROVAL:\n"
+        "AIMBA_MAIN_PROMOTION_APPROVAL:\n"
         f"owner: {owner}\n"
         f"release_sha: {sha}\n"
         f"session_id: {session_id}\n"

@@ -19,8 +19,88 @@ import scripts.ci.owner_verdict as ra
 import scripts.ci.release_train_drift_gate as rtdg
 import scripts.ci.release_train_evidence as rte
 import scripts.ci.release_train_receipt_ledger as rtgr
+import scripts.ci._owner_approval_hmac as rtoh
 import scripts.ci.pr_owner_gate as rtogc
 import scripts.ci.owner_gate_state as rtos
+
+DEFAULT_TEST_OWNER_HMAC_SECRET = b"aimba-test-owner-approval-hmac-key-0123456789abcdef"
+
+
+def create_test_hmac_key_file(
+    root: Path,
+    *,
+    name: str = "test-owner-hmac.key",
+    secret: bytes = DEFAULT_TEST_OWNER_HMAC_SECRET,
+) -> Path:
+    """Write a private (0600) test HMAC key file inside root."""
+    key_path = root / name
+    key_path.write_bytes(secret)
+    os.chmod(key_path, 0o600)
+    return key_path
+
+
+@contextlib.contextmanager
+def scoped_owner_hmac_env(root: Path, *, secret: bytes = DEFAULT_TEST_OWNER_HMAC_SECRET):
+    """Context manager setting AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE to a temp 0600 key."""
+    key_path = create_test_hmac_key_file(root, secret=secret)
+    prev = os.environ.get(rtoh.OWNER_APPROVAL_HMAC_KEY_FILE_ENV)
+    os.environ[rtoh.OWNER_APPROVAL_HMAC_KEY_FILE_ENV] = str(key_path)
+    try:
+        yield key_path
+    finally:
+        if prev is None:
+            os.environ.pop(rtoh.OWNER_APPROVAL_HMAC_KEY_FILE_ENV, None)
+        else:
+            os.environ[rtoh.OWNER_APPROVAL_HMAC_KEY_FILE_ENV] = prev
+
+
+def attest_test_owner_session(
+    session_db: Path,
+    *,
+    session_id: str,
+    prompt: str,
+    reply: str,
+    provider: str = "gemini",
+    hmac_key_file: Path | None = None,
+) -> tuple[bool, str]:
+    """Sign and persist an owner_approval_attestations row for a test session."""
+    return rtoh.maybe_record_owner_approval_attestation_from_dispatch(
+        session_db,
+        session_id=session_id,
+        prompt=prompt,
+        reply=reply,
+        provider=provider,
+        hmac_key_file=hmac_key_file,
+        require_hmac=True,
+        allow_missing_session_db=True,
+    )
+
+
+def attest_test_owner_session_explicit(
+    session_db: Path,
+    *,
+    session_id: str,
+    owner: str,
+    release_sha: str,
+    prompt: str,
+    reply: str,
+    approval_tag: str = "AIMBA_MAIN_PROMOTION_APPROVAL",
+    provider: str = "chatgpt",
+    hmac_key_file: Path | None = None,
+) -> dict:
+    """Explicitly sign and persist an owner_approval_attestations row for synthetic test prompts."""
+    return rtoh.record_owner_approval_attestation(
+        session_db,
+        session_id=session_id,
+        approval_tag=approval_tag,
+        owner=owner,
+        release_sha=release_sha,
+        prompt_sha256=hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+        reply_sha256=hashlib.sha256(reply.encode("utf-8")).hexdigest(),
+        provider=provider,
+        hmac_key_file=hmac_key_file,
+        allow_missing_session_db=True,
+    )
 
 
 def _git_run(cwd: Path, *args: str) -> str:
@@ -43,6 +123,7 @@ def _make_11q_reply(
     rejected_prs: str = "none",
     summary: str = "Verified domain diff, invariants, tests, and rollback path cleanly.",
     q_count: int = 11,
+    approval_tag: str = "AIMBA_RELEASE_APPROVAL",
 ) -> str:
     q_lines = "\n".join(
         f"- Q{i}: Verified `crates/mod_{owner.lower()}/lib.rs` diff, invariants, and rollback path for question {i}."
@@ -50,7 +131,7 @@ def _make_11q_reply(
     )
     return (
         f"{q_lines}\n\n"
-        f"AIMBA_RELEASE_APPROVAL:\n"
+        f"{approval_tag}:\n"
         f"owner: {owner}\n"
         f"release_sha: {sha}\n"
         f"session_id: {session_id}\n"
@@ -96,9 +177,16 @@ class PreflightReceiptReuseTestBase(unittest.TestCase):
         self.repo = self.root / "repo"
         self.repo.mkdir()
         self.session_db = self.root / "isolated" / "work-items.sqlite3"
+        self._prev_hmac_key_env = os.environ.get(rtoh.OWNER_APPROVAL_HMAC_KEY_FILE_ENV)
+        self.hmac_key_file = create_test_hmac_key_file(self.root)
+        os.environ[rtoh.OWNER_APPROVAL_HMAC_KEY_FILE_ENV] = str(self.hmac_key_file)
         self.owners_cfg, self.base_sha = self._init_real_git_repo()
 
     def tearDown(self) -> None:
+        if self._prev_hmac_key_env is None:
+            os.environ.pop(rtoh.OWNER_APPROVAL_HMAC_KEY_FILE_ENV, None)
+        else:
+            os.environ[rtoh.OWNER_APPROVAL_HMAC_KEY_FILE_ENV] = self._prev_hmac_key_env
         self._tmp.cleanup()
 
     def _init_real_git_repo(self) -> tuple[dict, str]:
@@ -220,5 +308,13 @@ class PreflightReceiptReuseTestBase(unittest.TestCase):
             con.commit()
         finally:
             con.close()
+        attest_test_owner_session(
+            self.session_db,
+            session_id=session_id,
+            prompt=prompt,
+            reply=reply,
+            provider="gemini",
+            hmac_key_file=self.hmac_key_file,
+        )
         return Path(archive_path)
 

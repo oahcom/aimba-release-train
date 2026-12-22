@@ -102,8 +102,16 @@ class TestHttpDeadlinePreConnectFailover(unittest.TestCase):
             n2 = []
             s2, t2, u2 = _start(n2)
             try:
+                from scripts.ci.pr_preflight_receipt_reuse_helpers import create_test_hmac_key_file
+                hmac_key = create_test_hmac_key_file(Path(td))
                 _, prov, rep = gr.dispatch_gemini_bridge_with_receipt(
-                    prompt, session_db=session_db, env={"AIMBA_GEMINI_BRIDGE_URLS": f"http://127.0.0.1:{unused_port},{u2}"}, probe_fn=probe,
+                    prompt,
+                    session_db=session_db,
+                    env={
+                        "AIMBA_GEMINI_BRIDGE_URLS": f"http://127.0.0.1:{unused_port},{u2}",
+                        "AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE": str(hmac_key),
+                    },
+                    probe_fn=probe,
                 )
             finally:
                 s2.shutdown()

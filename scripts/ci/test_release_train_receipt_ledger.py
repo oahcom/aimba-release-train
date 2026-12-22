@@ -181,7 +181,11 @@ class ReceiptLedgerAndIntegrationEvidenceTests(unittest.TestCase):
             s1, t1, u1 = _serve(code, body, "n1", hits)
             s2, t2, u2 = _serve(200, ok_body, "n2", hits)
             try:
-                env = {"AIMBA_GEMINI_BRIDGE_URLS": f"{u1},{u2}"}
+                from scripts.ci.pr_preflight_receipt_reuse_helpers import create_test_hmac_key_file
+                env = {
+                    "AIMBA_GEMINI_BRIDGE_URLS": f"{u1},{u2}",
+                    "AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE": str(create_test_hmac_key_file(self.root)),
+                }
                 if expect_failover:
                     _, prov, rep = gr.dispatch_gemini_bridge_with_receipt(prompt, session_db=session_db, env=env, probe_fn=probe)
                     self.assertEqual((prov, hits), ("gemini", ["n1", "n2"]))

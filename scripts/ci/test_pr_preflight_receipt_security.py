@@ -383,6 +383,7 @@ class PreflightReceiptSecurityE2ETest(PreflightReceiptReuseTestBase):
             slim_prompt=True,
             domain_scope_fingerprint=fp,
             repo=repo_id,
+            pr_candidate_mode=True,
         )
         # Baseline HIT before tampering
         self.assertIsNotNone(
@@ -615,7 +616,7 @@ class PreflightReceiptSecurityE2ETest(PreflightReceiptReuseTestBase):
         self._persist_trusted_receipt(
             session_id=sid,
             prompt=prompt_no_repo,
-            reply=_make_11q_reply("C", pr_sha, verdict="APPROVE", session_id=sid),
+            reply=_make_11q_reply("C", pr_sha, verdict="APPROVE", session_id=sid, approval_tag="AIMBA_MAIN_PROMOTION_APPROVAL"),
         )
         self.assertIsNone(
             rtos.find_reusable_owner_approval_in_receipts(

@@ -18,6 +18,7 @@ sys.modules.setdefault("scripts.ci.owner_rejection", sys.modules[__name__])
 from release_train_git_utils import _require_hex40, _run_git, merge_tree_conflicts
 from release_train_integration import replay_verified_commits
 from release_train_evidence import _patch_id
+from _owner_approval_stage import MAIN_PROMOTION_APPROVAL_TAG, normalize_approval_tag
 
 _PR_TOKEN_RE = re.compile(r"^(?:PR#?|#)?([1-9]\d*)$")
 _BATCH_BLOCK_TOKENS = frozenset({"batch_block", "[batch_block]"})
@@ -29,10 +30,17 @@ class ReplayConflictError(RuntimeError):
         self.rejected_prs: Tuple[int, ...] = tuple(sorted(set(int(n) for n in rejected_prs)))
         self.conflict_chain: Tuple[Dict[str, Any], ...] = tuple(dict(item) for item in conflict_chain)
 
-def parse_rejection_scope(raw_rejected: str, *, verdict: str, expected_owner: str) -> Tuple[Optional[Tuple[int, ...]], bool, str]:
+def parse_rejection_scope(
+    raw_rejected: str,
+    *,
+    verdict: str,
+    expected_owner: str,
+    expected_approval_tag: str = MAIN_PROMOTION_APPROVAL_TAG,
+) -> Tuple[Optional[Tuple[int, ...]], bool, str]:
+    tag = normalize_approval_tag(expected_approval_tag)
     clean = (raw_rejected or "").strip()
     if not clean:
-        return None, False, f"Owner {expected_owner}: empty rejected_prs in AIMBA_RELEASE_APPROVAL block (Fail-Closed)"
+        return None, False, f"Owner {expected_owner}: empty rejected_prs in {tag} block (Fail-Closed)"
     low = clean.lower()
     if verdict == "REJECT":
         if low in _BATCH_BLOCK_TOKENS:

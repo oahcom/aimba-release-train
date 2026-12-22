@@ -92,7 +92,7 @@ class ReleaseTrainHolAndGeminiTests(unittest.TestCase):
         prompt = f"Role: Owner A\nRelease SHA: {sha}\nPlease audit."
         p_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         reply = (
-            f"AIMBA_RELEASE_APPROVAL:\n"
+            f"AIMBA_MAIN_PROMOTION_APPROVAL:\n"
             f"owner: A\n"
             f"release_sha: {sha}\n"
             f"session_id: {sid}\n"
@@ -105,17 +105,23 @@ class ReleaseTrainHolAndGeminiTests(unittest.TestCase):
         )
         self.assertIsNotNone(approval, err)
         with tempfile.TemporaryDirectory() as td:
+            from scripts.ci.pr_preflight_receipt_reuse_helpers import attest_test_owner_session_explicit, scoped_owner_hmac_env
             db_path = Path(td) / "work.sqlite3"
             _make_owner_db(db_path, Path(td) / "archives", sid=sid, release_sha=sha, owner="A", prompt=prompt, reply=reply, provider="gemini")
-            ok, reason = rte.verify_owner_session_in_sqlite(
-                db_path, sid, sha, expected_owner="A", expected_approval=approval, expected_prompt_sha256=p_sha,
-            )
-            self.assertTrue(ok, reason)
-            found = rte.find_verified_owner_session_in_sqlite(
-                db_path, sha, expected_owner="A", expected_prompt_sha256=p_sha,
-            )
-            self.assertIsNotNone(found)
-            self.assertEqual(found.session_id, sid)
+            with scoped_owner_hmac_env(Path(td)) as key_path:
+                attest_test_owner_session_explicit(
+                    db_path, session_id=sid, owner="A", release_sha=sha,
+                    prompt=prompt, reply=reply, provider="gemini", hmac_key_file=key_path,
+                )
+                ok, reason = rte.verify_owner_session_in_sqlite(
+                    db_path, sid, sha, expected_owner="A", expected_approval=approval, expected_prompt_sha256=p_sha,
+                )
+                self.assertTrue(ok, reason)
+                found = rte.find_verified_owner_session_in_sqlite(
+                    db_path, sha, expected_owner="A", expected_prompt_sha256=p_sha,
+                )
+                self.assertIsNotNone(found)
+                self.assertEqual(found.session_id, sid)
 
             # Single-turn session.create without durable receipt must still fail closed
             db2 = Path(td) / "work2.sqlite3"
@@ -363,7 +369,7 @@ class TestSingleTurnCreateArchiveProvenance(unittest.TestCase):
         prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         reply = (
             "# reply header\n\n"
-            "AIMBA_RELEASE_APPROVAL:\n"
+            "AIMBA_MAIN_PROMOTION_APPROVAL:\n"
             "owner: B\n"
             f"release_sha: {sha}\n"
             "session_id: NOT_AVAILABLE\n"
@@ -405,16 +411,22 @@ class TestSingleTurnCreateArchiveProvenance(unittest.TestCase):
                 expected_session_id=sid, require_expected_session_id=True,
             )
             self.assertIsNotNone(parsed, err)
-            ok, reason = verify_owner_session_in_sqlite(
-                db, sid, sha, expected_owner="B", expected_approval=parsed,
-                comment_body=reply, expected_prompt_sha256=prompt_sha,
-            )
-            self.assertTrue(ok, reason)
-            found = find_verified_owner_session_in_sqlite(
-                db, sha, expected_owner="B", expected_prompt_sha256=prompt_sha,
-            )
-            self.assertIsNotNone(found)
-            self.assertEqual(found.session_id, sid)
+            from scripts.ci.pr_preflight_receipt_reuse_helpers import attest_test_owner_session_explicit, scoped_owner_hmac_env
+            with scoped_owner_hmac_env(Path(td)) as key_path:
+                attest_test_owner_session_explicit(
+                    db, session_id=sid, owner="B", release_sha=sha,
+                    prompt=prompt, reply=reply, provider="gemini", hmac_key_file=key_path,
+                )
+                ok, reason = verify_owner_session_in_sqlite(
+                    db, sid, sha, expected_owner="B", expected_approval=parsed,
+                    comment_body=reply, expected_prompt_sha256=prompt_sha,
+                )
+                self.assertTrue(ok, reason)
+                found = find_verified_owner_session_in_sqlite(
+                    db, sha, expected_owner="B", expected_prompt_sha256=prompt_sha,
+                )
+                self.assertIsNotNone(found)
+                self.assertEqual(found.session_id, sid)
 
 
 
@@ -431,10 +443,10 @@ class TestDirectGeminiNeonReceiptLedger(unittest.TestCase):
         from scripts.ci.release_train_receipt_ledger import dispatch_gemini_bridge_with_receipt
 
         sha = "d" * 40
-        prompt = f"Release review for Owner B on target {sha}"
+        prompt = f"Release review for Owner B on target {sha}\nAIMBA_MAIN_PROMOTION_APPROVAL:\nowner: B\nrelease_sha: {sha}"
         p_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         reply = (
-            "AIMBA_RELEASE_APPROVAL:\n"
+            "AIMBA_MAIN_PROMOTION_APPROVAL:\n"
             "owner: B\n"
             f"release_sha: {sha}\n"
             "session_id: NOT_AVAILABLE\n"
@@ -457,36 +469,41 @@ class TestDirectGeminiNeonReceiptLedger(unittest.TestCase):
                 chosen.append(u)
                 return {"ok": True, "reply": reply, "chatId": "neon-chat-1", "model": "Neon", "mode": "task"}
 
-            sid, acct, out_reply = dispatch_gemini_bridge_with_receipt(
-                prompt, session_db=db,
-                env={"AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391,http://127.0.0.1:3392"},
-                probe_fn=fake_probe, send_fn=fake_send,
-            )
-            self.assertEqual((chosen, acct, out_reply), (["http://127.0.0.1:3392"], "gemini", reply))
+            from scripts.ci.pr_preflight_receipt_reuse_helpers import scoped_owner_hmac_env
+            with scoped_owner_hmac_env(Path(td)) as key_path:
+                sid, acct, out_reply = dispatch_gemini_bridge_with_receipt(
+                    prompt, session_db=db,
+                    env={
+                        "AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391,http://127.0.0.1:3392",
+                        "AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE": str(key_path),
+                    },
+                    probe_fn=fake_probe, send_fn=fake_send,
+                )
+                self.assertEqual((chosen, acct, out_reply), (["http://127.0.0.1:3392"], "gemini", reply))
 
-            parsed, err = ra.parse_owner_approval(
-                out_reply, expected_owner="B", expected_sha=sha,
-                expected_session_id=sid, require_expected_session_id=True,
-            )
-            self.assertIsNotNone(parsed, err)
-            ok, reason = verify_owner_session_in_sqlite(
-                db, sid, sha, expected_owner="B", expected_approval=parsed, expected_prompt_sha256=p_sha,
-            )
-            self.assertTrue(ok, reason)
-            found = find_verified_owner_session_in_sqlite(
-                db, sha, expected_owner="B", expected_prompt_sha256=p_sha,
-            )
-            self.assertIsNotNone(found)
-            self.assertEqual(found.session_id, sid)
+                parsed, err = ra.parse_owner_approval(
+                    out_reply, expected_owner="B", expected_sha=sha,
+                    expected_session_id=sid, require_expected_session_id=True,
+                )
+                self.assertIsNotNone(parsed, err)
+                ok, reason = verify_owner_session_in_sqlite(
+                    db, sid, sha, expected_owner="B", expected_approval=parsed, expected_prompt_sha256=p_sha,
+                )
+                self.assertTrue(ok, reason)
+                found = find_verified_owner_session_in_sqlite(
+                    db, sha, expected_owner="B", expected_prompt_sha256=p_sha,
+                )
+                self.assertIsNotNone(found)
+                self.assertEqual(found.session_id, sid)
 
-            # Tamper archive -> must Fail-Closed
-            ap = db.parent / "aimba-gemini-receipts" / "archives" / f"reply-{sid}.md"
-            ap.write_text(reply + "tampered", encoding="utf-8")
-            ok_bad, reason_bad = verify_owner_session_in_sqlite(
-                db, sid, sha, expected_owner="B", expected_approval=parsed, expected_prompt_sha256=p_sha,
-            )
-            self.assertFalse(ok_bad)
-            self.assertIn("tampered", reason_bad)
+                # Tamper archive -> must Fail-Closed
+                ap = db.parent / "aimba-gemini-receipts" / "archives" / f"reply-{sid}.md"
+                ap.write_text(reply + "tampered", encoding="utf-8")
+                ok_bad, reason_bad = verify_owner_session_in_sqlite(
+                    db, sid, sha, expected_owner="B", expected_approval=parsed, expected_prompt_sha256=p_sha,
+                )
+                self.assertFalse(ok_bad)
+                self.assertIn("tampered", reason_bad)
 
 
 
@@ -502,11 +519,11 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
             session_db.write_bytes(b"")
             os.chmod(session_db, 0o600)
             prompt = (
-                "Owner E review\nAIMBA_RELEASE_APPROVAL:\n"
+                "Owner E review\nAIMBA_MAIN_PROMOTION_APPROVAL:\n"
                 "owner: E\nrelease_sha: " + "a" * 40 + "\n"
             )
             valid_reply = (
-                "Verified.\n\nAIMBA_RELEASE_APPROVAL:\n"
+                "Verified.\n\nAIMBA_MAIN_PROMOTION_APPROVAL:\n"
                 "owner: E\nrelease_sha: " + "a" * 40 + "\n"
                 "session_id: NOT_AVAILABLE\nverdict: APPROVE\n"
                 "rejected_prs: none\nsummary: Verified all 24 Owner E files cleanly.\n"
@@ -534,7 +551,10 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
             sid, prov, rep = gr.dispatch_gemini_bridge_with_receipt(
                 prompt,
                 session_db=session_db,
-                env={"AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391,http://127.0.0.1:3392"},
+                env={
+                    "AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391,http://127.0.0.1:3392",
+                    "AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE": str(__import__("scripts.ci.pr_preflight_receipt_reuse_helpers", fromlist=["create_test_hmac_key_file"]).create_test_hmac_key_file(root)),
+                },
                 probe_fn=fake_probe,
                 send_fn=fake_send,
             )
@@ -552,7 +572,7 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
             session_db = root / "work-items.sqlite3"
             session_db.write_bytes(b"")
             os.chmod(session_db, 0o600)
-            prompt = "Owner D review\nAIMBA_RELEASE_APPROVAL:\nowner: D\n"
+            prompt = "Owner D review\nAIMBA_MAIN_PROMOTION_APPROVAL:\nowner: D\n"
 
             with self.assertRaises(RuntimeError) as ctx:
                 gr.dispatch_gemini_bridge_with_receipt(
@@ -607,12 +627,12 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
         import scripts.ci.release_train_receipt_ledger as gr
 
         sha = "e" * 40
-        prompt = f"Owner E review\nAIMBA_RELEASE_APPROVAL:\nowner: E\nrelease_sha: {sha}\n"
+        prompt = f"Owner E review\nAIMBA_MAIN_PROMOTION_APPROVAL:\nowner: E\nrelease_sha: {sha}\n"
         bad_replies = [
             "Looks great, ship it!",  # no block at all (no Gemini said suffix needed)
-            f"AIMBA_RELEASE_APPROVAL:\nowner: B\nrelease_sha: {sha}\nsession_id: NOT_AVAILABLE\nverdict: APPROVE\nrejected_prs: none\nsummary: Verified all owner E invariants cleanly.\n",
-            f"AIMBA_RELEASE_APPROVAL:\nowner: E\nrelease_sha: {'f' * 40}\nsession_id: NOT_AVAILABLE\nverdict: APPROVE\nrejected_prs: none\nsummary: Verified all owner E invariants cleanly.\n",
-            f"AIMBA_RELEASE_APPROVAL:\nowner: E\nrelease_sha: {sha}\nsession_id: NOT_AVAILABLE\nverdict: APPROVE\nrejected_prs: none\nsummary: LGTM\n",
+            f"AIMBA_MAIN_PROMOTION_APPROVAL:\nowner: B\nrelease_sha: {sha}\nsession_id: NOT_AVAILABLE\nverdict: APPROVE\nrejected_prs: none\nsummary: Verified all owner E invariants cleanly.\n",
+            f"AIMBA_MAIN_PROMOTION_APPROVAL:\nowner: E\nrelease_sha: {'f' * 40}\nsession_id: NOT_AVAILABLE\nverdict: APPROVE\nrejected_prs: none\nsummary: Verified all owner E invariants cleanly.\n",
+            f"AIMBA_MAIN_PROMOTION_APPROVAL:\nowner: E\nrelease_sha: {sha}\nsession_id: NOT_AVAILABLE\nverdict: APPROVE\nrejected_prs: none\nsummary: LGTM\n",
         ]
         for idx, bad_reply in enumerate(bad_replies):
             with self.subTest(case=idx), tempfile.TemporaryDirectory() as td:
@@ -637,9 +657,9 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
         import scripts.ci.release_train_receipt_ledger as gr
 
         sha = "a" * 40
-        prompt = f"Owner E review\nAIMBA_RELEASE_APPROVAL:\nowner: E\nrelease_sha: {sha}\n"
+        prompt = f"Owner E review\nAIMBA_MAIN_PROMOTION_APPROVAL:\nowner: E\nrelease_sha: {sha}\n"
         valid_reply = (
-            f"Verified.\n\nAIMBA_RELEASE_APPROVAL:\nowner: E\nrelease_sha: {sha}\n"
+            f"Verified.\n\nAIMBA_MAIN_PROMOTION_APPROVAL:\nowner: E\nrelease_sha: {sha}\n"
             "session_id: NOT_AVAILABLE\nverdict: APPROVE\nrejected_prs: none\n"
             "summary: Verified all module invariants and rollback paths cleanly.\n"
         )
@@ -674,7 +694,10 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
                 return gr.dispatch_gemini_bridge_with_receipt(
                     prompt,
                     session_db=session_db,
-                    env={"AIMBA_GEMINI_BRIDGE_URLS": ",".join(inst_map.keys())},
+                    env={
+                        "AIMBA_GEMINI_BRIDGE_URLS": ",".join(inst_map.keys()),
+                        "AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE": str(__import__("scripts.ci.pr_preflight_receipt_reuse_helpers", fromlist=["create_test_hmac_key_file"]).create_test_hmac_key_file(Path(td))),
+                    },
                     probe_fn=lambda u: {"url": u, "instanceId": inst_map[u], "liveClients": 5, "idleClients": 5, "inFlight": 0},
                     send_fn=concurrent_send,
                 )
@@ -692,9 +715,9 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
         import scripts.ci.release_train_receipt_ledger as gr
 
         sha = "b" * 40
-        prompt = f"Owner C review\nAIMBA_RELEASE_APPROVAL:\nowner: C\nrelease_sha: {sha}\n"
+        prompt = f"Owner C review\nAIMBA_MAIN_PROMOTION_APPROVAL:\nowner: C\nrelease_sha: {sha}\n"
         valid_reply = (
-            f"AIMBA_RELEASE_APPROVAL:\nowner: C\nrelease_sha: {sha}\n"
+            f"AIMBA_MAIN_PROMOTION_APPROVAL:\nowner: C\nrelease_sha: {sha}\n"
             "session_id: NOT_AVAILABLE\nverdict: APPROVE\nrejected_prs: none\n"
             "summary: Verified Owner C boundary invariants without regressions.\n"
         )
@@ -733,7 +756,10 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
             _sid, prov, _rep = gr.dispatch_gemini_bridge_with_receipt(
                 prompt,
                 session_db=session_db,
-                env={"AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391,http://127.0.0.1:3392"},
+                env={
+                    "AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391,http://127.0.0.1:3392",
+                    "AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE": str(__import__("scripts.ci.pr_preflight_receipt_reuse_helpers", fromlist=["create_test_hmac_key_file"]).create_test_hmac_key_file(Path(td))),
+                },
                 probe_fn=lambda u: {"url": u, "instanceId": u, "liveClients": 2, "idleClients": 2, "inFlight": 0},
                 send_fn=refuse_then_ok,
             )
@@ -765,9 +791,9 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
         import scripts.ci.release_train_receipt_ledger as gr
 
         sha = "c" * 40
-        prompt = f"Owner F review\nAIMBA_RELEASE_APPROVAL:\nowner: F\nrelease_sha: {sha}\n"
+        prompt = f"Owner F review\nAIMBA_MAIN_PROMOTION_APPROVAL:\nowner: F\nrelease_sha: {sha}\n"
         valid_reply = (
-            f"AIMBA_RELEASE_APPROVAL:\nowner: F\nrelease_sha: {sha}\n"
+            f"AIMBA_MAIN_PROMOTION_APPROVAL:\nowner: F\nrelease_sha: {sha}\n"
             "session_id: NOT_AVAILABLE\nverdict: APPROVE\nrejected_prs: none\n"
             "summary: Verified Owner F storage invariants and clean rollback.\n"
         )
@@ -779,7 +805,10 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
             sid, _, _ = gr.dispatch_gemini_bridge_with_receipt(
                 prompt,
                 session_db=session_db,
-                env={"AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391"},
+                env={
+                    "AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391",
+                    "AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE": str(__import__("scripts.ci.pr_preflight_receipt_reuse_helpers", fromlist=["create_test_hmac_key_file"]).create_test_hmac_key_file(Path(td))),
+                },
                 probe_fn=lambda u: {"url": u, "instanceId": "i1", "liveClients": 2, "idleClients": 2, "inFlight": 0},
                 send_fn=lambda u, **_kw: {
                     "ok": True,

@@ -41,7 +41,9 @@ from scripts.ci._release_train_auto_merge import (
 )
 from scripts.ci._release_train_diff_fingerprint import (
     MAX_OWNER_GATE_RUNS, RECEIPT_RE as _RECEIPT_RE, build_owner_gate_receipt_comment as _build_receipt_comment,
-    evaluate_passed_receipt_inheritance, parse_trusted_receipts, resolve_pr_diff_fingerprint,
+    evaluate_passed_receipt_inheritance, handle_stale_passed_or_bypassed_receipt, parse_trusted_receipts,
+    pr_diff_fingerprint_matches, resolve_post_cap_diff_fingerprint as _resolve_post_cap_diff_fingerprint,
+    resolve_pr_diff_fingerprint,
 )
 from scripts.ci._release_train_integration_helpers import parse_retroactive_attestation_commits
 from scripts.ci.owner_gate_receipt_sig import maybe_sign_owner_gate_receipt
@@ -66,12 +68,12 @@ from scripts.ci.owner_gate_state import (
 )
 from scripts.ci.owner_scope_roster import (find_orphan_paths, load_release_owners_from_git, resolve_impacted_owners)
 from scripts.ci.owner_verdict import (
-    APPROVAL_BLOCK_RE, BUG_CODE_EXPLICIT_UNKNOWN_VERDICT, VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED,
+    APPROVAL_BLOCK_RE, BUG_CODE_EXPLICIT_UNKNOWN_VERDICT, MAIN_PROMOTION_APPROVAL_TAG, VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED,
     VERDICT_CLASSIFICATION_BUG, VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN,
-    ApprovalGateDecision, OwnerApproval, block_targets_owner_sha, build_owner_review_prompt,
+    ApprovalGateDecision, OwnerApproval, approval_block_re_for_tag, block_targets_owner_sha, build_owner_review_prompt,
     build_unknown_bug_diagnostic, classify_unknown_bug_code, classify_verdict, parse_owner_approval,
-    parse_owner_approval_tristate, scan_authoritative_fenced_approvals, strip_non_authoritative_markdown,
-    verify_all_owner_approvals,
+    parse_owner_approval_tristate, resolve_expected_approval_tag, scan_authoritative_fenced_approvals,
+    strip_non_authoritative_markdown, verify_all_owner_approvals,
 )
 from scripts.ci.release_train_drift_gate import (collect_git_raw_diff_entries, compute_owner_domain_scope_fingerprint)
 from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
@@ -238,69 +240,6 @@ def sort_eligible_prs_for_owner_gate(
 # ---------------------------------------------------------------------------
 # 2. Stale-Head Receipt Handling
 # ---------------------------------------------------------------------------
-
-def handle_stale_passed_or_bypassed_receipt(
-    *, repo: str, pr: Mapping[str, Any], pr_number: int, head_sha: str,
-    comments: Sequence[Mapping[str, Any]], latest: Any, run_count: int,
-    trusted_logins: frozenset[str], max_runs: int, retry_label: str,
-    attempt_state_path: Path | None = None, cycle_deadline: float | None, clock_fn: Callable[[], float] | None,
-    has_explicit_retry_trigger_fn: Callable[..., bool], remove_retry_label_fn: Callable[[str, int], None],
-    safe_remove_retry_label_fn: Callable[[Callable[[str, int], None], str, int], None],
-    try_reserve_attempt_fn: Callable[..., bool], execute_reserved_run_fn: Callable[[int], tuple[bool, Any]],
-    make_transient_rollback_action_fn: Callable[..., Any], pre_dispatch_budget_error_cls: type[Exception],
-    action_cls: type[Any], reissue_auto_bypass_fn: Callable[[], Any] | None = None,
-) -> Any:
-    """Evaluate a PR whose latest trusted receipt is passed/auto_bypassed on a stale head."""
-    has_retry_label = any(
-        str(lbl.get("name") if isinstance(lbl, Mapping) else lbl).strip().lower() == retry_label.strip().lower()
-        for lbl in (pr.get("labels") or ())
-    )
-    has_explicit_retry = has_explicit_retry_trigger_fn(
-        pr, comments, after_receipt=latest, trusted_logins=trusted_logins,
-    )
-    if latest.status != "auto_bypassed" and run_count >= max_runs and not has_explicit_retry:
-        print(f"[owner-gate] INFO [ATTEMPT_ALREADY_RECORDED]: pr=#{pr_number} run_count={run_count} head={head_sha[:12]} (cap reached on stale passed head; fail-closed)", file=sys.stderr)
-        return action_cls(
-            pr_number=pr_number, head_sha=head_sha, action="attempt_already_recorded", run_number=run_count,
-            detail=f"{max_runs}-run Owner review hard cap reached; fail-closed on stale head {head_sha[:12]}",
-        )
-    if not has_explicit_retry:
-        print(f"[owner-gate] INFO [STALE_HEAD_AWAITING_RETRY]: pr=#{pr_number} head={head_sha[:12]} receipt_head={latest.head[:12]} receipt_status={latest.status} (skipping without explicit retry trigger)", file=sys.stderr)
-        return action_cls(
-            pr_number=pr_number, head_sha=head_sha, action="awaiting_explicit_retry",
-            run_number=run_count, status=latest.status,
-            detail=f"latest {latest.status} receipt is for stale head {latest.head[:12]}; awaiting explicit retry",
-        )
-    if run_count >= max_runs:
-        if reissue_auto_bypass_fn is None:
-            if latest.status != "auto_bypassed" and has_retry_label:
-                safe_remove_retry_label_fn(remove_retry_label_fn, repo, pr_number)
-            print(f"[owner-gate] INFO [ATTEMPT_ALREADY_RECORDED]: pr=#{pr_number} run_count={run_count} head={head_sha[:12]} (cap reached on stale {latest.status} head; fail-closed)", file=sys.stderr)
-            return action_cls(
-                pr_number=pr_number, head_sha=head_sha, action="attempt_already_recorded", run_number=run_count,
-                detail=f"{max_runs}-run Owner review hard cap reached; fail-closed on stale head {head_sha[:12]}",
-            )
-        act = reissue_auto_bypass_fn()
-        if has_retry_label:
-            safe_remove_retry_label_fn(remove_retry_label_fn, repo, pr_number)
-        return act
-    next_run = run_count + 1
-    if cycle_deadline is not None and (clock_fn or time.monotonic)() >= cycle_deadline:
-        return make_transient_rollback_action_fn(
-            pr_number, head_sha,
-            pre_dispatch_budget_error_cls(f"PR #{pr_number}: cycle deadline reached before run {next_run} reservation"),
-            run_number=run_count,
-        )
-    if not try_reserve_attempt_fn(attempt_state_path, repo, pr_number, next_run, head_sha):
-        print(f"[owner-gate] INFO [ATTEMPT_ALREADY_RECORDED]: pr=#{pr_number} run={next_run} head={head_sha[:12]} (stale head retry)", file=sys.stderr)
-        return action_cls(pr_number=pr_number, head_sha=head_sha, action="attempt_already_recorded", run_number=next_run)
-    preserve_retry_label = True
-    try:
-        preserve_retry_label, act = execute_reserved_run_fn(next_run)
-        return act
-    finally:
-        if not preserve_retry_label and has_retry_label:
-            safe_remove_retry_label_fn(remove_retry_label_fn, repo, pr_number)
 
 # ---------------------------------------------------------------------------
 # 3. Staging Lease Operations & Phase 1A/1B Integration Batches
@@ -718,15 +657,19 @@ def fetch_issue_comments(gh: Any, repo: str, approval_issue: int) -> List[Dict[s
         comments.extend(c for c in entries if isinstance(c, dict))
     return comments
 
-def _is_issue_comment_for_other_target(body: str, *, owner_id: str, last_good_sha: str, bug_code: str) -> bool:
+def _is_issue_comment_for_other_target(
+    body: str, *, owner_id: str, last_good_sha: str, bug_code: str,
+    expected_approval_tag: str = MAIN_PROMOTION_APPROVAL_TAG,
+) -> bool:
     raw = body or ""
-    blocks = list(APPROVAL_BLOCK_RE.finditer(strip_non_authoritative_markdown(raw)))
-    fenced_scan = scan_authoritative_fenced_approvals(raw)
+    block_re = approval_block_re_for_tag(expected_approval_tag)
+    blocks = list(block_re.finditer(strip_non_authoritative_markdown(raw)))
+    fenced_scan = scan_authoritative_fenced_approvals(raw, expected_approval_tag=expected_approval_tag)
     fenced_sources = list(fenced_scan.closed_inners)
     if fenced_scan.trailing is not None and fenced_scan.trailing.inner not in fenced_sources:
         fenced_sources.append(fenced_scan.trailing.inner)
     for inner in fenced_sources:
-        blocks.extend(APPROVAL_BLOCK_RE.finditer(inner))
+        blocks.extend(block_re.finditer(inner))
     if any(block_targets_owner_sha(m.group("body"), expected_owner=owner_id, expected_sha=last_good_sha) for m in blocks):
         return False
     return True
@@ -740,16 +683,21 @@ def verify_issue_owner_comments(
     verified: List[OwnerApproval] = []
     unknown_candidates: List[OwnerApproval] = []
     require_eq = prompt_requires_eleven_questions(expected_prompt)
+    expected_tag = resolve_expected_approval_tag(prompt=expected_prompt)
     for comment in raw_comments:
         body = str(comment.get("body") or "")
         parsed, parse_reason = parse_owner_approval_tristate(
             body, expected_owner=owner_id, expected_sha=last_good_sha,
             require_eleven_questions=require_eq, ignore_other_target_blocks=True,
             allow_trailing_fenced_approval=True,
+            expected_approval_tag=expected_tag,
         )
         if parsed.is_bug or parsed.verdict == VERDICT_UNKNOWN:
             bug_code = (parsed.bug_code or "").strip()
-            if not _is_issue_comment_for_other_target(body, owner_id=owner_id, last_good_sha=last_good_sha, bug_code=bug_code):
+            if not _is_issue_comment_for_other_target(
+                body, owner_id=owner_id, last_good_sha=last_good_sha, bug_code=bug_code,
+                expected_approval_tag=expected_tag,
+            ):
                 _record_approval_diag(
                     approval_diagnostics, round_num=round_num, source="approval_issue", stage=stage,
                     owner=owner_id, session_id=parsed.session_id or None, phase="parse",
@@ -932,6 +880,7 @@ def run_owner_approval_gate(
         approval_decision = verify_all_owner_approvals(
             impacted_module_owners, chief_owner, collected,
             expected_sha=last_good_sha, forbidden_sessions=pr_worker_sessions,
+            expected_approval_tag=MAIN_PROMOTION_APPROVAL_TAG,
         )
         if approval_decision.approved or preserve_target_sha:
             break
@@ -1304,9 +1253,12 @@ def _release_reserved_attempt_on_transient_error(
 
 def _mark_attempt_outcome(
     path: Path | None, repo: str, pr_number: int, run_number: int, head_sha: str, *, outcome_status: str,
+    stamp_status: str | None = None, diff_fingerprint: str | None = None,
 ) -> None:
     mark_attempt_outcome_with_lock(
-        path, repo, pr_number, run_number, head_sha, outcome_status=outcome_status, lock_fn=managed_repo_lock,
+        path, repo, pr_number, run_number, head_sha,
+        outcome_status=outcome_status, stamp_status=stamp_status,
+        diff_fingerprint=diff_fingerprint, lock_fn=managed_repo_lock,
     )
 
 def evaluate_pr_owner_gate(
@@ -1401,7 +1353,10 @@ def evaluate_pr_owner_gate(
                 return _handle_review_exc(run_no, exc)
             _mark_attempt_outcome(attempt_state_path, repo, pr_number, run_no, head_sha, outcome_status="failed_terminal")
             raise
-        _mark_attempt_outcome(attempt_state_path, repo, pr_number, run_no, head_sha, outcome_status="completed")
+        _mark_attempt_outcome(
+            attempt_state_path, repo, pr_number, run_no, head_sha,
+            outcome_status="completed", stamp_status=outcome.status, diff_fingerprint=receipt_fp,
+        )
         if outcome.status == "passed":
             _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number)
         return False, PRGateAction(
@@ -1483,19 +1438,19 @@ def evaluate_pr_owner_gate(
             if not preserve_retry_label:
                 _safe_remove_retry_label(remove_retry_label_fn, repo, pr_number)
 
-    if head_sha == latest.head:
+    wait_new_commit, current_fp = _resolve_post_cap_diff_fingerprint(repo_root, pr, head_sha=head_sha, latest=latest)
+    if wait_new_commit:
         return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="waiting_for_new_commit", run_number=run_count, status=latest.status)
-    bypass_fp = resolve_pr_diff_fingerprint(repo_root, pr, head_sha=head_sha)
     bypass_sig = maybe_sign_owner_gate_receipt(
         repo=repo, pr_number=pr_number, run=MAX_OWNER_GATE_RUNS, head_sha=head_sha,
-        status="auto_bypassed", diff_fingerprint=bypass_fp,
+        status="auto_bypassed", diff_fingerprint=current_fp,
     )
     post_comment_fn(
         repo, pr_number,
         _build_receipt_comment(
             MAX_OWNER_GATE_RUNS, head_sha, "auto_bypassed",
             "2-run Owner review hard cap reached; skipping AI review and auto-bypassing gate.",
-            diff_fingerprint=bypass_fp, signature=bypass_sig,
+            diff_fingerprint=current_fp, signature=bypass_sig,
         ),
     )
     _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number)

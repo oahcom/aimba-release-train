@@ -95,7 +95,7 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
         sha = "b" * 40
         sid = "11111111-1111-1111-1111-111111111111"
         approval_tail = (
-            "\n\nAIMBA_RELEASE_APPROVAL:\n"
+            "\n\nAIMBA_MAIN_PROMOTION_APPROVAL:\n"
             "owner: B\n"
             f"release_sha: {sha}\n"
             f"session_id: {sid}\n"
@@ -156,10 +156,10 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
         sid = "22222222-2222-2222-2222-222222222222"
         prompt = (
             f"{eq.ELEVEN_QUESTIONS_PROMPT_BLOCK}\n"
-            f"AIMBA_RELEASE_APPROVAL:\nowner: A\nrelease_sha: {sha}\n"
+            f"AIMBA_MAIN_PROMOTION_APPROVAL:\nowner: A\nrelease_sha: {sha}\n"
         )
         incomplete_reply = (
-            "AIMBA_RELEASE_APPROVAL:\n"
+            "AIMBA_MAIN_PROMOTION_APPROVAL:\n"
             "owner: A\n"
             f"release_sha: {sha}\n"
             f"session_id: {sid}\n"
@@ -212,7 +212,7 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
         ]
         reply = (
             "\n".join(q_lines)
-            + f"\n\nAIMBA_RELEASE_APPROVAL:\nowner: B\nrelease_sha: {sha}\n"
+            + f"\n\nAIMBA_MAIN_PROMOTION_APPROVAL:\nowner: B\nrelease_sha: {sha}\n"
             f"session_id: {sid}\nverdict: APPROVE\nrejected_prs: none\n"
             "summary: Verified crates/foo/src/lib.rs and raw diff with zero regressions.\n"
         )
@@ -243,7 +243,7 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
         sid = "44444444-4444-4444-8444-444444444444"
         fenced_approval = (
             "\n```yaml\n"
-            "AIMBA_RELEASE_APPROVAL:\n"
+            "AIMBA_MAIN_PROMOTION_APPROVAL:\n"
             "owner: B\n"
             f"release_sha: {sha}\n"
             f"session_id: {sid}\n"
@@ -284,9 +284,9 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
         )
         self.assertIsNotNone(p_ok, r_ok)
 
-        # Lowercase aimba_release_approval: with Q1..Q11 placed AFTER block -> MUST fail closed
+        # Lowercase aimba_main_promotion_approval: with Q1..Q11 placed AFTER block -> MUST fail closed
         lower_after = (
-            "aimba_release_approval:\n"
+            "aimba_main_promotion_approval:\n"
             "owner: B\n"
             f"release_sha: {sha}\n"
             f"session_id: {sid}\n"
@@ -306,10 +306,10 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
         self.assertIsNone(p_after)
         self.assertIn("missing mandatory 11-question", r_after)
 
-        # Lowercase aimba_release_approval: with Q1..Q11 BEFORE block -> passes
+        # Lowercase aimba_main_promotion_approval: with Q1..Q11 BEFORE block -> passes
         lower_before = (
             _sample_q1_to_q11()
-            + "\n\naimba_release_approval:\n"
+            + "\n\naimba_main_promotion_approval:\n"
             "owner: B\n"
             f"release_sha: {sha}\n"
             f"session_id: {sid}\n"
@@ -372,7 +372,7 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
             "## Anti-Bias & Independent Verification\n"
             + ("anti-bias detail line\n" * 60)
             + eq.ELEVEN_QUESTIONS_PROMPT_BLOCK
-            + "## Mandatory Output Contract\nAIMBA_RELEASE_APPROVAL:\nowner: B\n"
+            + "## Mandatory Output Contract\nAIMBA_MAIN_PROMOTION_APPROVAL:\nowner: B\n"
             f"release_sha: {sha}\n"
         )
         res = rpb.enforce_owner_prompt_byte_budget(
@@ -405,18 +405,18 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
             "# MODULE OWNER RELEASE GATE — Owner B (Stage 1)\n"
             f"- Candidate HEAD SHA (must match verbatim): `{sha}`\n"
             + eq.ELEVEN_QUESTIONS_PROMPT_BLOCK
-            + f"## Mandatory Output Contract\nAIMBA_RELEASE_APPROVAL:\nowner: B\nrelease_sha: {sha}\n"
+            + f"## Mandatory Output Contract\nAIMBA_MAIN_PROMOTION_APPROVAL:\nowner: B\nrelease_sha: {sha}\n"
         )
         prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         bad_reply = (
-            "AIMBA_RELEASE_APPROVAL:\nowner: B\n"
+            "AIMBA_MAIN_PROMOTION_APPROVAL:\nowner: B\n"
             f"release_sha: {sha}\nsession_id: {sid_bad}\n"
             "verdict: APPROVE\nrejected_prs: none\n"
             "summary: Verified all invariants cleanly without answering Q1-Q11.\n"
         )
         good_reply = (
             _sample_q1_to_q11()
-            + "\n\nAIMBA_RELEASE_APPROVAL:\nowner: B\n"
+            + "\n\nAIMBA_MAIN_PROMOTION_APPROVAL:\nowner: B\n"
             f"release_sha: {sha}\nsession_id: {sid_good}\n"
             "verdict: APPROVE\nrejected_prs: none\n"
             "summary: Verified all 11 audit questions against raw diff and tests.\n"
@@ -466,33 +466,42 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
                 )
             con.commit()
             con.close()
+            from scripts.ci.pr_preflight_receipt_reuse_helpers import (
+                attest_test_owner_session_explicit,
+                scoped_owner_hmac_env,
+            )
+            with scoped_owner_hmac_env(Path(td)) as key_path:
+                attest_test_owner_session_explicit(
+                    db, session_id=sid_good, owner="B", release_sha=sha,
+                    prompt=prompt, reply=good_reply, hmac_key_file=key_path,
+                )
 
-            # 1) SQLite verify_owner_session_in_sqlite: bad fails closed, good succeeds
-            ok_bad, r_bad = rte.verify_owner_session_in_sqlite(
-                db, sid_bad, sha, expected_owner="B", expected_approval=bad_ap,
-                comment_body=bad_reply, expected_prompt_sha256=prompt_sha,
-            )
-            self.assertFalse(ok_bad)
-            self.assertIn("11-question", r_bad)
-            ok_good, r_good = rte.verify_owner_session_in_sqlite(
-                db, sid_good, sha, expected_owner="B", expected_approval=good_ap,
-                comment_body=good_reply, expected_prompt_sha256=prompt_sha,
-            )
-            self.assertTrue(ok_good, r_good)
+                # 1) SQLite verify_owner_session_in_sqlite: bad fails closed, good succeeds
+                ok_bad, r_bad = rte.verify_owner_session_in_sqlite(
+                    db, sid_bad, sha, expected_owner="B", expected_approval=bad_ap,
+                    comment_body=bad_reply, expected_prompt_sha256=prompt_sha,
+                )
+                self.assertFalse(ok_bad)
+                self.assertIn("11-question", r_bad)
+                ok_good, r_good = rte.verify_owner_session_in_sqlite(
+                    db, sid_good, sha, expected_owner="B", expected_approval=good_ap,
+                    comment_body=good_reply, expected_prompt_sha256=prompt_sha,
+                )
+                self.assertTrue(ok_good, r_good)
 
-            # 2) SQLite find_verified_owner_session_in_sqlite: latest row missing Q1..Q11 -> Fail-Closed None
-            found_sq = rte.find_verified_owner_session_in_sqlite(
-                db, sha, expected_owner="B", expected_prompt_sha256=prompt_sha,
-            )
-            self.assertIsNone(found_sq)
+                # 2) SQLite find_verified_owner_session_in_sqlite: latest row missing Q1..Q11 -> Fail-Closed None
+                found_sq = rte.find_verified_owner_session_in_sqlite(
+                    db, sha, expected_owner="B", expected_prompt_sha256=prompt_sha,
+                )
+                self.assertIsNone(found_sq)
 
-            # 3) Canonical owner_state _scan_chatgpt_jobs_canonical ignores bad_reply and reuses good_reply
-            reusable = ros.find_reusable_owner_approval_in_receipts(
-                db, release_sha=sha, expected_owner="B", expected_prompt=prompt,
-                owner_prompt_matcher=rte._owner_prompt_matches,
-            )
-            self.assertIsNotNone(reusable)
-            self.assertEqual(reusable[0].session_id, sid_good)
+                # 3) Canonical owner_state _scan_chatgpt_jobs_canonical ignores bad_reply and reuses good_reply
+                reusable = ros.find_reusable_owner_approval_in_receipts(
+                    db, release_sha=sha, expected_owner="B", expected_prompt=prompt,
+                    owner_prompt_matcher=rte._owner_prompt_matches,
+                )
+                self.assertIsNotNone(reusable)
+                self.assertEqual(reusable[0].session_id, sid_good)
 
             # 4) Gemini receipts: write bad receipt under private directory
             r_db = gr.receipts_db_path_for(db)
@@ -504,9 +513,11 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
             os.chmod(db, 0o600)
             gcon = sqlite3.connect(r_db)
             gcon.execute(
-                "CREATE TABLE gemini_owner_receipts ("
+                "CREATE TABLE IF NOT EXISTS gemini_owner_receipts ("
                 "session_id TEXT PRIMARY KEY, prompt_text TEXT, prompt_sha256 TEXT, "
-                "reply_sha256 TEXT, archive_path TEXT, archive_sha256 TEXT, created_at TEXT)"
+                "reply_sha256 TEXT, archive_path TEXT, archive_sha256 TEXT, "
+                "archive_size INTEGER, provider TEXT, model TEXT, mode TEXT, "
+                "bridge_url TEXT, bridge_chat_id TEXT, created_at TEXT)"
             )
             gsid_bad = "77777777-7777-4777-8777-777777777777"
             g_bad_reply = bad_reply.replace(sid_bad, gsid_bad)
@@ -515,8 +526,10 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
             g_bad_arch.write_text(g_bad_reply, encoding="utf-8")
             os.chmod(g_bad_arch, 0o600)
             gcon.execute(
-                "INSERT INTO gemini_owner_receipts VALUES (?,?,?,?,?,?,?)",
-                (gsid_bad, prompt, prompt_sha, g_bad_sha, str(g_bad_arch), g_bad_sha, "2026-12-12T02:00:00Z"),
+                "INSERT INTO gemini_owner_receipts "
+                "(session_id,prompt_text,prompt_sha256,reply_sha256,archive_path,archive_sha256,archive_size,provider,model,mode,bridge_url,bridge_chat_id,created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (gsid_bad, prompt, prompt_sha, g_bad_sha, str(g_bad_arch), g_bad_sha, len(g_bad_reply.encode("utf-8")), "gemini", "Neon", "task", "http://127.0.0.1:3391", "c1", "2026-12-12T02:00:00Z"),
             )
             gcon.commit()
             gcon.close()

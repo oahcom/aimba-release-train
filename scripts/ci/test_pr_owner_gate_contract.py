@@ -129,7 +129,7 @@ class TestPrOwnerGateAndWave1BArchitecture(unittest.TestCase):
         sid = "55555555-5555-4555-8555-555555555555"
         good_body = (
             "All good.\n\n"
-            "AIMBA_RELEASE_APPROVAL:\n"
+            "AIMBA_MAIN_PROMOTION_APPROVAL:\n"
             "owner: B\n"
             f"release_sha: {sha}\n"
             f"session_id: {sid}\n"
@@ -244,7 +244,7 @@ class TestPrOwnerGateAndWave1BArchitecture(unittest.TestCase):
         sha = "d" * 40
         sid = "55555555-5555-4555-8555-555555555555"
         approve_block = (
-            "AIMBA_RELEASE_APPROVAL:\n"
+            "AIMBA_MAIN_PROMOTION_APPROVAL:\n"
             "owner: B\n"
             f"release_sha: {sha}\n"
             f"session_id: {sid}\n"
@@ -253,7 +253,7 @@ class TestPrOwnerGateAndWave1BArchitecture(unittest.TestCase):
             "summary: verified diff and tests cleanly across module\n"
         )
         reject_block = (
-            "AIMBA_RELEASE_APPROVAL:\n"
+            "AIMBA_MAIN_PROMOTION_APPROVAL:\n"
             "owner: B\n"
             f"release_sha: {sha}\n"
             f"session_id: {sid}\n"
@@ -311,7 +311,7 @@ class TestPrOwnerGateAndWave1BArchitecture(unittest.TestCase):
         # 3. Malformed trailing fenced comment targeting same (owner_id, last_good_sha) must not be swallowed
         malformed_trailing = (
             "Review summary.\n\n```yaml\n"
-            "AIMBA_RELEASE_APPROVAL:\n"
+            "AIMBA_MAIN_PROMOTION_APPROVAL:\n"
             "owner: B\n"
             f"release_sha: {sha}\n"
             f"session_id: {sid}\n"

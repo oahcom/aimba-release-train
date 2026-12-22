@@ -191,7 +191,7 @@ Require:
 - Three-party so-mcp provenance.
 - Relevant B–I Owner approval.
 - Chief Owner A approval.
-- AIMBA_RELEASE_APPROVAL cold-start verification.
+- Stage-isolated cold-start verification (`AIMBA_RELEASE_APPROVAL` for `PR -> release`; `AIMBA_MAIN_PROMOTION_APPROVAL` for `release -> main`).
 
 ### 7. Provenance
 

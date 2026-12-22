@@ -30,6 +30,7 @@ sys.modules.setdefault("pr_preflight_cli", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.pr_preflight_cli", sys.modules[__name__])
 
 from scripts.ci.owner_verdict import (
+    PR_CANDIDATE_APPROVAL_TAG,
     VERDICT_APPROVE,
     VERDICT_CLASSIFICATION_BUG,
     VERDICT_UNKNOWN,
@@ -49,11 +50,16 @@ from scripts.ci.owner_scope_roster import (
     load_release_owners,
     resolve_impacted_owners,
 )
-from scripts.ci.release_train_common import VALID_EVAL_PROVIDERS
+from scripts.ci.release_train_common import VALID_EVAL_PROVIDERS, parse_strict_final_verdict
+from scripts.ci._pr_preflight_stamp import (
+    dispatch_succeeded as _dispatch_succeeded,
+    validate_expected_main_sha as _validate_expected_main_sha,
+)
 from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
 from scripts.ci.release_train_evidence import DEFAULT_SESSION_DB, _owner_prompt_matches
 from scripts.ci.release_train_receipt_ledger import receipts_db_path_for
 from scripts.ci._release_train_auto_merge_helpers import _resolve_bounded_int
+from scripts.ci._release_train_diff_fingerprint import compute_pr_diff_fingerprint
 from scripts.ci.owner_gate_state import (
     PreDispatchBudgetExhaustedError,
     _DISPATCH_SESSION_RE,
@@ -158,6 +164,8 @@ def _validate_and_resolve_commit_ref(
     *,
     label: str,
     allow_raw_hex40: bool = False,
+    allow_fetch: bool = False,
+    pr_number: int | None = None,
     deadline_monotonic: float | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
 ) -> str:
@@ -181,6 +189,11 @@ def _validate_and_resolve_commit_ref(
         raise ValueError(
             f"--changed-file requires a 40-hex commit SHA or git-resolvable {label} ref "
             f"(refusing to propagate symbolic ref {ref!r})"
+        )
+    if allow_fetch and _has_local_git_repo(repo_root, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn):
+        from scripts.ci._pr_preflight_stamp import resolve_commit_ref_with_fetch
+        return resolve_commit_ref_with_fetch(
+            repo_root, raw, label=label, pr_number=pr_number, deadline_monotonic=deadline_monotonic,
         )
     raise ValueError(f"Unable to resolve {label} git ref to a 40-hex commit SHA: {ref!r}")
 
@@ -346,6 +359,7 @@ def check_reusable_owner_receipts(
             domain_scope_fingerprint=entry.get("domain_scope_fingerprint"),
             chief_owner=chief_owner,
             repo=str(plan_repo) if plan_repo else None,
+            expected_approval_tag=PR_CANDIDATE_APPROVAL_TAG,
         )
         if hit is None:
             results[key] = {"reusable": False, "status": "miss"}
@@ -583,6 +597,7 @@ def _validate_owner_dispatch(
         expected_session_id=session_id,
         require_expected_session_id=True,
         require_eleven_questions=prompt_requires_eleven_questions(prompt_text),
+        expected_approval_tag=PR_CANDIDATE_APPROVAL_TAG,
     )
     if parsed.is_bug or parsed.verdict == VERDICT_UNKNOWN:
         return {
@@ -614,6 +629,27 @@ def _validate_owner_dispatch(
     # Authoritative receipts may only be persisted by trusted dispatchers (chatgpt_eval_dispatch / Gemini bridge).
     out["receipt_status"] = "read_only_not_persisted"
     return out
+
+
+def _validate_layer1_dispatch(*, returncode: int, stdout: str) -> dict[str, Any]:
+    """Fail-Closed validation of Layer 1 PR review stdout via parse_strict_final_verdict."""
+    if returncode != 0:
+        return {"validation_ok": False, "validation_reason": f"Layer 1: eval_cmd exited with status {returncode}", "verdict": VERDICT_UNKNOWN}
+    if not (stdout or "").strip():
+        return {"validation_ok": False, "validation_reason": "Layer 1: empty output (Fail-Closed)", "verdict": VERDICT_UNKNOWN}
+    ok, reason = parse_strict_final_verdict(stdout)
+    if ok:
+        return {"validation_ok": True, "validation_reason": reason, "verdict": VERDICT_APPROVE}
+    verdict = "REJECT" if "reject" in reason.lower() else VERDICT_UNKNOWN
+    return {"validation_ok": False, "validation_reason": f"Layer 1: {reason}", "verdict": verdict}
+
+
+def _validate_dispatch_entry(*, key: str, entry: Mapping[str, Any], prompt_text: str, head_sha: str, chief_owner: str, returncode: int, stdout: str, session_id: str | None) -> dict[str, Any]:
+    if "owner" in entry:
+        return _validate_owner_dispatch(entry=entry, prompt_text=prompt_text, head_sha=head_sha, chief_owner=chief_owner, returncode=returncode, stdout=stdout, session_id=session_id)
+    if key == "layer1":
+        return _validate_layer1_dispatch(returncode=returncode, stdout=stdout)
+    return {}
 
 
 def _acquire_semaphore_interruptible(
@@ -773,13 +809,7 @@ def dispatch_preflight_prompts(
             "returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr[:2000],
             "verified_conversation_id": sid, "receipt_persisted": False,
         }
-        if "owner" in entry:
-            result.update(
-                _validate_owner_dispatch(
-                    entry=entry, prompt_text=prompt_text, head_sha=head_sha,
-                    chief_owner=chief_owner, returncode=proc.returncode, stdout=proc.stdout, session_id=sid,
-                )
-            )
+        result.update(_validate_dispatch_entry(key=key, entry=entry, prompt_text=prompt_text, head_sha=head_sha, chief_owner=chief_owner, returncode=proc.returncode, stdout=proc.stdout, session_id=sid))
         return result
 
     effective_workers = resolve_preflight_max_workers(max_workers, env=proc_env)
@@ -822,19 +852,6 @@ def dispatch_preflight_prompts(
     return {k: results_by_key[k] for k in prompt_keys if k in results_by_key}
 
 
-def _dispatch_succeeded(dispatch_results: Mapping[str, Mapping[str, Any]]) -> bool:
-    if not dispatch_results:
-        return False
-    for entry in dispatch_results.values():
-        if entry.get("returncode") != 0:
-            return False
-        if "validation_ok" in entry and (
-            not entry.get("validation_ok") or entry.get("verdict") != "APPROVE"
-        ):
-            return False
-    return True
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Opt-in self-service PR preflight CLI (reuses exact release-train prompt builders & receipts)."
@@ -844,6 +861,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--pr", type=int, required=True, help="PR number")
     parser.add_argument("--base", required=True, help="Base commit SHA")
     parser.add_argument("--head", required=True, help="Head commit SHA")
+    parser.add_argument(
+        "--expected-main-sha",
+        default=None,
+        help="Expected 40-char hex main HEAD SHA for AIMBA_EXPECTED_MAIN_SHA (distinct from --base when base is release/*)",
+    )
     parser.add_argument("--title", default="", help="Optional PR title")
     parser.add_argument("--changed-file", action="append", default=[], help="Explicit changed file (repeatable)")
     parser.add_argument("--layer", choices=("1", "2", "both"), default="both")
@@ -863,14 +885,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--max-workers", type=int, default=None, help="Max concurrent preflight dispatch workers (default: AIMBA_PREFLIGHT_MAX_WORKERS or 4, cap 16)")
     parser.add_argument("--include-prompts", action="store_true", help="Include full prompt text in JSON output")
+    parser.add_argument("--stamp-release-gate", action="store_true", help="Stamp PR -> release owner-gate receipt comment (requires --dispatch and --layer both)")
+    parser.add_argument("--attempt-state-file", default=None, help="Path to owner-gate attempt state JSON (for --stamp-release-gate)")
+    parser.add_argument("--post-comment-cmd", default="", help="Optional command reading receipt comment body on stdin (for --stamp-release-gate)")
     args = parser.parse_args(argv)
     if args.strict_orphans and args.allow_orphan_paths:
         print("ERROR: --strict-orphans and --allow-orphan-paths are mutually exclusive", file=sys.stderr)
+        return 2
+    if args.stamp_release_gate and (not args.dispatch or args.layer != "both"):
+        print("ERROR: --stamp-release-gate requires --dispatch and --layer both", file=sys.stderr)
         return 2
 
     repo_root = Path(args.repo_root).resolve()
     try:
         resolved_provider = _resolve_eval_provider(args.provider)
+        expected_main_sha = _validate_expected_main_sha(args.expected_main_sha)
         if args.trusted_ref is not None:
             _validate_ref_syntax(args.trusted_ref, label="--trusted-ref")
         if args.changed_file:
@@ -879,12 +908,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             changed_files = list(args.changed_file)
             diff_summary = ""
         else:
-            base_sha = _validate_and_resolve_commit_ref(repo_root, args.base, label="--base")
-            head_sha = _validate_and_resolve_commit_ref(repo_root, args.head, label="--head")
+            base_sha = _validate_and_resolve_commit_ref(repo_root, args.base, label="--base", allow_fetch=True, pr_number=args.pr)
+            head_sha = _validate_and_resolve_commit_ref(repo_root, args.head, label="--head", allow_fetch=True, pr_number=args.pr)
             changed_files = _git_changed_files(repo_root, base_sha, head_sha, resolved=True)
             diff_summary = _git_diff_stat(repo_root, base_sha, head_sha, resolved=True)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    if args.stamp_release_gate and base_sha == head_sha:
+        print("ERROR: --stamp-release-gate rejected: --base and --head must not be identical", file=sys.stderr)
         return 2
     cfg = load_release_owners(Path(args.config))
 
@@ -906,14 +938,34 @@ def main(argv: Sequence[str] | None = None) -> int:
     plan["reusable_receipts"] = check_reusable_owner_receipts(plan, session_db=args.session_db)
 
     dispatch_ok = True
-    if args.dispatch:
-        if not args.eval_cmd.strip():
-            print("ERROR: --eval-cmd is required with --dispatch", file=sys.stderr)
-            return 2
+    if args.dispatch and not args.eval_cmd.strip():
+        print("ERROR: --eval-cmd is required with --dispatch", file=sys.stderr)
+        return 2
+    if args.stamp_release_gate:
+        from scripts.ci._pr_preflight_stamp import run_stamped_preflight_dispatch
+        diff_fp = compute_pr_diff_fingerprint(repo_root, base_sha, head_sha) if _has_local_git_repo(repo_root) else None
+        try:
+            stamp_res, disp_res = run_stamped_preflight_dispatch(
+                repo=args.repo, pr_number=args.pr, base_sha=base_sha, head_sha=head_sha, layer=args.layer,
+                dispatched=bool(args.dispatch), orphan_check_passed=bool(plan["orphan_check_passed"]),
+                dispatch_fn=lambda: dispatch_preflight_prompts(plan, eval_cmd=args.eval_cmd, provider=resolved_provider, expected_main_sha=expected_main_sha, reusable_receipts=plan["reusable_receipts"], max_workers=args.max_workers),
+                attempt_state_path=Path(args.attempt_state_file) if args.attempt_state_file else None,
+                post_comment_cmd=args.post_comment_cmd, diff_fingerprint=diff_fp,
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        plan["release_gate_stamp"] = stamp_res
+        if disp_res is not None:
+            plan["dispatch_results"] = disp_res
+            dispatch_ok = _dispatch_succeeded(disp_res)
+    elif args.dispatch:
         plan["dispatch_results"] = dispatch_preflight_prompts(
             plan,
             eval_cmd=args.eval_cmd,
             provider=resolved_provider,
+            expected_main_sha=expected_main_sha,
+            reusable_receipts=plan["reusable_receipts"],
             max_workers=args.max_workers,
         )
         dispatch_ok = _dispatch_succeeded(plan["dispatch_results"])
@@ -923,7 +975,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             entry.pop("prompt", None)
 
     print(json.dumps(plan, ensure_ascii=False, indent=2))
-    return 0 if (plan["orphan_check_passed"] and dispatch_ok) else 1
+    from scripts.ci._pr_preflight_stamp import preflight_gate_passed
+    return 0 if preflight_gate_passed(plan, stamp_release_gate=bool(args.stamp_release_gate), dispatch_ok=dispatch_ok) else 1
 
 
 if __name__ == "__main__":
