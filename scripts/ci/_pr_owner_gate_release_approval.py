@@ -1,6 +1,7 @@
 """Staging integration batches and Phase 1C A-I Owner approval gate helpers."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shlex
