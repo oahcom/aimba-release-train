@@ -668,6 +668,7 @@ DEFAULT_ATTEMPT_STATE_FILENAME = "pr_owner_gate_attempts.json"
 DEFAULT_MAX_PRS_PER_CYCLE = 2
 MAX_ALLOWED_PRS_PER_CYCLE = 50
 MAX_PRS_PER_CYCLE_ENV = "AIMBA_OWNER_GATE_MAX_PRS_PER_CYCLE"
+POLLING_ENABLED_ENV = "AIMBA_OWNER_GATE_POLLING_ENABLED"
 DEFAULT_TIME_BUDGET_SECONDS = 180
 MAX_ALLOWED_TIME_BUDGET_SECONDS = 3600
 TIME_BUDGET_SECONDS_ENV = "AIMBA_OWNER_GATE_TIME_BUDGET_SECONDS"
@@ -788,6 +789,14 @@ def resolve_max_prs_per_cycle(max_prs_per_cycle: int | None = None) -> int:
         _warn_gate(f"out-of-range {MAX_PRS_PER_CYCLE_ENV}={raw!r}; falling back to {DEFAULT_MAX_PRS_PER_CYCLE}")
         return DEFAULT_MAX_PRS_PER_CYCLE
     return parsed
+
+
+def is_owner_gate_polling_enabled(*, env: Mapping[str, str] | None = None) -> bool:
+    """Return False when AIMBA_OWNER_GATE_POLLING_ENABLED is explicitly disabled (0/false/no/off)."""
+    raw = (os.environ if env is None else env).get(POLLING_ENABLED_ENV)
+    if raw is None or not str(raw).strip():
+        return True
+    return str(raw).strip().lower() not in {"0", "false", "no", "off"}
 
 def resolve_time_budget_seconds(time_budget_seconds: float | int | None = None) -> float:
     return _resolve_bounded_float(
@@ -1128,6 +1137,7 @@ class OwnerGateReceipt:
     author: str = ""
     comment_index: int = -1
     fp: str = ""
+    sig: str = ""
 
 class OwnerReviewProtocolBugError(RuntimeError):
     """Raised fail-closed when an Owner review produces verdict=UNKNOWN (system/protocol/parser bug)."""

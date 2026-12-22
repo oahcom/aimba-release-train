@@ -913,6 +913,65 @@ class TestPrPreflightCliReleaseGateStampGates(PrPreflightCliStampTestBase):
         self.assertEqual(retry_action, "reserved")
         self.assertEqual(retry_run, 1)
 
+    def test_finalize_stamp_real_ed25519_signing_and_verification_roundtrip(self) -> None:
+        from scripts.ci import owner_gate_receipt_sig as sig_mod
+
+        repo = "oahcom/AiMemoryBrainArchitecture"
+        attempt_file = self.root / "attempts_real_ed25519.json"
+        priv = self.root / "ed25519_test.key"
+        pub = self.root / "ed25519_test.pub"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(priv)], check=True, capture_output=True)
+        subprocess.run(["openssl", "pkey", "-in", str(priv), "-pubout", "-out", str(pub)], check=True, capture_output=True)
+        pub_pem = pub.read_text(encoding="utf-8")
+
+        sha1 = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 101 }\n"}, "feat: c real ed25519 sig")
+        fp1 = diff_fp.compute_pr_diff_fingerprint(self.repo, self.base_sha, sha1)
+        self.assertTrue(fp1)
+
+        action, run_no, existing_status, state_path = pstamp.prepare_pr_release_gate_stamp(
+            repo=repo, pr_number=480, base_sha=self.base_sha, head_sha=sha1,
+            layer="both", dispatched=True, orphan_check_passed=True,
+            attempt_state_path=attempt_file, diff_fingerprint=fp1,
+            verify_live_pr_refs_fn=lambda *_: None,
+        )
+        self.assertEqual((action, run_no, existing_status), ("reserved", 1, None))
+
+        posted: list[str] = []
+        with mock.patch.dict(
+            os.environ,
+            {sig_mod.SIGNING_KEY_PATH_ENV: str(priv), sig_mod.REQUIRE_SIGNING_ENV: "1"},
+            clear=False,
+        ):
+            res = pstamp.finalize_pr_release_gate_stamp(
+                repo=repo, pr_number=480, head_sha=sha1, run_no=run_no, state_path=state_path,
+                layer1_ok=True, layer2_ok=True, transient_failure=False,
+                post_comment_fn=lambda _r, _p, b: posted.append(b), diff_fingerprint=fp1,
+            )
+        self.assertTrue(res["comment_posted"])
+        self.assertEqual(len(posted), 1)
+        receipts = diff_fp.parse_trusted_receipts(
+            [{"user": {"login": "oahcom"}, "body": posted[0]}],
+            trusted_logins=frozenset({"oahcom"}),
+        )
+        self.assertEqual(len(receipts), 1)
+        sig_hex = receipts[0].sig
+        self.assertIsNotNone(sig_hex)
+        assert sig_hex is not None
+        self.assertRegex(sig_hex, r"^[0-9a-f]{128}$")
+        self.assertIn(f"sig={sig_hex}", posted[0])
+        self.assertTrue(
+            sig_mod.verify_owner_gate_receipt_signature(
+                repo=repo, pr_number=480, run=1, head_sha=sha1, status="passed",
+                signature_hex=sig_hex, diff_fingerprint=fp1, public_key_pem=pub_pem,
+            )
+        )
+        self.assertFalse(
+            sig_mod.verify_owner_gate_receipt_signature(
+                repo=repo, pr_number=481, run=1, head_sha=sha1, status="passed",
+                signature_hex=sig_hex, diff_fingerprint=fp1, public_key_pem=pub_pem,
+            )
+        )
+
 
 
 if __name__ == "__main__":

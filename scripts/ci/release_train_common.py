@@ -304,10 +304,27 @@ def _load_create_payload_dicts(
 
 
 def _is_durable_create_receipt(c_res: Mapping[str, Any]) -> bool:
-    if c_res.get("reply_state") != "captured" or not c_res.get("receipt_durable"):
+    if c_res.get("reply_state") != "captured" or c_res.get("receipt_durable") is not True:
         return False
     digest = c_res.get("reply_sha256") or c_res.get("archive_sha256")
     return bool(str(digest or "").strip())
+
+
+def _is_durable_gemini_archive_receipt(c_res: Mapping[str, Any]) -> bool:
+    if "receipt_durable" in c_res and c_res.get("receipt_durable") is not True:
+        return False
+    if "reply_state" in c_res and c_res.get("reply_state") is not None and c_res.get("reply_state") != "captured":
+        return False
+    is_gemini_exec = (
+        str(c_res.get("provider") or "").strip().lower() == "gemini"
+        or str(c_res.get("account") or "").strip().lower() == "gemini"
+        or str(c_res.get("conversation_id") or "").strip().lower().startswith("gemini:")
+    )
+    if not is_gemini_exec:
+        return False
+    return bool(str(c_res.get("archive_path") or "").strip()) and bool(
+        str(c_res.get("archive_sha256") or "").strip()
+    )
 
 
 def _is_gemini_provider_pair(
@@ -333,7 +350,11 @@ def extract_single_turn_gemini_create_row(
     prompt_val = str(c_args.get("prompt") or "").strip()
     if not prompt_val or prompt_val.lower() == "ping":
         return None
-    if _is_durable_create_receipt(c_res) or _is_gemini_provider_pair(c_args, c_res):
+    if (
+        _is_durable_create_receipt(c_res)
+        or _is_durable_gemini_archive_receipt(c_res)
+        or _is_gemini_provider_pair(c_args, c_res)
+    ):
         return [(cs_rows[0][1], cs_rows[0][2])]
     return None
 
@@ -450,8 +471,8 @@ HEX40_RE = re.compile(r"^[0-9a-f]{40}$", re.I)
 HEX_SHA_RE = re.compile(r"^[0-9a-f]{12,40}$", re.I)
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$", re.I)
 UUID_SESSION_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
-NON_CHATGPT_WORKER_RE = re.compile(r"^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{2,63}$", re.I)
-GEMINI_REVIEWER_RE = re.compile(r"^gemini-[a-z0-9][a-z0-9._-]{2,63}$", re.I)
+NON_CHATGPT_WORKER_RE = re.compile(r"^(?:gemini[-:]|opencode-)[a-z0-9][a-z0-9._-]{2,63}$", re.I)
+GEMINI_REVIEWER_RE = re.compile(r"^gemini[-:][a-z0-9][a-z0-9._-]{2,63}$", re.I)
 _REPO_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?/[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?$")
 CHATGPT_REVIEW_PROVIDERS = frozenset({"chatgpt", "so-mcp"})
 GEMINI_REVIEW_PROVIDERS = frozenset({"gemini", "gemini-subagent"})
@@ -481,6 +502,12 @@ def normalize_review_provider(raw: Any) -> Tuple[Optional[str], str]:
 
 def is_gemini_review_provider(provider: Optional[str]) -> bool:
     return str(provider or "").strip().lower() in GEMINI_REVIEW_PROVIDERS
+
+
+def canonicalize_session_id(sid: str) -> str:
+    """Canonicalize session IDs so gemini:<id> and gemini-<id> map to the same key."""
+    low = str(sid or "").strip().lower()
+    return ("gemini-" + low[7:]) if low.startswith("gemini:") else low
 
 
 def resolve_reviewer_providers(
@@ -527,7 +554,7 @@ def validate_session_ids(
                 return False, f"{role} {sid!r} is neither a valid UUID nor a valid gemini reviewer ID", False
         elif not UUID_SESSION_RE.fullmatch(sid):
             return False, f"{role} {sid!r} is not a valid UUID", False
-    if len({worker.lower(), rev1.lower(), rev2.lower()}) != 3:
+    if len({canonicalize_session_id(worker), canonicalize_session_id(rev1), canonicalize_session_id(rev2)}) != 3:
         return False, "worker_session, reviewer_1, and reviewer_2 must all be distinct", False
     return True, "ok", worker_is_uuid
 
