@@ -244,7 +244,7 @@ def verify_review_evidence(
             return "fail", f"review verdict is {verdict!r}, expected APPROVE_2X"
         if not all((worker, rev1, rev2)):
             return "fail", "missing worker_session, reviewer_1, or reviewer_2"
-        if len({worker.lower(), rev1.lower(), rev2.lower()}) != 3:
+        if len({_common.canonicalize_session_id(worker), _common.canonicalize_session_id(rev1), _common.canonicalize_session_id(rev2)}) != 3:
             return "fail", "worker_session, reviewer_1, and reviewer_2 must all be distinct"
         norm_p, prov1, prov2, prov_err = resolve_reviewer_providers(obj.get("review_provider"), obj.get("reviewer_1_provider"), obj.get("reviewer_2_provider"))
         if norm_p is None:
