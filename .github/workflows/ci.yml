@@ -39,7 +39,7 @@ jobs:
           online-audits: false
           config: .github/zizmor.yml
       - name: Install test dependencies
-        run: python3 -m pip install --no-cache-dir pytest pyyaml
+        run: python3 -m pip install --no-cache-dir pytest pyyaml "PyJWT>=2.10,<3" "cryptography>=44,<48"
       - name: Verify production contract consistency
         run: python3 scripts/ci/release_train_preflight.py --ci-contract-check
       - name: Run release-train unit & integration tests
