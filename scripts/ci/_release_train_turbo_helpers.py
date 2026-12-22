@@ -273,6 +273,8 @@ def classify_retry_outcome_impl(
         return "idle", 120, "none"
     if _is_lock_contention_signal(reason_l, error_type=error_type, ejected=ejected):
         return "blocked_transient", 60, "lock_contention"
+    if "batch_underfilled_waiting" in reason_l or norm_status == "waiting_for_batch_fill":
+        return "blocked_transient", max(1, int(wait_seconds or 60)), "batch_underfilled_waiting"
     if norm_status in ("failed", "aborted", "interrupted"):
         return "fatal", 60, "infra_error"
     if norm_status == "blocked":
@@ -354,6 +356,27 @@ def compute_transient_backoff(streak: int, base_seconds: float, max_seconds: flo
 STALL_BREAKER_THRESHOLD_ENV = "AIMBA_STALL_BREAKER_THRESHOLD"
 DEFAULT_STALL_BREAKER_THRESHOLD = 2
 STALL_BREAKER_EXEMPT_BLOCKERS = frozenset({"ci_timeout", "rate_limit", "lock_contention"})
+STALL_BREAKER_BOUNDED_THRESHOLDS: dict[str, int] = {"batch_underfilled_waiting": 30}
+
+
+def _safe_int(value: Any, default: int, lo: int, hi: int) -> int:
+    try:
+        num = float(value) if not isinstance(value, bool) else float("nan")
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, int(num))) if math.isfinite(num) else default
+
+
+def resolve_stall_breaker_threshold(blocker_kind: str, *, poll_seconds: Any = 60) -> Optional[int]:
+    if blocker_kind != "batch_underfilled_waiting":
+        return STALL_BREAKER_BOUNDED_THRESHOLDS.get(blocker_kind)
+    try:
+        from _release_train_batch_floor import resolve_tail_drain_seconds
+    except ImportError:
+        from scripts.ci._release_train_batch_floor import resolve_tail_drain_seconds
+    poll = _safe_int(poll_seconds, 60, 1, 3600)
+    cap = _safe_int(os.environ.get("AIMBA_STALL_BREAKER_BATCH_FLOOR_MAX_THRESHOLD"), 120, 10, 360)
+    return min(cap, max(STALL_BREAKER_BOUNDED_THRESHOLDS[blocker_kind], math.ceil(resolve_tail_drain_seconds() / poll) + 3))
 _STALL_NOISE_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?|\bpid\s*[:=]?\s*\d+\b|\b\d{10,13}\b", re.IGNORECASE)
 
 
@@ -378,10 +401,11 @@ class SameStateStallBreaker:
         self.threshold = max(1, min(10, int(raw_val)))
         self.last_fp, self.streak, self.tripped = None, 0, False
 
-    def record(self, fingerprint: str) -> bool:
+    def record(self, fingerprint: str, *, threshold_override: Optional[int] = None) -> bool:
+        effective_threshold = self.threshold if threshold_override is None else max(1, int(threshold_override))
         self.streak = self.streak + 1 if fingerprint == self.last_fp else 1
         self.last_fp = fingerprint
-        self.tripped = self.streak >= self.threshold
+        self.tripped = self.streak >= effective_threshold
         return self.tripped
 
     def reset(self) -> None:
