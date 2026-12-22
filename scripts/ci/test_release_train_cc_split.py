@@ -108,6 +108,11 @@ class TestProductionLineBudgetsAndExports(unittest.TestCase):
             "release_train_promotion_split.py": 800,
             "release_train_promotion_isolation.py": 800,
             "release_train_status.py": 820,
+            "pr_owner_gate.py": 800,
+            "_pr_owner_gate_release_approval.py": 800,
+            "_pr_owner_gate_dispatch.py": 800,
+            "release_train_turbo.py": 800,
+            "_release_train_turbo_lifecycle.py": 800,
         }
         for filename, limit in budgets.items():
             count = len((_CI_DIR / filename).read_text(encoding="utf-8").splitlines())

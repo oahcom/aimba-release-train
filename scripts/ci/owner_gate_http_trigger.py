@@ -24,8 +24,10 @@ for _p in (_REPO_ROOT, _CI_DIR):
 from scripts.ci.owner_gate_state import OwnerReviewOutcome, PRGateAction, default_attempt_state_path, is_eligible_release_pr
 from scripts.ci.pr_owner_gate import (
     _default_get_pr_comments, _default_post_pr_comment, _default_remove_retry_label,
-    _default_rerun_failed_pr_gate, _default_run_owner_review, evaluate_pr_owner_gate, is_owner_gate_inflight,
+    _default_rerun_failed_pr_gate, _default_run_owner_review, cleanup_stale_inflight_locks,
+    evaluate_pr_owner_gate, is_owner_gate_inflight,
 )
+from scripts.ci._release_train_turbo_lifecycle import current_cst_date as _default_current_cst_date
 from scripts.ci.release_train_github import build_github_git_env
 from scripts.ci.release_train_locking import resolve_optional_repo_profile, resolve_repo_trusted_logins
 
@@ -78,6 +80,7 @@ class OwnerGateHttpTriggerConfig:
     jwks_ttl_seconds: float = 3600.0
     max_workers: int = 4
     max_queue_size: int = 64
+    attempt_state_path: Path | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "OwnerGateHttpTriggerConfig":
@@ -97,6 +100,11 @@ class OwnerGateHttpTriggerConfig:
             allowed_workflow_path=wf, jwks_url=_validate_pinned_jwks_url(eff.get("AIMBA_OWNER_GATE_OIDC_JWKS_URL")),
             max_workers=max(1, int((eff.get("AIMBA_OWNER_GATE_HTTP_MAX_WORKERS") or "4").strip())),
             max_queue_size=max(1, int((eff.get("AIMBA_OWNER_GATE_HTTP_MAX_QUEUE") or "64").strip())),
+            attempt_state_path=(
+                Path(raw_state)
+                if (raw_state := (eff.get("AIMBA_OWNER_GATE_ATTEMPT_STATE_PATH") or "").strip())
+                else None
+            ),
         )
 
     def workflow_ref_pattern(self) -> re.Pattern[str]:
@@ -203,10 +211,22 @@ def _default_fetch_single_pr(repo: str, pr_number: int) -> dict[str, Any]:
     return data
 
 
+def _is_future_release_branch(base_ref: str, *, today_cst: str) -> bool:
+    if not base_ref.startswith("release/"):
+        return False
+    branch_date = base_ref[len("release/"):]
+    return len(branch_date) == 10 and branch_date > today_cst
+
+
 def dispatch_single_pr_owner_gate(
     *, repo: str, pr_number: int, head_sha: str, repo_root: Path, eval_cmd: str,
     session_db: Path | str | None = None, attempt_state_path: Path | None = None, trusted_logins: Sequence[str] | None = None,
-    stop_requested_fn: Callable[[], bool] | None = None, fetch_pr_fn: Callable[[str, int], Mapping[str, Any]] = _default_fetch_single_pr,
+    active_release_branch: str | None = None,
+    stop_requested_fn: Callable[[], bool] | None = None,
+    shutdown_deadline_fn: Callable[[], float | None] | None = None,
+    abort_grace_seconds: float | None = None,
+    current_cst_date_fn: Callable[[], str] = _default_current_cst_date,
+    fetch_pr_fn: Callable[[str, int], Mapping[str, Any]] = _default_fetch_single_pr,
     get_comments_fn: Callable[[str, int], Sequence[Mapping[str, Any]]] = _default_get_pr_comments,
     run_owner_review_fn: Callable[..., OwnerReviewOutcome] = _default_run_owner_review,
     post_comment_fn: Callable[[str, int, str], None] = _default_post_pr_comment,
@@ -226,13 +246,17 @@ def dispatch_single_pr_owner_gate(
     if live_head != clean_sha:
         return {"repo": clean_repo, "pr_number": pr_number, "head_sha": clean_sha, "live_head_sha": live_head, "status": "stale_head", "deduped": False}
     trusted = resolve_repo_trusted_logins(clean_repo, trusted_logins, profile=resolve_optional_repo_profile(clean_repo))
-    if not is_eligible_release_pr(pr, active_release_branch=None, trusted_logins=trusted):
+    if not is_eligible_release_pr(pr, active_release_branch=active_release_branch, trusted_logins=trusted):
+        return {"repo": clean_repo, "pr_number": pr_number, "head_sha": clean_sha, "status": "ineligible_pr", "deduped": False}
+    base_ref = str(pr.get("baseRefName") or "").strip()
+    if active_release_branch is None and _is_future_release_branch(base_ref, today_cst=current_cst_date_fn()):
         return {"repo": clean_repo, "pr_number": pr_number, "head_sha": clean_sha, "status": "ineligible_pr", "deduped": False}
     action: PRGateAction = evaluate_pr_owner_gate(
         clean_repo, pr, comments=list(get_comments_fn(clean_repo, pr_number)), trusted_logins=trusted, eval_cmd=eval_cmd,
         repo_root=repo_root, attempt_state_path=eff_state_path,
         run_owner_review_fn=run_owner_review_fn, post_comment_fn=post_comment_fn, rerun_pr_gate_fn=rerun_pr_gate_fn,
         remove_retry_label_fn=remove_retry_label_fn, stop_requested_fn=stop_requested_fn, session_db=session_db,
+        shutdown_deadline_fn=shutdown_deadline_fn, abort_grace_seconds=abort_grace_seconds,
     )
     if action.action == "in_progress_deduped":
         return {"repo": clean_repo, "pr_number": pr_number, "head_sha": clean_sha, "status": "in_progress", "deduped": True}
@@ -324,8 +348,21 @@ class _OwnerGateTriggerHandler(BaseHTTPRequestHandler):
 
 
 class OwnerGateHttpTriggerServer:
-    def __init__(self, config: OwnerGateHttpTriggerConfig, *, dispatch_fn: Callable[[str, int, str], dict[str, Any]], jwks: JWKSCache | None = None, stop_event: threading.Event | None = None) -> None:
+    def __init__(
+        self,
+        config: OwnerGateHttpTriggerConfig,
+        *,
+        dispatch_fn: Callable[[str, int, str], dict[str, Any]],
+        jwks: JWKSCache | None = None,
+        stop_event: threading.Event | None = None,
+        attempt_state_path: Path | None = None,
+    ) -> None:
         self.config, self.dispatch_fn = config, dispatch_fn
+        self.attempt_state_path = (
+            attempt_state_path
+            if attempt_state_path is not None
+            else (config.attempt_state_path if config.attempt_state_path is not None else default_attempt_state_path())
+        )
         self.jwks = jwks or JWKSCache(config.jwks_url, timeout=config.jwks_timeout_seconds, ttl=config.jwks_ttl_seconds)
         self.stop_event = stop_event or threading.Event()
         self._queue: queue.Queue[tuple[str, int, str] | None] = queue.Queue(maxsize=config.max_queue_size)
@@ -343,7 +380,7 @@ class OwnerGateHttpTriggerServer:
     def enqueue(self, repo: str, pr_number: int, head_sha: str) -> tuple[int, dict[str, Any]]:
         sha, key = head_sha.lower(), (repo.lower(), pr_number, head_sha.lower())
         with self._queued_lock:
-            if is_owner_gate_inflight(repo, pr_number, sha, attempt_state_path=default_attempt_state_path()) or key in self._queued_keys:
+            if is_owner_gate_inflight(repo, pr_number, sha, attempt_state_path=self.attempt_state_path) or key in self._queued_keys:
                 return 202, {"status": "in_progress", "deduped": True, "repo": repo, "pr_number": pr_number, "head_sha": sha}
             try:
                 self._queue.put_nowait((repo, pr_number, sha))
@@ -371,6 +408,7 @@ class OwnerGateHttpTriggerServer:
                 self._queue.task_done()
 
     def start(self) -> None:
+        cleanup_stale_inflight_locks(self.attempt_state_path)
         self._httpd = _ReusableThreadingHTTPServer((self.config.host, self.config.port), _OwnerGateTriggerHandler)
         self._httpd.trigger_owner = self
         for idx in range(self.config.max_workers):
@@ -382,8 +420,13 @@ class OwnerGateHttpTriggerServer:
         host, port = self.server_address
         print(f"[owner-gate-http] listening on http://{host}:{port}/v1/owner-gate/trigger", file=sys.stderr)
 
-    def stop(self, timeout_seconds: float = 5.0) -> None:
+    def stop(self, timeout_seconds: float = 5.0, *, deadline_monotonic: float | None = None) -> None:
         self.stop_event.set()
+        deadline = (
+            float(deadline_monotonic)
+            if deadline_monotonic is not None
+            else (time.monotonic() + max(0.0, float(timeout_seconds)))
+        )
         if self._httpd is not None:
             for fn in (self._httpd.shutdown, self._httpd.server_close):
                 try:
@@ -392,13 +435,22 @@ class OwnerGateHttpTriggerServer:
                     pass
             self._httpd = None
         if self._server_thread is not None:
-            self._server_thread.join(timeout=timeout_seconds)
+            self._server_thread.join(timeout=max(0.0, deadline - time.monotonic()))
             self._server_thread = None
+        while True:
+            try:
+                dropped = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            if dropped is not None:
+                with self._queued_lock:
+                    self._queued_keys.discard((dropped[0].lower(), dropped[1], dropped[2].lower()))
+            self._queue.task_done()
         for _ in self._workers:
             try:
                 self._queue.put_nowait(None)
             except queue.Full:
                 pass
         for t in self._workers:
-            t.join(timeout=timeout_seconds)
+            t.join(timeout=max(0.0, deadline - time.monotonic()))
         self._workers.clear()
