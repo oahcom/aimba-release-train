@@ -22,23 +22,18 @@ try:
         ConvergenceDecision,
         build_convergence_attestation_block,
     )
+    from scripts.ci._release_train_git_probes import run_replay_git
 except ImportError:  # pragma: no cover
     from release_train_convergence import (  # type: ignore[no-redef]
         BlockingAncestor,
         ConvergenceDecision,
         build_convergence_attestation_block,
     )
+    from _release_train_git_probes import run_replay_git  # type: ignore[no-redef]
 
 
 def _default_run_git(repo_dir: str, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=repo_dir,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=120,
-    )
+    return run_replay_git(repo_dir, args)
 
 
 def _read_unmerged_files(

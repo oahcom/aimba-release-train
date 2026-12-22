@@ -52,10 +52,12 @@ except ImportError:  # pragma: no cover
 try:
     from scripts.ci._release_train_integrated_conflict_guard import invoke_eject_replay_failures
     from scripts.ci._release_train_integration_sync import _resolve_partial_batch_convergence_ref, bind_staging_init_kwargs, merge_replay_cap_deferred
+    from scripts.ci._release_train_git_probes import run_replay_git
     from scripts.ci._release_train_tree_prefix_skip import _compute_verbatim_patch_id, _find_tree_equivalent_squash_prefix_shas
 except ImportError:  # pragma: no cover
     from _release_train_integrated_conflict_guard import invoke_eject_replay_failures  # type: ignore[no-redef]
     from _release_train_integration_sync import _resolve_partial_batch_convergence_ref, bind_staging_init_kwargs, merge_replay_cap_deferred  # type: ignore[no-redef]
+    from _release_train_git_probes import run_replay_git  # type: ignore[no-redef]
     from _release_train_tree_prefix_skip import _compute_verbatim_patch_id, _find_tree_equivalent_squash_prefix_shas  # type: ignore[no-redef]
 try:
     from scripts.ci._release_train_issue_bundle import check_top_up_atomic_units, collect_expected_atomic_units, normalize_prior_ejection_nodes, partition_top_up_atomic_units
@@ -111,12 +113,9 @@ class _ReleaseBaseResolver:
         if fetch_err is not None:
             return False, fetch_err
         try:
-            ancestry = subprocess.run(
-                ["git", "merge-base", "--is-ancestor", commit_sha, f"refs/remotes/origin/{base_branch}"],
-                cwd=self._tmpdir,
-                capture_output=True,
-                text=True,
-                timeout=60,
+            ancestry = run_replay_git(
+                self._tmpdir,
+                ["merge-base", "--is-ancestor", commit_sha, f"refs/remotes/origin/{base_branch}"],
             )
         except (OSError, subprocess.SubprocessError) as exc:
             return False, f"git merge-base error: {exc}"
@@ -283,10 +282,7 @@ def _verify_partial_batch_boundary(
 
 def _git_is_ancestor(repo_dir: str, ancestor: str, descendant: str) -> bool:
     """Fail-closed ancestry check: True/False for rc 0/1, raise on git error."""
-    proc = subprocess.run(
-        ["git", "merge-base", "--is-ancestor", ancestor, descendant],
-        cwd=repo_dir, capture_output=True, text=True, timeout=60,
-    )
+    proc = run_replay_git(repo_dir, ["merge-base", "--is-ancestor", ancestor, descendant])
     if proc.returncode == 0:
         return True
     if proc.returncode == 1:
@@ -886,7 +882,7 @@ def _initialize_and_top_up_staging_branch(
             batch_state.update(partial_batch=True, prefix_truncated=True, full_branch_fast_forward=False, selected_commits=len(verified_integrated), cap_deferred_commits=list(cap_deferred))
             if not verified_integrated:
                 batch_state["cap_starved"] = True
-    run_git = lambda args: subprocess.run(["git", *args], cwd=tmpdir, capture_output=True, text=True, timeout=120)
+    run_git = lambda args: run_replay_git(tmpdir, args)
     # Fail-Closed (#365): a partial batch without an audited cut must not bridge.
     target_ref = cut_sha if partial_batch else integration_ref
     if remaining_isolated_out is not None:

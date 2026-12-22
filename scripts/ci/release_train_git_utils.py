@@ -20,12 +20,14 @@ try:
         get_active_signal_guard,
         run_cancellable_subprocess,
     )
+    from scripts.ci._release_train_git_probes import resolve_replay_git_timeout_seconds
 except ImportError:  # pragma: no cover
     from release_train_signal_guard import (  # type: ignore[no-redef]
         RunCancelledError,
         get_active_signal_guard,
         run_cancellable_subprocess,
     )
+    from _release_train_git_probes import resolve_replay_git_timeout_seconds  # type: ignore[no-redef]
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
 _SAFE_GIT_CONFIG_FLAGS: Tuple[str, ...] = (
@@ -112,17 +114,17 @@ def _run_git(
     repo_dir: str,
     args: Sequence[str],
     *,
-    timeout: int = 120,
+    timeout: Optional[float] = None,
     allow_during_cleanup: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     argv = ["git", *_SAFE_GIT_CONFIG_FLAGS, *args]
-    guard = get_active_signal_guard()
-    if guard is not None and subprocess.run is _ORIG_SUBPROCESS_RUN:
+    eff_timeout = resolve_replay_git_timeout_seconds(timeout)
+    if subprocess.run is _ORIG_SUBPROCESS_RUN:
         return run_cancellable_subprocess(
             argv,
             cwd=repo_dir,
-            timeout=timeout,
-            guard=guard,
+            timeout=eff_timeout,
+            guard=get_active_signal_guard(),
             allow_during_cleanup=allow_during_cleanup,
         )
     return subprocess.run(
@@ -131,7 +133,7 @@ def _run_git(
         text=True,
         capture_output=True,
         check=False,
-        timeout=timeout,
+        timeout=eff_timeout,
     )
 
 def _is_git_ancestor(repo_dir: str, anc: str, desc: str) -> Optional[bool]:

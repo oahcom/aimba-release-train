@@ -1,12 +1,78 @@
 """Read-only git state probes shared by the release-train replay and conflict paths."""
 from __future__ import annotations
 
-from typing import Any, Callable, List, Optional, Sequence, Tuple
+import math
+import os
+import subprocess
+from typing import Any, Callable, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from scripts.ci.release_train_common import is_hex40
+    from scripts.ci.release_train_signal_guard import run_cancellable_subprocess
 except ImportError:  # pragma: no cover
     from release_train_common import is_hex40  # type: ignore[no-redef]
+    from release_train_signal_guard import run_cancellable_subprocess  # type: ignore[no-redef]
+
+REPLAY_GIT_TIMEOUT_SECONDS_ENV = "AIMBA_REPLAY_GIT_TIMEOUT_SECONDS"
+DEFAULT_REPLAY_GIT_TIMEOUT_SECONDS = 300.0
+MIN_REPLAY_GIT_TIMEOUT_SECONDS = 10.0
+MAX_REPLAY_GIT_TIMEOUT_SECONDS = 1800.0
+DEFAULT_REPLAY_GIT_TERMINATE_GRACE_SECONDS = 2.0
+
+
+def resolve_replay_git_timeout_seconds(
+    explicit: Optional[float] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> float:
+    """Resolve bounded replay git timeout seconds (fail-closed on invalid/out-of-range values)."""
+    if explicit is not None:
+        if isinstance(explicit, bool):
+            raise ValueError(f"invalid {REPLAY_GIT_TIMEOUT_SECONDS_ENV}={explicit!r}: must be a finite number")
+        try:
+            val = float(explicit)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid {REPLAY_GIT_TIMEOUT_SECONDS_ENV}={explicit!r}: must be a finite number") from exc
+        if not math.isfinite(val) or val <= 0.0 or val > MAX_REPLAY_GIT_TIMEOUT_SECONDS:
+            raise ValueError(
+                f"invalid {REPLAY_GIT_TIMEOUT_SECONDS_ENV}={val!r}: must be in (0.0, {MAX_REPLAY_GIT_TIMEOUT_SECONDS}]"
+            )
+        return val
+    source = os.environ if env is None else env
+    raw = (source.get(REPLAY_GIT_TIMEOUT_SECONDS_ENV) or "").strip()
+    if not raw:
+        return DEFAULT_REPLAY_GIT_TIMEOUT_SECONDS
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"invalid {REPLAY_GIT_TIMEOUT_SECONDS_ENV}={raw!r}: must be a finite number") from exc
+    if not math.isfinite(val) or val < MIN_REPLAY_GIT_TIMEOUT_SECONDS or val > MAX_REPLAY_GIT_TIMEOUT_SECONDS:
+        raise ValueError(
+            f"invalid {REPLAY_GIT_TIMEOUT_SECONDS_ENV}={val!r}: "
+            f"must be in [{MIN_REPLAY_GIT_TIMEOUT_SECONDS}, {MAX_REPLAY_GIT_TIMEOUT_SECONDS}]"
+        )
+    return val
+
+
+def run_replay_git(
+    repo_dir: str,
+    args: Sequence[str],
+    *,
+    timeout: Optional[float] = None,
+    env: Optional[Mapping[str, str]] = None,
+    grace_seconds: float = DEFAULT_REPLAY_GIT_TERMINATE_GRACE_SECONDS,
+    allow_during_cleanup: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    """Run a replay-stage git command in its own session/process group with SIGTERM->SIGKILL reaping."""
+    eff_timeout = resolve_replay_git_timeout_seconds(timeout, env=env)
+    return run_cancellable_subprocess(
+        ["git", *args],
+        cwd=repo_dir,
+        env=env,
+        timeout=eff_timeout,
+        grace_seconds=grace_seconds,
+        allow_during_cleanup=allow_during_cleanup,
+    )
 
 
 def merge_tree_conflicts(
