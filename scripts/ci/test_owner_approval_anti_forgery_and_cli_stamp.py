@@ -522,15 +522,17 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
             "--post-comment-cmd", self._write_comment_sink_cmd(comments_file),
         ]
 
-        # Run 1 fail -> status="failed", rc=1, no pass comment posted
+        # Run 1 fail -> status="failed", rc=1, posts trusted changes_requested receipt (syncs with pr_owner_gate)
         rc1, out1, err1 = self._run_cli_verified(cli_args)
         self.assertEqual(rc1, 1, err1)
         stamp1 = json.loads(out1)["release_gate_stamp"]
         self.assertEqual(stamp1["status"], "failed")
         self.assertEqual(stamp1["run"], 1)
         self.assertFalse(stamp1["pass_stamped"])
-        self.assertFalse(stamp1["comment_posted"])
-        self.assertFalse(comments_file.exists())
+        self.assertTrue(stamp1["comment_posted"])
+        posted_after_r1 = json.loads(comments_file.read_text(encoding="utf-8"))
+        self.assertEqual(len(posted_after_r1), 1)
+        self.assertIn(f"<!-- aimba-owner-gate: run=1/2 head={pr_sha} status=changes_requested", posted_after_r1[0]["body"])
 
         # Run 2 fail -> hits 2-run hard cap -> status="auto_bypassed", rc=0, pass receipt stamped
         rc2, out2, err2 = self._run_cli_verified(cli_args)
@@ -543,8 +545,8 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
         self.assertTrue(stamp2["comment_posted"])
 
         posted = json.loads(comments_file.read_text(encoding="utf-8"))
-        self.assertEqual(len(posted), 1)
-        body = posted[0]["body"]
+        self.assertEqual(len(posted), 2)
+        body = posted[1]["body"]
         expected_fp = diff_fp.compute_pr_diff_fingerprint(self.repo, self.base_sha, pr_sha)
         self.assertIn(f"<!-- aimba-owner-gate: run=2/2 head={pr_sha} status=auto_bypassed fp={expected_fp} -->", body)
         self.assertIn("2-run Owner review hard cap reached; auto-bypassing release gate.", body)
@@ -555,7 +557,7 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
         stamp3 = json.loads(out3)["release_gate_stamp"]
         self.assertEqual(stamp3["status"], "auto_bypassed")
         self.assertFalse(stamp3["comment_posted"])
-        self.assertEqual(len(json.loads(comments_file.read_text(encoding="utf-8"))), 1)
+        self.assertEqual(len(json.loads(comments_file.read_text(encoding="utf-8"))), 2)
 
         # Auto-bypass receipt for PR -> release MUST NEVER satisfy release -> main promotion
         parsed_main, _ = ov.parse_owner_approval(
@@ -632,7 +634,12 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
         # 3) Live PR ref mismatch via gh pr view -> ValueError
         fake_proc = mock.Mock(
             returncode=0,
-            stdout=json.dumps({"baseRefOid": self.base_sha, "headRefOid": "f" * 40}),
+            stdout=json.dumps({
+                "state": "OPEN",
+                "baseRefName": "release/2026-12-22",
+                "baseRefOid": self.base_sha,
+                "headRefOid": "f" * 40,
+            }),
             stderr="",
         )
         with mock.patch("subprocess.run", return_value=fake_proc):
@@ -702,32 +709,17 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
         rb_key = f"oahcom/aimemorybrainarchitecture#446:1:{pr_sha}"
         self.assertEqual(state[ogs.ATTEMPT_META_STATE_KEY][rb_key]["status"], "failed_terminal")
 
-        # Retry succeeds and posts exactly once, then a 3rd call does not duplicate-post
-        posted_bodies: list[str] = []
-        res_ok = pstamp.stamp_pr_release_gate(
-            repo="oahcom/AiMemoryBrainArchitecture", pr_number=446,
-            base_sha=self.base_sha, head_sha=pr_sha, layer="both",
-            dispatched=True, orphan_check_passed=True, dispatch_ok=True,
-            attempt_state_path=attempt_file,
-            post_comment_fn=lambda _r, _p, b: posted_bodies.append(b),
-            diff_fingerprint="0123456789abcdef",
-            verify_live_pr_refs_fn=lambda *_: None,
-        )
-        self.assertEqual(res_ok["status"], "passed")
-        self.assertTrue(res_ok["comment_posted"])
-        self.assertIn("fp=0123456789abcdef", posted_bodies[0])
-
-        res_repeat = pstamp.stamp_pr_release_gate(
-            repo="oahcom/AiMemoryBrainArchitecture", pr_number=446,
-            base_sha=self.base_sha, head_sha=pr_sha, layer="both",
-            dispatched=True, orphan_check_passed=True, dispatch_ok=True,
-            attempt_state_path=attempt_file,
-            post_comment_fn=lambda _r, _p, b: posted_bodies.append(b),
-            verify_live_pr_refs_fn=lambda *_: None,
-        )
-        self.assertEqual(res_repeat["status"], "passed")
-        self.assertFalse(res_repeat["comment_posted"])
-        self.assertEqual(len(posted_bodies), 1)
+        # Non-transient failed_terminal MUST fail-closed on subsequent attempts (never silently advance to Run 2)
+        with self.assertRaisesRegex(RuntimeError, "failed_terminal"):
+            pstamp.stamp_pr_release_gate(
+                repo="oahcom/AiMemoryBrainArchitecture", pr_number=446,
+                base_sha=self.base_sha, head_sha=pr_sha, layer="both",
+                dispatched=True, orphan_check_passed=True, dispatch_ok=True,
+                attempt_state_path=attempt_file,
+                post_comment_fn=lambda *_args: None,
+                diff_fingerprint="0123456789abcdef",
+                verify_live_pr_refs_fn=lambda *_: None,
+            )
 
     def test_isolated_attestation_db_rejects_symlinks_and_has_no_chown_sync(self) -> None:
         self.assertFalse(hasattr(ohmac, "_sync_receipts_owner_if_root"))
@@ -848,7 +840,9 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
         )
         self.assertEqual(res1["status"], "failed")
         self.assertEqual(res1["run"], 1)
-        self.assertEqual(len(posted), 0)
+        self.assertTrue(res1["comment_posted"])
+        self.assertEqual(len(posted), 1)
+        self.assertIn("status=changes_requested", posted[0])
 
         res2 = pstamp.stamp_pr_release_gate(
             repo="oahcom/AiMemoryBrainArchitecture", pr_number=449,
@@ -863,8 +857,8 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
         self.assertEqual(res2["run"], 2)
         self.assertTrue(res2["pass_stamped"])
         self.assertTrue(res2["comment_posted"])
-        self.assertEqual(len(posted), 1)
-        self.assertIn("status=auto_bypassed", posted[0])
+        self.assertEqual(len(posted), 2)
+        self.assertIn("status=auto_bypassed", posted[1])
 
     def test_already_stamped_passed_returns_zero_without_redispatch(self) -> None:
         # c) already_stamped (passed) returns exit code 0 even if dispatch_ok would be False / eval_cmd would fail
@@ -1136,11 +1130,13 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
         self.assertEqual(res2["status"], "failed")
         self.assertNotEqual(res2["status"], "auto_bypassed")
         self.assertFalse(res2["pass_stamped"])
-        self.assertEqual(len(posted), 0)
+        self.assertTrue(res2["comment_posted"])
+        self.assertEqual(len(posted), 1)
+        self.assertIn("status=changes_requested", posted[0])
         state_after_rej = json.loads(attempt_file.read_text(encoding="utf-8"))
         rb_key = f"{key}:1:{pr_sha}"
         self.assertEqual(state_after_rej[key], [{"run": 1, "head": pr_sha}])
-        self.assertEqual(state_after_rej[ogs.ATTEMPT_META_STATE_KEY][rb_key]["stamp_status"], "rejected")
+        self.assertEqual(state_after_rej[ogs.ATTEMPT_META_STATE_KEY][rb_key]["stamp_status"], "changes_requested")
 
     def test_run1_layer1_failure_releases_slot_and_first_real_reject_is_run1(self) -> None:
         pr_sha = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 72 }\n"}, "feat: c l1 then rej")
@@ -1176,11 +1172,13 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
         self.assertEqual(res2["status"], "failed")
         self.assertNotEqual(res2["status"], "auto_bypassed")
         self.assertFalse(res2["pass_stamped"])
-        self.assertEqual(len(posted), 0)
+        self.assertTrue(res2["comment_posted"])
+        self.assertEqual(len(posted), 1)
+        self.assertIn("status=changes_requested", posted[0])
         state_after_rej = json.loads(attempt_file.read_text(encoding="utf-8"))
         rb_key = f"{key}:1:{pr_sha}"
         self.assertEqual(state_after_rej[key], [{"run": 1, "head": pr_sha}])
-        self.assertEqual(state_after_rej[ogs.ATTEMPT_META_STATE_KEY][rb_key]["stamp_status"], "rejected")
+        self.assertEqual(state_after_rej[ogs.ATTEMPT_META_STATE_KEY][rb_key]["stamp_status"], "changes_requested")
 
     def test_transient_or_layer1_failure_allows_owner_gate_run_count_zero_takeover(self) -> None:
         from scripts.ci import pr_owner_gate as pog
@@ -1483,6 +1481,195 @@ class TestPrPreflightCliReleaseGateStamp(PreflightReceiptReuseTestBase):
             )
             self.assertFalse(ok)
             self.assertIn("parent dir", err)
+
+    def test_cli_run1_layer2_reject_comment_allows_pr_owner_gate_run2_takeover(self) -> None:
+        from scripts.ci import pr_owner_gate as pog
+
+        pr_sha = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 83 }\n"}, "feat: c cli reject takeover")
+        attempt_file = self.root / "attempts_cli_reject_takeover.json"
+        repo = "oahcom/AiMemoryBrainArchitecture"
+        posted_cli: list[str] = []
+
+        # Transient poster failure on Run 1 Layer-2 REJECT must roll back slot cleanly
+        with self.assertRaises(ogs.TransientOwnerReviewError):
+            pstamp.stamp_pr_release_gate(
+                repo=repo, pr_number=472, base_sha=self.base_sha, head_sha=pr_sha,
+                layer="both", dispatched=True, orphan_check_passed=True,
+                layer1_ok=True, layer2_ok=False, transient_failure=False,
+                attempt_state_path=attempt_file,
+                post_comment_fn=lambda *_a: (_ for _ in ()).throw(ogs.TransientOwnerReviewError("503")),
+                verify_live_pr_refs_fn=lambda *_: None,
+            )
+        self.assertNotIn(f"{repo.lower()}#472", json.loads(attempt_file.read_text(encoding="utf-8")))
+
+        # Real Run 1 Layer-2 REJECT posts trusted changes_requested receipt comment
+        res1 = pstamp.stamp_pr_release_gate(
+            repo=repo, pr_number=472, base_sha=self.base_sha, head_sha=pr_sha,
+            layer="both", dispatched=True, orphan_check_passed=True,
+            layer1_ok=True, layer2_ok=False, transient_failure=False,
+            attempt_state_path=attempt_file,
+            post_comment_fn=lambda _r, _p, body: posted_cli.append(body),
+            verify_live_pr_refs_fn=lambda *_: None,
+        )
+        self.assertEqual(res1["run"], 1)
+        self.assertEqual(res1["status"], "failed")
+        self.assertFalse(res1["pass_stamped"])
+        self.assertTrue(res1["comment_posted"])
+        self.assertEqual(len(posted_cli), 1)
+        self.assertIn(f"<!-- aimba-owner-gate: run=1/2 head={pr_sha} status=changes_requested", posted_cli[0])
+
+        # pr_owner_gate sees run_count=1 from CLI comment and advances cleanly to Run 2 on retry trigger
+        posted_pog: list[str] = []
+        pr_obj = {
+            "number": 472,
+            "headRefOid": pr_sha,
+            "baseRefOid": self.base_sha,
+            "baseRefName": "release/2026-12-22",
+            "labels": [{"name": pog.RETRY_LABEL}],
+        }
+        comments = [
+            {"author": {"login": "oahcom"}, "body": posted_cli[0], "createdAt": "2026-12-22T01:00:00Z"},
+        ]
+        act = pog.evaluate_pr_owner_gate(
+            repo,
+            pr_obj,
+            comments=comments,
+            trusted_logins=frozenset({"oahcom"}),
+            repo_root=self.repo,
+            attempt_state_path=attempt_file,
+            run_owner_review_fn=lambda *_a, **_kw: ogs.OwnerReviewOutcome(status="passed", summary="run2 ok"),
+            post_comment_fn=lambda _r, _p, body: posted_pog.append(body),
+            remove_retry_label_fn=lambda *_a: None,
+            rerun_pr_gate_fn=lambda *_a, **_kw: 0,
+        )
+        self.assertNotEqual(act.action, "attempt_already_recorded")
+        self.assertEqual(act.action, "reviewed_run2")
+        self.assertEqual(act.run_number, 2)
+        self.assertEqual(act.status, "passed")
+        self.assertEqual(len(posted_pog), 1)
+        self.assertIn("run=2/2", posted_pog[0])
+
+    def test_existing_run1_failed_terminal_is_fail_closed_blocks_run2_auto_bypass(self) -> None:
+        pr_sha = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 84 }\n"}, "feat: c run1 failed_terminal")
+        attempt_file = self.root / "attempts_run1_ft.json"
+        key = "oahcom/aimemorybrainarchitecture#473"
+        rb1 = f"{key}:1:{pr_sha}"
+        attempt_file.write_text(
+            json.dumps({
+                key: [{"run": 1, "head": pr_sha}],
+                ogs.ATTEMPT_META_STATE_KEY: {
+                    rb1: {"status": "failed_terminal", "finished_at": 100.0},
+                },
+            }),
+            encoding="utf-8",
+        )
+        posted: list[str] = []
+        with self.assertRaisesRegex(RuntimeError, "failed_terminal"):
+            pstamp.stamp_pr_release_gate(
+                repo="oahcom/AiMemoryBrainArchitecture", pr_number=473,
+                base_sha=self.base_sha, head_sha=pr_sha, layer="both",
+                dispatched=True, orphan_check_passed=True,
+                layer1_ok=True, layer2_ok=False, transient_failure=False,
+                attempt_state_path=attempt_file,
+                post_comment_fn=lambda _r, _p, body: posted.append(body),
+                verify_live_pr_refs_fn=lambda *_: None,
+            )
+        self.assertEqual(posted, [])
+        after = json.loads(attempt_file.read_text(encoding="utf-8"))
+        self.assertEqual(len(after[key]), 1)
+        self.assertEqual(after[ogs.ATTEMPT_META_STATE_KEY][rb1]["status"], "failed_terminal")
+
+    def test_duplicate_attestation_same_session_id_idempotent_on_match_and_fail_closed_on_mismatch(self) -> None:
+        self.session_db.parent.mkdir(parents=True, exist_ok=True)
+        self.session_db.write_bytes(b"")
+        sha1 = "a" * 40
+        sha2 = "b" * 40
+        sid = "22222222-3333-4444-8555-666666666666"
+        prompt1 = _owner_prompt("C", sha1, approval_tag=stage.PR_CANDIDATE_APPROVAL_TAG)
+        reply1 = _make_11q_reply("C", sha1, verdict="APPROVE", session_id=sid, approval_tag=stage.PR_CANDIDATE_APPROVAL_TAG)
+
+        ok1, reason1 = ohmac.maybe_record_owner_approval_attestation_from_dispatch(
+            self.session_db, session_id=sid, prompt=prompt1, reply=reply1,
+            provider="chatgpt", hmac_key_file=self.hmac_key_file,
+        )
+        self.assertTrue(ok1)
+        self.assertEqual(reason1, "ok")
+
+        # Exact same 5 binding fields -> idempotent already_recorded
+        ok2, reason2 = ohmac.maybe_record_owner_approval_attestation_from_dispatch(
+            self.session_db, session_id=sid, prompt=prompt1, reply=reply1,
+            provider="chatgpt", hmac_key_file=self.hmac_key_file,
+        )
+        self.assertTrue(ok2)
+        self.assertEqual(reason2, "already_recorded")
+
+        # Any mismatch among the 5 binding fields (approval_tag, owner, release_sha, prompt_sha256, reply_sha256) -> Fail-Closed ValueError
+        mismatches = [
+            (
+                "approval_tag",
+                _owner_prompt("C", sha1, approval_tag=stage.MAIN_PROMOTION_APPROVAL_TAG),
+                reply1,
+            ),
+            (
+                "owner",
+                _owner_prompt("B", sha1, approval_tag=stage.PR_CANDIDATE_APPROVAL_TAG),
+                reply1,
+            ),
+            (
+                "release_sha",
+                _owner_prompt("C", sha2, approval_tag=stage.PR_CANDIDATE_APPROVAL_TAG),
+                reply1,
+            ),
+            (
+                "prompt_sha256",
+                prompt1 + "\nAdditional prompt drift.\n",
+                reply1,
+            ),
+            (
+                "reply_sha256",
+                prompt1,
+                reply1 + "\nTampered reply suffix.\n",
+            ),
+        ]
+        for field_name, bad_prompt, bad_reply in mismatches:
+            with self.subTest(mismatch_field=field_name):
+                with self.assertRaisesRegex(ValueError, "binding mismatch"):
+                    ohmac.maybe_record_owner_approval_attestation_from_dispatch(
+                        self.session_db, session_id=sid, prompt=bad_prompt, reply=bad_reply,
+                        provider="chatgpt", hmac_key_file=self.hmac_key_file,
+                    )
+
+    def test_verify_live_pr_refs_rejects_non_open_and_non_release_target(self) -> None:
+        pr_sha = "c" * 40
+        for case_name, payload, expected_err in (
+            ("closed_pr", {"state": "CLOSED", "baseRefName": "release/2026-12-22", "baseRefOid": self.base_sha, "headRefOid": pr_sha}, "not OPEN"),
+            ("merged_pr", {"state": "MERGED", "baseRefName": "release/2026-12-22", "baseRefOid": self.base_sha, "headRefOid": pr_sha}, "not OPEN"),
+            ("target_main", {"state": "OPEN", "baseRefName": "main", "baseRefOid": self.base_sha, "headRefOid": pr_sha}, "release/\\*"),
+            ("target_feat", {"state": "OPEN", "baseRefName": "feat/other", "baseRefOid": self.base_sha, "headRefOid": pr_sha}, "release/\\*"),
+        ):
+            with self.subTest(case=case_name):
+                fake_proc = mock.Mock(returncode=0, stdout=json.dumps(payload), stderr="")
+                with mock.patch("subprocess.run", return_value=fake_proc):
+                    with self.assertRaisesRegex(ValueError, expected_err):
+                        pstamp._verify_live_pr_refs(
+                            "oahcom/AiMemoryBrainArchitecture", 474, self.base_sha, pr_sha,
+                        )
+
+        # Valid OPEN PR targeting release/* with matching base/head passes cleanly
+        ok_proc = mock.Mock(
+            returncode=0,
+            stdout=json.dumps({
+                "state": "OPEN",
+                "baseRefName": "release/2026-12-22",
+                "baseRefOid": self.base_sha,
+                "headRefOid": pr_sha,
+            }),
+            stderr="",
+        )
+        with mock.patch("subprocess.run", return_value=ok_proc):
+            pstamp._verify_live_pr_refs(
+                "oahcom/AiMemoryBrainArchitecture", 474, self.base_sha, pr_sha,
+            )
 
 
 if __name__ == "__main__":

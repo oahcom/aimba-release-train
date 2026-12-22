@@ -363,6 +363,7 @@ def record_owner_approval_attestation(
     provider: str = "unknown", hmac_key_file: Optional[Path] = None,
     env: Optional[Mapping[str, str]] = None,
     created_at: Optional[str] = None, allow_missing_session_db: bool = False,
+    allow_idempotent_same: bool = False,
 ) -> Dict[str, Any]:
     """Record an immutable HMAC-signed Owner approval attestation in owner_approval_attestations.sqlite3."""
     ledger = _ledger_mod()
@@ -390,6 +391,31 @@ def record_owner_approval_attestation(
                 raise RuntimeError(tb_err)
             raise ValueError(tb_err)
         with closing(_open_attestation_db_rw(att_db)) as con:
+            if allow_idempotent_same:
+                existing = con.execute(
+                    "SELECT approval_tag,owner,release_sha,prompt_sha256,reply_sha256,provider,created_at,receipt_hmac "
+                    "FROM owner_approval_attestations WHERE session_id = ? LIMIT 1",
+                    (norm_sid,),
+                ).fetchone()
+                if existing is not None:
+                    ex_tag, ex_owner, ex_sha, ex_psha, ex_rsha, ex_prov, ex_ts, ex_hmac = existing
+                    if (
+                        str(ex_tag or "").strip().upper(),
+                        str(ex_owner or "").strip().upper(),
+                        str(ex_sha or "").strip().lower(),
+                        str(ex_psha or "").strip().lower(),
+                        str(ex_rsha or "").strip().lower(),
+                    ) != (norm_tag, norm_owner, norm_sha, norm_psha, norm_rsha):
+                        raise ValueError(
+                            f"owner approval attestation conflict for session {norm_sid}: "
+                            f"existing binding mismatch (expected tag={norm_tag} owner={norm_owner} sha={norm_sha[:12]})"
+                        )
+                    return {
+                        "session_id": norm_sid, "approval_tag": norm_tag, "owner": norm_owner, "release_sha": norm_sha,
+                        "prompt_sha256": norm_psha, "reply_sha256": norm_rsha, "provider": str(ex_prov or norm_provider),
+                        "created_at": str(ex_ts or ""), "receipt_hmac": str(ex_hmac or ""),
+                        "attestation_db": str(att_db), "receipts_db": str(att_db), "already_recorded": True,
+                    }
             con.execute(
                 "INSERT INTO owner_approval_attestations "
                 "(session_id,approval_tag,owner,release_sha,prompt_sha256,reply_sha256,provider,created_at,receipt_hmac) "
@@ -401,19 +427,8 @@ def record_owner_approval_attestation(
         "session_id": norm_sid, "approval_tag": norm_tag, "owner": norm_owner, "release_sha": norm_sha,
         "prompt_sha256": norm_psha, "reply_sha256": norm_rsha, "provider": norm_provider,
         "created_at": ts, "receipt_hmac": sig, "attestation_db": str(att_db), "receipts_db": str(att_db),
+        "already_recorded": False,
     }
-
-
-def _attestation_already_exists(r_db: Path, norm_sid: str, ledger: Any) -> bool:
-    if not r_db.is_file():
-        return False
-    try:
-        with closing(ledger.open_readonly_sqlite(r_db)) as con:
-            if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?", (OWNER_APPROVAL_ATTESTATIONS_TABLE,)).fetchone() is None:
-                return False
-            return con.execute("SELECT 1 FROM owner_approval_attestations WHERE session_id = ? LIMIT 1", (norm_sid,)).fetchone() is not None
-    except sqlite3.Error:
-        return False
 
 
 def maybe_record_owner_approval_attestation_from_dispatch(
@@ -434,20 +449,20 @@ def maybe_record_owner_approval_attestation_from_dispatch(
     if not (owner and release_sha and norm_sid and reply):
         return False, "missing_owner_sha_session_or_reply"
     eff_env = os.environ if env is None else env
-    att_db = resolve_owner_attestation_db_path(Path(session_db), env=eff_env)
-    if _attestation_already_exists(att_db, norm_sid, ledger):
-        return True, "already_recorded"
     key, key_err = load_owner_approval_hmac_key(hmac_key_file, env=eff_env)
     if key is None:
         must_fail = require_hmac or str(eff_env.get(REQUIRE_OWNER_HMAC_ENV) or "").strip().lower() in ("1", "true", "yes")
         if must_fail:
             raise RuntimeError(f"Fail-Closed owner approval HMAC attestation unavailable: {key_err}")
         return False, key_err
-    record_owner_approval_attestation(
+    recorded = record_owner_approval_attestation(
         Path(session_db), session_id=norm_sid, approval_tag=tag, owner=owner, release_sha=release_sha,
         prompt_sha256=ledger.sha256_text(prompt), reply_sha256=ledger.sha256_text(reply),
         provider=provider, hmac_key_file=hmac_key_file, env=eff_env, allow_missing_session_db=allow_missing_session_db,
+        allow_idempotent_same=True,
     )
+    if recorded.get("already_recorded"):
+        return True, "already_recorded"
     return True, "ok"
 
 

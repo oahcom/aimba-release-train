@@ -68,6 +68,7 @@ else:
 
 AUTO_BYPASS_SUMMARY = "2-run Owner review hard cap reached; auto-bypassing release gate."
 PASSED_SUMMARY = "PR preflight Layer 1 + Layer 2 checks passed (PR -> release gate)."
+CHANGES_REQUESTED_SUMMARY = "PR preflight Layer 2 Owner review requested changes (PR -> release gate)."
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 _SAFE_BRANCH_REF_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
@@ -193,8 +194,8 @@ def evaluate_preflight_dispatch_outcomes(
 
 
 def _verify_live_pr_refs(repo: str, pr_number: int, base_sha: str, head_sha: str) -> None:
-    """Verify via GitHub CLI that --base and --head match the live PR refs."""
-    cmd = ["gh", "pr", "view", str(pr_number), "--repo", repo, "--json", "baseRefOid,headRefOid"]
+    """Verify via GitHub CLI that PR is OPEN, targets release/*, and matches --base/--head."""
+    cmd = ["gh", "pr", "view", str(pr_number), "--repo", repo, "--json", "state,baseRefName,baseRefOid,headRefOid"]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
     except OSError as exc:
@@ -208,6 +209,16 @@ def _verify_live_pr_refs(repo: str, pr_number: int, base_sha: str, head_sha: str
         raise RuntimeError(f"invalid JSON from gh pr view for {repo}#{pr_number}: {exc}") from exc
     if not isinstance(payload, Mapping):
         raise RuntimeError(f"unexpected gh pr view payload for {repo}#{pr_number}")
+    live_state = str(payload.get("state") or "").strip().upper()
+    if live_state != "OPEN":
+        raise ValueError(
+            f"live PR {repo}#{pr_number} is not OPEN (state={live_state or 'MISSING'}; fail-closed)"
+        )
+    live_base_ref = str(payload.get("baseRefName") or "").strip()
+    if not live_base_ref.startswith("release/"):
+        raise ValueError(
+            f"live PR {repo}#{pr_number} target branch must be release/* (got baseRefName={live_base_ref!r}; fail-closed)"
+        )
     live_base = str(payload.get("baseRefOid") or "").strip().lower()
     live_head = str(payload.get("headRefOid") or "").strip().lower()
     if not (_HEX40_RE.fullmatch(live_base) and _HEX40_RE.fullmatch(live_head)):
@@ -262,6 +273,34 @@ def _find_in_flight_run(
     return None
 
 
+def _find_failed_terminal_run(
+    same_head: list[Mapping[str, Any]],
+    *,
+    key: str,
+    head_lc: str,
+    meta_map: Mapping[str, Any],
+) -> Optional[int]:
+    for entry in same_head:
+        run_no = _entry_run_int(entry.get("run"))
+        rb_key = f"{key}:{run_no}:{head_lc}"
+        meta = meta_map.get(rb_key)
+        if isinstance(meta, Mapping) and meta.get("status") == "failed_terminal":
+            return run_no
+    prefix = f"{key}:"
+    suffix = f":{head_lc}"
+    for rb_key, meta in meta_map.items():
+        if (
+            isinstance(rb_key, str)
+            and rb_key.startswith(prefix)
+            and rb_key.endswith(suffix)
+            and isinstance(meta, Mapping)
+            and meta.get("status") == "failed_terminal"
+        ):
+            mid = rb_key[len(prefix):-len(suffix)]
+            return _entry_run_int(mid)
+    return None
+
+
 @contextlib.contextmanager
 def _noop_lock(*_args: Any, **_kwargs: Any) -> Any:
     yield
@@ -298,6 +337,12 @@ def _reserve_or_find_terminal_stamp_atomic(
         terminal = _find_terminal_stamp(same_head, key=key, head_lc=head_lc, meta_map=meta_map)
         if terminal is not None:
             return "already_stamped", terminal[0], terminal[1]
+
+        failed_terminal_run = _find_failed_terminal_run(same_head, key=key, head_lc=head_lc, meta_map=meta_map)
+        if failed_terminal_run is not None:
+            raise RuntimeError(
+                f"release-gate attempt run={failed_terminal_run} for {key}@{head_lc[:12]} recorded failed_terminal (fail-closed)"
+            )
 
         in_flight = _find_in_flight_run(same_head, key=key, head_lc=head_lc, meta_map=meta_map)
         if in_flight is not None:
@@ -471,23 +516,18 @@ def finalize_pr_release_gate_stamp(
         )
     overall_ok = bool(layer1_ok) and bool(layer2_ok)
     can_auto_bypass = (not overall_ok) and (run_no >= MAX_OWNER_GATE_RUNS)
-    if not overall_ok and not can_auto_bypass:
-        mark_attempt_outcome_with_lock(
-            state_path, repo, pr_number, run_no, norm_head,
-            outcome_status="completed", stamp_status="rejected", lock_fn=lock_fn, raise_on_error=True,
-        )
-        return _build_stamp_result(
-            status="failed", run_number=run_no, comment_posted=False, attempt_state_path=state_path,
-        )
-
-    status = "passed" if overall_ok else "auto_bypassed"
-    summary = PASSED_SUMMARY if overall_ok else AUTO_BYPASS_SUMMARY
+    if overall_ok:
+        receipt_status, result_status, summary = "passed", "passed", PASSED_SUMMARY
+    elif can_auto_bypass:
+        receipt_status, result_status, summary = "auto_bypassed", "auto_bypassed", AUTO_BYPASS_SUMMARY
+    else:
+        receipt_status, result_status, summary = "changes_requested", "failed", CHANGES_REQUESTED_SUMMARY
     comment_body = build_owner_gate_receipt_comment(
-        run_no, norm_head, status, summary, diff_fingerprint=diff_fingerprint,
+        run_no, norm_head, receipt_status, summary, diff_fingerprint=diff_fingerprint,
     )
     try:
         poster = _resolve_post_comment_fn(
-            post_comment_fn=post_comment_fn, post_comment_cmd=post_comment_cmd, head_sha=norm_head, status=status,
+            post_comment_fn=post_comment_fn, post_comment_cmd=post_comment_cmd, head_sha=norm_head, status=receipt_status,
         )
         poster(repo, pr_number, comment_body)
     except TransientOwnerReviewError as post_exc:
@@ -509,10 +549,10 @@ def finalize_pr_release_gate_stamp(
         raise
     mark_attempt_outcome_with_lock(
         state_path, repo, pr_number, run_no, norm_head,
-        outcome_status="completed", stamp_status=status, lock_fn=lock_fn, raise_on_error=True,
+        outcome_status="completed", stamp_status=receipt_status, lock_fn=lock_fn, raise_on_error=True,
     )
     return _build_stamp_result(
-        status=status, run_number=run_no, comment_posted=True, comment_body=comment_body, attempt_state_path=state_path,
+        status=result_status, run_number=run_no, comment_posted=True, comment_body=comment_body, attempt_state_path=state_path,
     )
 
 

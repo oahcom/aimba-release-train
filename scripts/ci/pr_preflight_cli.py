@@ -948,7 +948,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             stamp_res, disp_res = run_stamped_preflight_dispatch(
                 repo=args.repo, pr_number=args.pr, base_sha=base_sha, head_sha=head_sha, layer=args.layer,
                 dispatched=bool(args.dispatch), orphan_check_passed=bool(plan["orphan_check_passed"]),
-                dispatch_fn=lambda: dispatch_preflight_prompts(plan, eval_cmd=args.eval_cmd, provider=resolved_provider, expected_main_sha=expected_main_sha, max_workers=args.max_workers),
+                dispatch_fn=lambda: dispatch_preflight_prompts(plan, eval_cmd=args.eval_cmd, provider=resolved_provider, expected_main_sha=expected_main_sha, reusable_receipts=plan["reusable_receipts"], max_workers=args.max_workers),
                 attempt_state_path=Path(args.attempt_state_file) if args.attempt_state_file else None,
                 post_comment_cmd=args.post_comment_cmd, diff_fingerprint=diff_fp,
             )
@@ -965,6 +965,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             eval_cmd=args.eval_cmd,
             provider=resolved_provider,
             expected_main_sha=expected_main_sha,
+            reusable_receipts=plan["reusable_receipts"],
             max_workers=args.max_workers,
         )
         dispatch_ok = _dispatch_succeeded(plan["dispatch_results"])
