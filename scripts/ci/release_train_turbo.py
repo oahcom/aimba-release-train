@@ -986,6 +986,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ),
     )
 
+    http_trigger = None
+    from scripts.ci.owner_gate_http_trigger import (
+        OwnerGateHttpTriggerConfig,
+        OwnerGateHttpTriggerServer,
+        dispatch_single_pr_owner_gate,
+        is_http_trigger_enabled,
+    )
+    if is_http_trigger_enabled():
+        trigger_cfg = OwnerGateHttpTriggerConfig.from_env()
+        raw_repo_dir = (
+            os.environ.get("AIMBA_CONVERGENCE_REPO_DIR")
+            or os.environ.get("AIMBA_GIT_REFERENCE_REPO")
+            or str(Path(__file__).resolve().parents[2])
+        ).strip()
+        trigger_repo_root = Path(raw_repo_dir)
+        http_trigger = OwnerGateHttpTriggerServer(
+            trigger_cfg,
+            dispatch_fn=lambda r, pr_num, sha: dispatch_single_pr_owner_gate(
+                repo=r,
+                pr_number=pr_num,
+                head_sha=sha,
+                repo_root=trigger_repo_root,
+                eval_cmd=args.chatgpt_eval_cmd or "",
+                session_db=args.session_db,
+                stop_requested_fn=lambda: sup._stop_requested,
+            ),
+        )
+        http_trigger.start()
+
     def _handle_signal(signum: int, _frame: Any) -> None:
         sup.request_stop(signum)
 
@@ -994,6 +1023,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         return sup.run_forever(max_cycles=args.max_cycles, close_on_exit=False)
     finally:
+        if http_trigger is not None:
+            http_trigger.stop(timeout_seconds=5.0)
         signal.signal(signal.SIGTERM, prev_sigterm)
         signal.signal(signal.SIGINT, prev_sigint)
         sup.close()

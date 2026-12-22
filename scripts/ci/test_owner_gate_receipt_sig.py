@@ -236,3 +236,46 @@ def test_verify_returns_false_on_malformed_pubkey(tmp_path: Path) -> None:
         signature_hex=sig_hex,
         public_key_pem="-----BEGIN PUBLIC KEY-----\ncorrupt\n-----END PUBLIC KEY-----\n",
     )
+
+
+def test_openssl_pkeyutl_fallback_when_cryptography_missing(monkeypatch, tmp_path: Path) -> None:
+    import builtins
+    key_file, pub_pem = _generate_ed25519_keypair(tmp_path)
+    real_import = builtins.__import__
+
+    def _block_cryptography(name, *args, **kwargs):
+        if name == "cryptography" or name.startswith("cryptography."):
+            raise ImportError("forced cryptography ImportError for openssl fallback test")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _block_cryptography)
+    sig_hex = sig_mod.sign_owner_gate_receipt(
+        repo="oahcom/AiMemoryBrainArchitecture",
+        pr_number=4527,
+        run=1,
+        head_sha="a" * 40,
+        status="passed",
+        diff_fingerprint="b" * 32,
+        private_key_path=key_file,
+    )
+    assert sig_hex is not None and len(sig_hex) == 128
+    assert sig_mod.verify_owner_gate_receipt_signature(
+        repo="oahcom/AiMemoryBrainArchitecture",
+        pr_number=4527,
+        run=1,
+        head_sha="a" * 40,
+        status="passed",
+        diff_fingerprint="b" * 32,
+        signature_hex=sig_hex,
+        public_key_pem=pub_pem,
+    )
+    assert not sig_mod.verify_owner_gate_receipt_signature(
+        repo="oahcom/AiMemoryBrainArchitecture",
+        pr_number=4528,
+        run=1,
+        head_sha="a" * 40,
+        status="passed",
+        diff_fingerprint="b" * 32,
+        signature_hex=sig_hex,
+        public_key_pem=pub_pem,
+    )
