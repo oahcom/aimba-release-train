@@ -26,10 +26,12 @@ if __package__:
     from . import release_train_common as _common
     from .release_train_eleven_questions import prompt_requires_eleven_questions
     from . import _release_train_http_deadline as _http
+    from . import _release_train_gemini_somcp as _gemini_somcp
 else:
     import release_train_common as _common
     from release_train_eleven_questions import prompt_requires_eleven_questions
     import _release_train_http_deadline as _http
+    import _release_train_gemini_somcp as _gemini_somcp
 
 extract_single_turn_gemini_create_row = _common.extract_single_turn_gemini_create_row
 parse_strict_final_verdict = _common.parse_strict_final_verdict
@@ -134,19 +136,23 @@ def validate_reviewer_prompt_bindings(prompt_text: str, *, role: str, sid: str, 
 def validate_reviewer_receipt_digests(
     prompt_text: str, res_obj: Mapping[str, Any], *,
     role: str, sid: str, expected_prompt_sha256: str = "", expected_reply_sha256: str = "",
+    enforce_expected_reply_sha256: bool = False,
 ) -> Tuple[Optional[str], Optional[str], str]:
-    _ = expected_reply_sha256
     actual_p_sha = sha256_text(prompt_text)
     if expected_prompt_sha256 and actual_p_sha != expected_prompt_sha256.strip().lower():
         return None, None, f"{role} {sid} prompt_sha256 mismatch"
     if res_obj.get("reply_state") != "captured" or not res_obj.get("receipt_durable"):
         return None, None, f"{role} {sid} latest reply is not durably captured"
     r_sha = str(res_obj.get("reply_sha256") or "").strip().lower()
-    return (actual_p_sha, r_sha, "ok") if r_sha else (None, None, f"{role} {sid} missing reply_sha256 in durable receipt")
+    if not r_sha:
+        return None, None, f"{role} {sid} missing reply_sha256 in durable receipt"
+    if enforce_expected_reply_sha256 and expected_reply_sha256 and r_sha != expected_reply_sha256.strip().lower():
+        return None, None, f"{role} {sid} reply_sha256 mismatch"
+    return actual_p_sha, r_sha, "ok"
 def find_sha_bound_send_turn(send_rows: Sequence[Tuple[Any, Any]], head_sha: str) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
     for raw_args, raw_res in send_rows:
         args_obj, res_obj = _json_dict(raw_args or "{}"), _json_dict(raw_res or "{}")
-        if args_obj is not None and res_obj is not None and head_sha in str(args_obj.get("prompt") or ""):
+        if args_obj is not None and res_obj is not None and head_sha.lower() in str(args_obj.get("prompt") or "").lower():
             return str(args_obj.get("prompt") or ""), res_obj
     return None, None
 def _read_snapshot_reply(db_path: Path, sid: str, expected_sha256: str, con: Optional[sqlite3.Connection] = None) -> Optional[str]:
@@ -677,31 +683,26 @@ def extract_reviewer_receipt_from_sqlite(
     prompt_text, res_obj = find_sha_bound_send_turn(send_rows, head_sha)
     if res_obj is None or prompt_text is None:
         return None, f"{role} {sid} has no succeeded session.send prompt bound to head {head_sha[:12]}"
-    ok_p, p_err = validate_reviewer_prompt_bindings(prompt_text, role=role, sid=sid, pr_number=pr_number, repo=repo)
-    if not ok_p:
-        return None, p_err
-    ok_s, s_err = validate_supersedes_prompt_bindings(prompt_text, supersedes_commits, role=role, sid=sid)
-    if not ok_s:
-        return None, s_err
-    ok_c, c_err = validate_combine_prompt_bindings(prompt_text, combine_with_commits, role=role, sid=sid)
-    if not ok_c:
-        return None, c_err
-    actual_p_sha, r_sha, d_err = validate_reviewer_receipt_digests(
-        prompt_text, res_obj, role=role, sid=sid,
+    return _gemini_somcp.verify_somcp_turn_provenance(
+        sys.modules[__name__], con, db_path, role=role, sid=sid, storage_sid=sid, prompt_text=prompt_text, res_obj=res_obj,
+        pr_number=pr_number, repo=repo, supersedes_commits=supersedes_commits, combine_with_commits=combine_with_commits,
         expected_prompt_sha256=expected_prompt_sha256, expected_reply_sha256=expected_reply_sha256,
+        inline_reply=inline_reply, strict_verdict_fn=strict_verdict_fn,
     )
-    if actual_p_sha is None or r_sha is None:
-        return None, d_err
-    reply_text, src_or_err = _resolve_verified_raw_reply(
-        db_path=db_path, role=role, sid=sid, expected_sha256=r_sha, res_obj=res_obj,
-        evidence={f"{role}_reply": inline_reply} if inline_reply else {}, con=con,
+
+def extract_gemini_reviewer_receipt_from_somcp(
+    con: sqlite3.Connection, db_path: Path, *, role: str, sid: str, head_sha: str,
+    pr_number: Optional[int] = None, repo: Optional[str] = None, supersedes_commits: Sequence[str] = (),
+    combine_with_commits: Sequence[str] = (), integration_commit_sha: Optional[str] = None,
+    expected_prompt_sha256: str = "", expected_reply_sha256: str = "", inline_reply: str = "",
+    strict_verdict_fn: Optional[Callable[[str], Tuple[bool, str]]] = parse_strict_final_verdict,
+) -> Tuple[bool, Optional[Dict[str, str]], str]:
+    return _gemini_somcp.extract_gemini_reviewer_receipt_from_somcp(
+        sys.modules[__name__], con, db_path, role=role, sid=sid, head_sha=head_sha,
+        pr_number=pr_number, repo=repo, supersedes_commits=supersedes_commits, combine_with_commits=combine_with_commits,
+        integration_commit_sha=integration_commit_sha, expected_prompt_sha256=expected_prompt_sha256,
+        expected_reply_sha256=expected_reply_sha256, inline_reply=inline_reply, strict_verdict_fn=strict_verdict_fn,
     )
-    if reply_text is None:
-        return None, src_or_err
-    ok_v, v_err = strict_verdict_fn(reply_text)
-    if not ok_v:
-        return None, f"{role} {sid} strict verdict check failed: {v_err}"
-    return {"session_id": sid, "prompt_sha256": actual_p_sha, "reply_sha256": r_sha, "reply": reply_text}, "ok"
 
 def _make_gemini_prompt_binding_fn(combine_refs: Sequence[str]) -> Callable[..., Tuple[bool, str]]:
     def _bind(pt: str, **bkw: Any) -> Tuple[bool, str]:
@@ -767,8 +768,7 @@ def verify_review_sessions_with_providers(
     pr_num = int(ev_pr_raw) if ev_pr_raw.isdigit() else None
     con: Optional[sqlite3.Connection] = None
     try:
-        if worker_is_uuid or not g1 or not g2:
-            con = open_readonly_sqlite(db_path)
+        con = open_readonly_sqlite(db_path)
         q_w = "SELECT 1 FROM chatgpt_jobs WHERE conversation_id = ? AND operation = 'session.send' AND status = 'succeeded' LIMIT 1"
         if worker_is_uuid and con is not None and not con.execute(q_w, (worker,)).fetchone():
             return False, f"worker_session {worker} has no succeeded execution record in so-mcp"
@@ -781,10 +781,16 @@ def verify_review_sessions_with_providers(
                 inline_reply=str(evidence.get(f"{role}_reply") or ""),
             )
             if is_gem:
-                receipt, reason = verify_gemini_pr_review_receipt(
-                    db_path=db_path, strict_verdict_fn=strict_verdict_fn,
-                    prompt_binding_fn=_make_gemini_prompt_binding_fn(evidence.get("combine_with_commits") or ()), **kw,
+                found_sm, receipt, reason = extract_gemini_reviewer_receipt_from_somcp(
+                    con, db_path, supersedes_commits=evidence.get("supersedes_commits") or (),
+                    combine_with_commits=evidence.get("combine_with_commits") or (),
+                    strict_verdict_fn=strict_verdict_fn, **kw,
                 )
+                if not found_sm:
+                    receipt, reason = verify_gemini_pr_review_receipt(
+                        db_path=db_path, strict_verdict_fn=strict_verdict_fn,
+                        prompt_binding_fn=_make_gemini_prompt_binding_fn(evidence.get("combine_with_commits") or ()), **kw,
+                    )
             else:
                 ext_kw = dict(kw)
                 _augment_sqlite_extract_kwargs(
