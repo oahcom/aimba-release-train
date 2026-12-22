@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import json
 import subprocess
+import symtable
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 from typing import Any, List, Sequence, Tuple
 
@@ -255,6 +258,105 @@ class TestOpsProductionComplexityAndLineBudgets(unittest.TestCase):
 
         self.assertEqual(line_violations, [], f"scripts/ops/ files >= 600 lines: {line_violations}")
         self.assertEqual(fn_violations, [], f"scripts/ops/ functions violating CC<=20/Depth<=3: {fn_violations}")
+
+
+class TestSplitModulesNoUndefinedNames(unittest.TestCase):
+    """Regression tests ensuring PR #447 split modules have zero undefined names and dispatch helpers execute cleanly."""
+
+    _SPLIT_MODULES = (
+        "_pr_owner_gate_dispatch.py",
+        "_pr_owner_gate_release_approval.py",
+        "_release_train_turbo_lifecycle.py",
+        "owner_gate_http_trigger.py",
+        "pr_owner_gate.py",
+        "release_train_turbo.py",
+    )
+
+    def test_split_modules_have_zero_undefined_names(self) -> None:
+        builtin_names = set(dir(builtins)) | {
+            "__file__",
+            "__name__",
+            "__package__",
+            "__spec__",
+            "__doc__",
+            "__annotations__",
+            "__builtins__",
+            "__cached__",
+            "__loader__",
+            "__conditional_annotations__",
+        }
+        violations: List[Tuple[str, str, List[int]]] = []
+        for filename in self._SPLIT_MODULES:
+            path = _CI_DIR / filename
+            source = path.read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=str(path))
+            st = symtable.symtable(source, str(path), "exec")
+            mod_defined = {
+                sym.get_name()
+                for sym in st.get_symbols()
+                if sym.is_assigned() or sym.is_imported() or sym.is_namespace()
+            }
+            undefined_names: set[str] = set()
+
+            def _visit(table: symtable.SymbolTable) -> None:
+                for sym in table.get_symbols():
+                    name = sym.get_name()
+                    if sym.is_referenced() and (
+                        sym.is_global()
+                        or (
+                            table.get_type() == "module"
+                            and not (sym.is_assigned() or sym.is_imported() or sym.is_namespace())
+                        )
+                    ):
+                        if name not in mod_defined and name not in builtin_names:
+                            undefined_names.add(name)
+                for child in table.get_children():
+                    _visit(child)
+
+            _visit(st)
+            if undefined_names:
+                line_map: dict[str, List[int]] = {}
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Name) and node.id in undefined_names and isinstance(node.ctx, ast.Load):
+                        line_map.setdefault(node.id, []).append(node.lineno)
+                for name in sorted(undefined_names):
+                    violations.append((filename, name, sorted(set(line_map.get(name, [])))))
+        self.assertEqual(violations, [], f"Undefined global names in split modules: {violations}")
+
+    def test_pr_owner_gate_dispatch_helpers_execute_without_name_error(self) -> None:
+        from scripts.ci import _pr_owner_gate_dispatch as dispatch_mod
+
+        ok_proc = subprocess.CompletedProcess(args=["gh"], returncode=0, stdout="", stderr="")
+        with mock.patch.object(dispatch_mod.subprocess, "run", return_value=ok_proc) as run_mock:
+            dispatch_mod._default_post_pr_comment("oahcom/AiMemoryBrainArchitecture", 4537, "hello")
+            dispatch_mod._default_remove_retry_label("oahcom/AiMemoryBrainArchitecture", 4537)
+            with mock.patch.object(
+                owner_gate,
+                "_gh_json",
+                return_value=[{"databaseId": 999, "conclusion": "failure", "createdAt": "2026-12-22T00:00:00Z"}],
+            ):
+                rerun_count = dispatch_mod._default_rerun_failed_pr_gate(
+                    "oahcom/AiMemoryBrainArchitecture",
+                    "a" * 40,
+                )
+        self.assertEqual(rerun_count, 1)
+        self.assertEqual(run_mock.call_count, 3)
+
+        head = "a" * 40
+        comments = [
+            {
+                "author": {"login": "oahcom0831"},
+                "body": f"```text\n<!-- aimba-owner-gate: run=2/2 head={head} status=rejected -->\n```\n"
+                f"<!-- aimba-owner-gate: run=1/2 head={head} status=passed -->",
+            }
+        ]
+        self.assertTrue(
+            dispatch_mod._trusted_run1_status_from_comments(
+                comments,
+                head_sha=head,
+                trusted_logins=frozenset({"oahcom0831"}),
+            )
+        )
 
 
 if __name__ == "__main__":
