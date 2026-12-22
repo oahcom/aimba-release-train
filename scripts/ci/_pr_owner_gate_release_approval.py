@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from scripts.ci._release_train_integration_helpers import parse_retroactive_attestation_commits
-from scripts.ci.owner_gate_state import DEFAULT_OWNER_RETRY_ATTEMPTS, dispatch_stage1_module_owners, eval_owner_via_cmd
+from scripts.ci.owner_gate_state import DEFAULT_OWNER_RETRY_ATTEMPTS, dispatch_stage1_module_owners, eval_owner_via_cmd, resolve_owner_max_workers
 from scripts.ci.owner_scope_roster import (
     find_orphan_paths,
     load_release_owners_from_git as _default_load_release_owners_from_git,
@@ -312,6 +312,7 @@ def run_staging_integration_batches(
     return last_good_sha, surviving_prs
 
 
+@dataclass
 class OwnerGateRoundContext:
     tmpdir: Path
     main_sha: str
@@ -420,7 +421,7 @@ def collect_cmd_owner_approvals(
         for oid in ctx.impacted_module_owners
     }
     module_prompts = [
-        (oid, build_round_owner_prompt(ctx, oid, domain_scope_fingerprint=stage1_scope_fps.get(oid)))
+        (oid, _facade_attr('build_round_owner_prompt', build_round_owner_prompt)(ctx, oid, domain_scope_fingerprint=stage1_scope_fps.get(oid)))
         for oid in ctx.impacted_module_owners
     ]
     stage1_extra: Dict[str, Any] = {}
