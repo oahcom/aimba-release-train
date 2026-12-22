@@ -11,6 +11,7 @@ import pytest
 
 from scripts.ci import owner_gate_receipt_sig as sig_mod
 from scripts.ci import pr_owner_gate as gate_mod
+from scripts.ci import release_train_locking as lock_mod
 from scripts.ci import trigger_single_pr_owner_gate as trig_mod
 from scripts.ci.owner_gate_state import OwnerReviewOutcome, POLLING_ENABLED_ENV
 
@@ -97,6 +98,7 @@ def test_single_pr_trigger_dedups_when_flock_held(tmp_path: Path) -> None:
             head_sha=SHA_1,
             lock_dir=lock_dir,
             fetch_pr_fn=lambda r, n: (_ for _ in ()).throw(AssertionError("must not fetch while locked")),
+            run_owner_review_fn=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not run while locked")),
         )
         assert res["status"] == "in_progress"
         assert res["deduped"] is True
@@ -112,6 +114,7 @@ def test_single_pr_trigger_skips_stale_head(tmp_path: Path) -> None:
         head_sha=SHA_1,
         lock_dir=tmp_path / "locks",
         fetch_pr_fn=lambda r, n: _make_pr(n, SHA_2),
+        run_owner_review_fn=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not run on stale head")),
     )
     assert res["status"] == "stale_head"
     assert res["live_head_sha"] == SHA_2
@@ -140,6 +143,7 @@ def test_single_pr_trigger_fails_closed_on_non_open_or_missing_state(tmp_path: P
         lock_dir=tmp_path / "locks",
         fetch_pr_fn=lambda r, n: pr_payload,
         get_comments_fn=lambda r, n: (_ for _ in ()).throw(AssertionError("must not fetch comments for non-open PR")),
+        run_owner_review_fn=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not run on non-open PR")),
     )
     assert res["status"] == "skipped_not_open"
     assert res["deduped"] is False
@@ -156,6 +160,7 @@ def test_single_pr_trigger_skips_ineligible_base_or_draft(tmp_path: Path, base_r
         lock_dir=tmp_path / "locks",
         fetch_pr_fn=lambda r, n: pr_payload,
         get_comments_fn=lambda r, n: (_ for _ in ()).throw(AssertionError("must not fetch comments for ineligible PR")),
+        run_owner_review_fn=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not run on ineligible PR")),
     )
     assert res["status"] == "ineligible_pr"
     assert res["deduped"] is False
@@ -178,3 +183,92 @@ def test_single_pr_trigger_rejects_invalid_inputs(tmp_path: Path, repo: str, pr_
             head_sha=head_sha,
             lock_dir=tmp_path / "locks",
         )
+
+
+def test_default_review_contract_validates_repo_root_and_eval_cmd(tmp_path: Path) -> None:
+    """Do NOT mock run_owner_review_fn: ensure real default-runner args fail closed."""
+    # 1. Empty eval_cmd rejected
+    with pytest.raises(ValueError, match="eval_cmd"):
+        trig_mod.trigger_single_pr_owner_gate(
+            repo=REPO,
+            pr_number=4445,
+            head_sha=SHA_1,
+            repo_root=tmp_path,
+            eval_cmd="",
+            lock_dir=tmp_path / "locks",
+        )
+
+    # 2. Non-git directory rejected
+    with pytest.raises(ValueError, match="not a valid git repository"):
+        trig_mod.trigger_single_pr_owner_gate(
+            repo=REPO,
+            pr_number=4445,
+            head_sha=SHA_1,
+            repo_root=tmp_path,
+            eval_cmd="/usr/bin/python3 /tmp/eval.py",
+            lock_dir=tmp_path / "locks",
+        )
+
+    # 3. Misdirected self-repo (_REPO_ROOT) rejected for external target repo
+    with pytest.raises(ValueError, match="aimba-release-train scripts repo"):
+        trig_mod.trigger_single_pr_owner_gate(
+            repo=REPO,
+            pr_number=4445,
+            head_sha=SHA_1,
+            repo_root=Path(trig_mod._REPO_ROOT),
+            eval_cmd="/usr/bin/python3 /tmp/eval.py",
+            lock_dir=tmp_path / "locks",
+        )
+
+    # 4. Valid target git repo + non-empty eval_cmd passes validation and reaches fetch_pr_fn
+    target_repo = tmp_path / "target-amba"
+    target_repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(target_repo)], check=True)
+    res = trig_mod.trigger_single_pr_owner_gate(
+        repo=REPO,
+        pr_number=4445,
+        head_sha=SHA_1,
+        repo_root=target_repo,
+        eval_cmd="/usr/bin/python3 /tmp/eval.py",
+        lock_dir=tmp_path / "locks",
+        fetch_pr_fn=lambda r, n: _make_pr(n, SHA_2),
+    )
+    assert res["status"] == "stale_head"
+
+
+def test_shared_persistent_lock_coordinates_trigger_and_evaluate_pr_owner_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AIMBA_STATE_DIR", str(tmp_path))
+    monkeypatch.delenv(lock_mod.OWNER_GATE_LOCK_DIR_ENV, raising=False)
+    monkeypatch.delenv(lock_mod.OWNER_GATE_TRIGGER_LOCK_DIR_ENV, raising=False)
+
+    expected_dir = tmp_path / "owner-gate-locks"
+    assert lock_mod.default_owner_gate_lock_dir() == expected_dir
+
+    with lock_mod.try_acquire_owner_gate_pr_lock(REPO, 4445, SHA_1) as acquired:
+        assert acquired is True
+        # evaluate_pr_owner_gate (used by scan_release_prs_for_owner_gate) sees the SAME lock
+        act = gate_mod.evaluate_pr_owner_gate(
+            REPO,
+            _make_pr(4445, SHA_1),
+            comments=[],
+            trusted_logins=frozenset({"oahcom"}),
+            repo_root=tmp_path,
+            attempt_state_path=tmp_path / "attempts.json",
+            run_owner_review_fn=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not run while locked")),
+        )
+        assert act.action == "in_progress"
+
+        # trigger_single_pr_owner_gate also sees the SAME lock
+        res = trig_mod.trigger_single_pr_owner_gate(
+            repo=REPO,
+            pr_number=4445,
+            head_sha=SHA_1,
+            repo_root=tmp_path,
+            attempt_state_path=tmp_path / "attempts.json",
+            fetch_pr_fn=lambda r, n: (_ for _ in ()).throw(AssertionError("must not fetch while locked")),
+            run_owner_review_fn=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not run while locked")),
+        )
+        assert res["status"] == "in_progress"
+        assert res["deduped"] is True

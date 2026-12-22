@@ -1,10 +1,10 @@
 """Mutex locking, Phase 2 transaction checkpoints, branch lock reconciliation, and emergency revert."""
 from __future__ import annotations
 
-import errno, fcntl, json, os, re, stat, sys, tempfile, time
+import contextlib, errno, fcntl, hashlib, json, os, re, stat, sys, tempfile, time
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
@@ -44,6 +44,49 @@ except ImportError:
 
 MAX_LOCK_HOLD_SECONDS = 12600
 DEFAULT_LOCK_FILE = "/var/lib/aimba-release-train/release-train.lock"
+OWNER_GATE_LOCK_DIR_ENV = "AIMBA_OWNER_GATE_LOCK_DIR"
+OWNER_GATE_TRIGGER_LOCK_DIR_ENV = "AIMBA_OWNER_GATE_TRIGGER_LOCK_DIR"
+
+
+def default_owner_gate_lock_dir(lock_dir: Path | str | None = None, *, attempt_state_path: Path | None = None) -> Path:
+    if lock_dir is not None and str(lock_dir).strip():
+        return Path(lock_dir)
+    for env_name in (OWNER_GATE_LOCK_DIR_ENV, OWNER_GATE_TRIGGER_LOCK_DIR_ENV):
+        raw = (os.environ.get(env_name) or "").strip()
+        if raw:
+            return Path(raw)
+    raw_state_dir = (os.environ.get("AIMBA_STATE_DIR") or "").strip()
+    if raw_state_dir:
+        return Path(raw_state_dir) / "owner-gate-locks"
+    if attempt_state_path is not None:
+        return Path(attempt_state_path).parent / "owner-gate-locks"
+    return Path("/var/lib/aimba-release-train") / "owner-gate-locks"
+
+
+def owner_gate_pr_lock_path(repo: str, pr_number: int, head_sha: str, *, lock_dir: Path | str | None = None, attempt_state_path: Path | None = None) -> Path:
+    eff_dir = default_owner_gate_lock_dir(lock_dir, attempt_state_path=attempt_state_path)
+    digest = hashlib.sha256(f"{repo.strip().lower()}#{int(pr_number)}@{head_sha.strip().lower()}".encode("utf-8")).hexdigest()[:24]
+    return eff_dir / f"owner_gate_{int(pr_number)}_{digest}.lock"
+
+
+@contextlib.contextmanager
+def try_acquire_owner_gate_pr_lock(repo: str, pr_number: int, head_sha: str, *, lock_dir: Path | str | None = None, attempt_state_path: Path | None = None) -> Iterator[bool]:
+    lock_file = owner_gate_pr_lock_path(repo, pr_number, head_sha, lock_dir=lock_dir, attempt_state_path=attempt_state_path)
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except BlockingIOError:
+            acquired = False
+        yield acquired
+    finally:
+        if acquired:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 def _may_unlock_unpromoted_release(target_date: date, now: Optional[datetime] = None) -> bool:

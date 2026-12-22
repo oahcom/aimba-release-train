@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import builtins
 import subprocess
 import tempfile
 from pathlib import Path
@@ -36,7 +37,7 @@ def _generate_ed25519_keypair(tmp_path: Path) -> tuple[Path, str]:
 
 def test_sign_verify_roundtrip_and_tamper_detection(tmp_path: Path) -> None:
     priv, pub_pem = _generate_ed25519_keypair(tmp_path)
-    sig_hex = sig_mod.sign_owner_gate_receipt(
+    sig_hex = sig_mod.maybe_sign_owner_gate_receipt(
         repo=REPO,
         pr_number=4445,
         run=1,
@@ -84,7 +85,7 @@ def test_sign_verify_roundtrip_and_tamper_detection(tmp_path: Path) -> None:
 
 def test_format_and_parse_receipt_with_and_without_sig(tmp_path: Path) -> None:
     priv, _ = _generate_ed25519_keypair(tmp_path)
-    sig_hex = sig_mod.sign_owner_gate_receipt(
+    sig_hex = sig_mod.maybe_sign_owner_gate_receipt(
         repo=REPO, pr_number=4445, run=1, head_sha=SHA_1, status="passed",
         diff_fingerprint=FP_1, private_key_path=priv,
     )
@@ -116,12 +117,12 @@ def test_format_and_parse_receipt_with_and_without_sig(tmp_path: Path) -> None:
 
 
 def test_require_signing_fails_closed_when_key_missing() -> None:
-    assert sig_mod.sign_owner_gate_receipt(
+    assert sig_mod.maybe_sign_owner_gate_receipt(
         repo=REPO, pr_number=4445, run=1, head_sha=SHA_1, status="passed", env={},
     ) is None
 
     with pytest.raises(RuntimeError, match="AIMBA_OWNER_GATE_REQUIRE_SIGNING=1"):
-        sig_mod.sign_owner_gate_receipt(
+        sig_mod.maybe_sign_owner_gate_receipt(
             repo=REPO,
             pr_number=4445,
             run=1,
@@ -133,7 +134,7 @@ def test_require_signing_fails_closed_when_key_missing() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         missing = Path(tmp) / "nonexistent.key"
         with pytest.raises(RuntimeError, match="Cannot read Owner Gate signing key"):
-            sig_mod.sign_owner_gate_receipt(
+            sig_mod.maybe_sign_owner_gate_receipt(
                 repo=REPO,
                 pr_number=4445,
                 run=1,
@@ -223,7 +224,7 @@ def test_canonical_payload_matches_amba_verifier_byte_for_byte() -> None:
 
 def test_verify_returns_false_on_malformed_pubkey(tmp_path: Path) -> None:
     priv, _ = _generate_ed25519_keypair(tmp_path)
-    sig_hex = sig_mod.sign_owner_gate_receipt(
+    sig_hex = sig_mod.maybe_sign_owner_gate_receipt(
         repo=REPO, pr_number=4445, run=1, head_sha=SHA_1, status="passed", private_key_path=priv,
     )
     assert sig_hex is not None
@@ -235,4 +236,50 @@ def test_verify_returns_false_on_malformed_pubkey(tmp_path: Path) -> None:
         repo=REPO, pr_number=4445, run=1, head_sha=SHA_1, status="passed",
         signature_hex=sig_hex,
         public_key_pem="-----BEGIN PUBLIC KEY-----\ncorrupt\n-----END PUBLIC KEY-----\n",
+    )
+
+
+def test_openssl_pkeyutl_fallback_on_cryptography_import_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    priv, pub_pem = _generate_ed25519_keypair(tmp_path)
+    real_import = builtins.__import__
+
+    def _block_cryptography(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "cryptography" or name.startswith("cryptography."):
+            raise ImportError("simulated missing cryptography package")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", _block_cryptography)
+
+    sig_hex = sig_mod.maybe_sign_owner_gate_receipt(
+        repo=REPO,
+        pr_number=4449,
+        run=1,
+        head_sha=SHA_1,
+        status="passed",
+        diff_fingerprint=FP_1,
+        private_key_path=priv,
+    )
+    assert sig_hex is not None
+    assert len(sig_hex) == 128
+    assert sig_mod.verify_owner_gate_receipt_signature(
+        repo=REPO,
+        pr_number=4449,
+        run=1,
+        head_sha=SHA_1,
+        status="passed",
+        signature_hex=sig_hex,
+        diff_fingerprint=FP_1,
+        public_key_pem=pub_pem,
+    )
+    assert not sig_mod.verify_owner_gate_receipt_signature(
+        repo=REPO,
+        pr_number=4449,
+        run=1,
+        head_sha=SHA_2,
+        status="passed",
+        signature_hex=sig_hex,
+        diff_fingerprint=FP_1,
+        public_key_pem=pub_pem,
     )

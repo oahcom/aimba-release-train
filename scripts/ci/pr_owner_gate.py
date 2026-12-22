@@ -47,6 +47,7 @@ from scripts.ci._release_train_diff_fingerprint import (
 )
 from scripts.ci._release_train_integration_helpers import parse_retroactive_attestation_commits
 from scripts.ci.owner_gate_receipt_sig import maybe_sign_owner_gate_receipt
+from scripts.ci.release_train_locking import OWNER_GATE_LOCK_DIR_ENV, OWNER_GATE_TRIGGER_LOCK_DIR_ENV, try_acquire_owner_gate_pr_lock
 from scripts.ci.owner_gate_state import (
     DEFAULT_ABORT_SHUTDOWN_GRACE_SECONDS, DEFAULT_MIN_DISPATCH_BUDGET_SECONDS, DEFAULT_OWNER_MAX_WORKERS,
     DEFAULT_OWNER_RETRY_ATTEMPTS, MAX_TRANSIENT_ROLLBACKS_PER_ATTEMPT, P0_HOTFIX_LABEL, RETRY_LABEL,
@@ -1261,6 +1262,24 @@ def _mark_attempt_outcome(
         diff_fingerprint=diff_fingerprint, lock_fn=managed_repo_lock,
     )
 
+def _with_owner_gate_pr_lock(fn: Callable[..., PRGateAction]) -> Callable[..., PRGateAction]:
+    @functools.wraps(fn)
+    def _wrapped(repo: str, pr: Mapping[str, Any], *args: Any, attempt_state_path: Path | None = None, lock_dir: Path | str | None = None, _lock_held: bool = False, **kwargs: Any) -> PRGateAction:
+        pr_number = int(pr["number"])
+        head_sha = str(pr.get("headRefOid") or "").strip().lower()
+        if _lock_held or not _HEX40_RE.fullmatch(head_sha):
+            return fn(repo, pr, *args, attempt_state_path=attempt_state_path, **kwargs)
+        eff_lock_dir = lock_dir
+        if eff_lock_dir is None and attempt_state_path is None and not any((os.environ.get(k) or "").strip() for k in (OWNER_GATE_LOCK_DIR_ENV, OWNER_GATE_TRIGGER_LOCK_DIR_ENV, "AIMBA_STATE_DIR")):
+            eff_lock_dir = Path(tempfile.gettempdir()) / f"aimba-owner-gate-locks-{os.getuid()}"
+        with try_acquire_owner_gate_pr_lock(repo, pr_number, head_sha, lock_dir=eff_lock_dir, attempt_state_path=attempt_state_path) as acquired:
+            if not acquired:
+                return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="in_progress")
+            return fn(repo, pr, *args, attempt_state_path=attempt_state_path, **kwargs)
+    return _wrapped
+
+
+@_with_owner_gate_pr_lock
 def evaluate_pr_owner_gate(
     repo: str, pr: Mapping[str, Any], *, comments: Sequence[Mapping[str, Any]], trusted_logins: frozenset[str],
     eval_cmd: str = "", repo_root: Path = Path(_REPO_ROOT), attempt_state_path: Path | None = None,

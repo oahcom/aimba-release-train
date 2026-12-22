@@ -11,7 +11,6 @@ import base64
 import os
 import re
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 from typing import Mapping
@@ -27,31 +26,14 @@ _FP_RE = re.compile(r"^[0-9a-f]{16,64}$")
 _RECEIPT_DOMAIN = "aimba-owner-gate-receipt-v1"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
-__all__ = [
-    "REQUIRE_SIGNING_ENV",
-    "SIGNING_KEY_PATH_ENV",
-    "SIGNING_PUBKEY_ENV",
-    "canonical_owner_gate_receipt_payload",
-    "maybe_sign_owner_gate_receipt",
-    "normalize_public_key_pem",
-    "sign_owner_gate_receipt",
-    "verify_owner_gate_receipt_signature",
-]
+__all__ = ["REQUIRE_SIGNING_ENV", "SIGNING_KEY_PATH_ENV", "SIGNING_PUBKEY_ENV", "canonical_owner_gate_receipt_payload", "maybe_sign_owner_gate_receipt", "normalize_public_key_pem", "verify_owner_gate_receipt_signature"]
 
 
 def _is_truthy(val: str | None) -> bool:
     return (val or "").strip().lower() in _TRUTHY
 
 
-def canonical_owner_gate_receipt_payload(
-    *,
-    repo: str,
-    pr_number: int,
-    run: int,
-    head_sha: str,
-    status: str,
-    diff_fingerprint: str | None = None,
-) -> bytes:
+def canonical_owner_gate_receipt_payload(*, repo: str, pr_number: int, run: int, head_sha: str, status: str, diff_fingerprint: str | None = None) -> bytes:
     """Build deterministic canonical UTF-8 payload bound to repo, PR, run, head, status, and fp."""
     norm_repo = str(repo or "").strip().lower()
     if not _REPO_RE.fullmatch(norm_repo):
@@ -72,15 +54,7 @@ def canonical_owner_gate_receipt_payload(
         if not _FP_RE.fullmatch(cand):
             raise ValueError(f"Invalid diff_fingerprint for receipt signing: {diff_fingerprint!r}")
         norm_fp = cand
-    lines = (
-        _RECEIPT_DOMAIN,
-        f"repo={norm_repo}",
-        f"pr={pr_number}",
-        f"run={run}/2",
-        f"head={norm_head}",
-        f"status={norm_status}",
-        f"fp={norm_fp}",
-    )
+    lines = (_RECEIPT_DOMAIN, f"repo={norm_repo}", f"pr={pr_number}", f"run={run}/2", f"head={norm_head}", f"status={norm_status}", f"fp={norm_fp}")
     return "\n".join(lines).encode("utf-8")
 
 
@@ -104,17 +78,7 @@ def _sign_ed25519_bytes(payload: bytes, private_key_pem: bytes) -> bytes:
         os.chmod(key_file, 0o600)
         msg_file.write_bytes(payload)
         try:
-            proc = subprocess.run(
-                [
-                    "openssl", "pkeyutl", "-sign",
-                    "-inkey", str(key_file),
-                    "-rawin", "-in", str(msg_file),
-                    "-out", str(sig_file),
-                ],
-                capture_output=True,
-                timeout=10,
-                check=False,
-            )
+            proc = subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", str(key_file), "-rawin", "-in", str(msg_file), "-out", str(sig_file)], capture_output=True, timeout=10, check=False)
         except (OSError, subprocess.SubprocessError) as exc:
             raise RuntimeError(f"openssl Ed25519 signing failed: {exc}") from exc
         if proc.returncode != 0 or not sig_file.is_file():
@@ -171,106 +135,32 @@ def _verify_ed25519_bytes(payload: bytes, sig_bytes: bytes, public_key_pem: byte
         msg_file.write_bytes(payload)
         sig_file.write_bytes(sig_bytes)
         try:
-            proc = subprocess.run(
-                [
-                    "openssl", "pkeyutl", "-verify",
-                    "-pubin", "-inkey", str(pub_file),
-                    "-rawin", "-in", str(msg_file),
-                    "-sigfile", str(sig_file),
-                ],
-                capture_output=True,
-                timeout=10,
-                check=False,
-            )
+            proc = subprocess.run(["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", str(pub_file), "-rawin", "-in", str(msg_file), "-sigfile", str(sig_file)], capture_output=True, timeout=10, check=False)
         except (OSError, subprocess.SubprocessError):
             return False
         return proc.returncode == 0
 
 
-def sign_owner_gate_receipt(
-    *,
-    repo: str,
-    pr_number: int,
-    run: int,
-    head_sha: str,
-    status: str,
-    diff_fingerprint: str | None = None,
-    private_key_path: Path | str | None = None,
-    env: Mapping[str, str] | None = None,
-) -> str | None:
-    """Sign an owner-gate receipt with Ed25519 when a signing key is configured.
-
-    Returns 128-char lowercase hex signature, or None when signing is not configured
-    and AIMBA_OWNER_GATE_REQUIRE_SIGNING is not enabled.
-    Fails closed (raises RuntimeError) when signing is required or key path is set but unreadable/invalid.
-    """
+def maybe_sign_owner_gate_receipt(*, repo: str, pr_number: int, run: int, head_sha: str, status: str, diff_fingerprint: str | None = None, private_key_path: Path | str | None = None, env: Mapping[str, str] | None = None) -> str | None:
+    """Sign an owner-gate receipt with Ed25519 when configured; fail closed if required."""
     eff_env = os.environ if env is None else env
     require_sig = _is_truthy(eff_env.get(REQUIRE_SIGNING_ENV))
     raw_path = str(private_key_path if private_key_path is not None else eff_env.get(SIGNING_KEY_PATH_ENV, "")).strip()
     if not raw_path:
         if require_sig:
-            raise RuntimeError(
-                f"{REQUIRE_SIGNING_ENV}=1 requires {SIGNING_KEY_PATH_ENV} to be set"
-            )
+            raise RuntimeError(f"{REQUIRE_SIGNING_ENV}=1 requires {SIGNING_KEY_PATH_ENV} to be set")
         return None
     key_path = Path(raw_path)
     try:
         pem_bytes = key_path.read_bytes()
     except OSError as exc:
         raise RuntimeError(f"Cannot read Owner Gate signing key {key_path}: {exc}") from exc
-    payload = canonical_owner_gate_receipt_payload(
-        repo=repo,
-        pr_number=pr_number,
-        run=run,
-        head_sha=head_sha,
-        status=status,
-        diff_fingerprint=diff_fingerprint,
-    )
+    payload = canonical_owner_gate_receipt_payload(repo=repo, pr_number=pr_number, run=run, head_sha=head_sha, status=status, diff_fingerprint=diff_fingerprint)
     sig_bytes = _sign_ed25519_bytes(payload, pem_bytes)
     return sig_bytes.hex()
 
 
-def maybe_sign_owner_gate_receipt(
-    *,
-    repo: str,
-    pr_number: int,
-    run: int,
-    head_sha: str,
-    status: str,
-    diff_fingerprint: str | None = None,
-    private_key_path: Path | str | None = None,
-    env: Mapping[str, str] | None = None,
-) -> str | None:
-    """Public shared signing helper for pr_owner_gate and _pr_preflight_stamp.
-
-    Returns a 128-char lowercase hex Ed25519 signature when a key is configured,
-    returns None when signing is unconfigured and optional, and raises RuntimeError
-    fail-closed when AIMBA_OWNER_GATE_REQUIRE_SIGNING=1 is set without a readable key.
-    """
-    return sign_owner_gate_receipt(
-        repo=repo,
-        pr_number=pr_number,
-        run=run,
-        head_sha=head_sha,
-        status=status,
-        diff_fingerprint=diff_fingerprint,
-        private_key_path=private_key_path,
-        env=env,
-    )
-
-
-def verify_owner_gate_receipt_signature(
-    *,
-    repo: str,
-    pr_number: int,
-    run: int,
-    head_sha: str,
-    status: str,
-    signature_hex: str | None,
-    diff_fingerprint: str | None = None,
-    public_key_pem: str | bytes | None = None,
-    env: Mapping[str, str] | None = None,
-) -> bool:
+def verify_owner_gate_receipt_signature(*, repo: str, pr_number: int, run: int, head_sha: str, status: str, signature_hex: str | None, diff_fingerprint: str | None = None, public_key_pem: str | bytes | None = None, env: Mapping[str, str] | None = None) -> bool:
     """Verify a 128-hex Ed25519 signature over the canonical owner-gate receipt payload."""
     sig_clean = str(signature_hex or "").strip().lower()
     if not _HEX128_RE.fullmatch(sig_clean):
@@ -292,18 +182,7 @@ def verify_owner_gate_receipt_signature(
         except ValueError:
             return False
     try:
-        payload = canonical_owner_gate_receipt_payload(
-            repo=repo,
-            pr_number=pr_number,
-            run=run,
-            head_sha=head_sha,
-            status=status,
-            diff_fingerprint=diff_fingerprint,
-        )
+        payload = canonical_owner_gate_receipt_payload(repo=repo, pr_number=pr_number, run=run, head_sha=head_sha, status=status, diff_fingerprint=diff_fingerprint)
     except ValueError:
         return False
     return _verify_ed25519_bytes(payload, bytes.fromhex(sig_clean), pub_bytes)
-
-
-if __name__ == "__main__":
-    sys.exit(0)
