@@ -994,26 +994,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         is_http_trigger_enabled,
     )
     if is_http_trigger_enabled():
-        trigger_cfg = OwnerGateHttpTriggerConfig.from_env()
-        raw_repo_dir = (
-            os.environ.get("AIMBA_CONVERGENCE_REPO_DIR")
-            or os.environ.get("AIMBA_GIT_REFERENCE_REPO")
-            or str(Path(__file__).resolve().parents[2])
-        ).strip()
-        trigger_repo_root = Path(raw_repo_dir)
-        http_trigger = OwnerGateHttpTriggerServer(
-            trigger_cfg,
-            dispatch_fn=lambda r, pr_num, sha: dispatch_single_pr_owner_gate(
-                repo=r,
-                pr_number=pr_num,
-                head_sha=sha,
-                repo_root=trigger_repo_root,
-                eval_cmd=args.chatgpt_eval_cmd or "",
-                session_db=args.session_db,
-                stop_requested_fn=lambda: sup._stop_requested,
-            ),
-        )
-        http_trigger.start()
+        def _resolve_trigger_repo_root(target_repo: str) -> Path:
+            conv_dir = (os.environ.get("AIMBA_CONVERGENCE_REPO_DIR") or "").strip()
+            if conv_dir:
+                return Path(conv_dir)
+            return _turbo_helpers.ensure_managed_target_repo(target_repo)
+
+        try:
+            trigger_cfg = OwnerGateHttpTriggerConfig.from_env()
+            http_trigger = OwnerGateHttpTriggerServer(
+                trigger_cfg,
+                dispatch_fn=lambda r, pr_num, sha: dispatch_single_pr_owner_gate(
+                    repo=r,
+                    pr_number=pr_num,
+                    head_sha=sha,
+                    repo_root=_resolve_trigger_repo_root(r),
+                    eval_cmd=args.chatgpt_eval_cmd or "",
+                    session_db=args.session_db,
+                    stop_requested_fn=lambda: sup._stop_requested,
+                ),
+            )
+            http_trigger.start()
+        except Exception as exc:
+            print(f"[owner-gate-http] ERROR: failed to start embedded HTTP trigger ({type(exc).__name__}: {exc}); continuing in polling-only mode", file=sys.stderr)
+            http_trigger = None
 
     def _handle_signal(signum: int, _frame: Any) -> None:
         sup.request_stop(signum)

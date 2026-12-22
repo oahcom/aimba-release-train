@@ -391,3 +391,48 @@ def test_real_concurrency_dedup_between_polling_and_http_push_with_ed25519_recei
     )
     # Lock must be released cleanly after completion
     assert not gate_mod.is_owner_gate_inflight("oahcom/AiMemoryBrainArchitecture", 4527, head_sha)
+
+
+def test_cross_process_inflight_flock_dedupes_parent_and_child(tmp_path: Path) -> None:
+    import subprocess, sys
+    from scripts.ci import pr_owner_gate as pog
+
+    state_path = tmp_path / "owner_gate_attempts.json"
+    repo = "oahcom/AiMemoryBrainArchitecture"
+    sha = "d" * 40
+    key = pog._owner_gate_inflight_key(repo, 999, sha)
+    lock_path = pog._owner_gate_inflight_lock_path(key, state_path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import fcntl, sys, time; "
+                "f = open(sys.argv[1], 'a+'); "
+                "fcntl.flock(f.fileno(), fcntl.LOCK_EX); "
+                "print('LOCKED', flush=True); "
+                "time.sleep(10)"
+            ),
+            str(lock_path),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "LOCKED"
+        assert pog.is_owner_gate_inflight(repo, 999, sha, attempt_state_path=state_path) is True
+        action = pog.evaluate_pr_owner_gate(
+            repo,
+            {"number": 999, "headRefOid": sha, "baseRefName": "release/2026-12-22"},
+            comments=[],
+            trusted_logins=frozenset({"oahcom"}),
+            attempt_state_path=state_path,
+        )
+        assert action.action == "in_progress_deduped"
+    finally:
+        holder.terminate()
+        holder.wait(timeout=5)
+    assert pog.is_owner_gate_inflight(repo, 999, sha, attempt_state_path=state_path) is False

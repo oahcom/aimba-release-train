@@ -12,6 +12,10 @@ from __future__ import annotations
 import concurrent.futures
 import functools
 import hashlib
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 import inspect
 import json
 import os
@@ -1262,32 +1266,82 @@ def _mark_attempt_outcome(
     )
 
 _INFLIGHT_OWNER_GATE_LOCK = threading.Lock()
-_INFLIGHT_OWNER_GATE_KEYS: set[tuple[str, int, str]] = set()
+_INFLIGHT_OWNER_GATE_FDS: dict[tuple[str, int, str], int | None] = {}
 
 
 def _owner_gate_inflight_key(repo: str, pr_number: int, head_sha: str) -> tuple[str, int, str]:
     return (str(repo or "").strip().lower(), int(pr_number), str(head_sha or "").strip().lower())
 
 
-def is_owner_gate_inflight(repo: str, pr_number: int, head_sha: str) -> bool:
-    key = _owner_gate_inflight_key(repo, pr_number, head_sha)
-    with _INFLIGHT_OWNER_GATE_LOCK:
-        return key in _INFLIGHT_OWNER_GATE_KEYS
+def _owner_gate_inflight_lock_path(key: tuple[str, int, str], attempt_state_path: Path | None) -> Path:
+    from scripts.ci.owner_gate_state import default_attempt_state_path as _default_state_path
+    base = (attempt_state_path if attempt_state_path is not None else _default_state_path()).parent / "inflight"
+    digest = hashlib.sha256(f"{key[0]}#{key[1]}@{key[2]}".encode("utf-8")).hexdigest()[:32]
+    return base / f"{digest}.lock"
 
 
-def _try_acquire_owner_gate_inflight(repo: str, pr_number: int, head_sha: str) -> bool:
+def is_owner_gate_inflight(repo: str, pr_number: int, head_sha: str, *, attempt_state_path: Path | None = None) -> bool:
     key = _owner_gate_inflight_key(repo, pr_number, head_sha)
     with _INFLIGHT_OWNER_GATE_LOCK:
-        if key in _INFLIGHT_OWNER_GATE_KEYS:
+        if key in _INFLIGHT_OWNER_GATE_FDS:
+            return True
+    if fcntl is None:
+        return False
+    lock_path = _owner_gate_inflight_lock_path(key, attempt_state_path)
+    if not lock_path.exists():
+        return False
+    try:
+        fd = os.open(str(lock_path), os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _try_acquire_owner_gate_inflight(repo: str, pr_number: int, head_sha: str, attempt_state_path: Path | None = None) -> bool:
+    key = _owner_gate_inflight_key(repo, pr_number, head_sha)
+    with _INFLIGHT_OWNER_GATE_LOCK:
+        if key in _INFLIGHT_OWNER_GATE_FDS:
             return False
-        _INFLIGHT_OWNER_GATE_KEYS.add(key)
+        fd: int | None = None
+        if fcntl is not None:
+            lock_path = _owner_gate_inflight_lock_path(key, attempt_state_path)
+            try:
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if fd is not None:
+                    os.close(fd)
+                return False
+            except OSError:
+                if fd is not None:
+                    os.close(fd)
+                    fd = None
+        _INFLIGHT_OWNER_GATE_FDS[key] = fd
         return True
 
 
 def _release_owner_gate_inflight(repo: str, pr_number: int, head_sha: str) -> None:
     key = _owner_gate_inflight_key(repo, pr_number, head_sha)
     with _INFLIGHT_OWNER_GATE_LOCK:
-        _INFLIGHT_OWNER_GATE_KEYS.discard(key)
+        fd = _INFLIGHT_OWNER_GATE_FDS.pop(key, None)
+    if fd is not None:
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
 
 
 def evaluate_pr_owner_gate(
@@ -1309,7 +1363,7 @@ def evaluate_pr_owner_gate(
         return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="skipped_invalid_head")
     if stop_requested_fn is not None and stop_requested_fn():
         return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="stopped")
-    if not _try_acquire_owner_gate_inflight(repo, pr_number, head_sha):
+    if not _try_acquire_owner_gate_inflight(repo, pr_number, head_sha, attempt_state_path):
         return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="in_progress_deduped")
     try:
         return _evaluate_pr_owner_gate_locked(

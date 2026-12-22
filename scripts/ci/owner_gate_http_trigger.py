@@ -209,7 +209,7 @@ def dispatch_single_pr_owner_gate(
     clean_repo, clean_sha = (repo or "").strip(), (head_sha or "").strip().lower()
     if not _REPO_RE.fullmatch(clean_repo) or isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0 or not _HEX40_RE.fullmatch(clean_sha):
         raise ValueError(f"Invalid trigger inputs: repo={repo!r} pr={pr_number!r} sha={head_sha!r}")
-    if is_owner_gate_inflight(clean_repo, pr_number, clean_sha):
+    if is_owner_gate_inflight(clean_repo, pr_number, clean_sha, attempt_state_path=attempt_state_path):
         return {"repo": clean_repo, "pr_number": pr_number, "head_sha": clean_sha, "status": "in_progress", "deduped": True}
     pr = dict(fetch_pr_fn(clean_repo, pr_number))
     pr_state = str(pr.get("state") or "").strip().upper()
@@ -335,10 +335,8 @@ class OwnerGateHttpTriggerServer:
 
     def enqueue(self, repo: str, pr_number: int, head_sha: str) -> tuple[int, dict[str, Any]]:
         sha, key = head_sha.lower(), (repo.lower(), pr_number, head_sha.lower())
-        if is_owner_gate_inflight(repo, pr_number, sha):
-            return 202, {"status": "in_progress", "deduped": True, "repo": repo, "pr_number": pr_number, "head_sha": sha}
         with self._queued_lock:
-            if key in self._queued_keys:
+            if is_owner_gate_inflight(repo, pr_number, sha) or key in self._queued_keys:
                 return 202, {"status": "in_progress", "deduped": True, "repo": repo, "pr_number": pr_number, "head_sha": sha}
             try:
                 self._queue.put_nowait((repo, pr_number, sha))
