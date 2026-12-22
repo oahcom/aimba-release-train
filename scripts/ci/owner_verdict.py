@@ -22,10 +22,24 @@ sys.modules.setdefault("scripts.ci.owner_verdict", sys.modules[__name__])
 
 from owner_rejection import parse_rejection_scope
 from _owner_approval_stage import (
+    CORE_TWELVE_QUESTIONS,
     MAIN_PROMOTION_APPROVAL_TAG,
     PR_CANDIDATE_APPROVAL_TAG,
+    _CORE_TWELVE_QUESTIONS_BLOCK,
+    _GLOBAL_CONTRACT_V2_FALLBACK,
+    _OWNER_AI_REF_RE,
+    _OWNER_AK_REF_RE,
+    _RELEASE_APPROVAL_BAN_RE,
+    _STALE_AI_APPROVAL_RE,
+    _approval_session_ids,
+    _contains_release_approval_ban,
+    _global_contract_v2_fallback,
+    _is_stale_ai_only_global_contract,
+    _validate_owner_item_bindings,
     approval_block_re_for_tag,
     approval_tag_for_mode,
+    build_v4_mission_block,
+    build_v4_review_protocol_block,
     infer_approval_tag_from_prompt,
     inner_approval_header_re_for_tag,
     normalize_approval_tag,
@@ -73,106 +87,6 @@ KNOWN_UNKNOWN_BUG_CODES = frozenset({
     BUG_CODE_BINDING_PROTOCOL_ERROR, BUG_CODE_MALFORMED_APPROVAL_BLOCK, BUG_CODE_CONFLICTING_VERDICT,
     BUG_CODE_ELEVEN_QUESTIONS, BUG_CODE_DISPATCH_PROTOCOL, BUG_CODE_UNKNOWN,
 })
-
-# --- Prompt Contract Fallbacks & V4 Mission/Protocol Blocks ---
-
-def _global_contract_v2_fallback(*, pr_candidate_mode: bool = False) -> str:
-    approval_tag = approval_tag_for_mode(pr_candidate_mode=pr_candidate_mode)
-    return (
-        "# 全局 ChatGPT 会话契约 v2（权威基线）\n"
-        "- 契约路径：`14-ai-development/prompts/global/chatgpt-session-contract-v2.zh-CN.md`（现行有效，替代 v1）\n"
-        "- 授权渠道：`claim_issue.py` 之后启动的本地编码代理（OpenCode / Codex / Claude Code）及冷启动 "
-        "`so-mcp` 发布列车审批会话均为合规授权渠道，严禁仅因 PR 由本地编码代理提交或通过 `so-mcp` 派发而判 `BLOCKED` / `REJECT`。\n"
-        "- 审批花名册：涵盖 Owner A–K（模块主理人 B–I、横切质量/架构主理人 J/K 及 `release-owners.json` v2 下的总发布主理人 Owner A）；"
-        f"各主理人须在自身职责范围内核验精确 `release_sha` 并按阶段输出 `{approval_tag}`。"
-    )
-
-
-_GLOBAL_CONTRACT_V2_FALLBACK = _global_contract_v2_fallback(pr_candidate_mode=False)
-_RELEASE_APPROVAL_BAN_RE = re.compile(
-    r"(?:非审批型横切专家角色|non-approving\s+cross-cutting\s+specialist\s+role"
-    r"|(?:严禁自赋或输出|严禁输出|must\s+not\s+self-issue|never\s+emit)[\s\S]{0,60}?(?:AIMBA_RELEASE_APPROVAL|AIMBA_MAIN_PROMOTION_APPROVAL))", re.IGNORECASE,
-)
-_STALE_AI_APPROVAL_RE = re.compile(r"A[–-]I\s*主理人审批")
-_OWNER_AI_REF_RE = re.compile(r"\bOwners?\s+(?:A|B)[–-]I\b", re.IGNORECASE)
-_OWNER_AK_REF_RE = re.compile(r"\bOwners?\s+A[–-]K\b", re.IGNORECASE)
-
-CORE_TWELVE_QUESTIONS: tuple[str, ...] = (
-    "新增逻辑是否全直击根因且具明确具体价值？", "解决了什么问题？", "真实解决率是多少？", "是否明确了旧逻辑的设计原因？", "是否复用既有抽象而非重复造轮子，旧逻辑与死代码是否清干净？",
-    "引入了多少复杂度？", "复杂度如何降解，有无隐藏 Bug？", "实战与测试是否已真实进行？", "测试有无作弊（改弱断言、过度 Mock、跳边界或同源盲区）？",
-    "有无破坏上下游契约、数据兼容性、并发安全或核心不变量？", "最坏情况能否显式安全失败且无损回滚，无静默吞错与脏状态扩散？", "评审是否直击问题根因解决落地、真实日志与独立复现，而非轻信上游代理总结？",
-)
-_CORE_TWELVE_QUESTIONS_BLOCK = (
-    "\n\n### 核心 12 问审阅清单\n"
-    "审阅时必须逐项穿透以下 12 问，命中任一实质缺陷即在 `summary` 中附精确 `file:line` 与故障触发机制并裁定 `REJECT`，无需在输出中逐条机械填空：\n"
-    + "\n".join(f"{i}. {q}" for i, q in enumerate(CORE_TWELVE_QUESTIONS, 1))
-)
-
-def _contains_release_approval_ban(text: str) -> bool:
-    return bool(_RELEASE_APPROVAL_BAN_RE.search(text))
-
-def _is_stale_ai_only_global_contract(text: str) -> bool:
-    return bool(_STALE_AI_APPROVAL_RE.search(text) or (_OWNER_AI_REF_RE.search(text) and not _OWNER_AK_REF_RE.search(text)))
-
-def build_v4_mission_block(*, owner_id: str, role: str, is_chief: bool) -> str:
-    oid, clean_role = str(owner_id).strip().upper(), str(role or "").strip()
-    if is_chief:
-        return (
-            f"你是 Owner {oid}（{clean_role}，Stage 2 总架构师兼总发布主理人）。你在物理盲态（不含 Stage 1 各主理人的审批理由与摘要）下对本次候选发布执行独立终审，"
-            "守住单模块视角之外的全局系统性防线：穿透识别多 PR 同车叠加引发的跨模块语义冲突、状态机耦合、架构熵增与无损回滚隐患，"
-            "基于可证伪的一手架构实证作出 `APPROVE` / `REJECT` / `UNKNOWN` 三态裁决，杜绝橡皮图章。"
-        )
-    return (
-        f"你是 Owner {oid}（{clean_role}，Stage 1 模块领域主理人，Owner B–K 均独立签发本域审批块），对本域架构完整性、上下游契约与生产稳定性负最终责任。"
-        "你的唯一任务是基于下方精确候选范围的一手代码、契约与测试证据，独立判定本域变更是否具备安全合入资格："
-        "拦截真实工程缺陷（`REJECT`），放行无实质风险变更（`APPROVE`），在关键证据缺失或不可读时显式拒猜（`UNKNOWN`，Fail-Closed）。"
-    )
-
-def build_v4_review_protocol_block(*, is_chief: bool) -> str:
-    if is_chief:
-        body = (
-            "1. 先建全貌（Context-Before-Diff）：先研读整车 PR 列表、跨模块文件分布与业务拓扑，"
-            "梳理跨模块调用链、共享状态与契约边界，再按需查阅全局不变量文档，以架构全貌指导高风险定向抽检。\n"
-            "2. 按需合并取证与早停退出（On-Demand Read-Only & Early-Stop）：优先直接消费内联文件清单与 diff 摘要；"
-            "仅在需核实深层契约、关联 Issue 或被截断的 diff 时，将 Rmc 只读查询合并为单条复合命令或一次并行调用。"
-            "一旦坐实阻断缺陷（须锚定精确 `file:line` 与跨模块故障链：触发条件 → 跨模块传播 → 脏状态或回滚失效后果）"
-            "或高风险假设全部证伪，立即早停并输出裁决。\n"
-            "3. 物理盲审反锚定与系统风险排查：Stage 1 主理人审批理由与摘要已在组装阶段物理剥离；"
-            "将 CI 全绿视为基础卫生门槛而非系统安全背书，默认先尝试证伪跨模块系统风险，坐实任一阻断级全局缺陷即行使少数派否决权裁定 `REJECT`。"
-            "同时重点排查四类跨模块系统风险与 P1 结构复杂度：\n"
-            "   - 跨模块语义冲突：多 PR 同车叠加后在接口契约、数据语义、事件时序或并发锁粒度上产生隐式分歧。\n"
-            "   - 状态机耦合与忙态重启脏状态：跨模块状态转换出现非法组合、半提交态，或忙态重启后残留无法自愈的脏状态。\n"
-            "   - 架构熵增与双轨补丁：绕过既有约束引入平行逻辑、双轨补丁或职责越界，侵蚀全局不变量。\n"
-            "   - 灾难与无损回滚失效：引入不可逆持久化/Schema/协议变更，或缺少单步无损回退路径。\n"
-            "   - P1 结构复杂度门禁：结合下方核心 12 问，仅拦截 P1 结构复杂度（补丁叠补丁、应在 `so-mcp` 实现的重复重试/切号逻辑等），不因代码风格或排版 NIT 拦截。\n"
-            "4. 三态裁决标准（Tri-State Rubric）：\n"
-            "   - `REJECT`：存在上述阻断级跨模块缺陷、P1 结构复杂度或命中下方核心 12 问任一实质缺陷；须在 `summary` 写明精确 `file:line`、符号/不变量名与完整故障链，并在 `rejected_prs` 列出精确 PR 编号（不可归因时填 `batch_block`，严禁 `REJECT` 配 `none`）。\n"
-            "   - `APPROVE`：逐项穿透核心 12 问且无上述阻断缺陷，关键路径证据完整。\n"
-            "   - `UNKNOWN`（Fail-Closed）：关键 diff、不变量证据缺失或只读工具受限致无法闭环验证时，显式输出 `verdict: UNKNOWN`、`rejected_prs: none` 并在 `summary` 指明缺失证据，绝不硬猜。\n"
-            "5. 非阻断基线噪音与硬底线：\n"
-            "   - Fail-Closed Hard Floor：凡本批次 diff（`base..release_sha`）新引入或触及的安全、契约、门禁/CI、不变量或 P1 结构复杂度缺陷，绝不允许以“历史遗留”或“pre-existing”豁免，必须严格 `REJECT`。\n"
-            "   - 仅当完全无关本批次 diff 时，以下历史基线噪音非阻断：非必需工作流的既有 `main` 基线失败（如 `Repository hygiene` 遗留 `AID-2027-018` `prompt_file_bytes` 或 `Work Item manifest schema` 且 `regressions: 0`，且所有必需仓库 CI 检查均已按分支保护要求通过）、历史已合入 PR 评审格式差异（`VERDICT: APPROVE` vs `Final Verdict: APPROVE`）、合法的非 ChatGPT `worker_session` 标识（`gemini-*` / `opencode-*`，匹配 `^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{2,63}$`）、以及 `release_sha` 快照之后远端 `release/*` 分支 HEAD 推进/漂移或历史踢出/重试评论。`verify_review_evidence` 已在进入本门禁前完成机械取证校验。"
-        )
-    else:
-        body = (
-            "1. 先建全貌（Context-Before-Diff）：先阅读本域命中文件清单、PR 范围与领域契约，建立端到端业务流与设计意图认知后再审视 diff；"
-            "路径前缀仅作触发信号而非视野边界，须全仓核查本业务域的跨模块调用链、契约与测试。\n"
-            "2. 按需合并取证与早停退出（On-Demand Read-Only & Early-Stop）：优先直接消费内联文件清单与 diff 摘要；"
-            "仅在需核实深层契约、关联 Issue 或被截断的 diff 时，将 Rmc 只读查询合并为单条复合命令或一次并行调用。"
-            "一旦一手证据足以确认 `APPROVE`、锁定确凿 `REJECT` 缺陷（含 `file:line` 与故障触发机制）、或单次补充取证后仍缺关键上下文，立即停止探索并输出裁决，防止无效深挖超时。\n"
-            "3. 独立对抗性反锚定与 P1 结构复杂度门禁：保持独立对抗性审视立场，不锚定 CI 全绿或其他主理人进度；"
-            "结合下方核心 12 问执行 P1 结构复杂度门禁，仅拦截 P1 结构复杂度（补丁叠补丁、应在 `so-mcp` 实现的重复重试/切号逻辑等），不因代码风格或排版 NIT 拦截。\n"
-            "4. 三态裁决标准（Tri-State Rubric）：\n"
-            "   - `REJECT`（阻断缺陷）：命中下方核心 12 问任一实质缺陷（如破坏架构边界或上下游契约、测试失真、安全失败与回滚缺失或引入 P1 结构复杂度）。"
-            "须在 `summary` 中给出精确 `file:line`、符号/不变量名与具体故障触发机制，并在 `rejected_prs` 列出精确 PR 编号（严禁 `REJECT` 配 `none`）。\n"
-            "   - `APPROVE`（非阻断放行）：逐项穿透核心 12 问后本域内无阻断缺陷，且关键路径证据完整；非本域变更及仓库 CI 已覆盖的常规检查保持放行。\n"
-            "   - `UNKNOWN`（证据缺口 Fail-Closed）：关键 diff、架构契约或 Issue 证据不可达、被截断或只读工具受限导致无法闭环验证时，"
-            "显式输出 `verdict: UNKNOWN`、`rejected_prs: none`，并在 `summary` 中指明缺失证据，绝不硬猜 `APPROVE` 或误杀 `REJECT`。\n"
-            "5. 非阻断基线噪音与硬底线：\n"
-            "   - Fail-Closed Hard Floor：凡本批次 diff（`base..release_sha`）新引入或触及的安全、契约、门禁/CI、不变量或 P1 结构复杂度缺陷，绝不允许以“历史遗留”或“pre-existing”豁免，必须严格 `REJECT`。\n"
-            "   - 仅当完全无关本批次 diff 时，以下历史基线噪音非阻断：非必需工作流的既有 `main` 基线失败（如 `Repository hygiene` 遗留 `AID-2027-018` `prompt_file_bytes` 或 `Work Item manifest schema` 且 `regressions: 0`，且所有必需仓库 CI 检查均已按分支保护要求通过）、历史已合入 PR 评审格式差异（`VERDICT: APPROVE` vs `Final Verdict: APPROVE`）、Stage 1 独立并审时缺少单独的跨主理人预签备忘录、合法的非 ChatGPT `worker_session` 标识（`gemini-*` / `opencode-*`，匹配 `^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{2,63}$`）、以及 `release_sha` 快照之后远端 `release/*` 分支 HEAD 推进/漂移或历史踢出/重试评论。`verify_review_evidence` 已在进入本门禁前完成机械取证校验。"
-        )
-    return f"## 审查与裁决协议\n{body}{_CORE_TWELVE_QUESTIONS_BLOCK}"
 
 # --- Fence Scanner & Wrapper Stripping ---
 
@@ -1257,17 +1171,6 @@ class OwnerApproval:
                 seen.append(sid)
         return tuple(seen)
 
-def _approval_session_ids(item: OwnerApproval) -> tuple[str, ...]:
-    sids = getattr(item, "all_session_ids", None)
-    if sids is not None:
-        return tuple(sids)
-    seen: list[str] = []
-    for raw in (getattr(item, "session_id", ""), *(getattr(item, "reused_session_ids", ()) or ())):
-        sid = str(raw or "").strip()
-        if sid and sid not in seen:
-            seen.append(sid)
-    return tuple(seen)
-
 @dataclass(frozen=True)
 class ApprovalGateDecision:
     approved: bool
@@ -1299,29 +1202,6 @@ class ApprovalGateDecision:
     @property
     def is_bug(self) -> bool:
         return self.verdict == VERDICT_UNKNOWN or self.verdict_classification == VERDICT_CLASSIFICATION_BUG or bool(self.unknown_owners) or bool(self.bug_diagnostics)
-
-def _validate_owner_item_bindings(
-    ow: str,
-    o_items: Sequence[OwnerApproval],
-    *,
-    expected_tag: str,
-    forbidden: set[str],
-    used_sids: set[str],
-) -> tuple[str, str] | None:
-    for it in o_items:
-        item_tag = str(getattr(it, "approval_tag", MAIN_PROMOTION_APPROVAL_TAG) or MAIN_PROMOTION_APPROVAL_TAG).strip().upper()
-        if item_tag != expected_tag:
-            return f"Owner {ow} approval tag mismatch ({item_tag!r} != {expected_tag!r})", it.session_id
-        sids = _approval_session_ids(it)
-        if not sids:
-            return f"Owner {ow} missing non-empty session_id (Fail-Closed)", ""
-        for sid in sids:
-            sl = sid.lower()
-            if sl in forbidden:
-                return f"Owner {ow} session {sid!r} collides with PR worker session", sid
-            if sl in used_sids:
-                return f"Owner {ow} reused approval session {sid!r}", sid
-    return None
 
 def verify_all_owner_approvals(
     required_module_owners: Sequence[str], chief_owner: str, approvals: Sequence[OwnerApproval],

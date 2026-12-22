@@ -29,6 +29,12 @@ OWNER_MAIN_PROMOTION_HMAC_DOMAIN = "aimba-main-promotion-approval-v1"
 REQUIRE_OWNER_HMAC_ENV = "AIMBA_REQUIRE_OWNER_HMAC"
 OWNER_APPROVAL_HMAC_KEY_FILE_ENV = "AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE"
 DEFAULT_OWNER_APPROVAL_HMAC_KEY_FILE = "/etc/aimba/owner-approval-hmac.key"
+ROOT_PREFLIGHT_STAMP_WRAPPER = "/usr/local/sbin/aimba-pr-preflight-stamp"
+_NON_ROOT_HMAC_KEY_HINT = (
+    " (this key is root-only; non-privileged users such as ubuntu must run "
+    f"preflight stamping via the root allowlisted wrapper {ROOT_PREFLIGHT_STAMP_WRAPPER} "
+    "instead of reading the HMAC key directly)"
+)
 OWNER_ATTESTATION_DB_PATH_ENV = "AIMBA_OWNER_ATTESTATION_DB_PATH"
 _SO_MCP_STATE_ROOT = Path("/var/lib/so-mcp")
 DEFAULT_ROOT_OWNER_ATTESTATION_DB = Path("/var/lib/aimba-release-train/owner-attestations") / OWNER_APPROVAL_ATTESTATIONS_DB_NAME
@@ -115,7 +121,11 @@ def _validate_owner_hmac_key_stat(st: os.stat_result, key_path: Path, *, euid: i
         if st.st_uid != 0:
             return False, f"owner approval HMAC key file {key_path} owner uid {st.st_uid} untrusted (expected 0)"
     elif st.st_uid != euid:
-        return False, f"owner approval HMAC key file {key_path} owner uid {st.st_uid} untrusted (expected {euid})"
+        return (
+            False,
+            f"owner approval HMAC key file {key_path} owner uid {st.st_uid} untrusted (expected {euid})"
+            f"{_NON_ROOT_HMAC_KEY_HINT}",
+        )
     return True, "ok"
 
 
@@ -137,7 +147,12 @@ def load_owner_approval_hmac_key(
     try:
         fd = os.open(str(key_path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     except OSError as exc:
-        return None, f"owner approval HMAC key unavailable at {key_path}: {exc}"
+        hint = (
+            _NON_ROOT_HMAC_KEY_HINT
+            if (isinstance(exc, PermissionError) or exc.errno in (errno.EACCES, errno.EPERM)) and os.geteuid() != 0
+            else ""
+        )
+        return None, f"owner approval HMAC key unavailable at {key_path}: {exc}{hint}"
     try:
         st = os.fstat(fd)
         ok_st, st_err = _validate_owner_hmac_key_stat(st, key_path, euid=os.geteuid())
@@ -152,7 +167,12 @@ def load_owner_approval_hmac_key(
         if total > _MAX_OWNER_HMAC_KEY_FILE_BYTES:
             return None, f"owner approval HMAC key file {key_path} exceeds maximum size ({_MAX_OWNER_HMAC_KEY_FILE_BYTES} bytes)"
     except OSError as exc:
-        return None, f"owner approval HMAC key read error at {key_path}: {exc}"
+        hint = (
+            _NON_ROOT_HMAC_KEY_HINT
+            if (isinstance(exc, PermissionError) or exc.errno in (errno.EACCES, errno.EPERM)) and os.geteuid() != 0
+            else ""
+        )
+        return None, f"owner approval HMAC key read error at {key_path}: {exc}{hint}"
     finally:
         os.close(fd)
     key_bytes = b"".join(chunks).rstrip(b"\r\n")

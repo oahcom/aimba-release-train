@@ -251,8 +251,18 @@ def _preload_ci_modules_before_drop_privs() -> None:
     mod = sys.modules.get("owner_verdict") or sys.modules.get("scripts.ci.owner_verdict")
     if mod is None:
         import owner_verdict as mod  # noqa: PLC0415
+    stage_mod = sys.modules.get("_owner_approval_stage") or sys.modules.get("scripts.ci._owner_approval_stage")
+    if stage_mod is None:
+        import _owner_approval_stage as stage_mod  # noqa: PLC0415
+    reuse_mod = sys.modules.get("_owner_gate_receipt_reuse") or sys.modules.get("scripts.ci._owner_gate_receipt_reuse")
+    if reuse_mod is None:
+        import _owner_gate_receipt_reuse as reuse_mod  # noqa: PLC0415
     sys.modules.setdefault("owner_verdict", mod)
     sys.modules.setdefault("scripts.ci.owner_verdict", mod)
+    sys.modules.setdefault("_owner_approval_stage", stage_mod)
+    sys.modules.setdefault("scripts.ci._owner_approval_stage", stage_mod)
+    sys.modules.setdefault("_owner_gate_receipt_reuse", reuse_mod)
+    sys.modules.setdefault("scripts.ci._owner_gate_receipt_reuse", reuse_mod)
     sys.modules.setdefault("_owner_approval_hmac", _owner_hmac)
     sys.modules.setdefault("scripts.ci._owner_approval_hmac", _owner_hmac)
 
