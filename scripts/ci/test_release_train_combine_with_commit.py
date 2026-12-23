@@ -585,6 +585,53 @@ class TestSupersedesCutoffAnd4432Guard(unittest.TestCase):
             self.assertIn(f"<!-- aimba-retroactive-attestation: {ref_sha} -->", msg)
             self.assertIn(f"Aimba-Supersedes-Commit: {ref_sha}", msg)
 
+    def test_extract_preserved_markers_fail_closed_on_git_show_error_and_unclosed_marker(self) -> None:
+        from types import SimpleNamespace
+        from _release_train_issue_bundle import extract_preserved_markers_from_commits
+
+        sha_ok = "a" * 40
+        with self.assertRaises(RuntimeError) as ctx_rc:
+            extract_preserved_markers_from_commits(
+                [sha_ok],
+                lambda _args: SimpleNamespace(returncode=128, stdout="", stderr="fatal: bad object"),
+            )
+        self.assertIn("git show failed", str(ctx_rc.exception))
+
+        for bad_body, expected_token in (
+            (f"feat: A\n\n<!-- aimba-retroactive-attestation: {sha_ok}\n", "aimba-retroactive-attestation"),
+            (f"feat: A\n\n<!-- aimba-supersedes-commit: {sha_ok}\n", "aimba-supersedes-commit"),
+        ):
+            with self.subTest(marker=expected_token):
+                with self.assertRaises(RuntimeError) as ctx_unclosed:
+                    extract_preserved_markers_from_commits(
+                        [sha_ok],
+                        lambda _args, b=bad_body: SimpleNamespace(returncode=0, stdout=b, stderr=""),
+                    )
+                self.assertIn(expected_token, str(ctx_unclosed.exception))
+
+        # End-to-end: unclosed marker in folded commit aborts synthetic combine commit fail-closed
+        with tempfile.TemporaryDirectory(prefix="art-comb-unclosed-") as td:
+            work, _ = _init_repo(Path(td))
+            _git_ok(work, "checkout", "-b", "release/2026-12-21")
+            (work / "m.txt").write_text("a\n", encoding="utf-8")
+            _git_ok(work, "add", "m.txt")
+            _git_ok(work, "commit", "-m", f"feat: A\n\n<!-- aimba-retroactive-attestation: {sha_ok}\n")
+            sha_a = _git_ok(work, "rev-parse", "HEAD")
+            (work / "m.txt").write_text("b\n", encoding="utf-8")
+            _git_ok(work, "add", "m.txt")
+            _git_ok(work, "commit", "-m", "fix: B")
+            sha_b = _git_ok(work, "rev-parse", "HEAD")
+            _git_ok(work, "checkout", "main")
+            head_before = _git_ok(work, "rev-parse", "HEAD")
+
+            item_a = _make_item(sha_a, 961, created_at=PRE_CUTOFF_TS)
+            item_b = _make_item(sha_b, 962, combine_with=[sha_a], created_at=POST_CUTOFF_TS)
+            replayed, ejected = replay_verified_commits([item_a, item_b], lambda args: _git(work, *args))
+            self.assertEqual(replayed, [])
+            self.assertEqual({e.get("commit") for e in ejected}, {sha_a, sha_b})
+            self.assertTrue(all(e.get("reason") == "combine_with_commit_git_error" for e in ejected))
+            self.assertEqual(_git_ok(work, "rev-parse", "HEAD"), head_before)
+
 
 if __name__ == "__main__":
     unittest.main()

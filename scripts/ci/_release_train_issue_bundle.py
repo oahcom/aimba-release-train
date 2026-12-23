@@ -465,6 +465,16 @@ def _append_body_markers(body: str, seen: set[str], markers: List[str], *, inclu
                 seen.add(text)
                 markers.append(text)
 
+
+def _validate_unclosed_markers(body: str, sha: str, *, check_combine: bool = False) -> None:
+    code_stripped = _strip_markdown_code(body)
+    if _ATTESTATION_OPEN_RE.search(_ATTESTATION_MARKER_RE.sub(" ", code_stripped)):
+        raise RuntimeError(f"Fail-Closed: unclosed aimba-retroactive-attestation marker in commit {sha[:12]}")
+    if _SUPERSEDES_HTML_OPEN_RE.search(_SUPERSEDES_HTML_RE.sub(" ", code_stripped)):
+        raise RuntimeError(f"Fail-Closed: unclosed aimba-supersedes-commit marker in commit {sha[:12]}")
+    if check_combine and _COMBINE_HTML_OPEN_RE.search(_COMBINE_HTML_RE.sub(" ", code_stripped)):
+        raise RuntimeError(f"Fail-Closed: unclosed aimba-combine-with-commit marker in commit {sha[:12]}")
+
 def collect_squash_preserved_markers(repo_dir: str, base_sha: str, head_sha: str) -> List[str]:
     """Collect attestation and supersedes governance markers across base_sha..head_sha (Fail-Closed)."""
     rev = subprocess.run(
@@ -479,24 +489,25 @@ def collect_squash_preserved_markers(repo_dir: str, base_sha: str, head_sha: str
         if show.returncode != 0:
             raise RuntimeError(f"Fail-Closed: git show failed for {sha[:12]}: {(show.stderr or show.stdout or '').strip()}")
         body = show.stdout or ""
-        code_stripped = _strip_markdown_code(body)
-        if _ATTESTATION_OPEN_RE.search(_ATTESTATION_MARKER_RE.sub(" ", code_stripped)):
-            raise RuntimeError(f"Fail-Closed: unclosed aimba-retroactive-attestation marker in commit {sha[:12]}")
-        if _SUPERSEDES_HTML_OPEN_RE.search(_SUPERSEDES_HTML_RE.sub(" ", code_stripped)):
-            raise RuntimeError(f"Fail-Closed: unclosed aimba-supersedes-commit marker in commit {sha[:12]}")
-        if _COMBINE_HTML_OPEN_RE.search(_COMBINE_HTML_RE.sub(" ", code_stripped)):
-            raise RuntimeError(f"Fail-Closed: unclosed aimba-combine-with-commit marker in commit {sha[:12]}")
+        _validate_unclosed_markers(body, sha, check_combine=True)
         _append_body_markers(body, seen, markers, include_combine=True)
     return markers
 
 
 def extract_preserved_markers_from_commits(commit_shas: Sequence[str], run_git: Callable[[Sequence[str]], Any]) -> List[str]:
-    """Extract attestation and supersedes markers from folded commit messages."""
+    """Extract attestation and supersedes markers from folded commit messages (Fail-Closed)."""
     markers, seen = [], set()
     for sha in commit_shas:
-        if sha and getattr(show := run_git(["show", "-s", "--format=%B", sha]), "returncode", 1) == 0:
-            if body := str(getattr(show, "stdout", "") or ""):
-                _append_body_markers(body, seen, markers)
+        if not sha:
+            raise RuntimeError("Fail-Closed: empty commit sha when extracting preserved markers")
+        show = run_git(["show", "-s", "--format=%B", sha])
+        if getattr(show, "returncode", 1) != 0:
+            err = str(getattr(show, "stderr", "") or getattr(show, "stdout", "") or "").strip()
+            raise RuntimeError(f"Fail-Closed: git show failed for {sha[:12]}: {err}")
+        body = str(getattr(show, "stdout", "") or "")
+        _validate_unclosed_markers(body, sha, check_combine=False)
+        if body:
+            _append_body_markers(body, seen, markers)
     return markers
 
 
@@ -661,7 +672,10 @@ def try_combine_same_issue_bundle_replay(
     unit_id = str(current_item.get("atomic_unit_id") or "")
     all_items = [current_item, *members]
     all_shas = [_item_sha(it) for it in all_items]
-    preserved = extract_preserved_markers_from_commits(all_shas, run_git)
+    try:
+        preserved = extract_preserved_markers_from_commits(all_shas, run_git)
+    except RuntimeError:
+        return None
     pr_list = ", ".join(f"#{it.get('pr_number')}" for it in all_items if is_positive_int(it.get("pr_number")))
     sha_lines = "\n".join(f"(cherry picked from commit {sha})" for sha in all_shas)
     marker_block = ("\n".join(preserved) + "\n") if preserved else ""

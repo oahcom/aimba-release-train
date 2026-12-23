@@ -524,7 +524,15 @@ def try_upfront_combine_with_commit_replay(
     if final_tree == head_tree:
         _record_combined_members(item, all_items, head_sha, replayed, landed_shas, folded_shas, empty_cancel=True)
         return True
-    msg = _build_combined_commit_message(all_items, a_sha, declared_targets, run_git)
+    try:
+        msg = _build_combined_commit_message(all_items, a_sha, declared_targets, run_git)
+    except RuntimeError as exc:
+        _eject_combine_group(
+            item, ordered_members, "combine_with_commit_git_error",
+            f"{exc}; ejecting entire combine group fail-closed",
+            ejected, folded_shas,
+        )
+        return True
     new_commit = _first_oid(
         run_git([
             "-c", "user.name=aimba-release-train",
