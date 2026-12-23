@@ -1090,6 +1090,30 @@ class TestMainSyncLogic(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "escalated"):
                 msync.default_ai_conflict_resolver(ctx, eval_cmd="fake")
 
+    def test_hunk_bare_cr_rejected_trailing_space_sep_parsed_and_20k_diff_retained(self) -> None:
+        spaced_sep = "top\n<<<<<<< HEAD\nours\n=======   \ntheirs\n>>>>>>> main\nbottom\n"
+        hunks = msync.extract_conflict_hunks(spaced_sep)
+        self.assertEqual(len(hunks), 1)
+        self.assertEqual(hunks[0].hunk_id, "H1")
+        self.assertEqual(
+            msync.apply_hunk_resolutions(spaced_sep, "a.txt", {"H1": "merged\n"}),
+            "top\nmerged\nbottom\n",
+        )
+        with self.assertRaisesRegex(ValueError, "Invalid bare CR newline"):
+            msync.apply_hunk_resolutions(spaced_sep, "a.txt", {"H1": "bad\rline\n"})
+
+        diff_20k = "D" * 19995 + "END20"
+        ctx = msync.ConflictContext(
+            repo="oahcom/AiMemoryBrainArchitecture", active_release_branch="release/2026-12-13",
+            main_sha="a" * 40, release_sha="b" * 40,
+            conflict_files={"a.txt": spaced_sep},
+            main_hotfix_diff=diff_20k,
+        )
+        sync_prompt = msync.build_conflict_resolution_prompt(ctx)
+        revert_prompt = msync.build_revert_conflict_resolution_prompt(ctx)
+        self.assertIn(diff_20k, sync_prompt)
+        self.assertIn(diff_20k, revert_prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

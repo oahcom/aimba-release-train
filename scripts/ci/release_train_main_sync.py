@@ -49,7 +49,7 @@ SYNCED_TRAILER_RE = re.compile(r"(?im)^Synced-Main-SHA:\s*([0-9a-f]{40})\s*$")
 CHERRY_PICK_FOOTER_RE = re.compile(r"(?m)^\(cherry picked from commit ([0-9a-f]{40})\)$")
 CONFLICT_MARKER_RE = re.compile(r"^(<{7}\s|\|{7}\s|={7}\s*$|>{7}\s)", re.MULTILINE)
 _HUNK_START_RE, _HUNK_BASE_RE = re.compile(r"^<{7}(?: |\r?\n|$)"), re.compile(r"^\|{7}(?: |\r?\n|$)")
-_HUNK_SEP_RE, _HUNK_END_RE = re.compile(r"^={7}\r?\n?$"), re.compile(r"^>{7}(?: |\r?\n|$)")
+_HUNK_SEP_RE, _HUNK_END_RE = re.compile(r"^={7}[ \t]*\r?\n?$"), re.compile(r"^>{7}(?: |\r?\n|$)")
 FAILED_CHECK_CONCLUSIONS = frozenset({"failure", "cancelled", "timed_out", "action_required", "startup_failure", "stale"})
 REGULAR_FILE_MODES = frozenset({"100644", "100755"})
 MAX_CONFLICT_FILE_CHARS = 20000
@@ -173,6 +173,8 @@ def apply_hunk_resolutions(
         replacement = str(hunk_resolutions[h.hunk_id])
         if CONFLICT_MARKER_RE.search(replacement):
             raise ValueError(f"Unresolved conflict markers remain in {path}:{h.hunk_id}")
+        if "\r" in replacement.replace("\r\n", ""):
+            raise ValueError(f"Invalid bare CR newline in {path}:{h.hunk_id}")
         orig_end = lines[end_idx - 1]
         if replacement and not replacement.endswith("\n") and orig_end.endswith("\n"):
             replacement += "\r\n" if orig_end.endswith("\r\n") else "\n"
@@ -482,7 +484,7 @@ def build_conflict_resolution_prompt(ctx: ConflictContext) -> str:
         "2. PRESERVE non-conflicting and compatible changes already on the active `release/*` branch.",
         '3. Output ONLY valid JSON: {"status": "resolved", "resolutions": [{"path": "<relative_path>", "hunk_id": "H1", "resolved_content": "<resolved hunk text>"}]} or {"status": "escalate", "reason": "<why>"}.',
         "4. Resolved hunks MUST contain ZERO Git conflict markers (<<<<<<<, |||||||, =======, >>>>>>>).",
-        "\n### Main Hotfix Diff Context (truncated)", ctx.main_hotfix_diff[:12000], "\n### Conflict Hunks",
+        "\n### Main Hotfix Diff Context (truncated)", ctx.main_hotfix_diff[:20000], "\n### Conflict Hunks",
         format_conflict_hunks_payload(ctx.conflict_files),
     ]
     return "\n".join(parts)
@@ -501,7 +503,7 @@ def build_revert_conflict_resolution_prompt(ctx: ConflictContext) -> str:
         "4. Do not restore target_sha's feature/hotfix logic merely because it appears in the conflict context.",
         '5. Output ONLY valid JSON: {"status": "resolved", "resolutions": [{"path": "<relative_path>", "hunk_id": "H1", "resolved_content": "<resolved hunk text>"}]} or {"status": "escalate", "reason": "<why>"}.',
         "6. Resolved hunks MUST contain ZERO Git conflict markers (<<<<<<<, |||||||, =======, >>>>>>>).",
-        "\n### Target commit diff (the changes to remove)", ctx.main_hotfix_diff[:12000],
+        "\n### Target commit diff (the changes to remove)", ctx.main_hotfix_diff[:20000],
         "\n### Conflict Hunks",
         format_conflict_hunks_payload(ctx.conflict_files),
     ]
