@@ -15,6 +15,9 @@ try:
         _match_verified_attestor,
         _promote_attested_blocked_records,
     )
+    from scripts.ci._release_train_conflict_reconciliation import (
+        load_tail_supersedes_candidates,
+    )
     from scripts.ci.release_train_common import is_hex40, is_positive_int
     from scripts.ci._release_train_issue_bundle import (
         build_unified_atomic_units,
@@ -30,6 +33,9 @@ except ImportError:  # pragma: no cover
         _collect_verified_attestors,
         _match_verified_attestor,
         _promote_attested_blocked_records,
+    )
+    from _release_train_conflict_reconciliation import (  # type: ignore[no-redef]
+        load_tail_supersedes_candidates,
     )
     from release_train_common import is_hex40, is_positive_int  # type: ignore[no-redef]
     from _release_train_issue_bundle import (  # type: ignore[no-redef]
@@ -577,44 +583,28 @@ def build_tail_supersedes_provider(
     Fail-Closed:
     - Runs ``run_audit_fn`` at most once and only when a cherry-pick conflict actually needs a
       cross-batch superseder (reusing ``tail_scan_state['extra_verified']`` when already scanned).
-    - Returns ONLY audited, verified items (never unverified or already-replayed commits).
+    - Returns ONLY audited, verified items (including verified ``already_replayed_shas`` tagged as
+      already landed on main; never unverified commits).
     - Filters strictly by ``raw_commit_shas`` order: only commits strictly after ``target_sha``
       are returned; an unknown ``target_sha`` yields an empty list.
     """
     sha_order = _sha_order(raw_commit_shas)
     in_batch_shas = {_commit_sha_of(item) for item in in_batch_verified if _commit_sha_of(item)}
-    cap_deferred_shas = {_commit_sha_of(item) for item in cap_deferred_items if _commit_sha_of(item)}
     cache: Dict[str, Any] = {"loaded": False, "candidates": []}
 
     def _load_candidates() -> List[Dict[str, Any]]:
         if cache["loaded"]:
             return cache["candidates"]
         cache["loaded"] = True
-        tail_verified: List[Dict[str, Any]] = []
-        if tail_scan_state and tail_scan_state.get("scanned"):
-            tail_verified = list(tail_scan_state.get("extra_verified") or ())
-        else:
-            seen_shas = (
-                set(in_batch_shas)
-                | set(cap_deferred_shas)
-                | {_commit_sha_of(item) for item in isolated_unverified}
-                | {_normalize_sha(sha) for sha in already_replayed_shas}
-                | {_commit_sha_of(item) for item in blocked_attestor_ledger}
-                | {_normalize_sha(sha) for sha in structural_skip_shas}
-            )
-            tail_shas = [sha for sha in raw_commit_shas if _normalize_sha(sha) not in seen_shas]
-            if tail_shas:
-                tail_verified, _ = run_audit_fn(tail_shas)
-        merged_by_sha: Dict[str, Dict[str, Any]] = {}
-        for item in (*cap_deferred_items, *tail_verified):
-            csha = _commit_sha_of(item)
-            if not csha or csha in in_batch_shas or csha not in sha_order:
-                continue
-            merged_by_sha.setdefault(csha, dict(item))
-        candidates = list(merged_by_sha.values())
-        candidates.sort(key=lambda item: sha_order.get(_commit_sha_of(item), len(sha_order)))
-        cache["candidates"] = candidates
-        return candidates
+        cache["candidates"] = load_tail_supersedes_candidates(
+            raw_commit_shas, sha_order, in_batch_shas, cap_deferred_items,
+            already_replayed_shas, run_audit_fn,
+            tail_scan_state=tail_scan_state,
+            isolated_unverified=isolated_unverified,
+            blocked_attestor_ledger=blocked_attestor_ledger,
+            structural_skip_shas=structural_skip_shas,
+        )
+        return cache["candidates"]
 
     def _provider(target_sha: str) -> List[Dict[str, Any]]:
         target_pos = sha_order.get(_normalize_sha(target_sha))
