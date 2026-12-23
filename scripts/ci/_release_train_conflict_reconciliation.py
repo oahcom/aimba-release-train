@@ -50,8 +50,9 @@ def _snapshot_credit(credit: Optional[Mapping[str, Any]], sha: str) -> Any:
 
 
 def _pick_superseder_sha(credit: Optional[Mapping[str, Any]], sha: str, prev_credit: Any) -> str:
-    cur = _credit_shas_for(credit or {}, sha)
-    prev = {str(x).strip() for x in (prev_credit if isinstance(prev_credit, (set, list, tuple, frozenset)) else ([prev_credit] if prev_credit else []))}
+    cur = _raw_credit_tokens_for(credit or {}, sha)
+    prev_iter = prev_credit if isinstance(prev_credit, (set, list, tuple, frozenset)) else ([prev_credit] if prev_credit else [])
+    prev = {str(x).strip() for x in prev_iter}
     return next(iter(sorted((cur - prev) or cur)), "")
 
 
@@ -65,7 +66,22 @@ def _normalize_credit_map(supersedes_credit: Mapping[str, Any]) -> Dict[str, set
         out.setdefault(_nsha, set()).update(str(v).strip().lower() for v in _vals if str(v or "").strip())
     return out
 
-def _credit_shas_for(credit: Mapping[str, Any], victim_sha: str) -> set[str]:
+_MAIN_LANDED_CREDIT_PREFIX = "main:"
+
+
+def _is_main_landed_credit_token(token: str) -> bool:
+    low = str(token or "").strip().lower()
+    return low.startswith(_MAIN_LANDED_CREDIT_PREFIX) and is_hex40(low[len(_MAIN_LANDED_CREDIT_PREFIX):])
+
+
+def _strip_main_landed_prefix(token: str) -> Tuple[str, bool]:
+    raw = str(token or "").strip()
+    if _is_main_landed_credit_token(raw):
+        return raw[len(_MAIN_LANDED_CREDIT_PREFIX):].lower(), True
+    return raw, False
+
+
+def _raw_credit_tokens_for(credit: Mapping[str, Any], victim_sha: str) -> set[str]:
     raw = credit.get(victim_sha)
     if not raw:
         return set()
@@ -73,6 +89,149 @@ def _credit_shas_for(credit: Mapping[str, Any], victim_sha: str) -> set[str]:
         return {str(s).strip() for s in raw if str(s or "").strip()}
     s = str(raw).strip()
     return {s} if s else set()
+
+
+def _credit_shas_for(credit: Mapping[str, Any], victim_sha: str) -> set[str]:
+    return {tok for tok in _raw_credit_tokens_for(credit, victim_sha) if not _is_main_landed_credit_token(tok)}
+
+
+def _missing_pending_superseders(sups: set[str], landed: set[str]) -> set[str]:
+    return {s for s in sups if not _is_main_landed_credit_token(s)} - landed
+
+
+def _is_ancestor_of_ref(commit_sha: str, target_ref: str, run_git: Callable[[Sequence[str]], Any]) -> bool:
+    norm = str(commit_sha or "").strip().lower()
+    ref = str(target_ref or "").strip()
+    if not is_hex40(norm) or not ref:
+        return False
+    anc = run_git(["merge-base", "--is-ancestor", norm, ref])
+    return getattr(anc, "returncode", 1) == 0
+
+
+def _is_commit_already_landed_on_head(
+    commit_sha: str,
+    head_ref: str,
+    run_git: Callable[[Sequence[str]], Any],
+) -> bool:
+    """Fail-Closed git proof that commit_sha is already landed on head_ref (ancestor, cherry-pick, or tree-equivalent)."""
+    norm = str(commit_sha or "").strip().lower()
+    ref = str(head_ref or "").strip()
+    if not is_hex40(norm) or not ref:
+        return False
+    if _is_ancestor_of_ref(norm, ref, run_git):
+        return True
+    cp = run_git([
+        "log", "--first-parent", "-n", "1", "--format=%H", "--extended-regexp",
+        f"--grep=^\\(cherry picked from commit {norm}\\)$", ref,
+    ])
+    if getattr(cp, "returncode", 1) == 0 and is_hex40(str(getattr(cp, "stdout", "") or "").strip().lower()):
+        return True
+    if not _changed_files_for_commit(norm, run_git):
+        return False
+    mt = run_git([
+        "merge-tree", "--write-tree", "--name-only", "--no-messages",
+        f"--merge-base={norm}^1", ref, norm,
+    ])
+    if getattr(mt, "returncode", 1) != 0:
+        return False
+    mt_lines = [ln.strip().lower() for ln in str(getattr(mt, "stdout", "") or "").splitlines() if ln.strip()]
+    if not mt_lines or not is_hex40(mt_lines[0]):
+        return False
+    ht = run_git(["rev-parse", "--verify", "--quiet", f"{ref}^{{tree}}"])
+    return getattr(ht, "returncode", 1) == 0 and mt_lines[0] == str(getattr(ht, "stdout", "") or "").strip().lower()
+
+
+def _commit_supersedes_selection(
+    sha: str,
+    item: Mapping[str, Any],
+    supersedes_sha: str,
+    head_ref: str,
+    run_git: Callable[[Sequence[str]], Any],
+    *,
+    matched_external: bool,
+    supersedes_credit_out: Optional[Dict[str, Any]],
+    pulled_superseder_out: Optional[List[Mapping[str, Any]]],
+) -> Optional[str]:
+    """Validate main-landed provenance, record supersedes credit, and enqueue pending external superseders."""
+    landed_on_main = False
+    if item.get("supersedes_already_landed_on_main"):
+        if not _is_commit_already_landed_on_head(supersedes_sha, head_ref, run_git):
+            return None
+        landed_on_main = True
+    elif matched_external and _is_ancestor_of_ref(supersedes_sha, head_ref, run_git):
+        landed_on_main = True
+    credit_token = (
+        f"{_MAIN_LANDED_CREDIT_PREFIX}{supersedes_sha.lower()}" if landed_on_main else supersedes_sha
+    )
+    _record_supersedes_credit(supersedes_credit_out, sha, credit_token)
+    if matched_external and not landed_on_main and pulled_superseder_out is not None:
+        pulled_superseder_out.append(item)
+    return "ours"
+
+
+def _collect_item_shas(items: Sequence[Any]) -> set[str]:
+    out: set[str] = set()
+    for it in items:
+        if isinstance(it, Mapping):
+            sha = _item_commit_sha(it).lower()
+            if sha:
+                out.add(sha)
+    return out
+
+
+def _collect_norm_shas(shas: Collection[str]) -> set[str]:
+    return {n for s in shas if (n := str(s or "").strip().lower())}
+
+
+def load_tail_supersedes_candidates(
+    raw_commit_shas: Sequence[str],
+    sha_order: Mapping[str, int],
+    in_batch_shas: set[str],
+    cap_deferred_items: Sequence[Dict[str, Any]],
+    already_replayed_shas: Collection[str],
+    run_audit_fn: Callable[[Sequence[str]], Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
+    *,
+    tail_scan_state: Optional[Mapping[str, Any]] = None,
+    isolated_unverified: Sequence[Any] = (),
+    blocked_attestor_ledger: Sequence[Any] = (),
+    structural_skip_shas: Sequence[str] = (),
+) -> List[Dict[str, Any]]:
+    """Audit and collect verified tail + already-replayed-on-main supersedes candidates."""
+    norm_replayed = _collect_norm_shas(already_replayed_shas)
+    excluded = (
+        set(in_batch_shas)
+        | _collect_item_shas(cap_deferred_items)
+        | _collect_item_shas(isolated_unverified)
+        | _collect_item_shas(blocked_attestor_ledger)
+        | _collect_norm_shas(structural_skip_shas)
+    )
+    tail_verified: List[Dict[str, Any]] = []
+    if tail_scan_state and tail_scan_state.get("scanned"):
+        tail_verified = list(tail_scan_state.get("extra_verified") or ())
+        scanned_shas = _collect_item_shas(tail_verified)
+        audit_shas = [
+            s for s in raw_commit_shas
+            if (n := str(s or "").strip().lower()) in norm_replayed
+            and n not in excluded
+            and n not in scanned_shas
+        ]
+    else:
+        audit_shas = [s for s in raw_commit_shas if str(s or "").strip().lower() not in excluded]
+    if audit_shas:
+        audited_verified, _ = run_audit_fn(audit_shas)
+        tail_verified.extend(audited_verified)
+    merged: Dict[str, Dict[str, Any]] = {}
+    for item in (*cap_deferred_items, *tail_verified):
+        csha = _item_commit_sha(item).lower() if isinstance(item, Mapping) else ""
+        if not csha or csha in in_batch_shas or csha not in sha_order:
+            continue
+        entry = dict(item)
+        if csha in norm_replayed:
+            entry["supersedes_already_landed_on_main"] = True
+        merged.setdefault(csha, entry)
+    candidates = list(merged.values())
+    candidates.sort(key=lambda it: sha_order.get(_item_commit_sha(it).lower(), len(sha_order)))
+    return candidates
 
 
 def _item_commit_sha(item: Mapping[str, Any]) -> str:
@@ -211,10 +370,12 @@ def select_conflict_reconciliation_strategy(
         ext_mt_conflict, ext_mt_files = merge_tree_conflicts_fn(supersedes_sha, head_ref, run_git)
         if ext_mt_conflict is None or (unmerged_files & set(ext_mt_files)):
             return None
-    _record_supersedes_credit(supersedes_credit_out, sha, supersedes_sha)
-    if matched_external and pulled_superseder_out is not None:
-        pulled_superseder_out.append(matching_later)
-    return "ours"
+    return _commit_supersedes_selection(
+        sha, matching_later, supersedes_sha, head_ref, run_git,
+        matched_external=matched_external,
+        supersedes_credit_out=supersedes_credit_out,
+        pulled_superseder_out=pulled_superseder_out,
+    )
 
 
 def append_pulled_superseders_ordered(
@@ -269,13 +430,16 @@ def apply_conflict_reconciliation(
     rem = run_git(["diff", "--name-only", "--diff-filter=U"])
     if getattr(rem, "returncode", 1) != 0 or str(getattr(rem, "stdout", "") or "").strip():
         return None
+    clean_sup_sha, sup_landed_on_main = _strip_main_landed_prefix(supersedes_sha)
     drop_fields: Dict[str, Any] = {
         "commit_sha": sha,
         "strategy": "ours",
         "dropped_paths": sorted(unmerged_files),
-        "supersedes_commit": supersedes_sha or None,
+        "supersedes_commit": clean_sup_sha or None,
         "trigger": "verified_supersedes",
     }
+    if sup_landed_on_main:
+        drop_fields["supersedes_landed_on_main"] = True
     cached = run_git(["diff", "--cached", "--quiet"])
     if getattr(cached, "returncode", 1) == 0:
         skip = run_git(["cherry-pick", "--skip"])
@@ -299,6 +463,44 @@ def apply_conflict_reconciliation(
     emit_conflict_reconciliation_audit("conflict_reconciliation_drop", **drop_fields)
     return "replayed"
 
+
+
+def _cherry_pick_conflicts_on(
+    supersedes_sha: str,
+    target_ref: str,
+    run_git: Callable[[Sequence[str]], Any],
+) -> Optional[set[str]]:
+    probe = run_git([
+        "merge-tree", "--write-tree", "--name-only", "--no-messages",
+        f"--merge-base={supersedes_sha}^1", target_ref, supersedes_sha,
+    ])
+    rc = getattr(probe, "returncode", 1)
+    if rc == 0:
+        return set()
+    if rc != 1:
+        return None
+    lines = [ln.strip() for ln in str(getattr(probe, "stdout", "") or "").splitlines() if ln.strip()]
+    return set(lines[1:]) if len(lines) > 1 else set()
+
+
+def _should_defer_merge_back_to_superseder(
+    supersedes_sha: str,
+    sup_landed_on_main: bool,
+    cur_head: str,
+    prev_head: str,
+    target_paths: set[str],
+    run_git: Callable[[Sequence[str]], Any],
+) -> bool:
+    if sup_landed_on_main:
+        return False
+    cur_cp_conflicts = _cherry_pick_conflicts_on(supersedes_sha, cur_head, run_git)
+    prev_cp_conflicts = _cherry_pick_conflicts_on(supersedes_sha, prev_head, run_git)
+    return (
+        cur_cp_conflicts is not None
+        and prev_cp_conflicts is not None
+        and not (target_paths & cur_cp_conflicts)
+        and bool(target_paths & prev_cp_conflicts)
+    )
 
 
 def reconcile_post_replay_merge_back_conflict(
@@ -372,32 +574,15 @@ def reconcile_post_replay_merge_back_conflict(
             del pulled_superseder_out[prev_pulled_len:]
         return "replayed"
 
-    supersedes_sha = _pick_superseder_sha(supersedes_credit_out, sha, prev_credit)
+    raw_sup_token = _pick_superseder_sha(supersedes_credit_out, sha, prev_credit)
+    supersedes_sha, sup_landed_on_main = _strip_main_landed_prefix(raw_sup_token)
     sup_files = _changed_files_for_commit(supersedes_sha, run_git) if supersedes_sha else set()
     # P1-1: Fail closed unless the superseding commit actually covers every conflicted target path.
     if not supersedes_sha or not target_paths.issubset(sup_files):
         return _rollback(reset_git=False)
 
-    def _cherry_pick_conflicts_on(target_ref: str) -> Optional[set[str]]:
-        probe = run_git([
-            "merge-tree", "--write-tree", "--name-only", "--no-messages",
-            f"--merge-base={supersedes_sha}^1", target_ref, supersedes_sha,
-        ])
-        rc = getattr(probe, "returncode", 1)
-        if rc == 0:
-            return set()
-        if rc != 1:
-            return None
-        lines = [ln.strip() for ln in str(getattr(probe, "stdout", "") or "").splitlines() if ln.strip()]
-        return set(lines[1:]) if len(lines) > 1 else set()
-
-    cur_cp_conflicts = _cherry_pick_conflicts_on(cur_head)
-    prev_cp_conflicts = _cherry_pick_conflicts_on(prev_head)
-    if (
-        cur_cp_conflicts is not None
-        and prev_cp_conflicts is not None
-        and not (target_paths & cur_cp_conflicts)
-        and bool(target_paths & prev_cp_conflicts)
+    if _should_defer_merge_back_to_superseder(
+        supersedes_sha, sup_landed_on_main, cur_head, prev_head, target_paths, run_git
     ):
         emit_conflict_reconciliation_audit(
             "conflict_reconciliation_merge_back_defer_to_superseder",
@@ -417,6 +602,8 @@ def reconcile_post_replay_merge_back_conflict(
         "supersedes_commit": supersedes_sha or None,
         "trigger": "verified_supersedes_merge_back",
     }
+    if sup_landed_on_main:
+        drop_fields["supersedes_landed_on_main"] = True
     cached = run_git(["diff", "--cached", "--quiet", prev_head])
     if getattr(cached, "returncode", 1) == 0:
         rst = run_git(["reset", "--hard", prev_head])
@@ -474,7 +661,7 @@ def eject_unbacked_supersedes_replays(
     unbacked = {
         sha: sorted(missing)[0]
         for sha, sups in credit.items()
-        if (missing := sups - landed)
+        if (missing := _missing_pending_superseders(sups, landed))
     }
     if not unbacked:
         return set()
