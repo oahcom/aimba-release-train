@@ -632,6 +632,47 @@ class TestSupersedesCutoffAnd4432Guard(unittest.TestCase):
             self.assertTrue(all(e.get("reason") == "combine_with_commit_git_error" for e in ejected))
             self.assertEqual(_git_ok(work, "rev-parse", "HEAD"), head_before)
 
+    def test_pr_body_prompt_binding_two_layer_contract_fail_closed_for_directives(self) -> None:
+        from _release_train_combine_commit import extract_combine_with_commit_refs
+        from _release_train_conflict_reconciliation import _extract_verified_pr_body as _extract_supersedes_body
+        from _release_train_issue_bundle import _has_verified_pr_body_digest
+        from release_train_receipt_ledger import validate_pr_body_prompt_binding
+
+        # Layer 1: ordinary PR without combine/supersedes directives allows empty pr_body_sha256.
+        ok_empty, err_empty = validate_pr_body_prompt_binding(
+            "Independent PR review for PR #100", "", role="reviewer_1", sid="s1"
+        )
+        self.assertTrue(ok_empty, err_empty)
+
+        # Layer 2: PR carrying Aimba-Combine-With-Commit or Aimba-Supersedes-Commit with empty
+        # verified_pr_body_sha256 must be strictly Fail-Closed rejected downstream.
+        target_sha = "a" * 40
+        item_sha = "b" * 40
+        for directive_line in (
+            f"Aimba-Combine-With-Commit: {target_sha}",
+            f"Aimba-Supersedes-Commit: {target_sha}",
+        ):
+            with self.subTest(directive=directive_line):
+                item = {
+                    "commit": {"sha": item_sha},
+                    "pr_number": 999,
+                    "pr_meta": {"body": f"fix\n\n{directive_line}\n", "headRefOid": item_sha},
+                    "review_evidence": {
+                        "verified_head_sha": item_sha,
+                        "verified_pr_body_sha256": "",
+                    },
+                }
+                self.assertFalse(_has_verified_pr_body_digest(item, item_sha))
+                self.assertEqual(
+                    extract_combine_with_commit_refs(
+                        item,
+                        has_verified_evidence_fn=lambda _it, _sha: True,
+                        evidence_matches_fn=lambda _it, _sha, **_kw: True,
+                    ),
+                    (),
+                )
+                self.assertEqual(_extract_supersedes_body(item, item_sha), "")
+
 
 if __name__ == "__main__":
     unittest.main()

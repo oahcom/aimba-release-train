@@ -126,7 +126,16 @@ def validate_combine_prompt_bindings(prompt_text: str, combine_with_commits: Seq
             return False, f"{role} {sid} prompt is not cryptographically bound to combine_with_commit {comb}"
     return True, "ok"
 def validate_pr_body_prompt_binding(prompt_text: str, pr_body_sha256: str, *, role: str, sid: str) -> Tuple[bool, str]:
-    """Fail-Closed: declared pr_body_sha256 must appear as a standalone 64-hex token in the verified reviewer prompt."""
+    """Two-layer Fail-Closed binding for pr_body_sha256.
+
+    Ordinary PRs without combine/supersedes directives may omit pr_body_sha256
+    (empty digest returns ok here). Whenever a non-empty digest is declared, it
+    must be a valid 64-hex SHA-256 and appear as a standalone token in the
+    verified reviewer prompt. Downstream directive consumers
+    (_has_verified_pr_body_digest / _extract_verified_pr_body) strictly
+    Fail-Closed reject any empty or mismatched verified_pr_body_sha256 when
+    Aimba-Combine-With-Commit or Aimba-Supersedes-Commit directives are present.
+    """
     if not (digest := str(pr_body_sha256 or "").strip().lower()):
         return True, "ok"
     if not SHA256_HEX_RE.fullmatch(digest):
