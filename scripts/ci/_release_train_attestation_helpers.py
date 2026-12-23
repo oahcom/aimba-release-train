@@ -1,6 +1,7 @@
 """Retroactive PR attestation parsing and owner-reject isolation guardrails."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
@@ -24,6 +25,15 @@ _INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
 _RETROACTIVE_ATTESTATION_MARKER_RE = re.compile(r"<!--\s*aimba-retroactive-attestation\b|aimba-retroactive-attestation\s*:", re.IGNORECASE)
 _RETROACTIVE_ATTESTATION_RE = re.compile(r"<!--\s*aimba-retroactive-attestation\s*:\s*(\{.*?\})\s*-->", re.DOTALL)
 _ALLOWED_ATTESTATION_KEYS = frozenset({"version", "attested_commits", "reason"})
+_HEX64_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def has_retroactive_attestation_marker(carrier: Any) -> bool:
+    """Return True if carrier contains a non-code aimba-retroactive-attestation marker."""
+    if not isinstance(carrier, str) or "aimba-retroactive-attestation" not in carrier.lower():
+        return False
+    cleaned = _INLINE_CODE_RE.sub("", _FENCED_CODE_RE.sub("", carrier))
+    return _RETROACTIVE_ATTESTATION_MARKER_RE.search(cleaned) is not None
 
 
 def _parse_single_attestation_block(raw_json: str) -> Optional[List[str]]:
@@ -94,6 +104,47 @@ def _is_retroactively_promoted(item: Mapping[str, Any]) -> bool:
     return item.get("attested_by_pr") is not None or "retroactive_pr_attestation" in {p.strip().lower() for p in str(item.get("verified_via") or "").split("+") if p.strip()}
 
 
+def _extract_verified_attestor_pr_body(item: Mapping[str, Any], merge_sha: str) -> str:
+    """Return PR body only when cryptographically bound to verified review_evidence and head/merge SHAs."""
+    meta = item.get("pr_meta")
+    rev_ev = item.get("review_evidence")
+    if not (isinstance(meta, Mapping) and isinstance(rev_ev, Mapping)):
+        return ""
+    if str(rev_ev.get("verified_via") or "").strip().lower() in ("retroactive_attestation", "retroactive_pr_attestation"):
+        return ""
+    raw_body = meta.get("body")
+    digest = str(rev_ev.get("verified_pr_body_sha256") or "").strip().lower()
+    if not isinstance(raw_body, str) or not raw_body or _HEX64_RE.fullmatch(digest) is None:
+        return ""
+    if hashlib.sha256(raw_body.encode("utf-8")).hexdigest().lower() != digest:
+        return ""
+    head_ref_oid = str(meta.get("headRefOid") or "").strip().lower()
+    verified_head = str(rev_ev.get("verified_head_sha") or "").strip().lower()
+    verified_for_head = str(rev_ev.get("verified_for_head_ref_oid") or "").strip().lower()
+    if not (is_hex40(head_ref_oid) and is_hex40(verified_head)):
+        return ""
+    if verified_head != head_ref_oid and not (is_hex40(verified_for_head) and verified_for_head == head_ref_oid):
+        return ""
+    merge_obj = meta.get("mergeCommit")
+    meta_merge_sha = str(merge_obj.get("oid") or "").strip().lower() if isinstance(merge_obj, Mapping) else ""
+    return raw_body if is_hex40(meta_merge_sha) and meta_merge_sha == merge_sha else ""
+
+
+def _resolve_attestor_commits(commit_message: Optional[str], verified_pr_body: str) -> frozenset[str]:
+    """Resolve attested commits from commit message with fail-closed verified PR body fallback."""
+    msg_has_marker = has_retroactive_attestation_marker(commit_message)
+    msg_attested = parse_retroactive_attestation_commits(commit_message) if msg_has_marker else frozenset()
+    if msg_has_marker and not msg_attested:
+        return frozenset()
+    body_has_marker = has_retroactive_attestation_marker(verified_pr_body)
+    body_attested = parse_retroactive_attestation_commits(verified_pr_body) if body_has_marker else frozenset()
+    if body_has_marker and not body_attested:
+        return frozenset()
+    if msg_attested and body_attested:
+        return msg_attested if msg_attested == body_attested else frozenset()
+    return msg_attested or body_attested
+
+
 def _collect_verified_attestors(verified: Sequence[Mapping[str, Any]], *, repo_dir: Optional[str] = None) -> List[Tuple[int, str, frozenset[str]]]:
     attestors: List[Tuple[int, str, frozenset[str]]] = []
     for item in verified:
@@ -116,7 +167,8 @@ def _collect_verified_attestors(verified: Sequence[Mapping[str, Any]], *, repo_d
             commit_message = _read_git_commit_message(repo_dir, v_sha)
         else:
             commit_message = None
-        attested = parse_retroactive_attestation_commits(commit_message)
+        verified_body = _extract_verified_attestor_pr_body(item, v_sha)
+        attested = _resolve_attestor_commits(commit_message, verified_body)
         if attested:
             attestors.append((pr_num, v_sha, attested))
     return attestors

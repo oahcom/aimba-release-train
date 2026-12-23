@@ -596,6 +596,42 @@ def _audit_single_integrated_commit(
         _record_audit_exception(exc, record, unverified)
 
 
+def _tail_commit_declares_unverified(
+    tail_sha: str,
+    tail_msg: str,
+    unverified_shas: set[str],
+    fetch_pr_meta: Callable[[int], Any],
+    resolve_pr_number: Optional[Callable[[str], Optional[int]]],
+) -> bool:
+    """Pre-filter tail commits whose message or candidate PR body attests an unverified SHA."""
+    if _int_helpers.has_retroactive_attestation_marker(tail_msg):
+        return bool(parse_retroactive_attestation_commits(tail_msg) & unverified_shas)
+    tail_subject = tail_msg.splitlines()[0] if tail_msg else ""
+    numbers = extract_pr_numbers_from_commits([tail_subject])
+    pr_num: Optional[int] = numbers[0] if numbers else None
+    meta: Any = None
+    if pr_num is not None:
+        try:
+            meta = fetch_pr_meta(pr_num)
+        except Exception:
+            meta = None
+    merge_oid = (
+        str((meta.get("mergeCommit") or {}).get("oid") or "").strip().lower()
+        if isinstance(meta, Mapping) and isinstance(meta.get("mergeCommit"), Mapping)
+        else ""
+    )
+    if not (isinstance(meta, Mapping) and (not merge_oid or merge_oid == tail_sha.lower())) and resolve_pr_number is not None:
+        try:
+            resolved = resolve_pr_number(tail_sha)
+            if _is_strict_int(resolved) and resolved > 0 and resolved != pr_num:
+                meta = fetch_pr_meta(resolved)
+        except Exception:
+            meta = None
+    if not isinstance(meta, Mapping):
+        return False
+    return bool(parse_retroactive_attestation_commits(meta.get("body")) & unverified_shas)
+
+
 def audit_integrated_commits(
     commits: Sequence[Any],
     fetch_pr_meta: Callable[[int], Any],
@@ -682,8 +718,9 @@ def audit_integrated_commits(
                 tail_msg = _int_helpers._read_git_commit_message(repo_dir, tail_sha)
                 if not tail_msg:
                     continue
-                declared = parse_retroactive_attestation_commits(tail_msg)
-                if not (declared & unverified_shas):
+                if not _tail_commit_declares_unverified(
+                    tail_sha, tail_msg, unverified_shas, fetch_pr_meta, resolve_pr_number,
+                ):
                     continue
                 tail_subject = tail_msg.splitlines()[0] if tail_msg else ""
                 _audit_single_integrated_commit(
