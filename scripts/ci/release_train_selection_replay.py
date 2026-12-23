@@ -947,6 +947,7 @@ def _initialize_and_top_up_staging_branch(
         isolated_unverified=remaining_isolated,
         blocked_attestor_ledger=(batch_state or {}).get("blocked_attestor_ledger") or (),
         structural_skip_shas=structural_skip_shas, full_convergence_ref=integration_ref,
+        supersedes_prefilter_fn=getattr(resolve_pr_num, "prefilter_supersedes", None),
     )
     replay_cap_deferred: List[str] = []
     replay_max = resolve_replay_max(verified_integrated, effective_max)

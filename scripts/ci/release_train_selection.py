@@ -31,6 +31,7 @@ from release_train_integration import (
     _is_clean_main_convergence_merge,
     _zero_diff_bridge_release_parent,
 )
+from _release_train_issue_bundle import _resolve_tail_pr_num, build_tail_pr_resolver
 from release_train_integration import extract_pr_numbers_from_commits
 from release_train_selection_replay import (
     _ReleaseBaseResolver,
@@ -414,23 +415,6 @@ def _finalize_replayed_batch(
     return integrated_prs
 
 
-def _resolve_tail_pr_num(sha: str, *, get_subject: Callable[[str], str], get_pr_meta: Callable[[int], Any], resolve_pr_num: Callable[[str], Optional[int]]) -> Optional[int]:
-    """Resolve tail commit PR number; trust subject (#NNN) only when PR metadata matches sha."""
-    norm_sha = str(sha or "").strip().lower()
-    nums = extract_pr_numbers_from_commits([get_subject(sha)])
-    if nums:
-        try:
-            meta = get_pr_meta(nums[0])
-        except Exception:
-            meta = None
-        if isinstance(meta, dict):
-            mc = meta.get("mergeCommit")
-            mc_oid = str(mc.get("oid") or "").strip().lower() if isinstance(mc, dict) else ""
-            if norm_sha and norm_sha in (mc_oid, str(meta.get("headRefOid") or "").strip().lower()):
-                return nums[0]
-    return resolve_pr_num(sha)
-
-
 def audit_and_replay_integration_branch(
     gh: Any,
     repo: str,
@@ -456,15 +440,18 @@ def audit_and_replay_integration_branch(
     max_commits: int = 0,
     batch_state: Optional[Dict[str, Any]] = None,
     integrated_commit_shas_out: Optional[Dict[int, str]] = None,
-    isolate_unverified: bool = False, defer_ci_to_promotion: bool = False,
-    has_candidate_prs: bool = False, lock_file: Any = None,
+    isolate_unverified: bool = False,
+    defer_ci_to_promotion: bool = False,
+    has_candidate_prs: bool = False,
+    lock_file: Any = None,
     convergence_ref_out: Optional[List[str]] = None,
+    lookup_cache: Optional[IntegrationLookupCache] = None,
 ) -> Tuple[str, List[CandidatePR]]:
     """Audit pre-integrated commits on today_branch and replay verified ones onto staging_branch."""
     integration_ref = f"refs/remotes/origin/{today_branch}"
     fetch_release_branch_fn(lambda refspec: gh._git_remote(["fetch", "origin", refspec], cwd=tmpdir), lambda ref: gh._run(["git", "rev-parse", "--verify", ref], cwd=tmpdir), today_branch)
     base_resolver = _ReleaseBaseResolver(gh, tmpdir, today_branch, fetch_release_branch_fn)
-    lookup_cache = IntegrationLookupCache()
+    lookup_cache = lookup_cache if lookup_cache is not None else IntegrationLookupCache()
     raw_commit_shas, bridge_expanded = _collect_raw_integration_commits(gh, tmpdir, main_sha, today_branch, integration_ref, lookup_cache, base_resolver)
     mb_target = raw_commit_shas[0] if raw_commit_shas else integration_ref
     already_replayed_shas = _find_already_replayed_shas(
@@ -473,10 +460,9 @@ def audit_and_replay_integration_branch(
         raw_commit_shas=raw_commit_shas,
     )
     for sha in raw_commit_shas:
-        if sha not in already_replayed_shas and _is_clean_main_convergence_merge(
-            sha, repo_dir=tmpdir, main_sha=main_sha,
-        ):
+        if sha not in already_replayed_shas and _is_clean_main_convergence_merge(sha, repo_dir=tmpdir, main_sha=main_sha):
             already_replayed_shas.add(sha)
+    lookup_cache.record_already_replayed_shas(already_replayed_shas)
     get_pr_meta = lambda pr_num: lookup_cache.get_pr_metadata(pr_num, gh.get_pr_metadata_for_integration_audit)
     rate_limit_fn = lambda: json.loads(gh._run(["gh", "api", "rate_limit"]))
     resolve_pr_num = lambda s: lookup_cache.resolve_pr_number(
@@ -571,8 +557,9 @@ def audit_and_replay_integration_branch(
         ejected=ejected, partial_batch=partial_batch, batch_state=batch_state,
         has_candidate_prs=has_candidate_prs,
     )
-    resolve_tail_pr_num = lambda s: _resolve_tail_pr_num(
-        s, get_subject=get_subject, get_pr_meta=get_pr_meta, resolve_pr_num=resolve_pr_num,
+    resolve_tail_pr_num = build_tail_pr_resolver(
+        gh=gh, repo_dir=tmpdir, get_subject=get_subject, get_pr_meta=get_pr_meta,
+        resolve_pr_num=resolve_pr_num, lookup_cache=lookup_cache,
     )
 
     remaining_isolated: List[Dict[str, Any]] = []

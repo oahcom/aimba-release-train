@@ -616,8 +616,10 @@ class TestP0CrossBatchSupersedes(unittest.TestCase):
 
             self.assertFalse(batch_state.get("cap_starved"))
             self.assertEqual(replay_ej, [])
-            # Tail was already scanned by prepare_staging_attested_batch -> reused with 0 duplicate calls!
-            self.assertEqual(len(audit_calls), 1)
+            # Local attestor prefilter audits only attest_sha up front, then supersedes lazily audits sup_sha (0 duplicate SHAs).
+            all_audited = [sha for call in audit_calls for sha in call]
+            self.assertEqual(len(all_audited), len(set(all_audited)))
+            self.assertEqual(set(all_audited), {attest_sha, sup_sha})
             replayed_shas = [item["commit"]["sha"] for item in replayed]
             self.assertEqual(replayed_shas, [bare0, c1, attest_sha, sup_sha])
             self.assertEqual(set(batch_state.get("cap_deferred_commits") or []), {c2, c3})

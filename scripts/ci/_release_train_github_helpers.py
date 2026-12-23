@@ -2,10 +2,19 @@
 from __future__ import annotations
 
 import json
+import re
+import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from release_train_selection import BLOCKING_LABELS, CandidatePR
+try:
+    from scripts.ci.release_train_signal_guard import get_active_signal_guard, run_cancellable_subprocess
+except ImportError:  # pragma: no cover
+    from release_train_signal_guard import get_active_signal_guard, run_cancellable_subprocess  # type: ignore[no-redef]
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 
 def _extract_enabled_flag(prot: Dict[str, Any], key: str) -> Any:
@@ -208,3 +217,261 @@ def build_candidate_prs(
             closing_issues=closing_issues,
         ))
     return candidates
+
+
+_NONEMPTY_SUPERSEDES_COMMENTS_RE = re.compile(
+    r'"supersedes_commits"\s*:\s*\[\s*"[0-9a-fA-F]{7,40}"'
+)
+
+
+def _split_repo_owner_name(repo: str) -> Optional[Tuple[str, str]]:
+    parts = str(repo or "").strip().split("/")
+    if len(parts) != 2 or not (parts[0] and parts[1]):
+        return None
+    return parts[0], parts[1]
+
+
+def _normalize_unique_pr_numbers(pr_numbers: Sequence[int]) -> List[int]:
+    return list(dict.fromkeys(
+        int(n) for n in pr_numbers
+        if isinstance(n, int) and not isinstance(n, bool) and n > 0
+    ))
+
+
+def _run_graphql_chunk(
+    args: Sequence[str],
+    *,
+    run_proc: Optional[Callable[[Sequence[str], int], Any]] = None,
+    timeout: int = 30,
+) -> Tuple[int, str]:
+    try:
+        if run_proc is not None:
+            proc = run_proc(args, timeout)
+        else:
+            guard = get_active_signal_guard()
+            if guard is not None and subprocess.run is _ORIG_SUBPROCESS_RUN:
+                proc = run_cancellable_subprocess(list(args), timeout=timeout, guard=guard)
+            else:
+                proc = subprocess.run(
+                    list(args), capture_output=True, text=True, check=False, timeout=timeout,
+                )
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
+    return int(getattr(proc, "returncode", 1)), str(getattr(proc, "stdout", "") or "")
+
+
+def _all_errors_not_found(errors: Any) -> bool:
+    return (
+        isinstance(errors, list)
+        and bool(errors)
+        and all(isinstance(err, dict) and err.get("type") == "NOT_FOUND" for err in errors)
+    )
+
+
+def _parse_graphql_repo_data(rc: int, stdout: str) -> Optional[Dict[str, Any]]:
+    try:
+        payload = json.loads(stdout)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    errors = payload.get("errors")
+    if rc != 0 and not _all_errors_not_found(errors):
+        return None
+    if rc == 0 and errors and not _all_errors_not_found(errors):
+        return None
+    data = payload.get("data")
+    repo_node = data.get("repository") if isinstance(data, dict) else None
+    return repo_node if isinstance(repo_node, dict) else None
+
+
+def _run_chunks_parallel(
+    chunks: Sequence[List[int]],
+    worker: Callable[[List[int]], Dict[int, Any]],
+    max_workers: int,
+) -> Dict[int, Any]:
+    out: Dict[int, Any] = {}
+    if not chunks:
+        return out
+    if len(chunks) == 1 or max_workers <= 1:
+        for chunk in chunks:
+            try:
+                out.update(worker(chunk))
+            except Exception as exc:
+                print(
+                    f"[release-train] WARNING: batch GraphQL chunk failed ({type(exc).__name__}: {str(exc)[:240]}); falling back Fail-Closed",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+        return out
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(chunks))) as pool:
+        futs = [pool.submit(worker, chunk) for chunk in chunks]
+        for fut in futs:
+            try:
+                out.update(fut.result())
+            except Exception as exc:
+                print(
+                    f"[release-train] WARNING: batch GraphQL chunk failed ({type(exc).__name__}: {str(exc)[:240]}); falling back Fail-Closed",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+    return out
+
+
+def _parse_light_meta_node(node: Any) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    if node is None:
+        return True, None
+    if not isinstance(node, dict):
+        return False, None
+    if node.get("__typename") != "PullRequest":
+        return True, None
+    labels_conn = node.get("labels")
+    issues_conn = node.get("closingIssuesReferences")
+    if not (isinstance(labels_conn, dict) and isinstance(issues_conn, dict)):
+        return False, None
+    lbl_pi = labels_conn.get("pageInfo")
+    iss_pi = issues_conn.get("pageInfo")
+    if not (isinstance(lbl_pi, dict) and lbl_pi.get("hasNextPage") is False):
+        return False, None
+    if not (isinstance(iss_pi, dict) and iss_pi.get("hasNextPage") is False):
+        return False, None
+    lbl_nodes = labels_conn.get("nodes")
+    iss_nodes = issues_conn.get("nodes")
+    if not (isinstance(lbl_nodes, list) and isinstance(iss_nodes, list)):
+        return False, None
+    entry = dict(node)
+    entry.pop("__typename", None)
+    entry["labels"] = list(lbl_nodes)
+    entry["closingIssuesReferences"] = list(iss_nodes)
+    return True, entry
+
+
+def batch_fetch_tail_pr_light_meta(
+    repo: str,
+    pr_numbers: Sequence[int],
+    *,
+    batch_size: int = 50,
+    max_workers: int = 4,
+    run_proc: Optional[Callable[[Sequence[str], int], Any]] = None,
+) -> Dict[int, Optional[Dict[str, Any]]]:
+    """Batch-fetch lightweight PR metadata via GraphQL issueOrPullRequest (Fail-Closed)."""
+    split = _split_repo_owner_name(repo)
+    nums = _normalize_unique_pr_numbers(pr_numbers)
+    if split is None or not nums:
+        return {}
+    owner, name = split
+    step = max(1, int(batch_size))
+    chunks = [nums[i:i + step] for i in range(0, len(nums), step)]
+
+    def _fetch_chunk(chunk: List[int]) -> Dict[int, Optional[Dict[str, Any]]]:
+        fields = " ".join(
+            f"p{idx}: issueOrPullRequest(number: {pn}) {{ __typename ... on PullRequest {{ "
+            f"number title body state mergedAt createdAt headRefOid mergeCommit {{ oid }} "
+            f"labels(first: 30) {{ pageInfo {{ hasNextPage }} nodes {{ name }} }} "
+            f"closingIssuesReferences(first: 50) {{ pageInfo {{ hasNextPage }} "
+            f"nodes {{ number url repository {{ nameWithOwner }} }} }} }} }}"
+            for idx, pn in enumerate(chunk)
+        )
+        query = f"query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {fields} }} }}"
+        rc, stdout = _run_graphql_chunk(
+            ["gh", "api", "graphql", "-f", f"owner={owner}", "-f", f"name={name}", "-f", f"query={query}"],
+            run_proc=run_proc,
+        )
+        repo_node = _parse_graphql_repo_data(rc, stdout)
+        if repo_node is None:
+            return {}
+        chunk_out: Dict[int, Optional[Dict[str, Any]]] = {}
+        for idx, pn in enumerate(chunk):
+            alias = f"p{idx}"
+            if alias not in repo_node:
+                continue
+            ok, parsed = _parse_light_meta_node(repo_node[alias])
+            if ok:
+                chunk_out[pn] = parsed
+        return chunk_out
+
+    return _run_chunks_parallel(chunks, _fetch_chunk, max_workers)
+
+
+def _parse_comment_conn_node(node: Any, page_flag: str) -> Tuple[bool, Tuple[str, ...], bool]:
+    if node is None:
+        return True, (), False
+    if not isinstance(node, dict):
+        return False, (), True
+    if node.get("__typename") != "PullRequest":
+        return True, (), False
+    conn = node.get("comments")
+    if not isinstance(conn, dict):
+        return False, (), True
+    pi = conn.get("pageInfo")
+    nodes = conn.get("nodes")
+    if not (isinstance(pi, dict) and isinstance(nodes, list)):
+        return False, (), True
+    has_more = pi.get(page_flag) is not False
+    bodies = tuple(str(c.get("body") or "") for c in nodes if isinstance(c, dict))
+    return True, bodies, has_more
+
+
+def _bodies_have_supersedes_commits(bodies: Sequence[str]) -> bool:
+    return any(_NONEMPTY_SUPERSEDES_COMMENTS_RE.search(body) is not None for body in bodies)
+
+
+def batch_fetch_tail_pr_comments(
+    repo: str,
+    pr_numbers: Sequence[int],
+    *,
+    batch_size: int = 30,
+    max_workers: int = 4,
+    run_proc: Optional[Callable[[Sequence[str], int], Any]] = None,
+) -> Dict[int, Tuple[Tuple[str, ...], bool]]:
+    """Batch-fetch PR comments in 2 passes (last: 30, then first: 100 if truncated; Fail-Closed)."""
+    split = _split_repo_owner_name(repo)
+    nums = _normalize_unique_pr_numbers(pr_numbers)
+    if split is None or not nums:
+        return {}
+    owner, name = split
+    step = max(1, int(batch_size))
+
+    def _run_pass(target_nums: List[int], selector: str, page_flag: str) -> Dict[int, Tuple[Tuple[str, ...], bool]]:
+        chunks = [target_nums[i:i + step] for i in range(0, len(target_nums), step)]
+
+        def _fetch_chunk(chunk: List[int]) -> Dict[int, Tuple[Tuple[str, ...], bool]]:
+            fields = " ".join(
+                f"p{idx}: issueOrPullRequest(number: {pn}) {{ __typename ... on PullRequest {{ "
+                f"comments({selector}) {{ pageInfo {{ {page_flag} }} nodes {{ body }} }} }} }}"
+                for idx, pn in enumerate(chunk)
+            )
+            query = f"query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {fields} }} }}"
+            rc, stdout = _run_graphql_chunk(
+                ["gh", "api", "graphql", "-f", f"owner={owner}", "-f", f"name={name}", "-f", f"query={query}"],
+                run_proc=run_proc,
+            )
+            repo_node = _parse_graphql_repo_data(rc, stdout)
+            if repo_node is None:
+                return {}
+            chunk_out: Dict[int, Tuple[Tuple[str, ...], bool]] = {}
+            for idx, pn in enumerate(chunk):
+                alias = f"p{idx}"
+                if alias not in repo_node:
+                    continue
+                ok, bodies, has_more = _parse_comment_conn_node(repo_node[alias], page_flag)
+                if ok:
+                    chunk_out[pn] = (bodies, has_more)
+            return chunk_out
+
+        return _run_chunks_parallel(chunks, _fetch_chunk, max_workers)
+
+    pass1 = _run_pass(nums, "last: 30", "hasPreviousPage")
+    need_pass2 = [
+        pn for pn, (bodies, has_prev) in pass1.items()
+        if has_prev and not _bodies_have_supersedes_commits(bodies)
+    ]
+    if not need_pass2:
+        return pass1
+    pass2 = _run_pass(need_pass2, "first: 100", "hasNextPage")
+    for pn, (p2_bodies, has_next) in pass2.items():
+        p1_bodies, _ = pass1[pn]
+        pass1[pn] = (tuple(dict.fromkeys((*p2_bodies, *p1_bodies))), has_next)
+    return pass1

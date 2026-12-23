@@ -14,7 +14,8 @@ if _CI_DIR not in sys.path:
 sys.modules.setdefault("_release_train_issue_bundle", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci._release_train_issue_bundle", sys.modules[__name__])
 
-from release_train_common import is_positive_int
+from _release_train_combine_commit import is_supersedes_disallowed
+from release_train_common import PR_SUBJECT_SUFFIX_RE, is_positive_int, read_local_commit_messages
 from release_train_issue_binding import (
     _FENCE_OPEN_RE,
     _INLINE_CODE_RE,
@@ -121,12 +122,196 @@ def extract_pr_issue_bundle_keys(
     return tuple(sorted(issues)), None
 
 
+def _meta_matches_commit_sha(meta: Any, norm_sha: str) -> bool:
+    if not (norm_sha and isinstance(meta, Mapping)):
+        return False
+    mc = meta.get("mergeCommit")
+    mc_oid = _norm_sha(mc.get("oid")) if isinstance(mc, Mapping) else ""
+    return norm_sha in (mc_oid, _norm_sha(meta.get("headRefOid")))
+
+
+def _resolve_tail_pr_num(
+    sha: str,
+    *,
+    get_subject: Callable[[str], str],
+    get_pr_meta: Callable[[int], Any],
+    resolve_pr_num: Callable[[str], Optional[int]],
+) -> Optional[int]:
+    """Resolve tail commit PR number; trust subject (#NNN) only when PR metadata matches sha."""
+    norm_sha = _norm_sha(sha)
+    match = PR_SUBJECT_SUFFIX_RE.search(str(get_subject(sha) or ""))
+    if match is not None:
+        cand_pr = int(match.group(1))
+        try:
+            meta = get_pr_meta(cand_pr)
+        except Exception:
+            meta = None
+        if _meta_matches_commit_sha(meta, norm_sha):
+            return cand_pr
+    return resolve_pr_num(sha)
+
+
+def _batch_fetch_tail_light_meta_for_shas(
+    shas: Sequence[str],
+    *,
+    gh: Any,
+    repo_dir: Optional[str],
+    get_subject: Callable[[str], str],
+    lookup_cache: Optional[Any],
+) -> Tuple[Dict[str, int], Dict[int, Optional[Dict[str, Any]]]]:
+    subjects = read_local_commit_messages(repo_dir, shas, subjects_only=True)
+    if not subjects:
+        subjects = {_norm_sha(s): str(get_subject(s) or "") for s in shas if _norm_sha(s)}
+    sha_to_pr: Dict[str, int] = {}
+    for sha in shas:
+        norm = _norm_sha(sha)
+        match = PR_SUBJECT_SUFFIX_RE.search(subjects.get(norm, ""))
+        if norm and match is not None:
+            sha_to_pr[norm] = int(match.group(1))
+    pr_nums = list(dict.fromkeys(sha_to_pr.values()))
+    if not pr_nums:
+        return sha_to_pr, {}
+    fetcher = gh.batch_fetch_tail_pr_light_meta
+    if lookup_cache is not None and callable(getattr(lookup_cache, "prefetch_tail_light_meta", None)):
+        light_meta = lookup_cache.prefetch_tail_light_meta(pr_nums, fetcher)
+    else:
+        light_meta = fetcher(pr_nums)
+    return sha_to_pr, light_meta if isinstance(light_meta, Mapping) else {}
+
+
+def _is_meta_post_supersedes_cutoff(meta: Mapping[str, Any]) -> bool:
+    raw_ts = str(meta.get("mergedAt") or meta.get("createdAt") or "").strip()
+    if not raw_ts:
+        return False
+    disallowed, _reason = is_supersedes_disallowed(raw_ts)
+    return disallowed
+
+
+def _classify_supersedes_candidates(
+    later_shas: Sequence[str],
+    needle: str,
+    sha_to_pr: Mapping[str, int],
+    light_meta: Mapping[int, Optional[Dict[str, Any]]],
+) -> Tuple[set[str], List[Tuple[str, int]]]:
+    keep: set[str] = set()
+    need_comments: List[Tuple[str, int]] = []
+    for sha in later_shas:
+        norm = _norm_sha(sha)
+        pr_num = sha_to_pr.get(norm)
+        meta = light_meta.get(pr_num) if pr_num is not None else None
+        if pr_num is None or pr_num not in light_meta or not _meta_matches_commit_sha(meta, norm):
+            keep.add(norm)
+            continue
+        assert isinstance(meta, Mapping)
+        if _is_meta_post_supersedes_cutoff(meta):
+            continue
+        if needle in str(meta.get("body") or "").lower():
+            keep.add(norm)
+            continue
+        need_comments.append((norm, pr_num))
+    return keep, need_comments
+
+
+def build_tail_pr_resolver(
+    *,
+    gh: Any,
+    repo_dir: Optional[str],
+    get_subject: Callable[[str], str],
+    get_pr_meta: Callable[[int], Any],
+    resolve_pr_num: Callable[[str], Optional[int]],
+    lookup_cache: Optional[Any] = None,
+) -> Callable[[str], Optional[int]]:
+    """Build tail PR resolver with optional Fail-Closed batched GraphQL prefetch/prefilter hooks."""
+    def _resolve(sha: str) -> Optional[int]:
+        return _resolve_tail_pr_num(
+            sha, get_subject=get_subject, get_pr_meta=get_pr_meta, resolve_pr_num=resolve_pr_num,
+        )
+
+    if not callable(getattr(gh, "batch_fetch_tail_pr_light_meta", None)):
+        return _resolve
+
+    def _prefetch_tail_light_meta(shas: Sequence[str]) -> Dict[str, Tuple[int, Dict[str, Any]]]:
+        sha_to_pr, light_meta = _batch_fetch_tail_light_meta_for_shas(
+            shas, gh=gh, repo_dir=repo_dir, get_subject=get_subject, lookup_cache=lookup_cache,
+        )
+        verified: Dict[str, Tuple[int, Dict[str, Any]]] = {}
+        for norm, pr_num in sha_to_pr.items():
+            meta = light_meta.get(pr_num)
+            if _meta_matches_commit_sha(meta, norm) and isinstance(meta, dict):
+                verified[norm] = (pr_num, meta)
+        return verified
+
+    def _prefilter_supersedes(later_shas: Sequence[str], target_sha: str) -> List[str]:
+        norm_target = _norm_sha(target_sha)
+        if len(norm_target) < 7 or not later_shas:
+            return list(later_shas)
+        needle = norm_target[:7]
+        sha_to_pr, light_meta = _batch_fetch_tail_light_meta_for_shas(
+            later_shas, gh=gh, repo_dir=repo_dir, get_subject=get_subject, lookup_cache=lookup_cache,
+        )
+        keep, need_comments = _classify_supersedes_candidates(later_shas, needle, sha_to_pr, light_meta)
+        if need_comments:
+            comment_fetcher = getattr(gh, "batch_fetch_tail_pr_comments", None)
+            if not callable(comment_fetcher):
+                keep.update(norm for norm, _ in need_comments)
+            else:
+                prs = list(dict.fromkeys(pr_num for _, pr_num in need_comments))
+                if lookup_cache is not None and callable(getattr(lookup_cache, "prefetch_tail_sup_comments", None)):
+                    comments_by_pr = lookup_cache.prefetch_tail_sup_comments(prs, comment_fetcher)
+                else:
+                    comments_by_pr = comment_fetcher(prs)
+                for norm, pr_num in need_comments:
+                    entry = comments_by_pr.get(pr_num) if isinstance(comments_by_pr, Mapping) else None
+                    if entry is None or entry[1] or any(needle in b.lower() for b in entry[0]):
+                        keep.add(norm)
+        return [sha for sha in later_shas if _norm_sha(sha) in keep]
+
+    setattr(_resolve, "prefetch_tail_light_meta", _prefetch_tail_light_meta)
+    setattr(_resolve, "prefilter_supersedes", _prefilter_supersedes)
+    return _resolve
+
+
+def _resolve_tail_issue_entry(
+    sha: str,
+    *,
+    prefetched: Mapping[str, Tuple[int, Any]],
+    resolve_pr_num: Callable[[str], Optional[int]],
+    get_pr_meta: Callable[[int], Any],
+    target_repo: str,
+) -> Tuple[Optional[frozenset[int]], bool]:
+    norm = _norm_sha(sha)
+    if norm in prefetched:
+        pr_num, meta = prefetched[norm]
+        keys, err = extract_pr_issue_bundle_keys({"pr_number": int(pr_num), "pr_meta": meta}, meta, target_repo)
+        if err is not None:
+            return None, True
+        return (frozenset(keys) if keys else None), False
+    try:
+        pr_num_opt = resolve_pr_num(sha)
+    except Exception:
+        return None, True
+    if pr_num_opt is None:
+        return None, False
+    if not is_positive_int(pr_num_opt):
+        return None, True
+    try:
+        meta = get_pr_meta(int(pr_num_opt))
+    except Exception:
+        return None, True
+    keys, err = extract_pr_issue_bundle_keys({"pr_number": int(pr_num_opt), "pr_meta": meta}, meta, target_repo)
+    if err is not None:
+        return None, True
+    return (frozenset(keys) if keys else None), False
+
+
 def find_tail_same_issue_shas(
     verified_items: Sequence[Mapping[str, Any]],
     tail_shas: Sequence[str],
     resolve_pr_num: Optional[Callable[[str], Optional[int]]],
     get_pr_meta: Optional[Callable[[int], Any]],
     repo_name: str,
+    *,
+    tail_meta_prefetcher: Optional[Callable[[Sequence[str]], Mapping[str, Tuple[int, Any]]]] = None,
 ) -> Tuple[List[str], set[int]]:
     """Transitively scan tail_shas for same-issue siblings; return (matched_shas, blocked_issues)."""
     target_repo = str(repo_name or "").strip()
@@ -140,30 +325,26 @@ def find_tail_same_issue_shas(
         return [], set()
     if resolve_pr_num is None or get_pr_meta is None:
         return [], set(seed_issues)
+    prefetcher = tail_meta_prefetcher or getattr(resolve_pr_num, "prefetch_tail_light_meta", None)
+    prefetched: Mapping[str, Tuple[int, Any]] = {}
+    if callable(prefetcher):
+        try:
+            raw_prefetched = prefetcher(tail_shas)
+            if isinstance(raw_prefetched, Mapping):
+                prefetched = raw_prefetched
+        except Exception:
+            prefetched = {}
     tail_entries: List[Tuple[str, frozenset[int]]] = []
     blocked_issues: set[int] = set()
     for sha in tail_shas:
-        try:
-            pr_num = resolve_pr_num(sha)
-        except Exception:
+        keys_opt, had_error = _resolve_tail_issue_entry(
+            sha, prefetched=prefetched, resolve_pr_num=resolve_pr_num,
+            get_pr_meta=get_pr_meta, target_repo=target_repo,
+        )
+        if had_error:
             blocked_issues.update(seed_issues)
-            continue
-        if pr_num is None:
-            continue
-        if not is_positive_int(pr_num):
-            blocked_issues.update(seed_issues)
-            continue
-        try:
-            meta = get_pr_meta(int(pr_num))
-        except Exception:
-            blocked_issues.update(seed_issues)
-            continue
-        keys, err = extract_pr_issue_bundle_keys({"pr_number": int(pr_num), "pr_meta": meta}, meta, target_repo)
-        if err is not None:
-            blocked_issues.update(seed_issues)
-            continue
-        if keys:
-            tail_entries.append((sha, frozenset(keys)))
+        elif keys_opt:
+            tail_entries.append((sha, keys_opt))
     active_issues = set(seed_issues)
     matched: set[str] = set()
     while True:
@@ -178,6 +359,147 @@ def find_tail_same_issue_shas(
     if blocked_issues:
         blocked_issues.update(active_issues)
     return [sha for sha in tail_shas if sha in matched], blocked_issues
+
+
+def _match_tail_attestors_via_pr_meta(
+    target_prs: Collection[int],
+    unseen_tail: Sequence[str],
+    get_pr_meta: Optional[Callable[[int], Any]],
+) -> Tuple[set[str], set[int], bool]:
+    """Match missing attestor PRs directly against unseen_tail via mergeCommit/headRefOid."""
+    if not (get_pr_meta and target_prs and unseen_tail):
+        return set(), set(target_prs), False
+    unseen_norms = {_norm_sha(s) for s in unseen_tail if _norm_sha(s)}
+    matched_norms: set[str] = set()
+    unresolved: set[int] = set()
+    meta_error = False
+    for pr_num in sorted(target_prs):
+        try:
+            meta = get_pr_meta(pr_num)
+        except Exception:
+            meta_error = True
+            unresolved.add(pr_num)
+            continue
+        if not isinstance(meta, Mapping):
+            unresolved.add(pr_num)
+            continue
+        mc = meta.get("mergeCommit")
+        cand_shas = {
+            _norm_sha(mc.get("oid")) if isinstance(mc, Mapping) else "",
+            _norm_sha(meta.get("headRefOid")),
+        }
+        hits = {s for s in cand_shas if s and s in unseen_norms}
+        if hits:
+            matched_norms.update(hits)
+        else:
+            unresolved.add(pr_num)
+    return matched_norms, unresolved, meta_error
+
+
+def _pr_meta_confirms_merge_commit(
+    get_pr_meta: Optional[Callable[[int], Any]],
+    pr_num: int,
+    norm_sha: str,
+) -> bool:
+    if not (callable(get_pr_meta) and norm_sha):
+        return False
+    try:
+        meta = get_pr_meta(pr_num)
+    except Exception:
+        return False
+    if not isinstance(meta, Mapping):
+        return False
+    mc = meta.get("mergeCommit")
+    return isinstance(mc, Mapping) and _norm_sha(mc.get("oid")) == norm_sha
+
+
+def find_tail_attestor_shas(
+    missing_attestor_prs: Collection[int],
+    unseen_tail: Sequence[str],
+    *,
+    repo_dir: Optional[str] = None,
+    resolve_pr_num: Optional[Callable[[str], Optional[int]]] = None,
+    get_pr_meta: Optional[Callable[[int], Any]] = None,
+) -> Optional[List[str]]:
+    """Resolve only unseen_tail commits whose PR number matches missing_attestor_prs.
+
+    Prefers exact PR metadata SHA matching (mergeCommit.oid / headRefOid) before falling back
+    to local git subject parsing and ``resolve_pr_num``. Returns ``None`` when unresolved PRs
+    cannot be classified or PR metadata lookup fails so the caller falls back to full tail auditing.
+    """
+    target_prs = {int(n) for n in missing_attestor_prs if is_positive_int(n)}
+    if not (target_prs and unseen_tail):
+        return []
+    matched_norms, unresolved_prs, meta_error = _match_tail_attestors_via_pr_meta(
+        target_prs, unseen_tail, get_pr_meta,
+    )
+    if meta_error:
+        return None
+    if not unresolved_prs:
+        return [sha for sha in unseen_tail if _norm_sha(sha) in matched_norms]
+    subjects = read_local_commit_messages(repo_dir, unseen_tail, subjects_only=True)
+    if not subjects and resolve_pr_num is None:
+        return None
+    matched: List[str] = []
+    for sha in unseen_tail:
+        norm = _norm_sha(sha)
+        if norm in matched_norms:
+            matched.append(sha)
+            continue
+        subj = subjects.get(norm)
+        if subj is not None:
+            m = PR_SUBJECT_SUFFIX_RE.search(subj)
+            if m is not None:
+                cand_pr = int(m.group(1))
+                if cand_pr in unresolved_prs:
+                    matched.append(sha)
+                    continue
+                if _pr_meta_confirms_merge_commit(get_pr_meta, cand_pr, norm):
+                    continue
+        if resolve_pr_num is None:
+            matched.append(sha)
+            continue
+        try:
+            pr_num = resolve_pr_num(sha)
+        except Exception:
+            matched.append(sha)
+            continue
+        if is_positive_int(pr_num) and int(pr_num) in unresolved_prs:
+            matched.append(sha)
+    return matched
+
+
+def resolve_missing_tail_attestors(
+    bundled: Sequence[Mapping[str, Any]],
+    extra_verified: Sequence[Mapping[str, Any]],
+    unseen_tail: Sequence[str],
+    *,
+    repo_dir: Optional[str] = None,
+    resolve_pr_num: Optional[Callable[[str], Optional[int]]] = None,
+    get_pr_meta: Optional[Callable[[int], Any]] = None,
+) -> Tuple[List[str], List[str]]:
+    """Return ``(audit_targets, rem_tail)`` for missing ``attested_by_pr`` commits in ``unseen_tail``."""
+    known_prs = {
+        int(it["pr_number"])
+        for it in (*bundled, *extra_verified)
+        if is_positive_int(it.get("pr_number"))
+    }
+    missing_attestors = {
+        int(it["attested_by_pr"])
+        for it in bundled
+        if is_positive_int(it.get("attested_by_pr")) and int(it["attested_by_pr"]) not in known_prs
+    }
+    if not (missing_attestors and unseen_tail):
+        return [], []
+    target_shas = find_tail_attestor_shas(
+        missing_attestors, unseen_tail, repo_dir=repo_dir, resolve_pr_num=resolve_pr_num, get_pr_meta=get_pr_meta,
+    )
+    audit_targets = list(unseen_tail) if target_shas is None else target_shas
+    if not audit_targets:
+        return [], []
+    target_set = {_norm_sha(s) for s in audit_targets}
+    rem_tail = [s for s in unseen_tail if _norm_sha(s) not in target_set]
+    return audit_targets, rem_tail
 
 
 def build_unified_atomic_units(
