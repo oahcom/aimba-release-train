@@ -51,12 +51,12 @@ except ImportError:  # pragma: no cover
 
 try:
     from scripts.ci._release_train_integrated_conflict_guard import invoke_eject_replay_failures
-    from scripts.ci._release_train_integration_sync import _resolve_partial_batch_convergence_ref, bind_staging_init_kwargs, merge_replay_cap_deferred
+    from scripts.ci._release_train_integration_sync import _resolve_partial_batch_convergence_ref, _update_top_up_batch_state, bind_staging_init_kwargs, merge_replay_cap_deferred, refill_cap_deferred_window
     from scripts.ci._release_train_git_probes import run_replay_git
     from scripts.ci._release_train_tree_prefix_skip import _compute_verbatim_patch_id, _find_tree_equivalent_squash_prefix_shas
 except ImportError:  # pragma: no cover
     from _release_train_integrated_conflict_guard import invoke_eject_replay_failures  # type: ignore[no-redef]
-    from _release_train_integration_sync import _resolve_partial_batch_convergence_ref, bind_staging_init_kwargs, merge_replay_cap_deferred  # type: ignore[no-redef]
+    from _release_train_integration_sync import _resolve_partial_batch_convergence_ref, _update_top_up_batch_state, bind_staging_init_kwargs, merge_replay_cap_deferred, refill_cap_deferred_window  # type: ignore[no-redef]
     from _release_train_git_probes import run_replay_git  # type: ignore[no-redef]
     from _release_train_tree_prefix_skip import _compute_verbatim_patch_id, _find_tree_equivalent_squash_prefix_shas  # type: ignore[no-redef]
 try:
@@ -683,22 +683,6 @@ def _record_top_up_unverified(
     return True
 
 
-def _update_top_up_batch_state(
-    batch_state: Optional[Dict[str, Any]],
-    *,
-    replayed_count: int,
-    has_remaining: bool,
-    has_isolated: bool,
-) -> None:
-    if batch_state is None:
-        return
-    batch_state["selected_commits"] = replayed_count
-    if has_remaining or has_isolated:
-        batch_state["partial_batch"] = True
-    if has_isolated:
-        batch_state["has_isolated_commits"] = True
-
-
 def _top_up_replayed_slots(
     gh: Any,
     tmpdir: str,
@@ -962,6 +946,13 @@ def _initialize_and_top_up_staging_branch(
         initialize_staging_branch_fn, run_git, init_kwargs,
         expected_units=expected_units, landed_shas=landed_shas if "landed_shas_out" in init_kwargs else None,
         original_verified=verified_integrated,
+    )
+    integration_base_sha, replayed_integrated, replay_ejections, verified_integrated = refill_cap_deferred_window(
+        staging_branch, main_sha, integration_base_sha, verified_integrated, cap_deferred_items, cap_deferred,
+        replayed_integrated, replay_ejections, replay_cap_deferred, landed_shas, expected_units,
+        effective_max=effective_max, effective_convergence_ref=effective_convergence_ref,
+        initialize_staging_branch_fn=initialize_staging_branch_fn, run_git=run_git,
+        init_kwargs=init_kwargs, tail_supersedes_provider=tail_supersedes_provider, batch_state=batch_state,
     )
     _log_staging_batch_summary(batch_state, prepared_before_truncation, verified_integrated, cap_deferred, replayed_before_rb, replayed_integrated, replay_ejections, landed_shas, configured_max=effective_max, replay_max=replay_max)
     topped_up = False

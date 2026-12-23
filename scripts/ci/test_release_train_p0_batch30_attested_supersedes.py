@@ -323,9 +323,10 @@ class TestP0Batch30AttestedPairStarvation(unittest.TestCase):
                 eject_replay_failures_fn=lambda *_a, **_kw: None,
             )
 
-            self.assertEqual(replayed, [])
-            self.assertEqual(base_sha, main_sha)
+            # (bare0, attest_sha) rolls back atomically; independent cap-deferred c1 (#4001) refills cleanly.
+            self.assertEqual([it["commit"]["sha"] for it in replayed], [c1])
             self.assertNotIn("bare0.txt", _tree_files(repo, base_sha))
+            self.assertIn("c1.txt", _tree_files(repo, base_sha))
             ej_shas = {e.get("commit") for e in replay_ej}
             self.assertIn(attest_sha, ej_shas)
             self.assertIn(bare0, ej_shas)

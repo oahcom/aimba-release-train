@@ -208,9 +208,11 @@ class TestPR371BlindReviewFixes(unittest.TestCase):
                 eject_replay_failures_fn=lambda *_a, **_kw: None,
             )
             # c2 was cap_deferred, c0 conflicted -> top-up must NOT jump over c2 to audit c3
-            self.assertEqual(batch_state.get("cap_deferred_commits"), [c2])
+            # With in-order cap_deferred window refill, c2 refills the freed slot cleanly
+            # while unaudited tail commit c3 is still never audited out of order.
+            self.assertEqual(batch_state.get("cap_deferred_commits"), [])
             self.assertEqual(audit_calls, [])
-            self.assertEqual([x["pr_number"] for x in replayed], [402])
+            self.assertEqual([x["pr_number"] for x in replayed], [402, 403])
             self.assertTrue(any(e.get("number") == 401 for e in replay_ej))
 
 

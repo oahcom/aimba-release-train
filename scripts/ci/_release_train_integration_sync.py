@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 import inspect
+import os
 from pathlib import Path
 import re
 import sys
@@ -578,3 +579,283 @@ def eject_replay_failures(
             eject_message=f"Failed Phase 0 replay on {today_branch}: {raw_reason}",
             escalation_threshold=escalation_threshold,
         )
+
+
+MAX_CAP_DEFERRED_REFILL_ROUNDS_ENV_VAR = "AIMBA_MAX_CAP_DEFERRED_REFILL_ROUNDS"
+DEFAULT_MAX_CAP_DEFERRED_REFILL_ROUNDS = 8
+MAX_CAP_DEFERRED_REFILL_ROUNDS_LIMIT = 64
+
+
+def resolve_max_cap_deferred_refill_rounds() -> int:
+    """Resolve bounded cap-deferred window refill rounds from env (fail-closed on invalid values)."""
+    raw = (os.environ.get(MAX_CAP_DEFERRED_REFILL_ROUNDS_ENV_VAR) or "").strip()
+    if not raw:
+        return DEFAULT_MAX_CAP_DEFERRED_REFILL_ROUNDS
+    if not raw.isascii() or not raw.isdigit():
+        raise ValueError(
+            f"{MAX_CAP_DEFERRED_REFILL_ROUNDS_ENV_VAR} must be a non-negative integer, got {raw!r}"
+        )
+    parsed = int(raw)
+    if parsed > MAX_CAP_DEFERRED_REFILL_ROUNDS_LIMIT:
+        raise ValueError(
+            f"{MAX_CAP_DEFERRED_REFILL_ROUNDS_ENV_VAR} must be in "
+            f"[0, {MAX_CAP_DEFERRED_REFILL_ROUNDS_LIMIT}], got {parsed}"
+        )
+    return parsed
+
+
+def _raw_item_sha(item: Mapping[str, Any]) -> str:
+    commit = item.get("commit") if isinstance(item, Mapping) else None
+    return str(commit.get("sha") or "").strip() if isinstance(commit, Mapping) else ""
+
+
+def _extend_ejections_unique(dst: List[Dict[str, Any]], new_items: Sequence[Dict[str, Any]]) -> None:
+    seen = {
+        str(e.get("commit") or "").strip().lower()
+        for e in dst
+        if isinstance(e, Mapping) and str(e.get("commit") or "").strip()
+    }
+    for entry in new_items:
+        sha = str(entry.get("commit") or "").strip().lower() if isinstance(entry, Mapping) else ""
+        if sha and sha in seen:
+            continue
+        if sha:
+            seen.add(sha)
+        dst.append(entry)
+
+
+def select_next_cap_deferred_window(
+    remaining_items: Sequence[Dict[str, Any]],
+    already_replayed: Sequence[Dict[str, Any]],
+    *,
+    effective_max: int,
+    hard_cap: int,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Pack the next whole atomic units from remaining cap-deferred items without exceeding batch caps."""
+    from _release_train_batch_floor import bill_unit_issue_quota, group_atomic_issue_unit_indices
+
+    items = list(remaining_items)
+    if effective_max <= 0 or not items or len(already_replayed) >= hard_cap:
+        return [], items
+    seen_issue_ids: set[str] = set()
+    used_quota = sum(
+        bill_unit_issue_quota([already_replayed[i] for i in grp], seen_issue_ids)
+        for grp in group_atomic_issue_unit_indices(already_replayed)
+    )
+    if used_quota >= effective_max:
+        return [], items
+    used_commits = len(already_replayed)
+    kept_indices: set[int] = set()
+    for unit in group_atomic_issue_unit_indices(items):
+        if used_commits + len(kept_indices) + len(unit) > hard_cap:
+            break
+        probe_issue_ids = set(seen_issue_ids)
+        unit_cost = bill_unit_issue_quota([items[idx] for idx in unit], probe_issue_ids)
+        if unit_cost > 0 and used_quota + unit_cost > effective_max:
+            if used_commits > 0 or kept_indices or not probe_issue_ids:
+                break
+        kept_indices.update(unit)
+        seen_issue_ids = probe_issue_ids
+        used_quota += unit_cost
+    next_window = [items[i] for i in range(len(items)) if i in kept_indices]
+    still_deferred = [items[i] for i in range(len(items)) if i not in kept_indices]
+    return next_window, still_deferred
+
+
+def _replay_cap_deferred_wave(
+    staging_branch: str,
+    main_sha: str,
+    integration_base_sha: str,
+    next_window: Sequence[Dict[str, Any]],
+    replayed_integrated: List[Dict[str, Any]],
+    replay_ejections: List[Dict[str, Any]],
+    landed_shas: set[str],
+    *,
+    wave_replay_max: int,
+    effective_convergence_ref: str,
+    initialize_staging_branch_fn: Callable[..., Any],
+    run_git: Callable[[Sequence[str]], Any],
+    init_kwargs: Mapping[str, Any],
+    tail_supersedes_provider: Callable[[str], Sequence[Mapping[str, Any]]],
+) -> Tuple[str, List[Dict[str, Any]], List[str]]:
+    """Replay one cap-deferred refill wave onto staging_branch."""
+    wave_landed: set[str] = set()
+    wave_cap_deferred: List[str] = []
+    if not replayed_integrated:
+        wave_kwargs: Dict[str, Any] = {**init_kwargs, "integration_ref": None, "has_unverified": True}
+        if "max_replayed" in wave_kwargs:
+            wave_kwargs["max_replayed"] = wave_replay_max
+        if "landed_shas_out" in wave_kwargs:
+            wave_kwargs["landed_shas_out"] = wave_landed
+        if "cap_deferred_out" in wave_kwargs:
+            wave_kwargs["cap_deferred_out"] = wave_cap_deferred
+        wave_base, wave_replayed, wave_ejections = initialize_staging_branch_fn(
+            staging_branch, main_sha, next_window, run_git, **wave_kwargs,
+        )
+        landed_shas.update(wave_landed)
+        _extend_ejections_unique(replay_ejections, wave_ejections)
+        return wave_base, list(wave_replayed), wave_cap_deferred
+    wave_replayed, wave_ejections = replay_verified_commits(
+        next_window,
+        run_git,
+        convergence_ref=effective_convergence_ref,
+        max_replayed=wave_replay_max,
+        landed_shas_out=wave_landed,
+        external_later_items_fn=tail_supersedes_provider,
+        cap_deferred_out=wave_cap_deferred,
+        commit_order=init_kwargs.get("commit_order"),
+    )
+    landed_shas.update(wave_landed)
+    _extend_ejections_unique(replay_ejections, wave_ejections)
+    if wave_replayed:
+        replayed_integrated.extend(wave_replayed)
+        head = run_git(["rev-parse", "HEAD"])
+        if getattr(head, "returncode", 1) != 0:
+            raise RuntimeError("Could not resolve staging HEAD after cap-deferred window refill")
+        integration_base_sha = str(head.stdout).strip()
+    return integration_base_sha, replayed_integrated, wave_cap_deferred
+
+
+def _filter_unhandled_deferred(
+    remaining_items: Sequence[Dict[str, Any]],
+    replayed_integrated: Sequence[Mapping[str, Any]],
+    replay_ejections: Sequence[Mapping[str, Any]],
+    landed_shas: set[str],
+) -> List[Dict[str, Any]]:
+    handled = {
+        _raw_item_sha(it).lower() for it in replayed_integrated if _raw_item_sha(it)
+    } | {
+        str(e.get("commit") or "").strip().lower() for e in replay_ejections if isinstance(e, Mapping) and e.get("commit")
+    } | {
+        str(s).strip().lower() for s in landed_shas if s
+    }
+    return [it for it in remaining_items if _raw_item_sha(it).lower() not in handled]
+
+
+def _finalize_cap_deferred_refill(
+    remaining_items: Sequence[Dict[str, Any]],
+    cap_deferred: List[str],
+    attempt_verified: Sequence[Dict[str, Any]],
+    replayed_integrated: Sequence[Dict[str, Any]],
+    replay_ejections: Sequence[Dict[str, Any]],
+    batch_state: Optional[Dict[str, Any]],
+    *,
+    rounds_run: int,
+    max_rounds: int,
+) -> None:
+    cap_deferred[:] = [sha for it in remaining_items if (sha := _raw_item_sha(it))]
+    if batch_state is not None:
+        batch_state["selected_commits"] = len(attempt_verified)
+        batch_state["cap_deferred_commits"] = list(cap_deferred)
+        batch_state["cap_deferred_refill_rounds"] = rounds_run
+    print(
+        f"[release-train] event=cap_deferred_window_refill rounds={rounds_run} max_rounds={max_rounds} "
+        f"replayed={len(replayed_integrated)} remaining_cap_deferred={len(cap_deferred)} "
+        f"replay_ejections={len(replay_ejections)}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def refill_cap_deferred_window(
+    staging_branch: str,
+    main_sha: str,
+    integration_base_sha: str,
+    verified_integrated: List[Dict[str, Any]],
+    cap_deferred_items: Sequence[Dict[str, Any]],
+    cap_deferred: List[str],
+    replayed_integrated: List[Dict[str, Any]],
+    replay_ejections: List[Dict[str, Any]],
+    replay_cap_deferred: List[str],
+    landed_shas: set[str],
+    expected_units: Dict[str, frozenset[str]],
+    *,
+    effective_max: int,
+    effective_convergence_ref: str,
+    initialize_staging_branch_fn: Callable[..., Any],
+    run_git: Callable[[Sequence[str]], Any],
+    init_kwargs: Mapping[str, Any],
+    tail_supersedes_provider: Callable[[str], Sequence[Mapping[str, Any]]],
+    batch_state: Optional[Dict[str, Any]],
+) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Advance and refill from verified cap_deferred units in bounded waves when replay frees slots."""
+    from _release_train_attested_replay import (
+        _resolve_hard_max_commits,
+        resolve_replay_max,
+        rollback_unpaired_replayed_commits,
+    )
+    from _release_train_issue_bundle import collect_expected_atomic_units
+
+    max_rounds = resolve_max_cap_deferred_refill_rounds()
+    if (
+        effective_max <= 0
+        or max_rounds <= 0
+        or not cap_deferred_items
+        or (batch_state or {}).get("cap_starved")
+        or replay_cap_deferred
+        or (not replay_ejections and len(replayed_integrated) >= len(verified_integrated))
+    ):
+        return integration_base_sha, replayed_integrated, replay_ejections, verified_integrated
+    hard_cap = _resolve_hard_max_commits(effective_max)
+    attempt_verified: List[Dict[str, Any]] = list(verified_integrated)
+    remaining_items: List[Dict[str, Any]] = list(cap_deferred_items)
+    rounds_run = 0
+    for _ in range(max_rounds):
+        remaining_items = _filter_unhandled_deferred(remaining_items, replayed_integrated, replay_ejections, landed_shas)
+        next_window, remaining_items = select_next_cap_deferred_window(
+            remaining_items, replayed_integrated, effective_max=effective_max, hard_cap=hard_cap,
+        )
+        if not next_window:
+            break
+        wave_replay_max = min(resolve_replay_max(next_window, effective_max), max(0, hard_cap - len(replayed_integrated)))
+        if wave_replay_max <= 0:
+            remaining_items = [*next_window, *remaining_items]
+            break
+        rounds_run += 1
+        attempt_verified.extend(next_window)
+        for uid, shas in collect_expected_atomic_units(next_window).items():
+            expected_units[uid] = frozenset((*expected_units.get(uid, ()), *shas))
+        integration_base_sha, replayed_integrated, wave_cap_deferred = _replay_cap_deferred_wave(
+            staging_branch, main_sha, integration_base_sha, next_window, replayed_integrated, replay_ejections, landed_shas,
+            wave_replay_max=wave_replay_max, effective_convergence_ref=effective_convergence_ref,
+            initialize_staging_branch_fn=initialize_staging_branch_fn, run_git=run_git,
+            init_kwargs=init_kwargs, tail_supersedes_provider=tail_supersedes_provider,
+        )
+        if replayed_integrated:
+            rb_kwargs: Dict[str, Any] = {**init_kwargs, "integration_ref": None, "has_unverified": True}
+            if "max_replayed" in rb_kwargs:
+                rb_kwargs["max_replayed"] = min(max(effective_max, len(attempt_verified)), hard_cap)
+            integration_base_sha, replayed_integrated, replay_ejections = rollback_unpaired_replayed_commits(
+                staging_branch, main_sha, integration_base_sha, replayed_integrated, replay_ejections,
+                initialize_staging_branch_fn, run_git, rb_kwargs,
+                expected_units=expected_units, landed_shas=landed_shas if "landed_shas_out" in init_kwargs else None,
+                original_verified=attempt_verified,
+            )
+        if wave_cap_deferred:
+            seen_rcd = {s.strip().lower() for s in replay_cap_deferred if s}
+            replay_cap_deferred.extend(s for s in wave_cap_deferred if s and s.strip().lower() not in seen_rcd)
+            break
+        if not remaining_items:
+            break
+    if rounds_run > 0:
+        _finalize_cap_deferred_refill(
+            remaining_items, cap_deferred, attempt_verified, replayed_integrated, replay_ejections, batch_state,
+            rounds_run=rounds_run, max_rounds=max_rounds,
+        )
+    return integration_base_sha, replayed_integrated, replay_ejections, attempt_verified
+
+
+def _update_top_up_batch_state(
+    batch_state: Optional[Dict[str, Any]],
+    *,
+    replayed_count: int,
+    has_remaining: bool,
+    has_isolated: bool,
+) -> None:
+    if batch_state is None:
+        return
+    batch_state["selected_commits"] = replayed_count
+    if has_remaining or has_isolated:
+        batch_state["partial_batch"] = True
+    if has_isolated:
+        batch_state["has_isolated_commits"] = True
