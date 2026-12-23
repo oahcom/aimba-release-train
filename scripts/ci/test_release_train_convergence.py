@@ -369,6 +369,100 @@ class ReleaseTrainConvergenceTests(unittest.TestCase):
         self.assertEqual(len(payload), 1)
         self.assertIn("owner-reject", payload[0]["labels"])
 
+    def test_12_landed_shas_attestor_pair_atomicity_and_fail_closed_edges(self) -> None:
+        from types import SimpleNamespace
+        from _release_train_attested_replay import rollback_unpaired_replayed_commits
+        from release_train_convergence import (
+            enforce_replayed_pair_atomicity,
+            resolve_landed_attestor_prs,
+        )
+
+        sha_a = "57752862f0ec" + "0" * 28
+        sha_b1 = "cc99151a630a" + "1" * 28
+        sha_b2 = "deadbeef0000" + "2" * 28
+        item_a = {"pr_number": 3971, "attested_by_pr": 4495, "commit": {"sha": sha_a}}
+        item_b1 = {"pr_number": 4495, "commit": {"sha": sha_b1}}
+        item_b2 = {"pr_number": 4495, "commit": {"sha": sha_b2}}
+        run_git = lambda _args: SimpleNamespace(returncode=0, stdout="", stderr="")
+        reinit_calls: list = []
+
+        def fake_init(staging_branch, main_sha, items, _run_git, landed_shas_out=None, **_kwargs):
+            reinit_calls.append([it["pr_number"] for it in items])
+            if landed_shas_out is not None:
+                landed_shas_out.clear()
+            return "1" * 40, list(items), []
+
+        # (a) Attestor B (#4495) cleanly skipped into landed_shas -> A (#3971) stays replayed
+        landed_a = {sha_a, sha_b1}
+        base_a, replayed_a, ej_a = rollback_unpaired_replayed_commits(
+            "staging", "0" * 40, "2" * 40, [dict(item_a)], [],
+            fake_init, run_git, {},
+            landed_shas=landed_a, original_verified=[item_a, item_b1],
+        )
+        self.assertEqual(base_a, "2" * 40)
+        self.assertEqual([it["pr_number"] for it in replayed_a], [3971])
+        self.assertEqual(ej_a, [])
+        self.assertEqual(landed_a, {sha_a, sha_b1})
+        self.assertEqual(reinit_calls, [])
+
+        # (b) Attestor B ejected -> A rolled back fail-closed (even if landed_prs includes B)
+        safe_b, extra_b, needed_b = enforce_replayed_pair_atomicity(
+            [dict(item_a)],
+            [{"number": 4495, "commit": sha_b1, "reason": "conflict"}],
+            landed_shas={sha_b1},
+            landed_prs={4495},
+        )
+        self.assertTrue(needed_b)
+        self.assertEqual(safe_b, [])
+        self.assertEqual(extra_b[0]["number"], 3971)
+        self.assertEqual(extra_b[0]["reason"], "attested_pair_ejected_atomic_rollback:#4495")
+
+        # (c) Multi-commit attestor B: 1 landed + 1 ejected -> A rolled back fail-closed
+        landed_c = {sha_a, sha_b1}
+        ej_c = [{"number": 4495, "commit": sha_b2, "reason": "conflict"}]
+        self.assertNotIn(4495, resolve_landed_attestor_prs([item_a, item_b1, item_b2], [item_a], ej_c, landed_c))
+        _base_c, replayed_c, final_ej_c = rollback_unpaired_replayed_commits(
+            "staging", "0" * 40, "2" * 40, [dict(item_a)], list(ej_c),
+            fake_init, run_git, {},
+            landed_shas=landed_c, original_verified=[item_a, item_b1, item_b2],
+        )
+        self.assertEqual(replayed_c, [])
+        self.assertTrue(any(e.get("number") == 3971 and "attested_pair_ejected_atomic_rollback:#4495" in e.get("reason", "") for e in final_ej_c))
+
+        # (d) Multi-commit attestor B: 1 landed + 1 silently missing -> A rolled back fail-closed
+        self.assertNotIn(4495, resolve_landed_attestor_prs([item_a, item_b1, item_b2], [item_a], [], {sha_a, sha_b1}))
+        _base_d, replayed_d, final_ej_d = rollback_unpaired_replayed_commits(
+            "staging", "0" * 40, "2" * 40, [dict(item_a)], [],
+            fake_init, run_git, {},
+            landed_shas={sha_a, sha_b1}, original_verified=[item_a, item_b1, item_b2],
+        )
+        self.assertEqual(replayed_d, [])
+        self.assertTrue(any(e.get("number") == 3971 for e in final_ej_d))
+
+        # (e) Symmetric: attested ancestor A cleanly skipped in landed_shas -> B stays replayed
+        safe_e, extra_e, needed_e = enforce_replayed_pair_atomicity(
+            [dict(item_b1)], [], landed_shas={sha_a}, landed_prs={3971},
+        )
+        self.assertFalse(needed_e)
+        self.assertEqual([it["pr_number"] for it in safe_e], [4495])
+        self.assertEqual(extra_e, [])
+
+        # (f) Empty replayed_integrated (all skipped as landed) -> no false rollback
+        landed_f = {sha_a, sha_b1}
+        base_f, replayed_f, ej_f = rollback_unpaired_replayed_commits(
+            "staging", "0" * 40, "2" * 40, [], [],
+            fake_init, run_git, {},
+            landed_shas=landed_f, original_verified=[item_a, item_b1],
+        )
+        self.assertEqual(base_f, "2" * 40)
+        self.assertEqual(replayed_f, [])
+        self.assertEqual(ej_f, [])
+        self.assertEqual(landed_f, {sha_a, sha_b1})
+
+        # (g) Malformed entry for attestor B (empty commit SHA) -> fail-closed
+        item_b_bad = {"pr_number": 4495, "commit": {"sha": ""}}
+        self.assertNotIn(4495, resolve_landed_attestor_prs([item_a, item_b1, item_b_bad], [item_a], [], {sha_a, sha_b1}))
+
 
 if __name__ == "__main__":
     unittest.main()

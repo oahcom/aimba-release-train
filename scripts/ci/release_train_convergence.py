@@ -267,17 +267,65 @@ def _rollback_entry(item: Mapping[str, Any], reason: str) -> Dict[str, Any]:
     return entry
 
 
+def resolve_landed_attestor_prs(
+    original_verified: Optional[Sequence[Mapping[str, Any]]],
+    replayed_integrated: Sequence[Mapping[str, Any]],
+    replay_ejections: Sequence[Mapping[str, Any]],
+    landed_shas: Optional[Collection[str]] = None,
+) -> set[int]:
+    """Return PR numbers whose every verified commit is landed and none is ejected."""
+    if not original_verified or not landed_shas:
+        return set()
+    replayed_shas = {
+        str((item.get("commit") or {}).get("sha") if isinstance(item.get("commit"), Mapping) else "").strip().lower()
+        for item in replayed_integrated
+    }
+    replayed_shas.discard("")
+    effective_landed = replayed_shas | {str(s).strip().lower() for s in landed_shas if str(s).strip()}
+    ejected_shas = {
+        str(e.get("commit") or "").strip().lower()
+        for e in replay_ejections
+        if str(e.get("commit") or "").strip()
+    }
+    ejected_prs = {
+        int(e["number"]) for e in replay_ejections if is_positive_int(e.get("number"))
+    }
+    commits_by_pr: Dict[int, set[str]] = {}
+    malformed_prs: set[int] = set()
+    for item in original_verified:
+        pr_num = item.get("pr_number")
+        if not is_positive_int(pr_num):
+            continue
+        commit_obj = item.get("commit")
+        sha = str(commit_obj.get("sha") if isinstance(commit_obj, Mapping) else commit_obj or "").strip().lower()
+        if not sha:
+            malformed_prs.add(int(pr_num))
+            continue
+        commits_by_pr.setdefault(int(pr_num), set()).add(sha)
+    return {
+        pr_num
+        for pr_num, shas in commits_by_pr.items()
+        if pr_num not in ejected_prs
+        and pr_num not in malformed_prs
+        and shas
+        and all(s in effective_landed and s not in ejected_shas for s in shas)
+    }
+
+
 def enforce_replayed_pair_atomicity(
     replayed_integrated: Sequence[Mapping[str, Any]],
     replay_ejections: Sequence[Mapping[str, Any]],
     *,
     expected_units: Optional[Mapping[str, Collection[str]]] = None,
     landed_shas: Optional[Collection[str]] = None,
+    landed_prs: Optional[Collection[int]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]:
     """Ensure atomic (A, B) and unified atomic_unit_id replay in a single fixed-point step."""
     replayed_prs = {
         int(item["pr_number"]) for item in replayed_integrated if is_positive_int(item.get("pr_number"))
     }
+    if landed_prs:
+        replayed_prs |= {int(pr) for pr in landed_prs if is_positive_int(pr)}
     ejected_prs = {
         int(item["number"]) for item in replay_ejections if is_positive_int(item.get("number"))
     }
