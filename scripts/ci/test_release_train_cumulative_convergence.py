@@ -550,6 +550,64 @@ class TestCumulativeVerifiedRangeRealGit(unittest.TestCase):
             self.assertEqual(remaining_ej, [unrelated_outside, non_cascade_covered])
             self.assertTrue(batch_state.get("cumulative_verified_range_converged"))
 
+    def test_checkout_failure_rolls_back_to_prior_linear_replayed_head_not_main(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aimba-cumconv-linear-rb-") as tmp:
+            repo, base_sha = _init_repo(Path(tmp))
+            _git(repo, "checkout", "-b", "release/2026-12-23", base_sha)
+            c1 = _commit_file(repo, "clean.txt", "clean-feature\n", "feat: clean c1 (#3940)")
+            c2 = _commit_file(repo, "shared.txt", "line1-rel-v1\nline2\nline3\nline4-from-c2\n", "feat: c2 (#3945)")
+            c3 = _commit_file(
+                repo,
+                "shared.txt",
+                "line1-main-hotfix\nline2\nline3\nline4-reconciled\n",
+                "fix: reconcile c2 (#4153)",
+            )
+            _git(repo, "checkout", "main")
+            main_sha = _commit_file(repo, "shared.txt", "line1-main-hotfix\nline2\nline3\n", "hotfix: main line1")
+
+            real_run_git = _make_run_git(repo)
+            items = [_verified_item(c1, 3940), _verified_item(c2, 3945), _verified_item(c3, 4153)]
+            staging_branch = "release-staging/linear-rb-test"
+            c1_prime, lin_replayed, lin_ejected = initialize_staging_branch(
+                staging_branch, main_sha, items, real_run_git,
+            )
+            self.assertNotEqual(c1_prime, main_sha)
+            self.assertEqual([r["pr_number"] for r in lin_replayed], [3940])
+            self.assertEqual(lin_replayed[0]["replayed_sha"], c1_prime)
+            self.assertEqual(_git(repo, "rev-parse", staging_branch), c1_prime)
+            self.assertTrue(any(ej.get("reason") == "cherry_pick_conflict_after_main_hotfix" for ej in lin_ejected))
+
+            checkout_count = 0
+
+            def failing_checkout_run_git(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+                nonlocal checkout_count
+                if args and args[0] == "checkout":
+                    checkout_count += 1
+                    if checkout_count == 1:
+                        real_run_git(args)
+                        return subprocess.CompletedProcess(list(args), 1, "", "simulated checkout failure")
+                return real_run_git(args)
+
+            batch_state: Dict[str, Any] = {}
+            with mock.patch.dict(os.environ, {CUMULATIVE_CONVERGENCE_ENV_VAR: "50"}):
+                base_after, replayed_after, ej_after = maybe_apply_cumulative_verified_range_convergence(
+                    staging_branch, main_sha, [c1, c2, c3], set(), c1_prime, list(lin_replayed), list(lin_ejected),
+                    run_git=failing_checkout_run_git,
+                    prepared_before_truncation=items,
+                    remaining_isolated=[],
+                    remaining_unverified=[],
+                    batch_state=batch_state,
+                    main_ref=resolve_live_main_ref(real_run_git),
+                )
+            self.assertEqual(checkout_count, 2)
+            self.assertEqual(base_after, c1_prime)
+            self.assertEqual(replayed_after, lin_replayed)
+            self.assertEqual(ej_after, lin_ejected)
+            self.assertEqual(_git(repo, "rev-parse", staging_branch), c1_prime)
+            self.assertNotEqual(_git(repo, "rev-parse", staging_branch), main_sha)
+            self.assertEqual(_git(repo, "rev-parse", "HEAD"), c1_prime)
+            self.assertNotIn("cumulative_verified_range_converged", batch_state)
+
 
 if __name__ == "__main__":
     unittest.main()

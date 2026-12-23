@@ -282,6 +282,7 @@ def _checkout_and_verify_staging(
     staging_branch: str,
     new_commit: str,
     resolved_main: str,
+    rollback_sha: Optional[str] = None,
 ) -> bool:
     try:
         co_proc = run_git(["checkout", "-B", staging_branch, new_commit])
@@ -289,8 +290,9 @@ def _checkout_and_verify_staging(
             return True
     except (OSError, subprocess.SubprocessError, RuntimeError):
         pass
+    rollback_target = str(rollback_sha or "").strip() or resolved_main
     try:
-        run_git(["checkout", "-B", staging_branch, resolved_main])
+        run_git(["checkout", "-B", staging_branch, rollback_target])
     except (OSError, subprocess.SubprocessError, RuntimeError):
         pass
     return False
@@ -304,6 +306,7 @@ def try_cumulative_verified_range_merge(
     *,
     expected_main_sha: Optional[str] = None,
     main_ref: Optional[str] = None,
+    rollback_sha: Optional[str] = None,
 ) -> Optional[str]:
     """Build a single-parent convergence commit via merge-tree + commit-tree, fail-closed."""
     if not staging_branch or not prefix_items:
@@ -330,7 +333,7 @@ def try_cumulative_verified_range_merge(
     )
     if not new_commit or not _verify_main_unchanged(run_git, resolved_main, expected_main_sha, main_ref):
         return None
-    if not _checkout_and_verify_staging(run_git, staging_branch, new_commit, resolved_main):
+    if not _checkout_and_verify_staging(run_git, staging_branch, new_commit, resolved_main, rollback_sha=rollback_sha):
         return None
     print(
         f"[release-train] event=cumulative_verified_range_converged count={len(prefix_items)} "
@@ -442,7 +445,8 @@ def maybe_apply_cumulative_verified_range_convergence(
     if not prefix_items or not (covered_shas & hotfix_shas):
         return integration_base_sha, replayed_integrated, replay_ejections
     new_commit = try_cumulative_verified_range_merge(
-        staging_branch, main_sha, prefix_items, run_git, expected_main_sha=main_sha, main_ref=main_ref,
+        staging_branch, main_sha, prefix_items, run_git,
+        expected_main_sha=main_sha, main_ref=main_ref, rollback_sha=integration_base_sha,
     )
     if new_commit is None:
         return integration_base_sha, replayed_integrated, replay_ejections
