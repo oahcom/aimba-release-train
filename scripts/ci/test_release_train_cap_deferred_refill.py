@@ -863,6 +863,218 @@ class TestCapDeferredWindowRefill(unittest.TestCase):
             self.assertIn("sup_937.txt", files)
             self.assertNotIn("bare0.txt", files)
 
+    def test_l_rollback_clearing_cap_deferred_requeues_orphaned_clean_commit_no_trailing(self) -> None:
+        """(l) P1-1 (Scenario A): rollback with safe_input==[] clearing replay_cap_deferred never drops c_mid."""
+        with tempfile.TemporaryDirectory(prefix="art-refill-l-") as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base = _commit(
+                repo,
+                {
+                    "w0_1.txt": "base\n",
+                    "w0_2.txt": "base\n",
+                    "shared_bare.txt": "base\n",
+                    "att_bad.txt": "base\n",
+                },
+                "base",
+            )
+            _ok(repo, "checkout", "-b", "release/2026-12-24", base)
+            w0_1 = _commit(repo, {"w0_1.txt": "rel-1\n"}, "feat: w0 conflict 1 (#941)")
+            w0_2 = _commit(repo, {"w0_2.txt": "rel-2\n"}, "feat: w0 conflict 2 (#942)")
+            bare0 = _commit(repo, {"shared_bare.txt": "rel-bare\n", "bare0.txt": "bare0\n"}, "chore: bare in wave1")
+            c_mid = _commit(repo, {"c_mid.txt": "clean-mid\n"}, "feat: clean mid (#943)")
+            att_body = _attestation_block([bare0], reason="attest bare0 in wave1")
+            attest_bad = _commit(
+                repo,
+                {"att_bad.txt": "rel-att\n"},
+                f"chore: attest bare0 conflicting (#944)\n\n{att_body}",
+            )
+            c_sup = _commit(
+                repo,
+                {"shared_bare.txt": "main-bare\n", "sup_945.txt": "sup\n"},
+                "fix: supersede bare0 (#945)",
+            )
+            _ok(repo, "checkout", "main")
+            main_sha = _commit(
+                repo,
+                {
+                    "w0_1.txt": "main-1\n",
+                    "w0_2.txt": "main-2\n",
+                    "shared_bare.txt": "main-bare\n",
+                    "att_bad.txt": "main-att\n",
+                },
+                "hotfixes on main",
+            )
+
+            bare_iso = {
+                "commit": {"sha": bare0},
+                "pr_number": None,
+                "pr_meta": None,
+                "confirmed_bare_commit": True,
+                "reason": "bare_commit_no_pr",
+            }
+            all_scanned = [w0_1, w0_2, bare0, c_mid, attest_bad]
+            item_sup = _verified_item(
+                c_sup, 945, issues=[9405], supersedes=[bare0], merged_at="2026-12-18T00:00:00Z",
+            )
+            verified = [
+                _verified_item(w0_1, 941, issues=[9401]),
+                _verified_item(w0_2, 942, issues=[9402]),
+                _verified_item(c_mid, 943, issues=[9403]),
+                _verified_item(attest_bad, 944, body=att_body),
+            ]
+
+            # Default max_rounds: Wave 1 rolls back bare0+attest_bad (safe_input==[]), requeues c_mid -> Wave 2 replays c_mid.
+            batch_state: Dict[str, Any] = {}
+            base_sha, replayed, replay_ej = _initialize_and_top_up_staging_branch(
+                _DummyClient(), str(repo), main_sha, "release/2026-12-24", "staging/refill-l",
+                "refs/heads/release/2026-12-24",
+                cut_sha=attest_bad, partial_batch=True,
+                raw_commit_shas=[base, *all_scanned, c_sup],
+                already_replayed_shas={base},
+                commit_shas=all_scanned, commit_shas_count=len(all_scanned),
+                verified_integrated=verified,
+                unverified_integrated=[bare_iso], isolated_unverified=[bare_iso],
+                effective_max=2, isolate_unverified=True,
+                ejected=[], batch_state=batch_state,
+                run_audit_fn=lambda shas: ([item_sup] if c_sup in shas else [], []),
+                initialize_staging_branch_fn=rti.initialize_staging_branch,
+                eject_replay_failures_fn=lambda *_a, **_kw: None,
+                repo_name="oahcom/AiMemoryBrainArchitecture",
+            )
+            ejected_shas = {e["commit"] for e in replay_ej}
+            self.assertEqual([it["pr_number"] for it in replayed], [943])
+            self.assertIn(bare0, ejected_shas)
+            self.assertIn(attest_bad, ejected_shas)
+            self.assertNotIn(c_mid, ejected_shas)
+            self.assertEqual(batch_state.get("cap_deferred_commits"), [])
+            self.assertEqual(batch_state.get("cap_deferred_refill_rounds"), 2)
+            files = _tree_files(repo, base_sha)
+            self.assertIn("c_mid.txt", files)
+            self.assertNotIn("bare0.txt", files)
+
+            # Bounded to 1 refill round: c_mid must remain in cap_deferred_commits with prefix_truncated=True (never dropped).
+            batch_state_r1: Dict[str, Any] = {}
+            with mock.patch.dict(os.environ, {MAX_CAP_DEFERRED_REFILL_ROUNDS_ENV_VAR: "1"}, clear=False):
+                base_sha_r1, replayed_r1, replay_ej_r1 = _initialize_and_top_up_staging_branch(
+                    _DummyClient(), str(repo), main_sha, "release/2026-12-24", "staging/refill-l-r1",
+                    "refs/heads/release/2026-12-24",
+                    cut_sha=attest_bad, partial_batch=True,
+                    raw_commit_shas=[base, *all_scanned, c_sup],
+                    already_replayed_shas={base},
+                    commit_shas=all_scanned, commit_shas_count=len(all_scanned),
+                    verified_integrated=verified,
+                    unverified_integrated=[bare_iso], isolated_unverified=[bare_iso],
+                    effective_max=2, isolate_unverified=True,
+                    ejected=[], batch_state=batch_state_r1,
+                    run_audit_fn=lambda shas: ([item_sup] if c_sup in shas else [], []),
+                    initialize_staging_branch_fn=rti.initialize_staging_branch,
+                    eject_replay_failures_fn=lambda *_a, **_kw: None,
+                    repo_name="oahcom/AiMemoryBrainArchitecture",
+                )
+            ejected_r1 = {e["commit"] for e in replay_ej_r1}
+            self.assertEqual(replayed_r1, [])
+            self.assertEqual(base_sha_r1, main_sha)
+            self.assertNotIn(c_mid, ejected_r1)
+            self.assertEqual(batch_state_r1.get("cap_deferred_commits"), [c_mid])
+            self.assertIs(batch_state_r1.get("prefix_truncated"), True)
+            self.assertEqual(batch_state_r1.get("cap_deferred_refill_rounds"), 1)
+
+    def test_m_rollback_clearing_cap_deferred_preserves_order_before_trailing_commit(self) -> None:
+        """(m) P1-1 (Scenario B): orphaned c_mid is reinserted ahead of trailing c_after, preventing out-of-order replay."""
+        with tempfile.TemporaryDirectory(prefix="art-refill-m-") as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base = _commit(
+                repo,
+                {
+                    "w0_1.txt": "base\n",
+                    "w0_2.txt": "base\n",
+                    "shared_bare.txt": "base\n",
+                    "att_bad.txt": "base\n",
+                },
+                "base",
+            )
+            _ok(repo, "checkout", "-b", "release/2026-12-24", base)
+            w0_1 = _commit(repo, {"w0_1.txt": "rel-1\n"}, "feat: w0 conflict 1 (#951)")
+            w0_2 = _commit(repo, {"w0_2.txt": "rel-2\n"}, "feat: w0 conflict 2 (#952)")
+            bare0 = _commit(repo, {"shared_bare.txt": "rel-bare\n", "bare0.txt": "bare0\n"}, "chore: bare in wave1")
+            c_mid = _commit(repo, {"c_mid.txt": "clean-mid\n"}, "feat: clean mid (#953)")
+            att_body = _attestation_block([bare0], reason="attest bare0 in wave1")
+            attest_bad = _commit(
+                repo,
+                {"att_bad.txt": "rel-att\n"},
+                f"chore: attest bare0 conflicting (#954)\n\n{att_body}",
+            )
+            c_after = _commit(repo, {"c_after.txt": "clean-after\n"}, "feat: clean after (#956)")
+            c_sup = _commit(
+                repo,
+                {"shared_bare.txt": "main-bare\n", "sup_955.txt": "sup\n"},
+                "fix: supersede bare0 (#955)",
+            )
+            _ok(repo, "checkout", "main")
+            main_sha = _commit(
+                repo,
+                {
+                    "w0_1.txt": "main-1\n",
+                    "w0_2.txt": "main-2\n",
+                    "shared_bare.txt": "main-bare\n",
+                    "att_bad.txt": "main-att\n",
+                },
+                "hotfixes on main",
+            )
+
+            bare_iso = {
+                "commit": {"sha": bare0},
+                "pr_number": None,
+                "pr_meta": None,
+                "confirmed_bare_commit": True,
+                "reason": "bare_commit_no_pr",
+            }
+            all_scanned = [w0_1, w0_2, bare0, c_mid, attest_bad, c_after]
+            item_sup = _verified_item(
+                c_sup, 955, issues=[9505], supersedes=[bare0], merged_at="2026-12-18T00:00:00Z",
+            )
+            verified = [
+                _verified_item(w0_1, 951, issues=[9501]),
+                _verified_item(w0_2, 952, issues=[9502]),
+                _verified_item(c_mid, 953, issues=[9503]),
+                _verified_item(attest_bad, 954, body=att_body),
+                _verified_item(c_after, 956, issues=[9506]),
+            ]
+
+            batch_state: Dict[str, Any] = {}
+            base_sha, replayed, replay_ej = _initialize_and_top_up_staging_branch(
+                _DummyClient(), str(repo), main_sha, "release/2026-12-24", "staging/refill-m",
+                "refs/heads/release/2026-12-24",
+                cut_sha=c_after, partial_batch=True,
+                raw_commit_shas=[base, *all_scanned, c_sup],
+                already_replayed_shas={base},
+                commit_shas=all_scanned, commit_shas_count=len(all_scanned),
+                verified_integrated=verified,
+                unverified_integrated=[bare_iso], isolated_unverified=[bare_iso],
+                effective_max=2, isolate_unverified=True,
+                ejected=[], batch_state=batch_state,
+                run_audit_fn=lambda shas: ([item_sup] if c_sup in shas else [], []),
+                initialize_staging_branch_fn=rti.initialize_staging_branch,
+                eject_replay_failures_fn=lambda *_a, **_kw: None,
+                repo_name="oahcom/AiMemoryBrainArchitecture",
+            )
+            ejected_shas = {e["commit"] for e in replay_ej}
+            self.assertEqual([it["pr_number"] for it in replayed], [953, 956])
+            self.assertIn(bare0, ejected_shas)
+            self.assertIn(attest_bad, ejected_shas)
+            self.assertNotIn(c_mid, ejected_shas)
+            self.assertNotIn(c_after, ejected_shas)
+            self.assertEqual(batch_state.get("cap_deferred_commits"), [])
+            self.assertEqual(batch_state.get("cap_deferred_refill_rounds"), 2)
+            files = _tree_files(repo, base_sha)
+            self.assertIn("c_mid.txt", files)
+            self.assertIn("c_after.txt", files)
+            self.assertNotIn("bare0.txt", files)
+            replayed_subjects = _ok(repo, "log", "--reverse", "--format=%s", f"{main_sha}..{base_sha}").splitlines()
+            self.assertEqual(replayed_subjects, ["feat: clean mid (#953)", "feat: clean after (#956)"])
+
 
 
 if __name__ == "__main__":

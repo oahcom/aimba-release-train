@@ -747,6 +747,23 @@ def _merge_wave_cap_deferred(replay_cap_deferred: List[str], wave_cap_deferred: 
     return bool(wave_cap_deferred or replay_cap_deferred)
 
 
+def _reinsert_orphaned_window_items(
+    next_window: Sequence[Dict[str, Any]],
+    remaining_items: List[Dict[str, Any]],
+    replayed_integrated: Sequence[Mapping[str, Any]],
+    replay_ejections: Sequence[Mapping[str, Any]],
+    landed_shas: set[str],
+    replay_cap_deferred: Sequence[str],
+) -> List[Dict[str, Any]]:
+    handled = _handled_replay_shas(replayed_integrated, replay_ejections, landed_shas)
+    deferred_now = {s.strip().lower() for s in replay_cap_deferred if s}
+    orphaned = [
+        it for it in next_window
+        if (sha := _raw_item_sha(it).lower()) and sha not in handled and sha not in deferred_now
+    ]
+    return [*orphaned, *remaining_items] if orphaned else remaining_items
+
+
 def _finalize_cap_deferred_refill(
     remaining_items: Sequence[Dict[str, Any]],
     cap_deferred: List[str],
@@ -854,7 +871,8 @@ def refill_cap_deferred_window(
             remaining_items = [*next_window, *remaining_items]
             break
         rounds_run += 1
-        attempt_verified.extend(next_window)
+        seen_attempt = {_raw_item_sha(it).lower() for it in attempt_verified if _raw_item_sha(it)}
+        attempt_verified.extend(it for it in next_window if _raw_item_sha(it).lower() not in seen_attempt)
         for uid, shas in collect_expected_atomic_units(next_window).items():
             expected_units[uid] = frozenset((*expected_units.get(uid, ()), *shas))
         integration_base_sha, replayed_integrated, wave_cap_deferred = _replay_cap_deferred_wave(
@@ -874,6 +892,9 @@ def refill_cap_deferred_window(
                 expected_units=expected_units, landed_shas=landed_shas if "landed_shas_out" in init_kwargs else None,
                 original_verified=attempt_verified,
             )
+        remaining_items = _reinsert_orphaned_window_items(
+            next_window, remaining_items, replayed_integrated, replay_ejections, landed_shas, replay_cap_deferred,
+        )
         if replay_cap_deferred or not remaining_items:
             break
     if rounds_run > 0 or len(remaining_items) < len(cap_deferred_items):
