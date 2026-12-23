@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import ast
+import builtins
+import io
 import json
 import subprocess
+import symtable
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 from typing import Any, List, Sequence, Tuple
 
@@ -66,6 +70,150 @@ def _git(cwd: Path, *args: str) -> str:
         check=True,
     )
     return proc.stdout.strip()
+
+
+_BUILTIN_AND_DUNDER_NAMES = frozenset(dir(builtins)) | frozenset({
+    "__file__",
+    "__name__",
+    "__package__",
+    "__spec__",
+    "__doc__",
+    "__annotations__",
+    "__builtins__",
+    "__cached__",
+    "__loader__",
+    "__conditional_annotations__",
+})
+
+
+def _str_literals(node: ast.AST) -> set[str]:
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return {
+            elt.value
+            for elt in node.elts
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+        }
+    return set()
+
+
+def _is_globals_call(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "globals"
+        and not node.args
+        and not node.keywords
+    )
+
+
+def _extract_module_level_dynamic_defs(tree: ast.Module) -> set[str]:
+    """Extract module-global bindings from walrus operators in module comprehensions and static globals() injections."""
+    defined: set[str] = set()
+
+    def _walk_module_exprs(node: ast.AST) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            return
+        if isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
+            defined.add(node.target.id)
+        for child in ast.iter_child_nodes(node):
+            _walk_module_exprs(child)
+
+    for stmt in tree.body:
+        _walk_module_exprs(stmt)
+        if isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                if (
+                    isinstance(tgt, ast.Subscript)
+                    and _is_globals_call(tgt.value)
+                    and isinstance(tgt.slice, ast.Constant)
+                    and isinstance(tgt.slice.value, str)
+                ):
+                    defined.add(tgt.slice.value)
+        elif (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Call)
+            and isinstance(stmt.value.func, ast.Attribute)
+            and stmt.value.func.attr == "update"
+            and _is_globals_call(stmt.value.func.value)
+            and stmt.value.args
+            and isinstance(stmt.value.args[0], ast.Dict)
+        ):
+            for key in stmt.value.args[0].keys:
+                if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                    defined.add(key.value)
+        elif isinstance(stmt, ast.For):
+            if isinstance(stmt.target, ast.Name):
+                iter_var = stmt.target.id
+                writes_globals = any(
+                    isinstance(b, ast.Assign)
+                    and any(
+                        isinstance(t, ast.Subscript)
+                        and _is_globals_call(t.value)
+                        and isinstance(t.slice, ast.Name)
+                        and t.slice.id == iter_var
+                        for t in b.targets
+                    )
+                    for b in stmt.body
+                )
+                if writes_globals:
+                    defined.update(_str_literals(stmt.iter))
+            elif isinstance(stmt.target, ast.Tuple) and len(stmt.target.elts) == 2:
+                names_target = stmt.target.elts[1]
+                if isinstance(names_target, ast.Name) and isinstance(stmt.iter, (ast.Tuple, ast.List)):
+                    updates_globals = any(
+                        isinstance(b, ast.Expr)
+                        and isinstance(b.value, ast.Call)
+                        and isinstance(b.value.func, ast.Attribute)
+                        and b.value.func.attr == "update"
+                        and _is_globals_call(b.value.func.value)
+                        and b.value.args
+                        and isinstance(b.value.args[0], ast.DictComp)
+                        and any(
+                            isinstance(g.iter, ast.Name) and g.iter.id == names_target.id
+                            for g in b.value.args[0].generators
+                        )
+                        for b in stmt.body
+                    )
+                    if updates_globals:
+                        for pair in stmt.iter.elts:
+                            if isinstance(pair, (ast.Tuple, ast.List)) and len(pair.elts) == 2:
+                                defined.update(_str_literals(pair.elts[1]))
+    return defined
+
+
+def _find_undefined_names(source: str, filename: str) -> List[Tuple[str, List[int]]]:
+    tree = ast.parse(source, filename=filename)
+    st = symtable.symtable(source, filename, "exec")
+    mod_defined = {
+        sym.get_name()
+        for sym in st.get_symbols()
+        if sym.is_assigned() or sym.is_imported() or sym.is_namespace()
+    } | _extract_module_level_dynamic_defs(tree)
+    undefined_names: set[str] = set()
+
+    def _visit(table: symtable.SymbolTable) -> None:
+        for sym in table.get_symbols():
+            name = sym.get_name()
+            if sym.is_referenced() and (
+                sym.is_global()
+                or (
+                    table.get_type() == "module"
+                    and not (sym.is_assigned() or sym.is_imported() or sym.is_namespace())
+                )
+            ):
+                if name not in mod_defined and name not in _BUILTIN_AND_DUNDER_NAMES:
+                    undefined_names.add(name)
+        for child in table.get_children():
+            _visit(child)
+
+    _visit(st)
+    if not undefined_names:
+        return []
+    line_map: dict[str, List[int]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in undefined_names and isinstance(node.ctx, ast.Load):
+            line_map.setdefault(node.id, []).append(node.lineno)
+    return [(name, sorted(set(line_map.get(name, [])))) for name in sorted(undefined_names)]
 
 
 class TestProductionLineBudgetsAndExports(unittest.TestCase):
@@ -255,6 +403,188 @@ class TestOpsProductionComplexityAndLineBudgets(unittest.TestCase):
 
         self.assertEqual(line_violations, [], f"scripts/ops/ files >= 600 lines: {line_violations}")
         self.assertEqual(fn_violations, [], f"scripts/ops/ functions violating CC<=20/Depth<=3: {fn_violations}")
+
+
+class TestSplitModulesNoUndefinedNames(unittest.TestCase):
+    """Regression tests ensuring all scripts/ci production modules have zero undefined names and dispatch helpers execute cleanly."""
+
+    def test_all_ci_production_modules_have_zero_undefined_names(self) -> None:
+        prod_files = sorted(
+            p for p in _CI_DIR.rglob("*.py")
+            if "__pycache__" not in p.relative_to(_CI_DIR).parts
+            and not p.name.startswith("test_")
+            and not p.name.startswith("_test_")
+            and not p.name.endswith(("_test_helpers.py", "_test_support.py"))
+        )
+        self.assertGreaterEqual(len(prod_files), 70, f"Expected full scripts/ci production set, got {len(prod_files)}")
+        violations: List[Tuple[str, str, List[int]]] = []
+        for path in prod_files:
+            rel_path = path.relative_to(_CI_DIR).as_posix()
+            source = path.read_text(encoding="utf-8")
+            for name, lines in _find_undefined_names(source, str(path)):
+                violations.append((rel_path, name, lines))
+        self.assertEqual(violations, [], f"Undefined global names in scripts/ci production modules: {violations}")
+
+    def test_undefined_name_checker_detects_missing_symbol_and_allows_walrus(self) -> None:
+        src = (
+            "VALS = frozenset(v for x in (1, 2) if (v := x) > 0)\n"
+            "def f():\n"
+            "    return missing_helper()\n"
+        )
+        self.assertEqual(_find_undefined_names(src, "<synthetic>"), [("missing_helper", [3])])
+
+    def test_default_post_pr_comment_cli_args_and_error_classification(self) -> None:
+        from scripts.ci import _pr_owner_gate_dispatch as dispatch_mod
+
+        repo = "oahcom/AiMemoryBrainArchitecture"
+        ok_proc = subprocess.CompletedProcess(args=["gh"], returncode=0, stdout="", stderr="")
+        with mock.patch.object(dispatch_mod.subprocess, "run", return_value=ok_proc) as run_mock:
+            dispatch_mod._default_post_pr_comment(repo, 4537, "hello")
+        run_mock.assert_called_once()
+        self.assertEqual(
+            run_mock.call_args.args[0],
+            ["gh", "pr", "comment", "4537", "--repo", repo, "--body", "hello"],
+        )
+        self.assertEqual(run_mock.call_args.kwargs.get("timeout"), 30)
+
+        transient_proc = subprocess.CompletedProcess(
+            args=["gh"], returncode=1, stdout="", stderr="HTTP 502 Bad Gateway",
+        )
+        with mock.patch.object(dispatch_mod.subprocess, "run", return_value=transient_proc):
+            with self.assertRaises(dispatch_mod.TransientOwnerReviewError):
+                dispatch_mod._default_post_pr_comment(repo, 4537, "hello")
+
+        non_transient_proc = subprocess.CompletedProcess(
+            args=["gh"], returncode=1, stdout="", stderr="permission denied: resource not accessible",
+        )
+        with mock.patch.object(dispatch_mod.subprocess, "run", return_value=non_transient_proc):
+            with self.assertRaises(RuntimeError) as ctx:
+                dispatch_mod._default_post_pr_comment(repo, 4537, "hello")
+            self.assertNotIsInstance(ctx.exception, dispatch_mod.TransientOwnerReviewError)
+
+    def test_default_remove_retry_label_cli_args_and_non_blocking_error(self) -> None:
+        from scripts.ci import _pr_owner_gate_dispatch as dispatch_mod
+
+        repo = "oahcom/AiMemoryBrainArchitecture"
+        ok_proc = subprocess.CompletedProcess(args=["gh"], returncode=0, stdout="", stderr="")
+        with mock.patch.object(dispatch_mod.subprocess, "run", return_value=ok_proc) as run_mock:
+            dispatch_mod._default_remove_retry_label(repo, 4537)
+        run_mock.assert_called_once()
+        self.assertEqual(
+            run_mock.call_args.args[0],
+            ["gh", "pr", "edit", "4537", "--repo", repo, "--remove-label", dispatch_mod.RETRY_LABEL],
+        )
+        self.assertEqual(run_mock.call_args.kwargs.get("timeout"), 20)
+
+        err_proc = subprocess.CompletedProcess(args=["gh"], returncode=1, stdout="", stderr="label not found")
+        stderr_buf = io.StringIO()
+        with mock.patch.object(dispatch_mod.subprocess, "run", return_value=err_proc):
+            with mock.patch("sys.stderr", stderr_buf):
+                dispatch_mod._default_remove_retry_label(repo, 4537)
+        self.assertIn("rc=1", stderr_buf.getvalue())
+
+    def test_default_rerun_failed_pr_gate_branches_and_filters(self) -> None:
+        from scripts.ci import _pr_owner_gate_dispatch as dispatch_mod
+
+        repo = "oahcom/AiMemoryBrainArchitecture"
+        head = "a" * 40
+        ok_proc = subprocess.CompletedProcess(args=["gh"], returncode=0, stdout="", stderr="")
+
+        # 1. Happy path: failure before only_before_created_at triggers rerun with exact CLI args.
+        with mock.patch.object(dispatch_mod.subprocess, "run", return_value=ok_proc) as run_mock:
+            with mock.patch.object(
+                owner_gate,
+                "_gh_json",
+                return_value=[
+                    {"databaseId": 999, "conclusion": "failure", "createdAt": "2026-12-22T00:00:00Z"},
+                ],
+            ):
+                rerun_count = dispatch_mod._default_rerun_failed_pr_gate(
+                    repo, head, only_before_created_at="2026-12-22T00:30:00Z",
+                )
+        self.assertEqual(rerun_count, 1)
+        run_mock.assert_called_once()
+        self.assertEqual(
+            run_mock.call_args.args[0],
+            ["gh", "run", "rerun", "999", "--repo", repo, "--failed"],
+        )
+        self.assertEqual(run_mock.call_args.kwargs.get("timeout"), 30)
+
+        # 2. conclusion != "failure" skips rerun.
+        with mock.patch.object(dispatch_mod.subprocess, "run", return_value=ok_proc) as run_mock:
+            with mock.patch.object(
+                owner_gate,
+                "_gh_json",
+                return_value=[
+                    {"databaseId": 1000, "conclusion": "success", "createdAt": "2026-12-22T00:00:00Z"},
+                ],
+            ):
+                self.assertEqual(dispatch_mod._default_rerun_failed_pr_gate(repo, head), 0)
+        run_mock.assert_not_called()
+
+        # 3. only_before_created_at filter skips runs at or after the receipt timestamp, and invalid timestamps.
+        for cutoff in ("2026-12-22T00:00:00Z", "2026-12-21T23:59:59Z", "invalid-ts"):
+            with mock.patch.object(dispatch_mod.subprocess, "run", return_value=ok_proc) as run_mock:
+                with mock.patch.object(
+                    owner_gate,
+                    "_gh_json",
+                    return_value=[
+                        {"databaseId": 1001, "conclusion": "failure", "createdAt": "2026-12-22T00:00:00Z"},
+                    ],
+                ):
+                    self.assertEqual(
+                        dispatch_mod._default_rerun_failed_pr_gate(repo, head, only_before_created_at=cutoff),
+                        0,
+                    )
+            run_mock.assert_not_called()
+
+    def test_trusted_run1_status_from_comments_positive_and_negative_boundaries(self) -> None:
+        from scripts.ci import _pr_owner_gate_dispatch as dispatch_mod
+
+        head = "a" * 40
+        other_head = "b" * 40
+        trusted = frozenset({"oahcom0831"})
+
+        # Positive: trusted author, matching head, fenced run=2/2 ignored, real run=1/2 passed -> True.
+        comments = [
+            {
+                "author": {"login": "oahcom0831"},
+                "body": f"```text\n<!-- aimba-owner-gate: run=2/2 head={head} status=rejected -->\n```\n"
+                f"<!-- aimba-owner-gate: run=1/2 head={head} status=passed -->",
+            }
+        ]
+        self.assertTrue(
+            dispatch_mod._trusted_run1_status_from_comments(comments, head_sha=head, trusted_logins=trusted)
+        )
+
+        # Negative: untrusted author is ignored -> None.
+        untrusted_comments = [
+            {
+                "author": {"login": "random-attacker"},
+                "body": f"<!-- aimba-owner-gate: run=1/2 head={head} status=passed -->",
+            }
+        ]
+        self.assertIsNone(
+            dispatch_mod._trusted_run1_status_from_comments(untrusted_comments, head_sha=head, trusted_logins=trusted)
+        )
+
+        # Negative: mismatched head_sha is ignored -> None.
+        mismatched_head_comments = [
+            {
+                "author": {"login": "oahcom0831"},
+                "body": f"<!-- aimba-owner-gate: run=1/2 head={other_head} status=passed -->",
+            }
+        ]
+        self.assertIsNone(
+            dispatch_mod._trusted_run1_status_from_comments(
+                mismatched_head_comments, head_sha=head, trusted_logins=trusted,
+            )
+        )
+
+        # Negative: missing / empty comments -> None.
+        self.assertIsNone(
+            dispatch_mod._trusted_run1_status_from_comments([], head_sha=head, trusted_logins=trusted)
+        )
 
 
 if __name__ == "__main__":

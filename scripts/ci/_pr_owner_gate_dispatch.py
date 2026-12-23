@@ -22,7 +22,7 @@ from scripts.ci import pr_preflight_cli
 from scripts.ci._release_train_integration_helpers import parse_retroactive_attestation_commits
 from scripts.ci.gh_transient_retry import RateLimitExceededError
 from scripts.ci._release_train_diff_fingerprint import (
-    MAX_OWNER_GATE_RUNS,
+    MAX_OWNER_GATE_RUNS, RECEIPT_RE as _RECEIPT_RE,
     parse_trusted_receipts,
     resolve_pr_diff_fingerprint,
 )
@@ -55,7 +55,7 @@ from scripts.ci.owner_gate_state import (
     release_reserved_attempt_on_transient_error_with_lock,
     release_reserved_attempt_with_lock,
     resolve_owner_gate_dispatch_timeout,
-    resolve_owner_max_workers,
+    resolve_owner_max_workers, run_github_write_with_retry as _run_github_write_with_retry, strip_markdown_non_prose,
     try_reserve_attempt_with_lock,
 )
 from scripts.ci.owner_scope_roster import (
