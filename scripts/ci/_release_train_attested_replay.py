@@ -15,7 +15,7 @@ try:
         _match_verified_attestor,
         _promote_attested_blocked_records,
     )
-    from scripts.ci._release_train_batch_floor import extract_item_issue_keys
+    from scripts.ci._release_train_batch_floor import bill_unit_issue_quota, extract_item_issue_keys
     from scripts.ci._release_train_conflict_reconciliation import (
         load_tail_supersedes_candidates,
     )
@@ -35,7 +35,7 @@ except ImportError:  # pragma: no cover
         _match_verified_attestor,
         _promote_attested_blocked_records,
     )
-    from _release_train_batch_floor import extract_item_issue_keys  # type: ignore[no-redef]
+    from _release_train_batch_floor import bill_unit_issue_quota, extract_item_issue_keys  # type: ignore[no-redef]
     from _release_train_conflict_reconciliation import (  # type: ignore[no-redef]
         load_tail_supersedes_candidates,
     )
@@ -523,20 +523,19 @@ def truncate_prepared_batch(
     rollback catches text conflicts only; non-textual semantic dependencies rely on post-replay CI.
     """
     items = list(prepared)
-    if effective_max <= 0 or len(items) <= effective_max:
+    if effective_max <= 0 or not items:
         return items, []
     units = _atomic_batch_units(items)
     kept_indices: set[int] = set()
     kept_issue_ids: set[str] = set()
     used_quota = 0
     for unit in units:
-        unit_issue_ids = _issue_unit_ids_for(items, unit)
-        new_issue_ids = unit_issue_ids - kept_issue_ids
-        unit_cost = len(new_issue_ids) if unit_issue_ids else len(unit)
+        probe_issue_ids = set(kept_issue_ids)
+        unit_cost = bill_unit_issue_quota([items[idx] for idx in unit], probe_issue_ids)
         if used_quota + unit_cost > effective_max:
             break
         kept_indices.update(unit)
-        kept_issue_ids.update(new_issue_ids)
+        kept_issue_ids = probe_issue_ids
         used_quota += unit_cost
     kept = [items[idx] for idx in range(len(items)) if idx in kept_indices]
     deferred = [

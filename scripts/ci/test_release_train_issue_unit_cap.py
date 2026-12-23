@@ -109,5 +109,45 @@ class IssueUnitCapTests(unittest.TestCase):
         self.assertEqual(len(kept2), 55)
         self.assertEqual(deferred2, [f"{56:040x}"])
 
+    def test_ssot_upper_cap_matches_lower_floor_across_all_edge_cases(self) -> None:
+        from scripts.ci._release_train_attested_replay import _atomic_batch_units
+        from scripts.ci._release_train_batch_floor import bill_unit_issue_quota, count_net_effective_issues
+
+        def _upper_cost(items: list[dict]) -> int:
+            seen: set[str] = set()
+            return sum(bill_unit_issue_quota([items[i] for i in unit], seen) for unit in _atomic_batch_units(items))
+
+        mega_ids_1 = ",".join(str(991 + i) for i in range(15))
+        mega_ids_2 = ",".join(str(4210 + i) for i in range(15))
+        mega_1 = [_item(1, 9001, f"unit:issue:{mega_ids_1}")]
+        mega_2 = [mega_1[0], _item(2, 9002, f"unit:issue:{mega_ids_2}")]
+        no_issue_pair = [
+            {"commit": {"sha": f"{10:040x}"}, "pr_number": None, "attested_by_pr": 804},
+            {"commit": {"sha": f"{11:040x}"}, "pr_number": 804},
+        ]
+        same_issue_pair = [
+            {"commit": {"sha": f"{12:040x}"}, "pr_number": None, "attested_by_pr": 805, "closing_issues": [101]},
+            {"commit": {"sha": f"{13:040x}"}, "pr_number": 805},
+        ]
+        fifteen_x2 = [_item(i * 2 + j + 1, 3000 + i * 2 + j, f"unit:issue:{500 + i}") for i in range(15) for j in range(2)]
+        thirty_55 = [_item(k, 4000 + k, f"unit:issue:{1 + (k - 1) // 2 if k <= 50 else 26 + (k - 51)}") for k in range(1, 56)]
+
+        for name, items, expected in (
+            ("mega_15_single", mega_1, 15),
+            ("mega_15_double", mega_2, 30),
+            ("no_issue_attested_pair", no_issue_pair, 2),
+            ("same_issue_attested_pair", same_issue_pair, 1),
+            ("15_issues_x_2_commits", fifteen_x2, 15),
+            ("30_issues_55_commits", thirty_55, 30),
+        ):
+            with self.subTest(case=name):
+                self.assertEqual(_upper_cost(items), expected)
+                self.assertEqual(count_net_effective_issues(items), expected)
+                kept_exact, deferred_exact = truncate_prepared_batch(items, expected)
+                self.assertEqual((len(kept_exact), deferred_exact), (len(items), []))
+                if expected > 1:
+                    kept_tight, deferred_tight = truncate_prepared_batch(items, expected - 1)
+                    self.assertTrue(bool(deferred_tight) and len(kept_tight) < len(items))
+
 if __name__ == "__main__":
     unittest.main()

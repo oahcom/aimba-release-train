@@ -316,6 +316,39 @@ class TestBatchFloorByIssueContract(unittest.TestCase):
         self.assertEqual((prs[0].attested_by_pr, prs[0].atomic_unit_id, prs[1].closing_issues), (11, "unit:issue:88", [88]))
         self.assertEqual(count_net_effective_issues(prs), 1)
 
+    def test_ssot_upper_and_lower_issue_quota_parity(self) -> None:
+        from scripts.ci._release_train_attested_replay import _atomic_batch_units
+        from scripts.ci._release_train_batch_floor import bill_unit_issue_quota
+
+        def _upper_cost(items: list[dict]) -> int:
+            seen: set[str] = set()
+            return sum(bill_unit_issue_quota([items[i] for i in unit], seen) for unit in _atomic_batch_units(items))
+
+        mega_ids_1 = ",".join(str(991 + i) for i in range(15))
+        mega_ids_2 = ",".join(str(4210 + i) for i in range(15))
+        cases = [
+            ("mega_15_single", [{"commit": {"sha": "1" * 40}, "pr_number": 9001, "atomic_unit_id": f"unit:issue:{mega_ids_1}"}], 15),
+            ("mega_15_double", [
+                {"commit": {"sha": "1" * 40}, "pr_number": 9001, "atomic_unit_id": f"unit:issue:{mega_ids_1}"},
+                {"commit": {"sha": "2" * 40}, "pr_number": 9002, "atomic_unit_id": f"unit:issue:{mega_ids_2}"},
+            ], 30),
+            ("attested_no_issue_pair", [
+                {"commit": {"sha": "a" * 40}, "pr_number": None, "attested_by_pr": 804},
+                {"commit": {"sha": "b" * 40}, "pr_number": 804},
+            ], 2),
+            ("attested_same_issue_pair", [
+                {"commit": {"sha": "a" * 40}, "pr_number": None, "attested_by_pr": 805, "closing_issues": [101]},
+                {"commit": {"sha": "b" * 40}, "pr_number": 805},
+            ], 1),
+            ("15_issues_x_2_commits", [{"commit": {"sha": f"{i * 2 + j + 1:040x}"}, "pr_number": 1000 + i * 2 + j, "atomic_unit_id": f"unit:issue:{100 + i}"} for i in range(15) for j in range(2)], 15),
+            ("30_issues_55_commits", [{"commit": {"sha": f"{k:040x}"}, "pr_number": 2000 + k, "atomic_unit_id": f"unit:issue:{1 + (k - 1) // 2 if k <= 50 else 26 + (k - 51)}"} for k in range(1, 56)], 30),
+        ]
+        for name, items, expected in cases:
+            with self.subTest(case=name):
+                self.assertEqual(_upper_cost(items), expected)
+                self.assertEqual(count_net_effective_issues(items), expected)
+                self.assertEqual(_upper_cost(items), count_net_effective_issues(items))
+
 
 if __name__ == "__main__":
     unittest.main()

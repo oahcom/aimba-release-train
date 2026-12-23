@@ -148,9 +148,27 @@ def count_net_effective_commits(integrated_prs: Sequence[Any] = (), surviving_pr
     return len({_item_identifier(x) for x in items}) if deduplicate else len(items)
 
 
+def bill_unit_issue_quota(unit_items: Sequence[Any], seen_issue_ids: set[str]) -> int:
+    """Single source of truth (SSOT) for Issue-unit quota billing across cap and floor."""
+    unit_issues: set[str] = set()
+    for item in unit_items:
+        unit_issues.update(extract_item_issue_keys(item))
+    if unit_issues:
+        new_issues = unit_issues - seen_issue_ids
+        seen_issue_ids.update(new_issues)
+        return len(new_issues)
+    return len(unit_items)
+
+
 def count_net_effective_issues(integrated_prs: Sequence[Any] = (), surviving_prs: Sequence[Any] = ()) -> int:
-    """Count distinct effective Issues across integrated + surviving items via union-find."""
-    items = [x for x in (*integrated_prs, *surviving_prs) if not any(bool(_get(x, f, False)) for f in _NON_EFFECTIVE_FLAGS)]
+    """Count distinct effective Issues across integrated + surviving items via union-find + SSOT billing."""
+    raw_items = [x for x in (*integrated_prs, *surviving_prs) if not any(bool(_get(x, f, False)) for f in _NON_EFFECTIVE_FLAGS)]
+    items: list[Any] = []
+    seen_idents: set[str] = set()
+    for item in raw_items:
+        if (ident := _item_identifier(item)) not in seen_idents:
+            seen_idents.add(ident)
+            items.append(item)
     if not items:
         return 0
     parent = list(range(len(items)))
@@ -166,15 +184,9 @@ def count_net_effective_issues(integrated_prs: Sequence[Any] = (), surviving_prs
         if ra != rb:
             parent[max(ra, rb)] = min(ra, rb)
 
-    by_ident: dict[str, int] = {}
     by_pr: dict[int, int] = {}
     by_issue: dict[str, int] = {}
     for idx, item in enumerate(items):
-        ident = _item_identifier(item)
-        if ident in by_ident:
-            union(idx, by_ident[ident])
-        else:
-            by_ident[ident] = idx
         pr_num = _parse_positive_int(_get(item, "number")) or _parse_positive_int(_get(item, "pr_number"))
         if pr_num is not None:
             if pr_num in by_pr:
@@ -190,7 +202,11 @@ def count_net_effective_issues(integrated_prs: Sequence[Any] = (), surviving_prs
         att = _parse_positive_int(_get(item, "attested_by_pr"))
         if att is not None and att in by_pr:
             union(idx, by_pr[att])
-    return len({find(i) for i in range(len(items))})
+    units: dict[int, list[Any]] = {}
+    for idx, item in enumerate(items):
+        units.setdefault(find(idx), []).append(item)
+    seen_issue_ids: set[str] = set()
+    return sum(bill_unit_issue_quota(units[root], seen_issue_ids) for root in sorted(units))
 
 
 def _parse_epoch_seconds(value: float | int | str | None) -> float | None:
