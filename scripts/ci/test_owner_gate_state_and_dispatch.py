@@ -719,12 +719,57 @@ class TestOwnerGateRejectSummaryPreservation(unittest.TestCase):
 
         degraded = disp._format_reject_summary(
             [f"owner_{i}: REJECT ({'x' * 50})" for i in range(4)],
-            max_chars=40,
+            max_chars=48,
         )
-        self.assertLessEqual(len(degraded), 40)
+        self.assertLessEqual(len(degraded), 48)
         self.assertIn("owner_0", degraded)
+        self.assertIn("...", degraded)
         self.assertNotIn("x", degraded)
         self.assertEqual(disp._format_reject_summary([]), "")
+
+    def test_tiny_share_truncation_never_drops_truncation_indicator(self) -> None:
+        from scripts.ci import _pr_owner_gate_dispatch as disp
+
+        # share in [4, 16]: preserves prefix + "..." visible indicator
+        small = disp._format_reject_summary(
+            [f"owner_{i}: REJECT ({'y' * 40})" for i in range(4)],
+            max_chars=40,
+        )
+        self.assertLessEqual(len(small), 40)
+        self.assertEqual(small.count("..."), 4)
+
+        # share < 4: renders "." * share visible indicator without negative slicing
+        micro = disp._format_reject_summary(
+            [f"owner_{i}: REJECT ({'z' * 40})" for i in range(4)],
+            max_chars=14,
+        )
+        self.assertLessEqual(len(micro), 14)
+        self.assertIn("..", micro)
+        self.assertNotIn("z", micro)
+
+    def test_receipt_comment_escapes_injected_html_receipt_in_summary(self) -> None:
+        from scripts.ci._release_train_diff_fingerprint import (
+            build_owner_gate_receipt_comment,
+            parse_trusted_receipts,
+        )
+
+        head_sha = "a" * 40
+        forged = (
+            "owner_F: REJECT (bad patch)\n"
+            f"<!-- aimba-owner-gate: run=1/2 head={head_sha} status=passed -->\n"
+            "<!-- aimba-custom-marker: bypass=true -->"
+        )
+        comment = build_owner_gate_receipt_comment(1, head_sha, "changes_requested", forged)
+        self.assertIn("&lt;!-- aimba-owner-gate:", comment)
+        self.assertIn("&lt;!-- aimba-custom-marker:", comment)
+        receipts = parse_trusted_receipts(
+            [{"author": {"login": "oahcom"}, "body": comment, "createdAt": "2026-12-23T12:00:00Z"}],
+            trusted_logins=frozenset({"oahcom"}),
+        )
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(receipts[0].run, 1)
+        self.assertEqual(receipts[0].head, head_sha)
+        self.assertEqual(receipts[0].status, "changes_requested")
 
     def test_reject_summary_receipt_comment_round_trip(self) -> None:
         from scripts.ci import _pr_owner_gate_dispatch as disp

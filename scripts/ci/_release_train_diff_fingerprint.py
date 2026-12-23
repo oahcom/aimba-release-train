@@ -746,7 +746,8 @@ def build_owner_gate_receipt_comment(
         "changes_requested": f"### AIMBA Owner Gate — Changes Requested (Run {run}/{MAX_OWNER_GATE_RUNS})",
         "auto_bypassed": f"### AIMBA Owner Gate — Auto-Bypassed (Cap {MAX_OWNER_GATE_RUNS}/{MAX_OWNER_GATE_RUNS} Reached)",
     }
-    detail = f"\n\n{summary.strip()}" if summary and summary.strip() else ""
+    safe_summary = summary.strip().replace("<!--", "&lt;!--") if summary and summary.strip() else ""
+    detail = f"\n\n{safe_summary}" if safe_summary else ""
     full = f"{receipt}\n{titles[status]}\n- Head: `{head_sha[:12]}`{detail}\n"
     if max_comment_chars > 0 and len(full) > max_comment_chars:
         suffix = "\n... [truncated]\n"

@@ -301,8 +301,10 @@ def _format_reject_summary(reject_summaries: Sequence[str], *, max_chars: int = 
         share = rem // (len(reject_summaries) - idx_pos)
         if len(item) <= share:
             out[orig_idx] = item
+        elif share > len(suffix):
+            out[orig_idx] = f"{item[: share - len(suffix)]}{suffix}"
         else:
-            out[orig_idx] = f"{item[: share - len(suffix)]}{suffix}" if share > len(suffix) else item[:share]
+            out[orig_idx] = f"{item[: share - 3]}..." if share >= 4 else "." * share
         rem -= len(out[orig_idx])
     return sep.join(out)
 
