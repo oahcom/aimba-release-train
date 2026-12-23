@@ -295,7 +295,10 @@ class _OwnerGateTriggerHandler(BaseHTTPRequestHandler):
     do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = do_TRACE = do_CONNECT = _mna
 
     def do_GET(self) -> None:
-        self._send_json(200, {"status": "ok"}) if self.path == "/healthz" else self._send_json(404, {"error": "NOT_FOUND"})
+        if self.path != "/healthz":
+            self._send_json(404, {"error": "NOT_FOUND"})
+            return
+        self._send_json(200, self.server.trigger_owner.health_snapshot())  # type: ignore[attr-defined]
 
     def _validate_framing(self) -> tuple[int | None, tuple[int, str] | None]:
         if self.headers.get_all("Transfer-Encoding"):
@@ -367,6 +370,9 @@ class OwnerGateHttpTriggerServer:
         self.stop_event = stop_event or threading.Event()
         self._queue: queue.Queue[tuple[str, int, str] | None] = queue.Queue(maxsize=config.max_queue_size)
         self._queued_lock, self._queued_keys = threading.Lock(), set()
+        self._dispatch_failures: int = 0
+        self._consecutive_dispatch_failures: int = 0
+        self._last_dispatch_error: dict[str, Any] | None = None
         self._workers: list[threading.Thread] = []
         self._httpd: _ReusableThreadingHTTPServer | None = None
         self._server_thread: threading.Thread | None = None
@@ -389,6 +395,50 @@ class OwnerGateHttpTriggerServer:
             self._queued_keys.add(key)
         return 202, {"status": "accepted", "deduped": False, "repo": repo, "pr_number": pr_number, "head_sha": sha}
 
+    def _record_dispatch_failure(self, repo: str, pr_number: int, head_sha: str, error_type: str, message: str) -> None:
+        from scripts.ci.release_train_status import _safe_error
+
+        safe_msg = _safe_error(str(message))[:300]
+        with self._queued_lock:
+            self._dispatch_failures += 1
+            self._consecutive_dispatch_failures += 1
+            self._last_dispatch_error = {
+                "repo": repo,
+                "pr_number": pr_number,
+                "head_sha": head_sha[:12],
+                "error_type": str(error_type),
+                "message": safe_msg,
+            }
+
+    def health_snapshot(self) -> dict[str, Any]:
+        with self._queued_lock:
+            if self._consecutive_dispatch_failures == 0:
+                return {"status": "ok"}
+            return {
+                "status": "degraded",
+                "dispatch_failures": self._dispatch_failures,
+                "consecutive_dispatch_failures": self._consecutive_dispatch_failures,
+                "last_dispatch_error": dict(self._last_dispatch_error) if self._last_dispatch_error else None,
+            }
+
+    def _record_dispatch_outcome(self, repo: str, pr_number: int, head_sha: str, res: Any) -> str:
+        act = res.get("action") if isinstance(res, dict) else None
+        is_transient = isinstance(act, dict) and act.get("status") == "transient_rolled_back"
+        is_failure = isinstance(act, dict) and (
+            act.get("action") == "protocol_bug"
+            or (act.get("action") == "error" and not is_transient)
+            or act.get("is_bug") is True
+        )
+        if is_failure:
+            err_type = str(act.get("bug_code") or act.get("action") or "error")
+            self._record_dispatch_failure(
+                repo, pr_number, head_sha, err_type, str(act.get("detail") or act.get("error") or "")
+            )
+        elif isinstance(res, dict) and not is_transient:
+            with self._queued_lock:
+                self._consecutive_dispatch_failures = 0
+        return str(res.get("status")) if isinstance(res, dict) else type(res).__name__
+
     def _worker_loop(self) -> None:
         while True:
             item = self._queue.get()
@@ -399,8 +449,10 @@ class OwnerGateHttpTriggerServer:
             try:
                 if not self.stop_event.is_set():
                     res = self.dispatch_fn(repo, pr_number, head_sha)
-                    print(f"[owner-gate-http] dispatched {repo}#{pr_number}@{head_sha[:12]} status={res.get('status')}", file=sys.stderr)
+                    status_str = self._record_dispatch_outcome(repo, pr_number, head_sha, res)
+                    print(f"[owner-gate-http] dispatched {repo}#{pr_number}@{head_sha[:12]} status={status_str}", file=sys.stderr)
             except Exception as exc:
+                self._record_dispatch_failure(repo, pr_number, head_sha, type(exc).__name__, str(exc))
                 print(f"[owner-gate-http] WARNING: dispatch failed for {repo}#{pr_number}: {type(exc).__name__}: {exc}", file=sys.stderr)
             finally:
                 with self._queued_lock:

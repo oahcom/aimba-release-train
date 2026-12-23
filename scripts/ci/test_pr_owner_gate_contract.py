@@ -634,5 +634,98 @@ class TestPrOwnerGateAndWave1BArchitecture(unittest.TestCase):
             self.assertEqual(mock_diff_stat.call_count, 0)
             self.assertTrue(in_memory_plan.get("prompts"))
 
+
+    def test_internal_code_errors_roll_back_attempt_instead_of_locking_failed_terminal(self) -> None:
+        """Internal NameError/ImportError/AttributeError must not lock PR in failed_terminal."""
+        import json as _json
+        import tempfile as _tempfile
+        with _tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_path = root / "attempts.json"
+            pr = {
+                "number": 4536,
+                "title": "PR #4536",
+                "headRefOid": "f" * 40,
+                "baseRefOid": "1" * 40,
+                "baseRefName": "release/2026-12-22",
+                "labels": [],
+                "isDraft": False,
+                "isCrossRepository": False,
+                "author": {"login": "oahcom"},
+            }
+
+            # Case 1: NameError during run_owner_review_fn rolls back reservation
+            def _raise_name_error(*_args, **_kwargs):
+                raise NameError("name 'strip_markdown_non_prose' is not defined")
+
+            act = pog.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture",
+                pr,
+                comments=[],
+                trusted_logins=["oahcom"],
+                eval_cmd="echo ok",
+                repo_root=root,
+                attempt_state_path=state_path,
+                run_owner_review_fn=_raise_name_error,
+                post_comment_fn=lambda *a: None,
+                rerun_pr_gate_fn=lambda *a, **kw: 0,
+                remove_retry_label_fn=lambda *a: None,
+            )
+            self.assertEqual(act.action, "error")
+            state = _json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(state.get("_attempt_meta", {}), {})
+            self.assertEqual(state.get("oahcom/aimemorybrainarchitecture#4536", []), [])
+
+            # Case 2: NameError during post_comment_fn rolls back reservation AND re-raises
+            pr2 = dict(pr, headRefOid="e" * 40)
+            def _pass_review(*_args, **_kwargs):
+                return pog.OwnerReviewOutcome(status="passed", summary="ok")
+
+            def _post_name_error(*_args, **_kwargs):
+                raise NameError("name '_run_github_write_with_retry' is not defined")
+
+            with self.assertRaises(NameError):
+                pog.evaluate_pr_owner_gate(
+                    "oahcom/AiMemoryBrainArchitecture",
+                    pr2,
+                    comments=[],
+                    trusted_logins=["oahcom"],
+                    eval_cmd="echo ok",
+                    repo_root=root,
+                    attempt_state_path=state_path,
+                    run_owner_review_fn=_pass_review,
+                    post_comment_fn=_post_name_error,
+                    rerun_pr_gate_fn=lambda *a, **kw: 0,
+                    remove_retry_label_fn=lambda *a: None,
+                )
+            state2 = _json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(state2.get("_attempt_meta", {}), {})
+            self.assertEqual(state2.get("oahcom/aimemorybrainarchitecture#4536", []), [])
+
+            # Case 3: Ordinary RuntimeError still records failed_terminal
+            pr3 = dict(pr, headRefOid="d" * 40)
+            def _raise_runtime(*_args, **_kwargs):
+                raise RuntimeError("boom")
+
+            act3 = pog.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture",
+                pr3,
+                comments=[],
+                trusted_logins=["oahcom"],
+                eval_cmd="echo ok",
+                repo_root=root,
+                attempt_state_path=state_path,
+                run_owner_review_fn=_raise_runtime,
+                post_comment_fn=lambda *a: None,
+                rerun_pr_gate_fn=lambda *a, **kw: 0,
+                remove_retry_label_fn=lambda *a: None,
+            )
+            self.assertEqual(act3.action, "error")
+            state3 = _json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(state3.get("_attempt_meta", {})), 1)
+            rec = next(iter(state3["_attempt_meta"].values()))
+            self.assertEqual(rec.get("status"), "failed_terminal")
+
+
 if __name__ == "__main__":
     unittest.main()
