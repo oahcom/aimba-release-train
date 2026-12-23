@@ -18,7 +18,9 @@ if _CI_DIR not in sys.path:
 
 from scripts.ci._release_train_cumulative_convergence import (
     CUMULATIVE_CONVERGENCE_ENV_VAR,
+    maybe_apply_cumulative_verified_range_convergence,
     parse_cumulative_convergence_max_commits,
+    resolve_live_main_ref,
     select_verified_convergence_prefix,
     try_cumulative_verified_range_merge,
 )
@@ -443,6 +445,110 @@ class TestCumulativeVerifiedRangeRealGit(unittest.TestCase):
             self.assertEqual(checkout_count, 2)
             self.assertEqual(_git(repo, "rev-parse", staging_branch), main_sha)
             self.assertEqual(_git(repo, "rev-parse", "HEAD"), main_sha)
+
+    def test_maybe_apply_main_ref_drift_aborts_fail_closed_and_keeps_staging_intact(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aimba-cumconv-wire-drift-") as tmp:
+            repo, main_sha, c1, c2 = self._build_reconciled_conflict_repo(Path(tmp))
+            staging_branch = "release-staging/wire-drift-test"
+            _git(repo, "branch", staging_branch, main_sha)
+            real_run_git = _make_run_git(repo)
+            items = [_verified_item(c1, 3945), _verified_item(c2, 4153)]
+            initial_ejections = [
+                {"number": 3945, "commit": c1, "reason": "cherry_pick_conflict_after_main_hotfix"},
+            ]
+            drifted = False
+
+            def drifting_run_git(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+                nonlocal drifted
+                res = real_run_git(args)
+                if not drifted and "commit-tree" in args and res.returncode == 0:
+                    drifted = True
+                    _git(repo, "checkout", "main")
+                    _commit_file(repo, "wire_drift.txt", "drifted\n", "hotfix: concurrent main push")
+                return res
+
+            live_ref = resolve_live_main_ref(real_run_git)
+            self.assertEqual(live_ref, "refs/heads/main")
+            batch_state: Dict[str, Any] = {}
+            with mock.patch.dict(os.environ, {CUMULATIVE_CONVERGENCE_ENV_VAR: "50"}):
+                base_after, replayed_after, ej_after = maybe_apply_cumulative_verified_range_convergence(
+                    staging_branch, main_sha, [c1, c2], set(), main_sha, [], list(initial_ejections),
+                    run_git=drifting_run_git,
+                    prepared_before_truncation=items,
+                    remaining_isolated=[],
+                    remaining_unverified=[],
+                    batch_state=batch_state,
+                    main_ref=live_ref,
+                )
+            self.assertTrue(drifted)
+            self.assertEqual(base_after, main_sha)
+            self.assertEqual(replayed_after, [])
+            self.assertEqual(ej_after, initial_ejections)
+            self.assertNotIn("cumulative_verified_range_converged", batch_state)
+            self.assertEqual(_git(repo, "rev-parse", staging_branch), main_sha)
+
+            # Pre-existing mismatch between drifted main_ref and stale main_sha also aborts fail-closed.
+            with mock.patch.dict(os.environ, {CUMULATIVE_CONVERGENCE_ENV_VAR: "50"}):
+                base_stale, replayed_stale, ej_stale = maybe_apply_cumulative_verified_range_convergence(
+                    staging_branch, main_sha, [c1, c2], set(), main_sha, [], list(initial_ejections),
+                    run_git=real_run_git,
+                    prepared_before_truncation=items,
+                    remaining_isolated=[],
+                    remaining_unverified=[],
+                    batch_state={},
+                    main_ref=resolve_live_main_ref(real_run_git),
+                )
+            self.assertEqual(base_stale, main_sha)
+            self.assertEqual(replayed_stale, [])
+            self.assertEqual(ej_stale, initial_ejections)
+            self.assertEqual(_git(repo, "rev-parse", staging_branch), main_sha)
+
+    def test_covered_missing_ancestor_cascade_ejection_cleared_while_unrelated_preserved(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aimba-cumconv-cascade-") as tmp:
+            repo, main_sha, c1, c2 = self._build_reconciled_conflict_repo(Path(tmp))
+            staging_branch = "release-staging/cascade-test"
+            _git(repo, "branch", staging_branch, main_sha)
+            run_git = _make_run_git(repo)
+            items = [_verified_item(c1, 3945), _verified_item(c2, 4153)]
+            outside_sha = "f" * 40
+            unrelated_outside = {
+                "number": 9999,
+                "commit": outside_sha,
+                "reason": "cherry_pick_blocked_by_missing_ancestor",
+                "transient": True,
+            }
+            non_cascade_covered = {
+                "number": 4153,
+                "commit": c2,
+                "reason": "merge_back_conflict_with_release_branch",
+            }
+            replay_ejections = [
+                {"number": 3945, "commit": c1, "reason": "cherry_pick_conflict_after_main_hotfix"},
+                {
+                    "number": 4153,
+                    "commit": c2,
+                    "reason": "cherry_pick_blocked_by_missing_ancestor",
+                    "transient": True,
+                },
+                unrelated_outside,
+                non_cascade_covered,
+            ]
+            batch_state: Dict[str, Any] = {}
+            with mock.patch.dict(os.environ, {CUMULATIVE_CONVERGENCE_ENV_VAR: "50"}):
+                new_head, replayed, remaining_ej = maybe_apply_cumulative_verified_range_convergence(
+                    staging_branch, main_sha, [c1, c2], set(), main_sha, [], list(replay_ejections),
+                    run_git=run_git,
+                    prepared_before_truncation=items,
+                    remaining_isolated=[],
+                    remaining_unverified=[],
+                    batch_state=batch_state,
+                    main_ref=resolve_live_main_ref(run_git),
+                )
+            self.assertNotEqual(new_head, main_sha)
+            self.assertEqual([r["pr_number"] for r in replayed], [3945, 4153])
+            self.assertTrue(all(r["replayed_sha"] == new_head for r in replayed))
+            self.assertEqual(remaining_ej, [unrelated_outside, non_cascade_covered])
+            self.assertTrue(batch_state.get("cumulative_verified_range_converged"))
 
 
 if __name__ == "__main__":

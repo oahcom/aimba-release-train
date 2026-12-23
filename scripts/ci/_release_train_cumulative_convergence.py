@@ -38,6 +38,11 @@ SOFT_EJECTION_LABELS = frozenset({
     "release-train-ejected",
 })
 _MAIN_HOTFIX_CONFLICT_REASON = "cherry_pick_conflict_after_main_hotfix"
+_COVERED_CONVERGENCE_EJECTION_REASONS = frozenset({
+    _MAIN_HOTFIX_CONFLICT_REASON,
+    "cherry_pick_blocked_by_missing_ancestor",
+})
+_CANDIDATE_MAIN_REFS = ("refs/remotes/origin/main", "refs/heads/main")
 _STRICT_UINT_RE = re.compile(r"^[0-9]+$")
 
 
@@ -236,6 +241,14 @@ def _rev_parse_commit(run_git: Callable[[Sequence[str]], Any], ref: str) -> Opti
     return _run_git_hex40(run_git, ["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"])
 
 
+def resolve_live_main_ref(run_git: Callable[[Sequence[str]], Any]) -> Optional[str]:
+    """Return the authoritative live main ref if present in the repo, else None."""
+    for candidate in _CANDIDATE_MAIN_REFS:
+        if _rev_parse_commit(run_git, candidate) is not None:
+            return candidate
+    return None
+
+
 def _verify_main_unchanged(
     run_git: Callable[[Sequence[str]], Any],
     resolved_main: str,
@@ -381,7 +394,7 @@ def _filter_covered_hotfix_ejections(
         ej for ej in replay_ejections
         if not (
             isinstance(ej, Mapping)
-            and ej.get("reason") == _MAIN_HOTFIX_CONFLICT_REASON
+            and ej.get("reason") in _COVERED_CONVERGENCE_EJECTION_REASONS
             and _extract_item_sha(ej) in covered_shas
         )
     ]
@@ -404,6 +417,7 @@ def maybe_apply_cumulative_verified_range_convergence(
     expected_units: Optional[Mapping[str, Collection[str]]] = None,
     run_audit_fn: Optional[Callable[[Sequence[str]], Any]] = None,
     convergence_ref_out: Optional[List[str]] = None,
+    main_ref: Optional[str] = None,
 ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Wire-in helper for _initialize_and_top_up_staging_branch; fail-closed and zero-CC-impact."""
     max_commits = parse_cumulative_convergence_max_commits()
@@ -428,7 +442,7 @@ def maybe_apply_cumulative_verified_range_convergence(
     if not prefix_items or not (covered_shas & hotfix_shas):
         return integration_base_sha, replayed_integrated, replay_ejections
     new_commit = try_cumulative_verified_range_merge(
-        staging_branch, main_sha, prefix_items, run_git, expected_main_sha=main_sha,
+        staging_branch, main_sha, prefix_items, run_git, expected_main_sha=main_sha, main_ref=main_ref,
     )
     if new_commit is None:
         return integration_base_sha, replayed_integrated, replay_ejections

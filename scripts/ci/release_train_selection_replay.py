@@ -50,13 +50,13 @@ except ImportError:  # pragma: no cover
     )
 
 try:
-    from scripts.ci._release_train_cumulative_convergence import maybe_apply_cumulative_verified_range_convergence
+    from scripts.ci._release_train_cumulative_convergence import maybe_apply_cumulative_verified_range_convergence, resolve_live_main_ref
     from scripts.ci._release_train_integrated_conflict_guard import invoke_eject_replay_failures
     from scripts.ci._release_train_integration_sync import _resolve_partial_batch_convergence_ref, bind_staging_init_kwargs, merge_replay_cap_deferred
     from scripts.ci._release_train_issue_bundle import check_top_up_atomic_units, collect_expected_atomic_units, normalize_prior_ejection_nodes, partition_top_up_atomic_units
     from scripts.ci._release_train_tree_prefix_skip import _compute_verbatim_patch_id, _find_tree_equivalent_squash_prefix_shas
 except ImportError:  # pragma: no cover
-    from _release_train_cumulative_convergence import maybe_apply_cumulative_verified_range_convergence  # type: ignore[no-redef]
+    from _release_train_cumulative_convergence import maybe_apply_cumulative_verified_range_convergence, resolve_live_main_ref  # type: ignore[no-redef]
     from _release_train_integrated_conflict_guard import invoke_eject_replay_failures  # type: ignore[no-redef]
     from _release_train_integration_sync import _resolve_partial_batch_convergence_ref, bind_staging_init_kwargs, merge_replay_cap_deferred  # type: ignore[no-redef]
     from _release_train_issue_bundle import check_top_up_atomic_units, collect_expected_atomic_units, normalize_prior_ejection_nodes, partition_top_up_atomic_units  # type: ignore[no-redef]
@@ -984,7 +984,7 @@ def _initialize_and_top_up_staging_branch(
     integration_base_sha, replayed_integrated, replay_ejections = maybe_apply_cumulative_verified_range_convergence(
         staging_branch, main_sha, raw_commit_shas, already_replayed_shas, integration_base_sha, replayed_integrated, replay_ejections,
         run_git=run_git, prepared_before_truncation=prepared_before_truncation, remaining_isolated=remaining_isolated,
-        remaining_unverified=remaining_unverified, batch_state=batch_state, expected_units=expected_units, run_audit_fn=run_audit_fn, convergence_ref_out=convergence_ref_out,
+        remaining_unverified=remaining_unverified, batch_state=batch_state, expected_units=expected_units, run_audit_fn=run_audit_fn, convergence_ref_out=convergence_ref_out, main_ref=resolve_live_main_ref(run_git),
     )
     invoke_eject_replay_failures(eject_replay_failures_fn, gh, replay_ejections, today_branch, main_sha=main_sha, lock_file=lock_file)
     ejected.extend(replay_ejections)
