@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import inspect
+import os
 import subprocess
 import sys
 from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -512,6 +513,25 @@ def _issue_unit_ids_for(items: Sequence[Dict[str, Any]], indices: Sequence[int] 
     return keys
 
 
+HARD_MAX_COMMITS_ENV_VAR = "AIMBA_HARD_MAX_COMMITS_PER_BATCH"
+DEFAULT_HARD_MAX_COMMITS_MULTIPLIER = 4
+MIN_HARD_MAX_COMMITS = 120
+MAX_HARD_MAX_COMMITS = 1000
+
+
+def _resolve_hard_max_commits(effective_max: int) -> int:
+    """Resolve bounded commit hard cap protecting against per-issue commit explosion."""
+    default_cap = max(effective_max * DEFAULT_HARD_MAX_COMMITS_MULTIPLIER, MIN_HARD_MAX_COMMITS)
+    raw = (os.environ.get(HARD_MAX_COMMITS_ENV_VAR) or "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+        except ValueError:
+            parsed = default_cap
+        return max(effective_max, min(parsed, MAX_HARD_MAX_COMMITS))
+    return default_cap
+
+
 def truncate_prepared_batch(
     prepared: Sequence[Dict[str, Any]], effective_max: int,
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
@@ -526,14 +546,18 @@ def truncate_prepared_batch(
     if effective_max <= 0 or not items:
         return items, []
     units = _atomic_batch_units(items)
+    hard_cap = _resolve_hard_max_commits(effective_max)
     kept_indices: set[int] = set()
     kept_issue_ids: set[str] = set()
     used_quota = 0
     for unit in units:
+        if len(kept_indices) + len(unit) > hard_cap:
+            break
         probe_issue_ids = set(kept_issue_ids)
         unit_cost = bill_unit_issue_quota([items[idx] for idx in unit], probe_issue_ids)
         if used_quota + unit_cost > effective_max:
-            break
+            if kept_indices or not probe_issue_ids:
+                break
         kept_indices.update(unit)
         kept_issue_ids = probe_issue_ids
         used_quota += unit_cost
@@ -553,7 +577,7 @@ def resolve_replay_max(verified_integrated: Sequence[Dict[str, Any]], effective_
         _issue_unit_ids_for(verified_integrated, range(len(verified_integrated)))
         or any(is_positive_int(item.get("attested_by_pr")) for item in verified_integrated)
     ):
-        return max(effective_max, len(verified_integrated))
+        return min(max(effective_max, len(verified_integrated)), _resolve_hard_max_commits(effective_max))
     return effective_max
 
 

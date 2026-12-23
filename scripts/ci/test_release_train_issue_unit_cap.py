@@ -145,9 +145,52 @@ class IssueUnitCapTests(unittest.TestCase):
                 self.assertEqual(count_net_effective_issues(items), expected)
                 kept_exact, deferred_exact = truncate_prepared_batch(items, expected)
                 self.assertEqual((len(kept_exact), deferred_exact), (len(items), []))
-                if expected > 1:
+                if expected > 1 and name != "mega_15_single":
                     kept_tight, deferred_tight = truncate_prepared_batch(items, expected - 1)
                     self.assertTrue(bool(deferred_tight) and len(kept_tight) < len(items))
+
+    def test_hard_max_commits_caps_150_commit_explosion_while_allowing_55(self) -> None:
+        items_150 = [
+            _item(i * 5 + j + 1, 7000 + i * 5 + j, f"unit:issue:{i + 1}")
+            for i in range(30)
+            for j in range(5)
+        ]
+        kept, deferred = truncate_prepared_batch(items_150, 30)
+        self.assertEqual(len(kept), 120)
+        self.assertEqual(len(deferred), 30)
+        self.assertEqual(resolve_replay_max(items_150, 30), 120)
+
+        items_55 = [
+            _item(k, 8000 + k, f"unit:issue:{1 + (k - 1) // 2 if k <= 50 else 26 + (k - 51)}")
+            for k in range(1, 56)
+        ]
+        kept_55, deferred_55 = truncate_prepared_batch(items_55, 30)
+        self.assertEqual(len(kept_55), 55)
+        self.assertEqual(deferred_55, [])
+        self.assertEqual(resolve_replay_max(kept_55, 30), 55)
+
+    def test_oversized_head_issue_unit_admitted_up_to_hard_cap_prevents_hol_deadlock(self) -> None:
+        mega_35 = ",".join(str(100 + i) for i in range(35))
+        items = [
+            _item(1, 9101, f"unit:issue:{mega_35}"),
+            _item(2, 9102, "unit:solo:pr:9102"),
+        ]
+        kept, deferred = truncate_prepared_batch(items, 30)
+        self.assertEqual([x["commit"]["sha"] for x in kept], [f"{1:040x}"])
+        self.assertEqual(deferred, [f"{2:040x}"])
+
+        # If a single head issue unit itself exceeds hard_cap (120 commits), remain Fail-Closed.
+        huge_head = [_item(k, 9200 + k, f"unit:issue:{mega_35}") for k in range(1, 122)]
+        kept_huge, deferred_huge = truncate_prepared_batch(huge_head, 30)
+        self.assertEqual(kept_huge, [])
+        self.assertEqual(len(deferred_huge), 121)
+
+    def test_extract_item_issue_keys_ignores_non_issue_tokens_in_unit_id(self) -> None:
+        from scripts.ci._release_train_batch_floor import extract_item_issue_keys
+
+        self.assertEqual(extract_item_issue_keys({"atomic_unit_id": "unit:issue:101,202"}), frozenset({"issue:101", "issue:202"}))
+        self.assertEqual(extract_item_issue_keys({"atomic_unit_id": "unit:issue:v2.1"}), frozenset())
+        self.assertEqual(extract_item_issue_keys({"atomic_unit_id": "unit:issue:sha123"}), frozenset())
 
 if __name__ == "__main__":
     unittest.main()

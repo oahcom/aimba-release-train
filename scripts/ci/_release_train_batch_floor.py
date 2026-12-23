@@ -132,9 +132,9 @@ def extract_item_issue_keys(item: Any) -> frozenset[str]:
     keys: set[str] = set()
     uid = str(_get(item, "atomic_unit_id", "") or "").strip()
     if uid.startswith("unit:issue:"):
-        for token in re.findall(r"\d+", uid[len("unit:issue:"):]):
-            if int(token) > 0:
-                keys.add(f"issue:{int(token)}")
+        for raw_tok in uid[len("unit:issue:"):].split(","):
+            if (num := _parse_positive_int(raw_tok)) is not None:
+                keys.add(f"issue:{num}")
     for attr in ("issue_bundle_keys", "closing_issues", "issue_ids"):
         _collect_issue_keys_from_seq(_get(item, attr), keys)
     meta = _get(item, "pr_meta")
