@@ -812,20 +812,22 @@ def refill_cap_deferred_window(
     from _release_train_issue_bundle import collect_expected_atomic_units
 
     max_rounds = resolve_max_cap_deferred_refill_rounds()
-    if (
+    if not cap_deferred_items:
+        return integration_base_sha, replayed_integrated, replay_ejections, verified_integrated
+    remaining_items: List[Dict[str, Any]] = _filter_unhandled_deferred(
+        cap_deferred_items, replayed_integrated, replay_ejections, landed_shas,
+    )
+    should_refill = not (
         effective_max <= 0
         or max_rounds <= 0
-        or not cap_deferred_items
         or (batch_state or {}).get("cap_starved")
         or replay_cap_deferred
         or (not replay_ejections and len(replayed_integrated) >= len(verified_integrated))
-    ):
-        return integration_base_sha, replayed_integrated, replay_ejections, verified_integrated
-    hard_cap = _resolve_hard_max_commits(effective_max)
+    )
+    hard_cap = _resolve_hard_max_commits(effective_max) if should_refill else 0
     attempt_verified: List[Dict[str, Any]] = list(verified_integrated)
-    remaining_items: List[Dict[str, Any]] = list(cap_deferred_items)
     rounds_run = 0
-    for _ in range(max_rounds):
+    for _ in range(max_rounds if should_refill else 0):
         remaining_items = _filter_unhandled_deferred(remaining_items, replayed_integrated, replay_ejections, landed_shas)
         next_window, remaining_items = select_next_cap_deferred_window(
             remaining_items, replayed_integrated, effective_max=effective_max, hard_cap=hard_cap,

@@ -25,6 +25,7 @@ from scripts.ci._release_train_integration_sync import (
 from scripts.ci.release_train_selection_replay import (
     _audit_with_isolation_slot_budget,
     _initialize_and_top_up_staging_branch,
+    _resolve_unverified_isolation,
     _top_up_replayed_slots,
 )
 
@@ -526,6 +527,171 @@ class TestCapDeferredWindowRefill(unittest.TestCase):
             self.assertTrue(dec.allow_promotion)
             self.assertEqual(dec.reason, REASON_TAIL_DRAIN)
             self.assertEqual(dec.net_effective_issues, 1)
+
+    def test_h_isolated_unverified_on_fully_scanned_branch_clears_prefix_truncated_after_refill(self) -> None:
+        """(h) Fully scanned branch with isolated unverified commit clears prefix_truncated once cap_deferred drains."""
+        from scripts.ci._release_train_batch_floor import REASON_EXHAUSTED_WITH_BLOCKERS, evaluate_run_batch_floor
+
+        with tempfile.TemporaryDirectory(prefix="art-refill-h-") as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base = _commit(repo, {"already1.txt": "v0\n", "already2.txt": "v0\n"}, "base")
+            _ok(repo, "checkout", "-b", "release/2026-12-24", base)
+            c_unverified = _commit(repo, {"unv.txt": "unverified\n"}, "feat: unverified (#800)")
+            c_landed1 = _commit(repo, {"already1.txt": "on-main-1\n"}, "feat: landed 1 (#801)")
+            c_landed2 = _commit(repo, {"already2.txt": "on-main-2\n"}, "feat: landed 2 (#802)")
+            c_clean = _commit(repo, {"clean_803.txt": "ok\n"}, "feat: clean deferred (#803)")
+            _ok(repo, "checkout", "main")
+            main_sha = _commit(
+                repo,
+                {"already1.txt": "on-main-1\n", "already2.txt": "on-main-2\n"},
+                "main already has both",
+            )
+
+            all_shas = [c_unverified, c_landed1, c_landed2, c_clean]
+            verified = [
+                _verified_item(c_landed1, 801, issues=[8001]),
+                _verified_item(c_landed2, 802, issues=[8002]),
+                _verified_item(c_clean, 803, issues=[8003]),
+            ]
+            unverified_item = {
+                "commit": {"sha": c_unverified},
+                "pr_number": 800,
+                "pr_meta": {"number": 800, "state": "MERGED", "closingIssuesReferences": []},
+                "reason": "missing_review_evidence",
+            }
+            batch_state: Dict[str, Any] = {"partial_batch": False}
+            ejected: List[Dict[str, Any]] = []
+            kept_verified, isolated_unverified, partial_after_iso = _resolve_unverified_isolation(
+                verified,
+                [unverified_item],
+                isolate_unverified=True,
+                get_pr_meta=lambda _n: None,
+                ejected=ejected,
+                partial_batch=False,
+                batch_state=batch_state,
+            )
+            self.assertTrue(partial_after_iso)
+            self.assertIs(batch_state.get("prefix_truncated"), False)
+            self.assertIs(batch_state.get("partial_batch"), True)
+            self.assertIs(batch_state.get("has_isolated_commits"), True)
+
+            _base_sha, replayed, replay_ej = _initialize_and_top_up_staging_branch(
+                object(), str(repo), main_sha, "release/2026-12-24", "staging/refill-h",
+                "refs/heads/release/2026-12-24",
+                cut_sha=None, partial_batch=partial_after_iso,
+                raw_commit_shas=[base, *all_shas],
+                already_replayed_shas={base},
+                commit_shas=all_shas, commit_shas_count=len(all_shas),
+                verified_integrated=kept_verified,
+                unverified_integrated=[unverified_item], isolated_unverified=isolated_unverified,
+                effective_max=2, isolate_unverified=True,
+                ejected=ejected, batch_state=batch_state,
+                run_audit_fn=lambda shas: ([], []),
+                initialize_staging_branch_fn=rti.initialize_staging_branch,
+                eject_replay_failures_fn=lambda *_a, **_kw: None,
+            )
+
+            self.assertEqual([it["pr_number"] for it in replayed], [803])
+            self.assertEqual(replay_ej, [])
+            self.assertEqual(batch_state.get("cap_deferred_commits"), [])
+            self.assertIs(batch_state.get("prefix_truncated"), False)
+            self.assertIs(batch_state.get("partial_batch"), True)
+            self.assertIs(batch_state.get("has_isolated_commits"), True)
+
+            class _OldTsGH:
+                def _run(self, _cmd, cwd=None):
+                    return "1700000000"
+
+            prefix_truncated = bool(
+                batch_state["prefix_truncated"]
+                if "prefix_truncated" in batch_state
+                else batch_state.get("partial_batch")
+            )
+            dec = evaluate_run_batch_floor(
+                _OldTsGH(), str(repo), "release/2026-12-24", True,
+                effective_max_commits=2, effective_min_commits=2, tail_drain_seconds=300,
+                integrated_prs=replayed, surviving_prs=[], eligible=[], skipped=[],
+                prefix_truncated=prefix_truncated,
+                batch_state=batch_state, ejected=ejected,
+            )
+            self.assertTrue(dec.allow_promotion)
+            self.assertEqual(dec.reason, REASON_EXHAUSTED_WITH_BLOCKERS)
+            self.assertEqual(dec.net_effective_issues, 1)
+
+    def test_i_wave0_pulled_superseder_filtered_from_cap_deferred_on_early_exit(self) -> None:
+        """(i) Wave 0 early-exit (0 ejections) still filters already-replayed superseders from cap_deferred_commits."""
+        with tempfile.TemporaryDirectory(prefix="art-refill-i-") as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base = _commit(repo, {"base.txt": "0\n"}, "base")
+            _ok(repo, "checkout", "-b", "release/2026-12-24", base)
+            c1 = _commit(repo, {"f1.txt": "1\n"}, "feat: wave0 (#901)")
+            c_sup = _commit(repo, {"f1.txt": "2\n"}, "feat: superseder (#902)")
+            c_other = _commit(repo, {"f3.txt": "3\n"}, "feat: still deferred (#903)")
+            _ok(repo, "checkout", "main")
+
+            item1 = _verified_item(c1, 901, issues=[9101])
+            item_sup = _verified_item(c_sup, 902, issues=[9102])
+            item_other = _verified_item(c_other, 903, issues=[9103])
+
+            def _fake_init_pulls_superseder(
+                staging_branch, main_sha_arg, verified_items, run_git,
+                external_later_items_fn=None, landed_shas_out=None, **kw,
+            ):
+                self.assertIsNotNone(external_later_items_fn)
+                later = list(external_later_items_fn(c1))
+                pulled = [it for it in later if (it.get("commit") or {}).get("sha") == c_sup]
+                self.assertEqual(len(pulled), 1)
+                if landed_shas_out is not None:
+                    landed_shas_out.update({c1, c_sup})
+                return c_sup, [*verified_items, *pulled], []
+
+            batch_state: Dict[str, Any] = {}
+            _base_sha, replayed, replay_ej = _initialize_and_top_up_staging_branch(
+                object(), str(repo), base, "release/2026-12-24", "staging/refill-i",
+                "refs/heads/release/2026-12-24",
+                cut_sha=None, partial_batch=False,
+                raw_commit_shas=[base, c1, c_sup, c_other],
+                already_replayed_shas={base},
+                commit_shas=[c1, c_sup, c_other], commit_shas_count=3,
+                verified_integrated=[item1, item_sup, item_other],
+                unverified_integrated=[], isolated_unverified=[],
+                effective_max=1, isolate_unverified=True,
+                ejected=[], batch_state=batch_state,
+                run_audit_fn=lambda shas: ([], []),
+                initialize_staging_branch_fn=_fake_init_pulls_superseder,
+                eject_replay_failures_fn=lambda *_a, **_kw: None,
+            )
+            self.assertEqual([it["pr_number"] for it in replayed], [901, 902])
+            self.assertEqual(replay_ej, [])
+            self.assertEqual(batch_state.get("cap_deferred_commits"), [c_other])
+            self.assertEqual(batch_state.get("cap_deferred_refill_rounds"), 0)
+            self.assertIs(batch_state.get("prefix_truncated"), True)
+
+            # When the pulled superseder was the only cap_deferred item on a fully scanned branch,
+            # filtering it out clears cap_deferred_commits and prefix_truncated cleanly.
+            batch_state_drained: Dict[str, Any] = {}
+            _base_sha2, replayed2, replay_ej2 = _initialize_and_top_up_staging_branch(
+                object(), str(repo), base, "release/2026-12-24", "staging/refill-i2",
+                "refs/heads/release/2026-12-24",
+                cut_sha=None, partial_batch=False,
+                raw_commit_shas=[base, c1, c_sup],
+                already_replayed_shas={base},
+                commit_shas=[c1, c_sup], commit_shas_count=2,
+                verified_integrated=[item1, item_sup],
+                unverified_integrated=[], isolated_unverified=[],
+                effective_max=1, isolate_unverified=True,
+                ejected=[], batch_state=batch_state_drained,
+                run_audit_fn=lambda shas: ([], []),
+                initialize_staging_branch_fn=_fake_init_pulls_superseder,
+                eject_replay_failures_fn=lambda *_a, **_kw: None,
+            )
+            self.assertEqual([it["pr_number"] for it in replayed2], [901, 902])
+            self.assertEqual(replay_ej2, [])
+            self.assertEqual(batch_state_drained.get("cap_deferred_commits"), [])
+            self.assertIs(batch_state_drained.get("prefix_truncated"), False)
+            self.assertIs(batch_state_drained.get("partial_batch"), False)
 
 
 if __name__ == "__main__":

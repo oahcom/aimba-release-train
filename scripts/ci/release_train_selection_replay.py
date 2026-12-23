@@ -833,7 +833,11 @@ def _initialize_and_top_up_staging_branch(
     remaining_isolated = filter_remaining_isolated(isolated_unverified, prepared_before_truncation)
     remaining_unverified = filter_remaining_isolated(unverified_integrated, prepared_before_truncation)
     # Truncate atomic units before replay (distinct-Issue quota; single-slot attested pairs).
-    had_unscanned_prefix = bool(partial_batch or (batch_state or {}).get("prefix_truncated"))
+    had_unscanned_prefix = bool(
+        batch_state["prefix_truncated"]
+        if (batch_state is not None and "prefix_truncated" in batch_state)
+        else partial_batch
+    )
     verified_integrated, cap_deferred = truncate_prepared_batch(prepared_before_truncation, effective_max)
     cap_deferred_sha_set = {sha.strip().lower() for sha in cap_deferred if sha}
     cap_deferred_items = [it for it in prepared_before_truncation if str(((it.get("commit") or {}).get("sha")) or "").strip().lower() in cap_deferred_sha_set]
