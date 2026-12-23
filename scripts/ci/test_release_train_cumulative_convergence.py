@@ -78,17 +78,25 @@ def _verified_item(
     comments: Sequence[str] = (),
     attested_by_pr: Optional[int] = None,
     atomic_unit_id: Optional[str] = None,
+    closing_issues: Sequence[int] = (),
+    repo_name: str = "oahcom/aimba-release-train",
 ) -> Dict[str, Any]:
+    pr_meta: Dict[str, Any] = {
+        "number": pr_number,
+        "title": f"feat: pr #{pr_number}",
+        "headRefOid": sha,
+        "labels": [{"name": lbl} for lbl in labels],
+        "comments": [{"body": c} for c in comments],
+    }
+    if closing_issues or repo_name != "oahcom/aimba-release-train":
+        pr_meta["closingIssuesReferences"] = [
+            {"number": int(num), "repository": {"nameWithOwner": repo_name}}
+            for num in closing_issues
+        ]
     item: Dict[str, Any] = {
         "commit": {"sha": sha, "subject": f"feat: pr #{pr_number}"},
         "pr_number": pr_number,
-        "pr_meta": {
-            "number": pr_number,
-            "title": f"feat: pr #{pr_number}",
-            "headRefOid": sha,
-            "labels": [{"name": lbl} for lbl in labels],
-            "comments": [{"body": c} for c in comments],
-        },
+        "pr_meta": pr_meta,
     }
     if attested_by_pr is not None:
         item["attested_by_pr"] = attested_by_pr
@@ -607,6 +615,181 @@ class TestCumulativeVerifiedRangeRealGit(unittest.TestCase):
             self.assertNotEqual(_git(repo, "rev-parse", staging_branch), main_sha)
             self.assertEqual(_git(repo, "rev-parse", "HEAD"), c1_prime)
             self.assertNotIn("cumulative_verified_range_converged", batch_state)
+
+    def test_tail_audited_issue_bundle_unverified_excluded_and_beyond_cap_trimmed_fail_closed(self) -> None:
+        repo_name = "oahcom/aimba-release-train"
+        with tempfile.TemporaryDirectory(prefix="aimba-cumconv-tail-bundle-") as tmp:
+            repo, main_sha, c1, c2 = self._build_reconciled_conflict_repo(Path(tmp))
+            _git(repo, "checkout", "release/2026-12-23")
+            c3 = _commit_file(repo, "bundle_a.txt", "part1\n", "feat: issue 777 part 1 (#5001)")
+            c4 = _commit_file(repo, "bundle_b.txt", "part2\n", "feat: issue 777 part 2 (#5002)")
+            c5 = _commit_file(repo, "bundle_c.txt", "part3\n", "feat: issue 888 part 2 (#5003)")
+            _git(repo, "checkout", "main")
+
+            run_git = _make_run_git(repo)
+            base_items = [
+                _verified_item(c1, 3945, closing_issues=(), repo_name=repo_name),
+                _verified_item(c2, 4153, closing_issues=(), repo_name=repo_name),
+            ]
+            # Ensure closingIssuesReferences is present on base items (empty list).
+            for it in base_items:
+                it["pr_meta"]["closingIssuesReferences"] = []
+            c3_item = _verified_item(c3, 5001, closing_issues=(777,), repo_name=repo_name)
+            c4_unverified = _verified_item(c4, 5002, closing_issues=(777,), repo_name=repo_name)
+            initial_ej = [{"number": 3945, "commit": c1, "reason": "cherry_pick_conflict_after_main_hotfix"}]
+
+            # Case 1: Tail has c3 (verified, closes #777) and c4 (unverified, closes #777).
+            # c3 must be trimmed fail-closed; only [c1, c2] converge.
+            staging_1 = "release-staging/tail-bundle-unverified"
+            _git(repo, "branch", staging_1, main_sha)
+            with mock.patch.dict(os.environ, {CUMULATIVE_CONVERGENCE_ENV_VAR: "10"}):
+                head_1, replayed_1, ej_1 = maybe_apply_cumulative_verified_range_convergence(
+                    staging_1, main_sha, [c1, c2, c3, c4], set(), main_sha, [], list(initial_ej),
+                    run_git=run_git,
+                    prepared_before_truncation=base_items,
+                    remaining_isolated=[],
+                    remaining_unverified=[],
+                    batch_state={},
+                    run_audit_fn=lambda shas: ([c3_item], [c4_unverified]),
+                    main_ref=resolve_live_main_ref(run_git),
+                    repo_name=repo_name,
+                )
+            self.assertNotEqual(head_1, main_sha)
+            self.assertEqual([r["pr_number"] for r in replayed_1], [3945, 4153])
+            self.assertEqual(ej_1, [])
+
+            # Case 2: Both c3 and c4 are returned as verified, but c4 has hard label do-not-merge.
+            # Unified atomic units bind {c3, c4} -> unit:issue:777 so c3 is trimmed fail-closed.
+            c4_hard_blocked = _verified_item(
+                c4, 5002, labels=("do-not-merge",), closing_issues=(777,), repo_name=repo_name,
+            )
+            staging_2 = "release-staging/tail-bundle-hard-label"
+            _git(repo, "branch", staging_2, main_sha)
+            with mock.patch.dict(os.environ, {CUMULATIVE_CONVERGENCE_ENV_VAR: "10"}):
+                head_2, replayed_2, ej_2 = maybe_apply_cumulative_verified_range_convergence(
+                    staging_2, main_sha, [c1, c2, c3, c4], set(), main_sha, [], list(initial_ej),
+                    run_git=run_git,
+                    prepared_before_truncation=base_items,
+                    remaining_isolated=[],
+                    remaining_unverified=[],
+                    batch_state={},
+                    run_audit_fn=lambda shas: ([c3_item, c4_hard_blocked], []),
+                    main_ref=resolve_live_main_ref(run_git),
+                    repo_name=repo_name,
+                )
+            self.assertNotEqual(head_2, main_sha)
+            self.assertEqual([r["pr_number"] for r in replayed_2], [3945, 4153])
+            self.assertEqual(ej_2, [])
+
+            # Case 3: c3 (in tail, closes #888) has sibling c5 past max_commits=3.
+            # c3 must be trimmed fail-closed; only [c1, c2] converge.
+            c3_888 = _verified_item(c3, 5001, closing_issues=(888,), repo_name=repo_name)
+            c5_meta = _verified_item(c5, 5003, closing_issues=(888,), repo_name=repo_name)["pr_meta"]
+            staging_3 = "release-staging/tail-bundle-beyond-cap"
+            _git(repo, "branch", staging_3, main_sha)
+            with mock.patch.dict(os.environ, {CUMULATIVE_CONVERGENCE_ENV_VAR: "3"}):
+                head_3, replayed_3, ej_3 = maybe_apply_cumulative_verified_range_convergence(
+                    staging_3, main_sha, [c1, c2, c3, c5], set(), main_sha, [], list(initial_ej),
+                    run_git=run_git,
+                    prepared_before_truncation=base_items,
+                    remaining_isolated=[],
+                    remaining_unverified=[],
+                    batch_state={},
+                    run_audit_fn=lambda shas: ([c3_888], []),
+                    main_ref=resolve_live_main_ref(run_git),
+                    repo_name=repo_name,
+                    resolve_pr_num=lambda sha: 5003 if sha == c5 else None,
+                    get_pr_meta=lambda pr: c5_meta if pr == 5003 else None,
+                )
+            self.assertNotEqual(head_3, main_sha)
+            self.assertEqual([r["pr_number"] for r in replayed_3], [3945, 4153])
+            self.assertEqual(ej_3, [])
+
+    def test_invalid_rollback_sha_aborts_before_mutating_staging_and_failed_rollback_raises(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aimba-cumconv-rb-guard-") as tmp:
+            repo, main_sha, c1, c2 = self._build_reconciled_conflict_repo(Path(tmp))
+            staging_branch = "release-staging/rb-guard-test"
+            _git(repo, "checkout", "-B", staging_branch, main_sha)
+            real_run_git = _make_run_git(repo)
+            items = [_verified_item(c1, 3945), _verified_item(c2, 4153)]
+
+            # (a) Unresolvable rollback_sha aborts cleanly BEFORE any checkout -B.
+            checkout_calls: List[Sequence[str]] = []
+
+            def tracking_run_git(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+                if args and args[0] == "checkout":
+                    checkout_calls.append(args)
+                return real_run_git(args)
+
+            res_invalid = try_cumulative_verified_range_merge(
+                staging_branch,
+                main_sha,
+                items,
+                tracking_run_git,
+                expected_main_sha=main_sha,
+                rollback_sha="0" * 40,
+            )
+            self.assertIsNone(res_invalid)
+            self.assertEqual(checkout_calls, [])
+            self.assertEqual(_git(repo, "rev-parse", staging_branch), main_sha)
+
+            # (b) Failed rollback raises RuntimeError fail-closed instead of swallowing.
+            def both_checkouts_fail_run_git(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+                if args and args[0] == "checkout":
+                    return subprocess.CompletedProcess(list(args), 1, "", "simulated checkout failure")
+                return real_run_git(args)
+
+            with self.assertRaises(RuntimeError):
+                try_cumulative_verified_range_merge(
+                    staging_branch,
+                    main_sha,
+                    items,
+                    both_checkouts_fail_run_git,
+                    expected_main_sha=main_sha,
+                    rollback_sha=main_sha,
+                )
+
+    def test_covered_atomic_rollback_cascade_ejections_cleared_while_outside_and_non_cascade_preserved(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aimba-cumconv-atomic-cascade-") as tmp:
+            repo, main_sha, c1, c2 = self._build_reconciled_conflict_repo(Path(tmp))
+            staging_branch = "release-staging/atomic-cascade-test"
+            _git(repo, "branch", staging_branch, main_sha)
+            run_git = _make_run_git(repo)
+            items = [_verified_item(c1, 3945), _verified_item(c2, 4153)]
+            outside_sha = "e" * 40
+            outside_cascade = {
+                "number": 9001,
+                "commit": outside_sha,
+                "reason": "atomic_unit_sibling_failed_rollback:unit:issue:999",
+            }
+            non_cascade_covered = {
+                "number": 4153,
+                "commit": c2,
+                "reason": "merge_back_conflict_with_release_branch",
+            }
+            replay_ejections = [
+                {"number": 3945, "commit": c1, "reason": "cherry_pick_conflict_after_main_hotfix"},
+                {"number": 4153, "commit": c2, "reason": "attested_pair_ejected_atomic_rollback:#3945"},
+                {"number": 4153, "commit": c2, "reason": "attested_pair_a_ejected_atomic_rollback:#3945"},
+                {"number": 4153, "commit": c2, "reason": "atomic_unit_sibling_failed_rollback:unit:issue:600"},
+                outside_cascade,
+                non_cascade_covered,
+            ]
+            batch_state: Dict[str, Any] = {}
+            with mock.patch.dict(os.environ, {CUMULATIVE_CONVERGENCE_ENV_VAR: "50"}):
+                new_head, replayed, remaining_ej = maybe_apply_cumulative_verified_range_convergence(
+                    staging_branch, main_sha, [c1, c2], set(), main_sha, [], list(replay_ejections),
+                    run_git=run_git,
+                    prepared_before_truncation=items,
+                    remaining_isolated=[],
+                    remaining_unverified=[],
+                    batch_state=batch_state,
+                    main_ref=resolve_live_main_ref(run_git),
+                )
+            self.assertNotEqual(new_head, main_sha)
+            self.assertEqual([r["pr_number"] for r in replayed], [3945, 4153])
+            self.assertEqual(remaining_ej, [outside_cascade, non_cascade_covered])
+            self.assertTrue(batch_state.get("cumulative_verified_range_converged"))
 
 
 if __name__ == "__main__":

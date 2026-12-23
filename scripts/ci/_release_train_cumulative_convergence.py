@@ -17,6 +17,12 @@ try:
         is_positive_int,
         owner_reject_isolation_comment_state,
     )
+    from scripts.ci._release_train_issue_bundle import (
+        build_unified_atomic_units,
+        collect_expected_atomic_units,
+        find_tail_same_issue_shas,
+    )
+    from scripts.ci.release_train_issue_binding import _extract_repo_full_name
 except ImportError:  # pragma: no cover
     from release_train_common import (  # type: ignore[no-redef]
         extract_pr_label_names,
@@ -24,6 +30,12 @@ except ImportError:  # pragma: no cover
         is_positive_int,
         owner_reject_isolation_comment_state,
     )
+    from _release_train_issue_bundle import (  # type: ignore[no-redef]
+        build_unified_atomic_units,
+        collect_expected_atomic_units,
+        find_tail_same_issue_shas,
+    )
+    from release_train_issue_binding import _extract_repo_full_name  # type: ignore[no-redef]
 
 CUMULATIVE_CONVERGENCE_ENV_VAR = "AIMBA_CUMULATIVE_CONVERGENCE_MAX_COMMITS"
 CUMULATIVE_CONVERGENCE_MAX_CAP = 500
@@ -42,8 +54,14 @@ _COVERED_CONVERGENCE_EJECTION_REASONS = frozenset({
     _MAIN_HOTFIX_CONFLICT_REASON,
     "cherry_pick_blocked_by_missing_ancestor",
 })
+_COVERED_CONVERGENCE_EJECTION_PREFIXES = (
+    "attested_pair_ejected_atomic_rollback:",
+    "attested_pair_a_ejected_atomic_rollback:",
+    "atomic_unit_sibling_failed_rollback:",
+)
 _CANDIDATE_MAIN_REFS = ("refs/remotes/origin/main", "refs/heads/main")
 _STRICT_UINT_RE = re.compile(r"^[0-9]+$")
+_GITHUB_ISSUE_URL_REPO_RE = re.compile(r"^https?://github\.com/([^/\s]+/[^/\s]+)/issues/\d+", re.IGNORECASE)
 
 
 def parse_cumulative_convergence_max_commits(env_value: Optional[str] = None) -> int:
@@ -277,12 +295,22 @@ def _build_convergence_commit_message(
     return f"{header}\n\n{footers}\n"
 
 
+def _resolve_rollback_target(
+    run_git: Callable[[Sequence[str]], Any],
+    resolved_main: str,
+    rollback_sha: Optional[str],
+) -> Optional[str]:
+    raw = str(rollback_sha or "").strip()
+    if not raw:
+        return resolved_main
+    return _rev_parse_commit(run_git, raw)
+
+
 def _checkout_and_verify_staging(
     run_git: Callable[[Sequence[str]], Any],
     staging_branch: str,
     new_commit: str,
-    resolved_main: str,
-    rollback_sha: Optional[str] = None,
+    rollback_target: str,
 ) -> bool:
     try:
         co_proc = run_git(["checkout", "-B", staging_branch, new_commit])
@@ -290,11 +318,20 @@ def _checkout_and_verify_staging(
             return True
     except (OSError, subprocess.SubprocessError, RuntimeError):
         pass
-    rollback_target = str(rollback_sha or "").strip() or resolved_main
     try:
-        run_git(["checkout", "-B", staging_branch, rollback_target])
-    except (OSError, subprocess.SubprocessError, RuntimeError):
-        pass
+        rb_proc = run_git(["checkout", "-B", staging_branch, rollback_target])
+    except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+        raise RuntimeError(
+            f"Cumulative convergence rollback failed for {staging_branch} -> {rollback_target[:12]}: {exc}"
+        ) from exc
+    if (
+        getattr(rb_proc, "returncode", 1) != 0
+        or _rev_parse_commit(run_git, staging_branch) != rollback_target
+        or _rev_parse_commit(run_git, "HEAD") != rollback_target
+    ):
+        raise RuntimeError(
+            f"Cumulative convergence rollback verification failed for {staging_branch} -> {rollback_target[:12]}"
+        )
     return False
 
 
@@ -313,6 +350,9 @@ def try_cumulative_verified_range_merge(
         return None
     resolved_main = _rev_parse_commit(run_git, main_sha)
     if not resolved_main or not _verify_main_unchanged(run_git, resolved_main, expected_main_sha, main_ref):
+        return None
+    rollback_target = _resolve_rollback_target(run_git, resolved_main, rollback_sha)
+    if not rollback_target:
         return None
     target_sha = _extract_item_sha(prefix_items[-1])
     if not is_hex40(target_sha) or _rev_parse_commit(run_git, target_sha) != target_sha:
@@ -333,7 +373,7 @@ def try_cumulative_verified_range_merge(
     )
     if not new_commit or not _verify_main_unchanged(run_git, resolved_main, expected_main_sha, main_ref):
         return None
-    if not _checkout_and_verify_staging(run_git, staging_branch, new_commit, resolved_main, rollback_sha=rollback_sha):
+    if not _checkout_and_verify_staging(run_git, staging_branch, new_commit, rollback_target):
         return None
     print(
         f"[release-train] event=cumulative_verified_range_converged count={len(prefix_items)} "
@@ -344,6 +384,123 @@ def try_cumulative_verified_range_merge(
     return new_commit
 
 
+def _repo_from_closing_ref(ref: Any) -> str:
+    if not isinstance(ref, Mapping):
+        return ""
+    if "repository" in ref:
+        repo = _extract_repo_full_name(ref.get("repository"))
+        if repo:
+            return repo
+    raw_url = ref.get("url")
+    if isinstance(raw_url, str):
+        match = _GITHUB_ISSUE_URL_REPO_RE.match(raw_url.strip())
+        if match:
+            return match.group(1).lower()
+    return ""
+
+
+def _infer_repo_name_from_items(items: Sequence[Any]) -> str:
+    for item in items:
+        meta = item.get("pr_meta") if isinstance(item, Mapping) else None
+        refs = meta.get("closingIssuesReferences") if isinstance(meta, Mapping) else None
+        if not isinstance(refs, list):
+            continue
+        for ref in refs:
+            repo = _repo_from_closing_ref(ref)
+            if repo:
+                return repo
+    return ""
+
+
+def _collect_beyond_cap_blockers(
+    verified_items: Sequence[Mapping[str, Any]],
+    beyond_cap_shas: Sequence[str],
+    effective_repo: str,
+    resolve_pr_num: Optional[Callable[[str], Optional[int]]],
+    get_pr_meta: Optional[Callable[[int], Any]],
+) -> Tuple[List[Dict[str, Any]], set[int]]:
+    if not (effective_repo and beyond_cap_shas):
+        return [], set()
+    matched_shas, blocked_issues = find_tail_same_issue_shas(
+        verified_items, beyond_cap_shas, resolve_pr_num, get_pr_meta, effective_repo,
+    )
+    extra_blockers: List[Dict[str, Any]] = []
+    for sha in matched_shas:
+        node: Dict[str, Any] = {"commit": {"sha": sha}}
+        if resolve_pr_num is not None:
+            try:
+                pr_num = resolve_pr_num(sha)
+            except Exception:
+                pr_num = None
+            if is_positive_int(pr_num):
+                node["pr_number"] = int(pr_num)
+        extra_blockers.append(node)
+    return extra_blockers, blocked_issues
+
+
+def _merge_expected_units(
+    expected_units: Optional[Mapping[str, Collection[str]]],
+    surviving: Sequence[Mapping[str, Any]],
+) -> Dict[str, frozenset[str]]:
+    merged: Dict[str, frozenset[str]] = {
+        str(uid).strip(): frozenset(_norm_sha(s) for s in members if _norm_sha(s))
+        for uid, members in (expected_units or {}).items()
+        if str(uid or "").strip()
+    }
+    for uid, members in collect_expected_atomic_units(surviving).items():
+        merged[uid] = frozenset((*merged.get(uid, ()), *members))
+    return merged
+
+
+def _rebuild_atomic_units_after_tail_extension(
+    verified_by_sha: Dict[str, Mapping[str, Any]],
+    blocking_pool: Sequence[Any],
+    blocking_shas: set[str],
+    expected_units: Optional[Mapping[str, Collection[str]]],
+    beyond_cap_shas: Sequence[str],
+    *,
+    repo_name: str = "",
+    get_pr_meta: Optional[Callable[[int], Any]] = None,
+    resolve_pr_num: Optional[Callable[[str], Optional[int]]] = None,
+) -> Dict[str, frozenset[str]]:
+    prev_units = {sha: str(item.get("atomic_unit_id") or "").strip() for sha, item in verified_by_sha.items()}
+    effective_repo = str(repo_name or "").strip() or _infer_repo_name_from_items((*verified_by_sha.values(), *blocking_pool))
+    extra_blockers, blocked_issues = _collect_beyond_cap_blockers(
+        list(verified_by_sha.values()), beyond_cap_shas, effective_repo, resolve_pr_num, get_pr_meta,
+    )
+    surviving, deferred = build_unified_atomic_units(
+        list(verified_by_sha.values()), [*blocking_pool, *extra_blockers], effective_repo,
+        blocked_issues=blocked_issues, get_pr_meta=get_pr_meta,
+    )
+    for item in deferred:
+        sha = _extract_item_sha(item)
+        if is_hex40(sha):
+            verified_by_sha.pop(sha, None)
+            blocking_shas.add(sha)
+    for item in surviving:
+        sha = _extract_item_sha(item)
+        if not is_hex40(sha):
+            continue
+        prev_uid = prev_units.get(sha, "")
+        if not effective_repo and prev_uid and not prev_uid.startswith("unit:solo:") and str(item.get("atomic_unit_id") or "").startswith("unit:solo:"):
+            item["atomic_unit_id"] = prev_uid
+        verified_by_sha[sha] = item
+    return _merge_expected_units(expected_units, surviving)
+
+
+def _partition_pending_tail_shas(
+    raw_commit_shas: Sequence[str],
+    already_replayed: set[str],
+    verified_by_sha: Mapping[str, Mapping[str, Any]],
+    blocking_shas: set[str],
+    max_commits: int,
+) -> Tuple[List[str], List[str]]:
+    pending = [_norm_sha(s) for s in raw_commit_shas if _norm_sha(s) and _norm_sha(s) not in already_replayed]
+    unaudited = [s for s in pending[:max_commits] if s not in verified_by_sha and s not in blocking_shas]
+    beyond_cap = [s for s in pending[max_commits:] if is_hex40(s) and s not in verified_by_sha]
+    return unaudited, beyond_cap
+
+
 def _extend_verified_map_from_tail(
     raw_commit_shas: Sequence[str],
     already_replayed: set[str],
@@ -351,22 +508,25 @@ def _extend_verified_map_from_tail(
     blocking_shas: set[str],
     max_commits: int,
     run_audit_fn: Optional[Callable[[Sequence[str]], Any]],
-) -> None:
-    if run_audit_fn is None:
-        return
-    pending = [_norm_sha(s) for s in raw_commit_shas if _norm_sha(s) and _norm_sha(s) not in already_replayed]
-    unaudited = [s for s in pending[:max_commits] if s not in verified_by_sha and s not in blocking_shas]
-    if not unaudited:
-        return
+) -> Tuple[bool, List[Any], List[str]]:
+    unaudited, beyond_cap_shas = _partition_pending_tail_shas(
+        raw_commit_shas, already_replayed, verified_by_sha, blocking_shas, max_commits,
+    )
+    if run_audit_fn is None or not unaudited:
+        return False, [], beyond_cap_shas
     try:
         more_verified, more_unverified = run_audit_fn(unaudited)
     except Exception:
-        return
+        return False, [], beyond_cap_shas
+    added_verified = False
     for item in more_verified or ():
         sha = _extract_item_sha(item)
         if is_hex40(sha):
             verified_by_sha[sha] = item
-    blocking_shas.update(_collect_shas_from_records(more_unverified or ()))
+            added_verified = True
+    tail_unverified = list(more_unverified or ())
+    blocking_shas.update(_collect_shas_from_records(tail_unverified))
+    return bool(added_verified or tail_unverified), tail_unverified, beyond_cap_shas
 
 
 def _collect_hotfix_ejection_shas(replay_ejections: Sequence[Mapping[str, Any]]) -> set[str]:
@@ -389,6 +549,14 @@ def _index_verified_items(*sources: Sequence[Mapping[str, Any]]) -> Dict[str, Ma
     return indexed
 
 
+def _is_covered_convergence_ejection_reason(reason: Any) -> bool:
+    if not isinstance(reason, str):
+        return False
+    return reason in _COVERED_CONVERGENCE_EJECTION_REASONS or reason.startswith(
+        _COVERED_CONVERGENCE_EJECTION_PREFIXES
+    )
+
+
 def _filter_covered_hotfix_ejections(
     replay_ejections: Sequence[Dict[str, Any]],
     covered_shas: set[str],
@@ -397,10 +565,28 @@ def _filter_covered_hotfix_ejections(
         ej for ej in replay_ejections
         if not (
             isinstance(ej, Mapping)
-            and ej.get("reason") in _COVERED_CONVERGENCE_EJECTION_REASONS
+            and _is_covered_convergence_ejection_reason(ej.get("reason"))
             and _extract_item_sha(ej) in covered_shas
         )
     ]
+
+
+def _finalize_convergence_success(
+    new_commit: str,
+    prefix_items: Sequence[Mapping[str, Any]],
+    replay_ejections: Sequence[Dict[str, Any]],
+    covered_shas: set[str],
+    batch_state: Optional[Dict[str, Any]],
+    convergence_ref_out: Optional[List[str]],
+) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
+    converged_replayed = [{**it, "replayed_sha": new_commit} for it in prefix_items]
+    remaining_ejections = _filter_covered_hotfix_ejections(replay_ejections, covered_shas)
+    if batch_state is not None:
+        batch_state["selected_commits"] = len(converged_replayed)
+        batch_state["cumulative_verified_range_converged"] = True
+    if convergence_ref_out is not None:
+        convergence_ref_out[:] = []
+    return new_commit, converged_replayed, remaining_ejections
 
 
 def maybe_apply_cumulative_verified_range_convergence(
@@ -421,6 +607,9 @@ def maybe_apply_cumulative_verified_range_convergence(
     run_audit_fn: Optional[Callable[[Sequence[str]], Any]] = None,
     convergence_ref_out: Optional[List[str]] = None,
     main_ref: Optional[str] = None,
+    repo_name: str = "",
+    get_pr_meta: Optional[Callable[[int], Any]] = None,
+    resolve_pr_num: Optional[Callable[[str], Optional[int]]] = None,
 ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Wire-in helper for _initialize_and_top_up_staging_branch; fail-closed and zero-CC-impact."""
     max_commits = parse_cumulative_convergence_max_commits()
@@ -429,17 +618,22 @@ def maybe_apply_cumulative_verified_range_convergence(
         return integration_base_sha, replayed_integrated, replay_ejections
     already_replayed = {_norm_sha(s) for s in already_replayed_shas if _norm_sha(s)}
     verified_by_sha = _index_verified_items(prepared_before_truncation, replayed_integrated)
-    blocking_shas = _collect_shas_from_records(
-        remaining_isolated,
-        remaining_unverified,
-        (batch_state or {}).get("blocked_attestor_ledger") or (),
-    )
-    _extend_verified_map_from_tail(
+    blocked_ledger = (batch_state or {}).get("blocked_attestor_ledger") or ()
+    blocking_shas = _collect_shas_from_records(remaining_isolated, remaining_unverified, blocked_ledger)
+    tail_extended, tail_unverified, beyond_cap_shas = _extend_verified_map_from_tail(
         raw_commit_shas, already_replayed, verified_by_sha, blocking_shas, max_commits, run_audit_fn,
     )
+    effective_expected_units = expected_units
+    if tail_extended:
+        effective_expected_units = _rebuild_atomic_units_after_tail_extension(
+            verified_by_sha,
+            [*remaining_isolated, *remaining_unverified, *blocked_ledger, *tail_unverified],
+            blocking_shas, expected_units, beyond_cap_shas,
+            repo_name=repo_name, get_pr_meta=get_pr_meta, resolve_pr_num=resolve_pr_num,
+        )
     prefix_items = select_verified_convergence_prefix(
         raw_commit_shas, already_replayed, verified_by_sha,
-        blocking_shas=blocking_shas, max_commits=max_commits, expected_units=expected_units,
+        blocking_shas=blocking_shas, max_commits=max_commits, expected_units=effective_expected_units,
     )
     covered_shas = {_extract_item_sha(it) for it in (prefix_items or ())}
     if not prefix_items or not (covered_shas & hotfix_shas):
@@ -450,11 +644,6 @@ def maybe_apply_cumulative_verified_range_convergence(
     )
     if new_commit is None:
         return integration_base_sha, replayed_integrated, replay_ejections
-    converged_replayed = [{**it, "replayed_sha": new_commit} for it in prefix_items]
-    remaining_ejections = _filter_covered_hotfix_ejections(replay_ejections, covered_shas)
-    if batch_state is not None:
-        batch_state["selected_commits"] = len(converged_replayed)
-        batch_state["cumulative_verified_range_converged"] = True
-    if convergence_ref_out is not None:
-        convergence_ref_out[:] = []
-    return new_commit, converged_replayed, remaining_ejections
+    return _finalize_convergence_success(
+        new_commit, prefix_items, replay_ejections, covered_shas, batch_state, convergence_ref_out,
+    )
