@@ -276,21 +276,36 @@ class _OwnerGateTriggerHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         return
 
-    def _send_json(self, code: int, payload: Mapping[str, Any]) -> None:
+    def _send_json(
+        self,
+        code: int,
+        payload: Mapping[str, Any],
+        *,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> None:
+        # Ensure malformed request lines (where BaseHTTPRequestHandler leaves request_version="HTTP/0.9")
+        # still emit a valid HTTP/1.1 status line and response headers.
+        if getattr(self, "request_version", None) == "HTTP/0.9":
+            self.request_version = self.protocol_version
         body = json.dumps(payload, sort_keys=True).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Connection", "close")
+        if extra_headers:
+            for hk, hv in extra_headers.items():
+                self.send_header(hk, hv)
         self.end_headers()
-        self.wfile.write(body)
+        if getattr(self, "command", None) != "HEAD" and code not in (204, 304):
+            self.wfile.write(body)
 
     def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
         self._send_json(code, {"error": message or "HTTP_ERROR"})
 
     def _mna(self) -> None:
-        self._send_json(405, {"error": "METHOD_NOT_ALLOWED"})
+        allow = "GET" if self.path == "/healthz" else ("POST" if self.path == "/v1/owner-gate/trigger" else "GET, POST")
+        self._send_json(405, {"error": "METHOD_NOT_ALLOWED"}, extra_headers={"Allow": allow})
 
     do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = do_TRACE = do_CONNECT = _mna
 
