@@ -353,6 +353,22 @@ class TestBatchFloorByIssueContract(unittest.TestCase):
                 self.assertEqual(count_net_effective_issues(items), expected)
                 self.assertEqual(_upper_cost(items), count_net_effective_issues(items))
 
+    def test_unified_union_find_merges_shared_closing_issues_with_empty_or_distinct_unit_ids(self) -> None:
+        from scripts.ci._release_train_attested_replay import _atomic_batch_units
+        from scripts.ci._release_train_batch_floor import bill_unit_issue_quota, count_net_effective_issues
+
+        items = [
+            {"commit": {"sha": "a" * 40}, "pr_number": 9501, "atomic_unit_id": "", "closing_issues": [101]},
+            {"commit": {"sha": "b" * 40}, "pr_number": 9502, "atomic_unit_id": "unit:solo:pr:9502", "closing_issues": [101]},
+        ]
+        units = _atomic_batch_units(items)
+        self.assertEqual(units, [[0, 1]])
+        seen: set[str] = set()
+        upper_cost = sum(bill_unit_issue_quota([items[i] for i in u], seen) for u in units)
+        lower_cost = count_net_effective_issues(items)
+        self.assertEqual(upper_cost, 1)
+        self.assertEqual(lower_cost, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

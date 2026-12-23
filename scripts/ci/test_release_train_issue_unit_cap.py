@@ -192,5 +192,45 @@ class IssueUnitCapTests(unittest.TestCase):
         self.assertEqual(extract_item_issue_keys({"atomic_unit_id": "unit:issue:v2.1"}), frozenset())
         self.assertEqual(extract_item_issue_keys({"atomic_unit_id": "unit:issue:sha123"}), frozenset())
 
+    def test_oversized_head_admits_followup_zero_cost_same_issue_unit(self) -> None:
+        from unittest import mock
+
+        mega_35 = ",".join(str(100 + i) for i in range(35))
+        items = [
+            _item(1, 9301, f"unit:issue:{mega_35}"),
+            {"commit": {"sha": f"{2:040x}"}, "pr_number": 9302, "closing_issues": [100]},
+            _item(3, 9303, "unit:solo:pr:9303"),
+        ]
+        # Even if a follow-up unit arrives separately with unit_cost == 0 after used_quota == 35 > 30,
+        # it must not be broken out of the batch while within hard_cap.
+        with mock.patch("scripts.ci._release_train_attested_replay._atomic_batch_units", return_value=[[0], [1], [2]]):
+            kept, deferred = truncate_prepared_batch(items, 30)
+        self.assertEqual([x["commit"]["sha"] for x in kept], [f"{1:040x}", f"{2:040x}"])
+        self.assertEqual(deferred, [f"{3:040x}"])
+
+    def test_resolve_hard_max_commits_rejects_invalid_env_fail_closed(self) -> None:
+        import os
+        from unittest import mock
+        from scripts.ci._release_train_attested_replay import HARD_MAX_COMMITS_ENV_VAR, _resolve_hard_max_commits
+
+        for bad_val in ("abc", "-5", "10", "1001"):
+            with self.subTest(val=bad_val):
+                with mock.patch.dict(os.environ, {HARD_MAX_COMMITS_ENV_VAR: bad_val}, clear=False):
+                    with self.assertRaises(ValueError):
+                        _resolve_hard_max_commits(30)
+
+    def test_single_unit_exceeding_hard_cap_emits_stderr_warning(self) -> None:
+        mega_35 = ",".join(str(100 + i) for i in range(35))
+        huge_head = [_item(k, 9400 + k, f"unit:issue:{mega_35}") for k in range(1, 122)]
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            kept, deferred = truncate_prepared_batch(huge_head, 30)
+        self.assertEqual(kept, [])
+        self.assertEqual(len(deferred), 121)
+        self.assertIn(
+            "[release-train] WARNING: head atomic unit size=121 exceeds hard_max_commits=120; refusing batch fail-closed",
+            buf.getvalue(),
+        )
+
 if __name__ == "__main__":
     unittest.main()

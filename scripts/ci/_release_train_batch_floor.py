@@ -160,17 +160,10 @@ def bill_unit_issue_quota(unit_items: Sequence[Any], seen_issue_ids: set[str]) -
     return len(unit_items)
 
 
-def count_net_effective_issues(integrated_prs: Sequence[Any] = (), surviving_prs: Sequence[Any] = ()) -> int:
-    """Count distinct effective Issues across integrated + surviving items via union-find + SSOT billing."""
-    raw_items = [x for x in (*integrated_prs, *surviving_prs) if not any(bool(_get(x, f, False)) for f in _NON_EFFECTIVE_FLAGS)]
-    items: list[Any] = []
-    seen_idents: set[str] = set()
-    for item in raw_items:
-        if (ident := _item_identifier(item)) not in seen_idents:
-            seen_idents.add(ident)
-            items.append(item)
+def group_atomic_issue_unit_indices(items: Sequence[Any]) -> list[list[int]]:
+    """Group items into unified union-find components by PR, atomic_unit_id, shared issue keys, and attestor."""
     if not items:
-        return 0
+        return []
     parent = list(range(len(items)))
 
     def find(idx: int) -> int:
@@ -185,6 +178,7 @@ def count_net_effective_issues(integrated_prs: Sequence[Any] = (), surviving_prs
             parent[max(ra, rb)] = min(ra, rb)
 
     by_pr: dict[int, int] = {}
+    by_unit: dict[str, int] = {}
     by_issue: dict[str, int] = {}
     for idx, item in enumerate(items):
         pr_num = _parse_positive_int(_get(item, "number")) or _parse_positive_int(_get(item, "pr_number"))
@@ -193,6 +187,12 @@ def count_net_effective_issues(integrated_prs: Sequence[Any] = (), surviving_prs
                 union(idx, by_pr[pr_num])
             else:
                 by_pr[pr_num] = idx
+        uid = str(_get(item, "atomic_unit_id") or "").strip()
+        if uid:
+            if uid in by_unit:
+                union(idx, by_unit[uid])
+            else:
+                by_unit[uid] = idx
         for key in extract_item_issue_keys(item):
             if key in by_issue:
                 union(idx, by_issue[key])
@@ -202,11 +202,28 @@ def count_net_effective_issues(integrated_prs: Sequence[Any] = (), surviving_prs
         att = _parse_positive_int(_get(item, "attested_by_pr"))
         if att is not None and att in by_pr:
             union(idx, by_pr[att])
-    units: dict[int, list[Any]] = {}
-    for idx, item in enumerate(items):
-        units.setdefault(find(idx), []).append(item)
+    units: dict[int, list[int]] = {}
+    for idx in range(len(items)):
+        units.setdefault(find(idx), []).append(idx)
+    return [units[root] for root in sorted(units)]
+
+
+def count_net_effective_issues(integrated_prs: Sequence[Any] = (), surviving_prs: Sequence[Any] = ()) -> int:
+    """Count distinct effective Issues across integrated + surviving items via union-find + SSOT billing."""
+    raw_items = [x for x in (*integrated_prs, *surviving_prs) if not any(bool(_get(x, f, False)) for f in _NON_EFFECTIVE_FLAGS)]
+    items: list[Any] = []
+    seen_idents: set[str] = set()
+    for item in raw_items:
+        if (ident := _item_identifier(item)) not in seen_idents:
+            seen_idents.add(ident)
+            items.append(item)
+    if not items:
+        return 0
     seen_issue_ids: set[str] = set()
-    return sum(bill_unit_issue_quota(units[root], seen_issue_ids) for root in sorted(units))
+    return sum(
+        bill_unit_issue_quota([items[idx] for idx in group], seen_issue_ids)
+        for group in group_atomic_issue_unit_indices(items)
+    )
 
 
 def _parse_epoch_seconds(value: float | int | str | None) -> float | None:

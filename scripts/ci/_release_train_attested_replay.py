@@ -16,7 +16,11 @@ try:
         _match_verified_attestor,
         _promote_attested_blocked_records,
     )
-    from scripts.ci._release_train_batch_floor import bill_unit_issue_quota, extract_item_issue_keys
+    from scripts.ci._release_train_batch_floor import (
+        bill_unit_issue_quota,
+        extract_item_issue_keys,
+        group_atomic_issue_unit_indices,
+    )
     from scripts.ci._release_train_conflict_reconciliation import (
         load_tail_supersedes_candidates,
     )
@@ -36,7 +40,11 @@ except ImportError:  # pragma: no cover
         _match_verified_attestor,
         _promote_attested_blocked_records,
     )
-    from _release_train_batch_floor import bill_unit_issue_quota, extract_item_issue_keys  # type: ignore[no-redef]
+    from _release_train_batch_floor import (  # type: ignore[no-redef]
+        bill_unit_issue_quota,
+        extract_item_issue_keys,
+        group_atomic_issue_unit_indices,
+    )
     from _release_train_conflict_reconciliation import (  # type: ignore[no-redef]
         load_tail_supersedes_candidates,
     )
@@ -470,39 +478,8 @@ def prepare_staging_attested_batch(
 
 
 def _atomic_batch_units(items: Sequence[Dict[str, Any]]) -> List[List[int]]:
-    """Group prepared items into atomic attested (A, B) chains."""
-    parent = list(range(len(items)))
-
-    def find(idx: int) -> int:
-        while parent[idx] != idx:
-            parent[idx] = parent[parent[idx]]
-            idx = parent[idx]
-        return idx
-
-    def union(left: int, right: int) -> None:
-        left, right = find(left), find(right)
-        if left != right:
-            parent[max(left, right)] = min(left, right)
-
-    by_pr: Dict[int, int] = {}
-    for idx, item in enumerate(items):
-        if is_positive_int(item.get("pr_number")):
-            by_pr.setdefault(int(item["pr_number"]), idx)
-    by_unit: Dict[str, int] = {}
-    for idx, item in enumerate(items):
-        attestor = item.get("attested_by_pr")
-        if is_positive_int(attestor) and int(attestor) in by_pr:
-            union(idx, by_pr[int(attestor)])
-        uid = str(item.get("atomic_unit_id") or "").strip()
-        if uid:
-            if uid in by_unit:
-                union(idx, by_unit[uid])
-            else:
-                by_unit[uid] = idx
-    units: Dict[int, List[int]] = {}
-    for idx in range(len(items)):
-        units.setdefault(find(idx), []).append(idx)
-    return [units[root] for root in sorted(units)]
+    """Group prepared items into unified atomic attested/issue-unit connected components."""
+    return group_atomic_issue_unit_indices(items)
 
 
 def _issue_unit_ids_for(items: Sequence[Dict[str, Any]], indices: Sequence[int] | set[int]) -> set[str]:
@@ -524,11 +501,14 @@ def _resolve_hard_max_commits(effective_max: int) -> int:
     default_cap = max(effective_max * DEFAULT_HARD_MAX_COMMITS_MULTIPLIER, MIN_HARD_MAX_COMMITS)
     raw = (os.environ.get(HARD_MAX_COMMITS_ENV_VAR) or "").strip()
     if raw:
-        try:
-            parsed = int(raw)
-        except ValueError:
-            parsed = default_cap
-        return max(effective_max, min(parsed, MAX_HARD_MAX_COMMITS))
+        if not (raw.isascii() and raw.isdigit()):
+            raise ValueError(f"{HARD_MAX_COMMITS_ENV_VAR} must be a decimal integer, got {raw!r}")
+        parsed = int(raw)
+        if parsed < effective_max or parsed > MAX_HARD_MAX_COMMITS:
+            raise ValueError(
+                f"{HARD_MAX_COMMITS_ENV_VAR} must be in [{effective_max}, {MAX_HARD_MAX_COMMITS}], got {parsed}"
+            )
+        return parsed
     return default_cap
 
 
@@ -552,10 +532,17 @@ def truncate_prepared_batch(
     used_quota = 0
     for unit in units:
         if len(kept_indices) + len(unit) > hard_cap:
+            if not kept_indices and len(unit) > hard_cap:
+                print(
+                    f"[release-train] WARNING: head atomic unit size={len(unit)} exceeds "
+                    f"hard_max_commits={hard_cap}; refusing batch fail-closed",
+                    file=sys.stderr,
+                    flush=True,
+                )
             break
         probe_issue_ids = set(kept_issue_ids)
         unit_cost = bill_unit_issue_quota([items[idx] for idx in unit], probe_issue_ids)
-        if used_quota + unit_cost > effective_max:
+        if unit_cost > 0 and used_quota + unit_cost > effective_max:
             if kept_indices or not probe_issue_ids:
                 break
         kept_indices.update(unit)
