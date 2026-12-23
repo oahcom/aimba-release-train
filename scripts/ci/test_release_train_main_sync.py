@@ -840,6 +840,140 @@ class TestMainSyncLogic(unittest.TestCase):
         finally:
             _git(self.work, "worktree", "remove", "--force", str(wt_dir))
 
+    def test_sync_main_to_active_release_invalid_timeout_fails_at_entry_without_leak(self) -> None:
+        wt_before = _git(self.work, "worktree", "list", "--porcelain")
+        for bad in ("abc", "4", "301"):
+            with mock.patch.dict("os.environ", {msync.MAIN_SYNC_GIT_TIMEOUT_ENV: bad}):
+                with mock.patch("tempfile.mkdtemp", wraps=tempfile.mkdtemp) as mkdtemp_spy:
+                    with self.assertRaises(ValueError) as ctx:
+                        msync.sync_main_to_active_release(
+                            "oahcom/AiMemoryBrainArchitecture",
+                            self.work,
+                            active_release_branch="release/2026-12-13",
+                            required_checks=REQUIRED_CHECKS,
+                            find_open_sync_pr_fn=lambda *_a: None,
+                        )
+                    self.assertEqual(mkdtemp_spy.call_count, 0)
+                    self.assertIn(msync.MAIN_SYNC_GIT_TIMEOUT_ENV, str(ctx.exception))
+        self.assertEqual(_git(self.work, "worktree", "list", "--porcelain"), wt_before)
+
+        # Also verify finally: cleanup uses fixed _CLEANUP_GIT_TIMEOUT_SECONDS and never raises ValueError
+        # even if AIMBA_MAIN_SYNC_GIT_TIMEOUT_SECONDS is mutated to an invalid value mid-run.
+        _git(self.work, "checkout", "main")
+        (self.work / "cleanup_probe.txt").write_text("probe\n", encoding="utf-8")
+        _git(self.work, "add", "cleanup_probe.txt")
+        _git(self.work, "commit", "-m", "feat: cleanup probe")
+        _git(self.work, "push", "origin", "main")
+        wt_after_commit = _git(self.work, "worktree", "list", "--porcelain")
+        created_dirs: list[Path] = []
+        orig_mkdtemp = tempfile.mkdtemp
+
+        def _track_mkdtemp(*args: Any, **kwargs: Any) -> str:
+            d = orig_mkdtemp(*args, **kwargs)
+            created_dirs.append(Path(d))
+            return d
+
+        def _corrupt_env_and_fail_push(_wt: Path, *, sync_branch: str, commit_sha: str) -> None:
+            os.environ[msync.MAIN_SYNC_GIT_TIMEOUT_ENV] = "invalid-mid-run"
+            raise RuntimeError("simulated push failure")
+
+        with mock.patch.dict("os.environ", {msync.MAIN_SYNC_GIT_TIMEOUT_ENV: "30"}):
+            with mock.patch("tempfile.mkdtemp", side_effect=_track_mkdtemp):
+                res = msync.sync_main_to_active_release(
+                    "oahcom/AiMemoryBrainArchitecture",
+                    self.work,
+                    active_release_branch="release/2026-12-13",
+                    required_checks=REQUIRED_CHECKS,
+                    find_open_sync_pr_fn=lambda *_a: None,
+                    push_sync_branch_fn=_corrupt_env_and_fail_push,
+                )
+        self.assertEqual(res.action, "push_failed")
+        self.assertEqual(len(created_dirs), 1)
+        self.assertFalse(created_dirs[0].exists())
+        self.assertEqual(_git(self.work, "worktree", "list", "--porcelain"), wt_after_commit)
+
+    def test_is_empty_cherry_pick_rejects_unrelated_empty_word_and_uses_c_locale(self) -> None:
+        bad_stderr_procs = [
+            subprocess.CompletedProcess(["git", "cherry-pick"], 128, "", "fatal: empty ident name (for <>) not allowed\n"),
+            subprocess.CompletedProcess(["git", "cherry-pick"], 1, "", "error: could not apply deadbee... handle empty input\n"),
+        ]
+        for proc in bad_stderr_procs:
+            self.assertFalse(msync._is_empty_cherry_pick(self.work, proc))
+
+        good_procs = [
+            subprocess.CompletedProcess(
+                ["git", "cherry-pick"],
+                1,
+                "The previous cherry-pick is now empty, possibly due to conflict resolution.\n",
+                "",
+            ),
+            subprocess.CompletedProcess(["git", "cherry-pick"], 1, "nothing to commit, working tree clean\n", ""),
+        ]
+        for proc in good_procs:
+            self.assertTrue(msync._is_empty_cherry_pick(self.work, proc))
+
+        # Verify _run_git forces LC_ALL=C even under a non-C locale environment.
+        captured_env: dict[str, str] = {}
+        with mock.patch.dict("os.environ", {"LC_ALL": "zh_CN.UTF-8"}):
+            with mock.patch(
+                "subprocess.run",
+                side_effect=lambda cmd, **kw: (
+                    captured_env.update(kw.get("env") or {}),
+                    subprocess.CompletedProcess(cmd, 0, "", ""),
+                )[1],
+            ):
+                msync._run_git(["status"], cwd=self.work, timeout=10)
+        self.assertEqual(captured_env.get("LC_ALL"), "C")
+
+    def test_resolve_worktree_conflicts_fails_closed_when_git_show_fails(self) -> None:
+        hotfix_sha, _sync_commit_sha = self._setup_diverged_large_file_with_squash_sync()
+        _git(self.work, "checkout", "release/2026-12-13")
+        (self.work / "conflict_show.txt").write_text("release-side\n", encoding="utf-8")
+        _git(self.work, "add", "conflict_show.txt")
+        _git(self.work, "commit", "-m", "feat: release conflict_show")
+        _git(self.work, "push", "origin", "release/2026-12-13")
+        rel_sha = _git(self.work, "rev-parse", "origin/release/2026-12-13")
+
+        _git(self.work, "checkout", "main")
+        (self.work / "conflict_show.txt").write_text("main-side\n", encoding="utf-8")
+        _git(self.work, "add", "conflict_show.txt")
+        _git(self.work, "commit", "-m", "fix: main conflict_show")
+        _git(self.work, "push", "origin", "main")
+        new_main_sha = _git(self.work, "rev-parse", "origin/main")
+
+        wt_dir = self.root / "wt-show-err"
+        _git(self.work, "worktree", "add", "--detach", str(wt_dir), rel_sha)
+        real_run_git = msync._run_git
+        ai_calls: list[int] = []
+        try:
+            def _fake_run_git(args: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+                if args and args[0] == "show":
+                    return subprocess.CompletedProcess(["git", *args], 128, "", "fatal: simulated git show error")
+                return real_run_git(args, **kw)
+
+            with mock.patch.object(msync, "_run_git", side_effect=_fake_run_git):
+                had_c, err_res = msync._replay_incremental_main_commits(
+                    wt_dir,
+                    prev_sha=hotfix_sha,
+                    main_sha=new_main_sha,
+                    release_sha=rel_sha,
+                    repo="oahcom/AiMemoryBrainArchitecture",
+                    active_release_branch="release/2026-12-13",
+                    sync_branch="sync/main-to-release-2026-12-13",
+                    max_conflict_file_chars=2000,
+                    eval_cmd="",
+                    ai_conflict_resolver=lambda _c: (ai_calls.append(1), {})[1],
+                )
+            self.assertTrue(had_c)
+            self.assertIsNotNone(err_res)
+            self.assertEqual(err_res.action, "conflict_resolution_failed")
+            self.assertIn("rc=128", err_res.detail)
+            self.assertEqual(ai_calls, [])
+            self.assertEqual(_git(wt_dir, "status", "--porcelain"), "")
+            self.assertEqual(_git(wt_dir, "rev-parse", "HEAD"), rel_sha)
+        finally:
+            _git(self.work, "worktree", "remove", "--force", str(wt_dir))
+
 
 if __name__ == "__main__":
     unittest.main()

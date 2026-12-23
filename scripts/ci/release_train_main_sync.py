@@ -57,6 +57,11 @@ MAIN_SYNC_GIT_TIMEOUT_ENV = "AIMBA_MAIN_SYNC_GIT_TIMEOUT_SECONDS"
 MIN_MAIN_SYNC_GIT_TIMEOUT_SECONDS = 5
 DEFAULT_MAIN_SYNC_GIT_TIMEOUT_SECONDS = 60
 MAX_MAIN_SYNC_GIT_TIMEOUT_SECONDS = 300
+_CLEANUP_GIT_TIMEOUT_SECONDS = 30
+_EMPTY_CHERRY_PICK_PHRASES = (
+    "the previous cherry-pick is now empty",
+    "nothing to commit",
+)
 
 
 @dataclass(frozen=True)
@@ -114,7 +119,8 @@ def _run_git(
     allow_during_cleanup: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     eff_timeout = _resolve_main_sync_git_timeout() if timeout is None else timeout
-    env = build_github_git_env() if auth else None
+    env = dict(build_github_git_env()) if auth else os.environ.copy()
+    env["LC_ALL"] = "C"
     argv = ["git", *args]
     if subprocess.run is _ORIG_SUBPROCESS_RUN:
         proc = run_cancellable_subprocess(
@@ -653,9 +659,16 @@ def _resolve_worktree_conflicts(
     )
     if conflict_files is None:
         return _abort_and_fail(wt_dir, action=err_action, detail=err_detail, **fail_kw)
+    diff_proc = _run_git(diff_cmd, cwd=wt_dir)
+    if diff_proc.returncode != 0:
+        return _abort_and_fail(
+            wt_dir,
+            detail=f"git {' '.join(diff_cmd[:2])} failed (rc={diff_proc.returncode}): {diff_proc.stderr.strip()[:200]}",
+            **fail_kw,
+        )
     ctx = ConflictContext(
         repo=repo, active_release_branch=active_release_branch, main_sha=main_sha, release_sha=release_sha,
-        conflict_files=conflict_files, main_hotfix_diff=_run_git(diff_cmd, cwd=wt_dir).stdout,
+        conflict_files=conflict_files, main_hotfix_diff=diff_proc.stdout,
     )
     resolver = ai_conflict_resolver or (lambda c: default_ai_conflict_resolver(c, eval_cmd=eval_cmd))
     try:
@@ -674,7 +687,7 @@ def _is_empty_cherry_pick(wt_dir: Path, cp_proc: subprocess.CompletedProcess[str
     if _run_git(["diff", "--quiet"], cwd=wt_dir).returncode != 0:
         return False
     combined = f"{cp_proc.stdout}\n{cp_proc.stderr}".lower()
-    return "empty" in combined or "nothing to commit" in combined
+    return any(phrase in combined for phrase in _EMPTY_CHERRY_PICK_PHRASES)
 
 
 def _commit_replay_step(
@@ -822,6 +835,7 @@ def sync_main_to_active_release(
     gh_run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     fetch_remote: bool = True,
 ) -> MainSyncResult:
+    git_timeout = _resolve_main_sync_git_timeout()
     sync_branch = sync_branch_for_release(active_release_branch)
     if repo_dir is None or not Path(repo_dir).is_dir():
         return MainSyncResult(action="skipped_no_repo_dir", active_release_branch=active_release_branch, sync_branch=sync_branch)
@@ -833,21 +847,21 @@ def sync_main_to_active_release(
     try:
         with managed_repo_lock(repo_path):
             if fetch_remote:
-                fm = _run_git(["fetch", "origin", "main"], cwd=repo_path, auth=True)
+                fm = _run_git(["fetch", "origin", "main"], cwd=repo_path, timeout=git_timeout, auth=True)
                 if fm.returncode != 0:
                     return MainSyncResult(action="fetch_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, detail=fm.stderr.strip()[:300])
-                ls_rel = _run_git(["ls-remote", "--heads", "origin", f"refs/heads/{active_release_branch}"], cwd=repo_path, auth=True)
+                ls_rel = _run_git(["ls-remote", "--heads", "origin", f"refs/heads/{active_release_branch}"], cwd=repo_path, timeout=git_timeout, auth=True)
                 if ls_rel.returncode != 0:
                     return MainSyncResult(action="fetch_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, detail=ls_rel.stderr.strip()[:300])
                 if not ls_rel.stdout.strip():
                     return MainSyncResult(action="branch_missing", active_release_branch=active_release_branch, sync_branch=sync_branch, detail=f"origin/{active_release_branch} does not exist yet")
-                fr = _run_git(["fetch", "origin", active_release_branch], cwd=repo_path, auth=True)
+                fr = _run_git(["fetch", "origin", active_release_branch], cwd=repo_path, timeout=git_timeout, auth=True)
                 if fr.returncode != 0:
                     return MainSyncResult(action="fetch_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, detail=fr.stderr.strip()[:300])
-            main_res = _run_git(["rev-parse", "--verify", "origin/main^{commit}"], cwd=repo_path)
+            main_res = _run_git(["rev-parse", "--verify", "origin/main^{commit}"], cwd=repo_path, timeout=git_timeout)
             if main_res.returncode != 0:
                 return MainSyncResult(action="fetch_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, detail="origin/main not found")
-            rel_res = _run_git(["rev-parse", "--verify", f"origin/{active_release_branch}^{{commit}}"], cwd=repo_path)
+            rel_res = _run_git(["rev-parse", "--verify", f"origin/{active_release_branch}^{{commit}}"], cwd=repo_path, timeout=git_timeout)
             if rel_res.returncode != 0:
                 return MainSyncResult(action="branch_missing", active_release_branch=active_release_branch, sync_branch=sync_branch, detail=f"origin/{active_release_branch} not found")
             main_sha, release_sha = main_res.stdout.strip().lower(), rel_res.stdout.strip().lower()
@@ -887,7 +901,7 @@ def sync_main_to_active_release(
 
             wt_parent = Path(tempfile.mkdtemp(prefix="aimba-main-sync-"))
             wt_dir = wt_parent / "wt"
-            add_wt = _run_git(["worktree", "add", "--detach", str(wt_dir), release_sha], cwd=repo_path)
+            add_wt = _run_git(["worktree", "add", "--detach", str(wt_dir), release_sha], cwd=repo_path, timeout=git_timeout)
             if add_wt.returncode != 0:
                 raise RuntimeError(f"git worktree add failed: {add_wt.stderr.strip()[:200]}")
     except TimeoutError as exc:
@@ -915,7 +929,7 @@ def sync_main_to_active_release(
             if err_res is not None:
                 return err_res
         else:
-            merge_proc = _run_git(["merge", "--no-commit", "--no-ff", main_sha], cwd=wt_dir)
+            merge_proc = _run_git(["merge", "--no-commit", "--no-ff", main_sha], cwd=wt_dir, timeout=git_timeout)
             if merge_proc.returncode != 0:
                 had_conflicts = True
                 err_res = _resolve_worktree_conflicts(
@@ -931,11 +945,11 @@ def sync_main_to_active_release(
         try:
             with managed_repo_lock(repo_path):
                 if fetch_remote:
-                    fm2 = _run_git(["fetch", "origin", "main", active_release_branch], cwd=repo_path, auth=True)
+                    fm2 = _run_git(["fetch", "origin", "main", active_release_branch], cwd=repo_path, timeout=git_timeout, auth=True)
                     if fm2.returncode != 0:
                         return MainSyncResult(action="fetch_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, had_conflicts=had_conflicts, detail=fm2.stderr.strip()[:300])
-                cur_m = _run_git(["rev-parse", "--verify", "origin/main^{commit}"], cwd=repo_path)
-                cur_r = _run_git(["rev-parse", "--verify", f"origin/{active_release_branch}^{{commit}}"], cwd=repo_path)
+                cur_m = _run_git(["rev-parse", "--verify", "origin/main^{commit}"], cwd=repo_path, timeout=git_timeout)
+                cur_r = _run_git(["rev-parse", "--verify", f"origin/{active_release_branch}^{{commit}}"], cwd=repo_path, timeout=git_timeout)
                 if cur_m.returncode != 0 or cur_r.returncode != 0 or cur_m.stdout.strip().lower() != main_sha or cur_r.stdout.strip().lower() != release_sha:
                     return MainSyncResult(action="snapshot_drifted", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, had_conflicts=had_conflicts, detail="origin/main or active release branch drifted during sync")
                 push_sync_branch_fn(wt_dir, sync_branch=sync_branch, commit_sha=commit_sha)
@@ -958,7 +972,7 @@ def sync_main_to_active_release(
         if wt_dir is not None:
             try:
                 with managed_repo_lock(repo_path, timeout_seconds=15.0):
-                    _run_git(["worktree", "remove", "--force", str(wt_dir)], cwd=repo_path, allow_during_cleanup=True)
+                    _run_git(["worktree", "remove", "--force", str(wt_dir)], cwd=repo_path, timeout=_CLEANUP_GIT_TIMEOUT_SECONDS, allow_during_cleanup=True)
             except TimeoutError:
                 pass
         if wt_parent is not None:
