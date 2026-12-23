@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -397,7 +398,7 @@ class TestMainSyncLogic(unittest.TestCase):
 
     def test_phase2_script_direct_import_without_pythonpath(self) -> None:
         # P1-1: Running release_train_phase2 directly with NO PYTHONPATH must NOT raise ModuleNotFoundError!
-        env = {k: v for k, v in subprocess.os.environ.items() if k != "PYTHONPATH"}
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
         code = (
             "import sys; sys.path.insert(0, 'scripts/ci'); "
             "import release_train_phase2 as p2; "
@@ -461,6 +462,383 @@ class TestMainSyncLogic(unittest.TestCase):
         _git(self.work, "cherry-pick", "-x", h0)
         _git(self.work, "push", "--force", "origin", "main")
         self.assertEqual(_sync(create_or_update_pr_fn=lambda *_a, **_k: 890).action, "pr_created")
+
+    def _setup_diverged_large_file_with_squash_sync(self) -> tuple[str, str]:
+        """Create base -> conflicting large-file hotfix on main + refactor on release -> squash sync on release."""
+        pad = "\n".join(f"line-{i:03d}: " + ("x" * 30) for i in range(12))
+        _git(self.work, "checkout", "main")
+        (self.work / "pr-gate.yml").write_text(f"header: base\n{pad}\n", encoding="utf-8")
+        _git(self.work, "add", "pr-gate.yml")
+        _git(self.work, "commit", "-m", "chore: add large workflow")
+        _git(self.work, "push", "origin", "main")
+        _git(self.work, "checkout", "release/2026-12-13")
+        _git(self.work, "merge", "--ff-only", "main")
+        _git(self.work, "push", "origin", "release/2026-12-13")
+
+        _git(self.work, "checkout", "main")
+        (self.work / "pr-gate.yml").write_text(f"header: main-hotfix-4209\n{pad}\n", encoding="utf-8")
+        _git(self.work, "commit", "-am", "fix: hotfix pr-gate (#4209)")
+        _git(self.work, "push", "origin", "main")
+        hotfix_sha = _git(self.work, "rev-parse", "origin/main")
+
+        _git(self.work, "checkout", "release/2026-12-13")
+        (self.work / "pr-gate.yml").write_text(f"header: release-refactored\n{pad}\n", encoding="utf-8")
+        _git(self.work, "commit", "-am", "refactor: release pr-gate")
+        (self.work / "pr-gate.yml").write_text(f"header: release-merged-with-hotfix\n{pad}\n", encoding="utf-8")
+        _git(
+            self.work,
+            "-c", "user.name=oahcom",
+            "-c", "user.email=81014746+oahcom@users.noreply.github.com",
+            "commit", "-am", f"chore(release-train): sync main\n\nSynced-Main-SHA: {hotfix_sha}",
+        )
+        sync_commit_sha = _git(self.work, "rev-parse", "HEAD")
+        _git(self.work, "push", "origin", "release/2026-12-13")
+        _git(self.work, "checkout", "main")
+        return hotfix_sha, sync_commit_sha
+
+    def test_incremental_replay_skips_ancient_large_file_conflict_and_handles_merges_empty_and_multicommit(self) -> None:
+        _hotfix_sha, sync_commit_sha = self._setup_diverged_large_file_with_squash_sync()
+        # Also land an identical file on release so we test already-applied no-op cherry-pick on main.
+        _git(self.work, "checkout", "release/2026-12-13")
+        (self.work / "already.txt").write_text("same-content\n", encoding="utf-8")
+        _git(self.work, "add", "already.txt")
+        _git(self.work, "commit", "-m", "chore: pre-existing change on release")
+        _git(self.work, "push", "origin", "release/2026-12-13")
+        rel_sha = _git(self.work, "rev-parse", "origin/release/2026-12-13")
+
+        _git(self.work, "checkout", "main")
+        # 1) Empty commit on main.
+        _git(self.work, "commit", "--allow-empty", "-m", "chore: empty marker")
+        # 2) Already-applied commit on main.
+        (self.work / "already.txt").write_text("same-content\n", encoding="utf-8")
+        _git(self.work, "add", "already.txt")
+        _git(self.work, "commit", "-m", "chore: identical change on main")
+        # 3) Mainline merge commit (--no-ff) to exercise -m 1 replay.
+        _git(self.work, "checkout", "-b", "feat/side-branch")
+        (self.work / "merged_feat.txt").write_text("from-merge\n", encoding="utf-8")
+        _git(self.work, "add", "merged_feat.txt")
+        _git(self.work, "commit", "-m", "feat: side branch commit")
+        _git(self.work, "checkout", "main")
+        _git(self.work, "merge", "--no-ff", "feat/side-branch", "-m", "Merge branch 'feat/side-branch'")
+        # 4) Two sequential commits touching the same file.
+        (self.work / "feature.txt").write_text("v1\n", encoding="utf-8")
+        _git(self.work, "add", "feature.txt")
+        _git(self.work, "commit", "-m", "feat: add feature v1")
+        (self.work / "feature.txt").write_text("v1\nv2\n", encoding="utf-8")
+        _git(self.work, "commit", "-am", "feat: update feature v2")
+        _git(self.work, "push", "origin", "main")
+        new_main_sha = _git(self.work, "rev-parse", "origin/main")
+
+        ai_calls: list[int] = []
+        pushed: list[tuple[str, str]] = []
+
+        def _push(wt: Path, *, sync_branch: str, commit_sha: str) -> None:
+            pushed.append((sync_branch, commit_sha))
+            _git(wt, "push", "origin", f"{commit_sha}:refs/heads/{sync_branch}")
+
+        res = msync.sync_main_to_active_release(
+            "oahcom/AiMemoryBrainArchitecture", self.work, active_release_branch="release/2026-12-13",
+            required_checks=REQUIRED_CHECKS, max_conflict_file_chars=150,
+            find_open_sync_pr_fn=lambda *_a: None,
+            verify_commit_trusted_fn=lambda sha: sha == sync_commit_sha,
+            ai_conflict_resolver=lambda _c: (ai_calls.append(1), {})[1],
+            push_sync_branch_fn=_push,
+            create_or_update_pr_fn=lambda *_a, **_k: 4540,
+        )
+        self.assertEqual(res.action, "pr_created")
+        self.assertFalse(res.had_conflicts)
+        self.assertEqual(res.pr_number, 4540)
+        self.assertEqual(ai_calls, [])
+        self.assertEqual(len(pushed), 1)
+        pushed_sha = pushed[0][1]
+        _git(self.work, "fetch", "origin", "sync/main-to-release-2026-12-13")
+        self.assertEqual(_git(self.work, "rev-parse", f"{pushed_sha}^"), rel_sha)
+        self.assertEqual(_git(self.work, "show", f"{pushed_sha}:feature.txt"), "v1\nv2")
+        self.assertEqual(_git(self.work, "show", f"{pushed_sha}:merged_feat.txt"), "from-merge")
+        self.assertEqual(_git(self.work, "show", f"{pushed_sha}:already.txt"), "same-content")
+        self.assertTrue(_git(self.work, "show", f"{pushed_sha}:pr-gate.yml").startswith("header: release-merged-with-hotfix"))
+        self.assertIn(f"Synced-Main-SHA: {new_main_sha}", _git(self.work, "show", "-s", "--format=%B", pushed_sha))
+
+    def test_incremental_replay_untrusted_and_ambiguous_trailers_fail_closed(self) -> None:
+        hotfix_sha, _sync_commit_sha = self._setup_diverged_large_file_with_squash_sync()
+        (self.work / "feature.txt").write_text("new\n", encoding="utf-8")
+        _git(self.work, "add", "feature.txt")
+        _git(self.work, "commit", "-m", "feat: unrelated")
+        _git(self.work, "push", "origin", "main")
+        new_main_sha = _git(self.work, "rev-parse", "origin/main")
+
+        ai_calls: list[int] = []
+        res = msync.sync_main_to_active_release(
+            "oahcom/AiMemoryBrainArchitecture", self.work, active_release_branch="release/2026-12-13",
+            required_checks=REQUIRED_CHECKS, max_conflict_file_chars=150,
+            find_open_sync_pr_fn=lambda *_a: None,
+            verify_commit_trusted_fn=lambda _sha: False,
+            ai_conflict_resolver=lambda _c: (ai_calls.append(1), {})[1],
+        )
+        self.assertEqual(res.action, "conflict_file_too_large")
+        self.assertTrue(res.had_conflicts)
+        self.assertIn("pr-gate.yml", res.detail)
+        self.assertEqual(ai_calls, [])
+
+        # Ambiguous multiple distinct Synced-Main-SHA trailers on a trusted commit must fail closed (None).
+        _git(self.work, "checkout", "release/2026-12-13")
+        (self.work / "ambig.txt").write_text("x\n", encoding="utf-8")
+        _git(self.work, "add", "ambig.txt")
+        _git(
+            self.work, "commit", "-m",
+            f"chore: ambiguous\n\nSynced-Main-SHA: {hotfix_sha}\nSynced-Main-SHA: {new_main_sha}",
+        )
+        ambig_rel_sha = _git(self.work, "rev-parse", "HEAD")
+        _git(self.work, "checkout", "main")
+        self.assertIsNone(
+            msync._find_latest_trusted_synced_main_sha(
+                self.work, release_sha=ambig_rel_sha, main_sha=new_main_sha, verify_commit_trusted_fn=lambda _s: True,
+            )
+        )
+
+    def test_incremental_replay_non_ancestor_and_side_branch_prev_sha_fail_closed(self) -> None:
+        _hotfix_sha, sync_commit_sha = self._setup_diverged_large_file_with_squash_sync()
+        # 1) Force-push main so hotfix_sha is no longer an ancestor of origin/main.
+        _git(self.work, "checkout", "main")
+        _git(self.work, "reset", "--hard", "HEAD~1")
+        pad = "\n".join(f"line-{i:03d}: " + ("x" * 30) for i in range(12))
+        (self.work / "pr-gate.yml").write_text(f"header: force-pushed-hotfix\n{pad}\n", encoding="utf-8")
+        _git(self.work, "commit", "-am", "fix: rewritten main history")
+        _git(self.work, "push", "--force", "origin", "main")
+
+        ai_calls: list[int] = []
+        res = msync.sync_main_to_active_release(
+            "oahcom/AiMemoryBrainArchitecture", self.work, active_release_branch="release/2026-12-13",
+            required_checks=REQUIRED_CHECKS, max_conflict_file_chars=150,
+            find_open_sync_pr_fn=lambda *_a: None,
+            verify_commit_trusted_fn=lambda sha: sha == sync_commit_sha,
+            ai_conflict_resolver=lambda _c: (ai_calls.append(1), {})[1],
+        )
+        self.assertEqual(res.action, "conflict_file_too_large")
+        self.assertTrue(res.had_conflicts)
+        self.assertIn("pr-gate.yml", res.detail)
+        self.assertEqual(ai_calls, [])
+
+        # 2) Side-branch commit merged into main is an ancestor of main (not release),
+        #    but NOT on main's first-parent line -> must fail closed (None).
+        _git(self.work, "checkout", "-b", "side/non-first-parent")
+        (self.work / "side.txt").write_text("side\n", encoding="utf-8")
+        _git(self.work, "add", "side.txt")
+        _git(self.work, "commit", "-m", "feat: side commit")
+        side_sha = _git(self.work, "rev-parse", "HEAD")
+        _git(self.work, "checkout", "main")
+        _git(self.work, "merge", "--no-ff", "side/non-first-parent", "-m", "Merge side")
+        main_after_merge = _git(self.work, "rev-parse", "HEAD")
+        _git(self.work, "checkout", "release/2026-12-13")
+        (self.work / "side_trailer.txt").write_text("t\n", encoding="utf-8")
+        _git(self.work, "add", "side_trailer.txt")
+        _git(self.work, "commit", "-m", f"chore: side trailer\n\nSynced-Main-SHA: {side_sha}")
+        rel_side_sha = _git(self.work, "rev-parse", "HEAD")
+        _git(self.work, "checkout", "main")
+        self.assertIsNone(
+            msync._find_latest_trusted_synced_main_sha(
+                self.work, release_sha=rel_side_sha, main_sha=main_after_merge, verify_commit_trusted_fn=lambda _s: True,
+            )
+        )
+
+    def test_incremental_replay_real_conflict_in_range_aborts_cleanly_and_reports(self) -> None:
+        hotfix_sha, sync_commit_sha = self._setup_diverged_large_file_with_squash_sync()
+        _git(self.work, "checkout", "release/2026-12-13")
+        (self.work / "conflict_new.txt").write_text("release-" + ("r" * 200) + "\n", encoding="utf-8")
+        _git(self.work, "add", "conflict_new.txt")
+        _git(self.work, "commit", "-m", "feat: release conflict_new")
+        _git(self.work, "push", "origin", "release/2026-12-13")
+        rel_sha = _git(self.work, "rev-parse", "origin/release/2026-12-13")
+
+        _git(self.work, "checkout", "main")
+        (self.work / "clean_before.txt").write_text("before\n", encoding="utf-8")
+        _git(self.work, "add", "clean_before.txt")
+        _git(self.work, "commit", "-m", "feat: clean commit before conflict")
+        (self.work / "conflict_new.txt").write_text("main-" + ("m" * 200) + "\n", encoding="utf-8")
+        _git(self.work, "add", "conflict_new.txt")
+        _git(self.work, "commit", "-m", "fix: conflicting main commit")
+        _git(self.work, "push", "origin", "main")
+        new_main_sha = _git(self.work, "rev-parse", "origin/main")
+
+        ai_calls: list[int] = []
+        pushed: list[str] = []
+        res = msync.sync_main_to_active_release(
+            "oahcom/AiMemoryBrainArchitecture", self.work, active_release_branch="release/2026-12-13",
+            required_checks=REQUIRED_CHECKS, max_conflict_file_chars=150,
+            find_open_sync_pr_fn=lambda *_a: None,
+            verify_commit_trusted_fn=lambda sha: sha == sync_commit_sha,
+            ai_conflict_resolver=lambda _c: (ai_calls.append(1), {})[1],
+            push_sync_branch_fn=lambda _wt, *, sync_branch, commit_sha: pushed.append(commit_sha),
+        )
+        self.assertEqual(res.action, "conflict_file_too_large")
+        self.assertTrue(res.had_conflicts)
+        self.assertIn("conflict_new.txt", res.detail)
+        self.assertEqual(ai_calls, [])
+        self.assertEqual(pushed, [])
+
+        # Direct helper check: abort leaves worktree/index completely clean at release_sha with no CHERRY_PICK_HEAD.
+        wt_dir = self.root / "wt-abort-check"
+        _git(self.work, "worktree", "add", "--detach", str(wt_dir), rel_sha)
+        try:
+            had_c, err_res = msync._replay_incremental_main_commits(
+                wt_dir, prev_sha=hotfix_sha, main_sha=new_main_sha, release_sha=rel_sha,
+                repo="oahcom/AiMemoryBrainArchitecture", active_release_branch="release/2026-12-13",
+                sync_branch="sync/main-to-release-2026-12-13", max_conflict_file_chars=150,
+                eval_cmd="", ai_conflict_resolver=lambda _c: {},
+            )
+            self.assertTrue(had_c)
+            self.assertIsNotNone(err_res)
+            self.assertEqual(err_res.action, "conflict_file_too_large")
+            self.assertEqual(_git(wt_dir, "status", "--porcelain"), "")
+            self.assertEqual(_git(wt_dir, "rev-parse", "HEAD"), rel_sha)
+            self.assertFalse((wt_dir / "clean_before.txt").exists())
+            self.assertNotEqual(run_git(wt_dir, "rev-parse", "--verify", "--quiet", "CHERRY_PICK_HEAD").returncode, 0)
+        finally:
+            _git(self.work, "worktree", "remove", "--force", str(wt_dir))
+
+        # Within size limit: AI conflict resolver resolves conflict_new.txt and preserves clean_before.txt.
+        resolved_pushed: list[str] = []
+
+        def _push_ok(wt: Path, *, sync_branch: str, commit_sha: str) -> None:
+            resolved_pushed.append(commit_sha)
+            _git(wt, "push", "origin", f"{commit_sha}:refs/heads/{sync_branch}")
+
+        res_ok = msync.sync_main_to_active_release(
+            "oahcom/AiMemoryBrainArchitecture", self.work, active_release_branch="release/2026-12-13",
+            required_checks=REQUIRED_CHECKS, max_conflict_file_chars=2000,
+            find_open_sync_pr_fn=lambda *_a: None,
+            verify_commit_trusted_fn=lambda sha: sha == sync_commit_sha,
+            ai_conflict_resolver=lambda ctx: {"conflict_new.txt": "resolved-incremental\n"} if "conflict_new.txt" in ctx.conflict_files else {},
+            push_sync_branch_fn=_push_ok,
+            create_or_update_pr_fn=lambda *_a, **_k: 4541,
+        )
+        self.assertEqual(res_ok.action, "pr_created")
+        self.assertTrue(res_ok.had_conflicts)
+        self.assertEqual(len(resolved_pushed), 1)
+        _git(self.work, "fetch", "origin", "sync/main-to-release-2026-12-13")
+        self.assertEqual(_git(self.work, "show", f"{resolved_pushed[0]}:clean_before.txt"), "before")
+        self.assertEqual(_git(self.work, "show", f"{resolved_pushed[0]}:conflict_new.txt"), "resolved-incremental")
+
+    def test_main_sync_git_timeout_env_bounds_and_timeout_reaping(self) -> None:
+        with mock.patch.dict("os.environ", {}, clear=False):
+            os.environ.pop(msync.MAIN_SYNC_GIT_TIMEOUT_ENV, None)
+            self.assertEqual(msync._resolve_main_sync_git_timeout(), msync.DEFAULT_MAIN_SYNC_GIT_TIMEOUT_SECONDS)
+        for good in ("5", "120", "300"):
+            with mock.patch.dict("os.environ", {msync.MAIN_SYNC_GIT_TIMEOUT_ENV: good}):
+                self.assertEqual(msync._resolve_main_sync_git_timeout(), int(good))
+        for bad in ("abc", "5.5", "0", "4", "301", "-10"):
+            with mock.patch.dict("os.environ", {msync.MAIN_SYNC_GIT_TIMEOUT_ENV: bad}):
+                with self.assertRaises(ValueError):
+                    msync._resolve_main_sync_git_timeout()
+        # Verify _run_git routes through run_cancellable_subprocess and reaps timed-out git aliases cleanly.
+        with self.assertRaises(subprocess.TimeoutExpired):
+            msync._run_git(["-c", "alias.hang=!sleep 30", "hang"], cwd=self.work, timeout=1)
+
+    def test_fresh_release_branch_ignores_historical_synced_main_sha_in_main_and_merges_cleanly(self) -> None:
+        _git(self.work, "checkout", "main")
+        (self.work / "file.txt").write_text("base\n", encoding="utf-8")
+        _git(self.work, "add", "file.txt")
+        _git(self.work, "commit", "-m", "feat: base file")
+        base_main_sha = _git(self.work, "rev-parse", "HEAD")
+
+        (self.work / "file.txt").write_text("prior-day-synced\n", encoding="utf-8")
+        _git(
+            self.work,
+            "-c", "user.name=oahcom",
+            "-c", "user.email=81014746+oahcom@users.noreply.github.com",
+            "commit", "-am", f"chore(release-train): prior sync\n\nSynced-Main-SHA: {base_main_sha}",
+        )
+        (self.work / "file.txt").write_text("day1-evolved\n", encoding="utf-8")
+        _git(self.work, "commit", "-am", "feat: evolve file.txt on main")
+        _git(self.work, "push", "origin", "main")
+
+        _git(self.work, "checkout", "-b", "release/2026-12-14")
+        _git(self.work, "push", "-u", "origin", "release/2026-12-14")
+        rel14_sha = _git(self.work, "rev-parse", "HEAD")
+
+        _git(self.work, "checkout", "main")
+        (self.work / "file.txt").write_text("day2-hotfix\n", encoding="utf-8")
+        _git(self.work, "commit", "-am", "fix: day2 hotfix on file.txt")
+        _git(self.work, "push", "origin", "main")
+        new_main_sha = _git(self.work, "rev-parse", "origin/main")
+
+        # Must NOT walk past merge-base into main history.
+        self.assertIsNone(
+            msync._find_latest_trusted_synced_main_sha(
+                self.work, release_sha=rel14_sha, main_sha=new_main_sha, verify_commit_trusted_fn=lambda _s: True,
+            )
+        )
+
+        ai_calls: list[int] = []
+        pushed: list[str] = []
+
+        def _push(wt: Path, *, sync_branch: str, commit_sha: str) -> None:
+            pushed.append(commit_sha)
+            _git(wt, "push", "origin", f"{commit_sha}:refs/heads/{sync_branch}")
+
+        res = msync.sync_main_to_active_release(
+            "oahcom/AiMemoryBrainArchitecture", self.work, active_release_branch="release/2026-12-14",
+            required_checks=REQUIRED_CHECKS, find_open_sync_pr_fn=lambda *_a: None,
+            verify_commit_trusted_fn=lambda _s: True,
+            ai_conflict_resolver=lambda _c: (ai_calls.append(1), {})[1],
+            push_sync_branch_fn=_push,
+            create_or_update_pr_fn=lambda *_a, **_k: 4550,
+        )
+        self.assertEqual(res.action, "pr_created")
+        self.assertFalse(res.had_conflicts)
+        self.assertEqual(res.pr_number, 4550)
+        self.assertEqual(ai_calls, [])
+        self.assertEqual(len(pushed), 1)
+        _git(self.work, "fetch", "origin", "sync/main-to-release-2026-12-14")
+        self.assertEqual(_git(self.work, "show", f"{pushed[0]}:file.txt"), "day2-hotfix")
+        self.assertIn(f"Synced-Main-SHA: {new_main_sha}", _git(self.work, "show", "-s", "--format=%B", pushed[0]))
+
+        # Also fail closed if a commit unique to release_sha carries a Synced-Main-SHA already ancestor of release_sha.
+        _git(self.work, "checkout", "release/2026-12-14")
+        (self.work / "rel_note.txt").write_text("note\n", encoding="utf-8")
+        _git(self.work, "add", "rel_note.txt")
+        _git(self.work, "commit", "-m", f"chore: stale trailer\n\nSynced-Main-SHA: {base_main_sha}")
+        rel14_stale_sha = _git(self.work, "rev-parse", "HEAD")
+        _git(self.work, "checkout", "main")
+        self.assertIsNone(
+            msync._find_latest_trusted_synced_main_sha(
+                self.work, release_sha=rel14_stale_sha, main_sha=new_main_sha, verify_commit_trusted_fn=lambda _s: True,
+            )
+        )
+
+    def test_replay_incremental_fails_closed_on_cached_diff_error(self) -> None:
+        hotfix_sha, _sync_commit_sha = self._setup_diverged_large_file_with_squash_sync()
+        (self.work / "inc.txt").write_text("inc\n", encoding="utf-8")
+        _git(self.work, "add", "inc.txt")
+        _git(self.work, "commit", "-m", "feat: inc")
+        _git(self.work, "push", "origin", "main")
+        new_main_sha = _git(self.work, "rev-parse", "origin/main")
+        rel_sha = _git(self.work, "rev-parse", "origin/release/2026-12-13")
+
+        wt_dir = self.root / "wt-cached-diff-err"
+        _git(self.work, "worktree", "add", "--detach", str(wt_dir), rel_sha)
+        real_run_git = msync._run_git
+        try:
+            def _fake_run_git(args: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+                if list(args) == ["diff", "--cached", "--quiet"]:
+                    return subprocess.CompletedProcess(["git", *args], 128, "", "fatal: simulated index error")
+                return real_run_git(args, **kw)
+
+            with mock.patch.object(msync, "_run_git", side_effect=_fake_run_git):
+                had_c, err_res = msync._replay_incremental_main_commits(
+                    wt_dir, prev_sha=hotfix_sha, main_sha=new_main_sha, release_sha=rel_sha,
+                    repo="oahcom/AiMemoryBrainArchitecture", active_release_branch="release/2026-12-13",
+                    sync_branch="sync/main-to-release-2026-12-13", max_conflict_file_chars=2000,
+                    eval_cmd="", ai_conflict_resolver=lambda _c: {},
+                )
+            self.assertFalse(had_c)
+            self.assertIsNotNone(err_res)
+            self.assertEqual(err_res.action, "conflict_resolution_failed")
+            self.assertIn("rc=128", err_res.detail)
+            self.assertEqual(_git(wt_dir, "status", "--porcelain"), "")
+            self.assertEqual(_git(wt_dir, "rev-parse", "HEAD"), rel_sha)
+        finally:
+            _git(self.work, "worktree", "remove", "--force", str(wt_dir))
 
 
 if __name__ == "__main__":
