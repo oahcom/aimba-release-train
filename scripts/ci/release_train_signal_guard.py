@@ -2,7 +2,7 @@
 
 Key safety invariants:
 - Never uses `preexec_fn` (which can deadlock in multithreaded Python via fork()).
-  On POSIX (Python 3.11+), uses `subprocess.Popen(..., process_group=0)` which is
+  On POSIX (Python 3.11+), uses `subprocess.Popen(..., start_new_session=True)` which is
   posix_spawn-safe and isolates each child + its grandchildren in its own PGID.
 - Signal handler (`_handle_signal`) is strictly lock-free (sets pure Python scalar
   flags only, never acquires threading.Event locks) to eliminate main-thread
@@ -172,6 +172,11 @@ def terminate_process_group(
         while time.monotonic() < kill_deadline and _pgid_is_alive(target_pgid):
             _kill_pgid_best_effort(target_pgid, signal.SIGKILL)
             time.sleep(0.02)
+    if proc.poll() is None:
+        print(
+            f"[release-train] WARNING: process pid={proc.pid} remained alive after SIGKILL (possible D-state)",
+            file=sys.stderr,
+        )
 
 
 class ChildProcessRegistry:
@@ -237,10 +242,16 @@ class ChildProcessRegistry:
                 pass
             if _IS_POSIX and pgid > 0:
                 _kill_pgid_best_effort(pgid, signal.SIGKILL)
+            if proc.poll() is None:
+                print(
+                    f"[release-train] WARNING: process pid={proc.pid} remained alive after SIGKILL (possible D-state)",
+                    file=sys.stderr,
+                )
 
         with self._lock:
             for proc, _pgid in snapshot:
-                self._active.pop(proc.pid, None)
+                if proc.poll() is not None:
+                    self._active.pop(proc.pid, None)
         return len(snapshot)
 
 
@@ -363,7 +374,7 @@ def run_cancellable_subprocess(
     grace_seconds: float = 2.0,
     allow_during_cleanup: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    """Run argv in its own process group (process_group=0 on POSIX) with cooperative cancellation."""
+    """Run argv in its own process group (start_new_session=True on POSIX) with cooperative cancellation."""
     if timeout is not None:
         if isinstance(timeout, bool):
             raise ValueError(f"invalid timeout={timeout!r}: must be a positive finite number")
@@ -394,7 +405,7 @@ def run_cancellable_subprocess(
         "env": None if env is None else dict(env),
     }
     if _IS_POSIX:
-        popen_kwargs["process_group"] = 0
+        popen_kwargs["start_new_session"] = True
 
     proc = subprocess.Popen(list(argv), **popen_kwargs)
     pgid = proc.pid
@@ -431,10 +442,7 @@ def run_cancellable_subprocess(
         eff_grace = float(grace_seconds)
         if active_guard is not None:
             eff_grace = min(eff_grace, active_guard.remaining_cleanup_budget(floor_seconds=0.1))
-        try:
-            terminate_process_group(proc, pgid=pgid, grace_seconds=eff_grace)
-        except subprocess.TimeoutExpired:
-            pass
+        terminate_process_group(proc, pgid=pgid, grace_seconds=eff_grace)
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             if stream is not None:
                 try:

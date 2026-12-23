@@ -1,12 +1,51 @@
 """Read-only git state probes shared by the release-train replay and conflict paths."""
 from __future__ import annotations
 
-from typing import Any, Callable, List, Optional, Sequence, Tuple
+import subprocess
+from typing import Any, Callable, List, Mapping, Optional, Sequence, Tuple
 
 try:
+    from scripts.ci._release_train_turbo_runtime import parse_bounded_float_env
     from scripts.ci.release_train_common import is_hex40
+    from scripts.ci.release_train_signal_guard import run_cancellable_subprocess
 except ImportError:  # pragma: no cover
+    from _release_train_turbo_runtime import parse_bounded_float_env  # type: ignore[no-redef]
     from release_train_common import is_hex40  # type: ignore[no-redef]
+    from release_train_signal_guard import run_cancellable_subprocess  # type: ignore[no-redef]
+
+REPLAY_GIT_TIMEOUT_SECONDS_ENV = "AIMBA_REPLAY_GIT_TIMEOUT_SECONDS"
+DEFAULT_REPLAY_GIT_TIMEOUT_SECONDS = 120.0
+DEFAULT_REPLAY_GIT_TERMINATE_GRACE_SECONDS = 2.0
+
+
+def run_replay_git(
+    repo_dir: str,
+    args: Sequence[str],
+    *,
+    timeout: Optional[float] = None,
+    default_timeout: float = DEFAULT_REPLAY_GIT_TIMEOUT_SECONDS,
+    env: Optional[Mapping[str, str]] = None,
+    grace_seconds: float = DEFAULT_REPLAY_GIT_TERMINATE_GRACE_SECONDS,
+    allow_during_cleanup: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    """Run a replay-stage git command in its own session/process group with SIGTERM->SIGKILL reaping."""
+    eff_timeout = parse_bounded_float_env(
+        REPLAY_GIT_TIMEOUT_SECONDS_ENV,
+        default_timeout,
+        min_value=0.0 if timeout is not None else 10.0,
+        max_value=1800.0,
+        strict_min=(timeout is not None),
+        explicit=timeout,
+        env=env,
+    )
+    return run_cancellable_subprocess(
+        ["git", *args],
+        cwd=repo_dir,
+        env=env,
+        timeout=eff_timeout,
+        grace_seconds=grace_seconds,
+        allow_during_cleanup=allow_during_cleanup,
+    )
 
 
 def merge_tree_conflicts(

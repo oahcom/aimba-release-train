@@ -19,6 +19,8 @@ import unittest
 from pathlib import Path
 from typing import Any, Optional
 
+import pytest
+
 from scripts.ci._release_train_attested_replay import (
     _can_bridge_already_replayed_commits,
     resolve_staging_integration_ref,
@@ -96,6 +98,7 @@ class _LocalGh:
         return self._run(argv, cwd=cwd)
 
 
+@pytest.mark.external_repo
 class RealRefsDagBridgeRegressionTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:

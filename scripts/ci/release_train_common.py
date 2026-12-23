@@ -15,8 +15,10 @@ sys.modules.setdefault("release_train_common", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_common", sys.modules[__name__])
 
 try:
+    from scripts.ci._release_train_turbo_runtime import parse_bounded_float_env, parse_clamped_env
     from scripts.ci.release_train_signal_guard import get_active_signal_guard, run_cancellable_subprocess
 except ImportError:  # pragma: no cover
+    from _release_train_turbo_runtime import parse_bounded_float_env, parse_clamped_env  # type: ignore[no-redef]
     from release_train_signal_guard import get_active_signal_guard, run_cancellable_subprocess  # type: ignore[no-redef]
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
@@ -363,6 +365,10 @@ def read_local_commit_messages(
     return out
 
 
+def _resolve_pr_enrich_workers() -> int:
+    return int(parse_clamped_env("AIMBA_PR_ENRICH_WORKERS", 8, min_value=1, max_value=8, as_int=True))
+
+
 def enrich_prs_parallel(
     pr_numbers: Sequence[int],
     fetcher: Callable[[int], Dict[str, Any]],
@@ -371,10 +377,9 @@ def enrich_prs_parallel(
     nums = list(pr_numbers)
     if not nums:
         return {}
+    max_workers = _resolve_pr_enrich_workers()
     if len(nums) == 1:
         return {nums[0]: fetcher(nums[0])}
-    raw_workers = (os.environ.get("AIMBA_PR_ENRICH_WORKERS") or "8").strip()
-    max_workers = max(1, min(8, int(raw_workers) if raw_workers.isdigit() else 8))
     results: Dict[int, Dict[str, Any]] = {}
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futs = {num: pool.submit(fetcher, num) for num in nums}
@@ -532,10 +537,11 @@ def read_origin_main_required_checks_raw(repo_root: Path) -> Optional[str]:
     is absent in a healthy git repository. Any git timeout, OSError, repository/ownership
     error, or git show failure raises RuntimeError (Fail-Closed).
     """
+    git_timeout = parse_bounded_float_env("AIMBA_REQUIRED_CHECKS_GIT_TIMEOUT_SECONDS", 15.0, min_value=1.0, max_value=120.0, strict_min=False)
     try:
-        verify = subprocess.run(
+        verify = _run_guard_safe_subprocess(
             ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"],
-            capture_output=True, text=True, timeout=15, check=False,
+            timeout=git_timeout,
         )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(
@@ -556,9 +562,9 @@ def read_origin_main_required_checks_raw(repo_root: Path) -> Optional[str]:
             f"Failed to verify origin/main in {repo_root} (rc={verify.returncode}): {detail}"
         )
     try:
-        show = subprocess.run(
+        show = _run_guard_safe_subprocess(
             ["git", "-C", str(repo_root), "show", f"origin/main:{REQUIRED_CHECKS_REL_PATH}"],
-            capture_output=True, text=True, timeout=15, check=False,
+            timeout=git_timeout,
         )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(

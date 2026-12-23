@@ -359,7 +359,7 @@ class BatchCutAncestryTests(unittest.TestCase):
             self.assertNotIn("cut_expansion", state)
             self.assertFalse(state["full_branch_fast_forward"])
 
-    def test_structural_skips_within_cap_allow_full_branch_fast_forward(self) -> None:
+    def test_slot_budget_structural_skips_within_cap_allow_full_branch_fast_forward(self) -> None:
         bridges = (self.RAW[1], self.RAW[3], self.RAW[4])
         for bridge_expanded in (False, True):
             (commit_shas, partial, cut, _verified, _unverified), state, _gh = self._run(
