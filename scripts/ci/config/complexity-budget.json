@@ -1,5 +1,5 @@
 {
-  "prod_total_sloc": 40853,
+  "prod_total_sloc": 41126,
   "prod_file_count": 79,
   "max_function_cc": 25,
   "max_function_depth": 5,
@@ -66,7 +66,7 @@
     "release_train_integration.py:_audit_single_integrated_commit": 28,
     "release_train_integration.py:audit_integrated_commits": 30,
     "release_train_locking.py:_ensure_branch_locks_impl": 29,
-    "release_train_main_sync.py:sync_main_to_active_release": 50,
+    "release_train_main_sync.py:sync_main_to_active_release": 47,
     "release_train_phase2.py:resolve_target_release_branch": 26,
     "release_train_pr_gate.py:_extract_evidence": 35,
     "release_train_receipt_ledger.py:find_verified_owner_session_in_sqlite": 35,
