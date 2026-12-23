@@ -695,6 +695,72 @@ class TestOwnerGateRejectSummaryPreservation(unittest.TestCase):
         self.assertLessEqual(len(huge_outcome.summary), 4000)
         self.assertTrue(huge_outcome.summary.endswith(" ... [truncated]"))
 
+    def test_per_owner_budget_preserves_second_owner_and_ten_owners_within_limit(self) -> None:
+        from scripts.ci import _pr_owner_gate_dispatch as disp
+
+        long_f = "A" * 4200
+        short_g = "B" * 300
+        dual_results = {
+            "owner_F": {"owner": "F", "returncode": 0, "validation_ok": True, "verdict": "REJECT", "verified_conversation_id": "conv-wf-f", "summary": long_f},
+            "owner_G": {"owner": "G", "returncode": 0, "validation_ok": True, "verdict": "REJECT", "verified_conversation_id": "conv-wf-g", "summary": short_g},
+        }
+        dual_outcome = disp._evaluate_dispatch_results(4532, "c" * 40, dual_results)
+        self.assertEqual(dual_outcome.status, "changes_requested")
+        self.assertLessEqual(len(dual_outcome.summary), 4000)
+        self.assertIn(f"owner_G: REJECT ({short_g})", dual_outcome.summary)
+        self.assertIn(" ... [truncated]", dual_outcome.summary)
+        first_part = dual_outcome.summary.split("; owner_G: ")[0]
+        self.assertGreater(len(first_part), 3500)
+
+        ten_results = {
+            f"owner_{i}": {
+                "owner": f"O{i}",
+                "returncode": 0,
+                "validation_ok": True,
+                "verdict": "REJECT",
+                "verified_conversation_id": f"conv-ten-{i}",
+                "summary": chr(ord("A") + i) * 600,
+            }
+            for i in range(10)
+        }
+        ten_outcome = disp._evaluate_dispatch_results(4533, "d" * 40, ten_results)
+        self.assertEqual(ten_outcome.status, "changes_requested")
+        self.assertLessEqual(len(ten_outcome.summary), 4000)
+        for i in range(10):
+            self.assertIn(f"owner_{i}: REJECT (", ten_outcome.summary)
+        self.assertEqual(ten_outcome.summary.count(" ... [truncated]"), 10)
+
+        degraded = disp._format_reject_summary(["x" * 50] * 5, max_chars=40)
+        self.assertLessEqual(len(degraded), 40)
+        self.assertNotIn("x", degraded)
+        self.assertEqual(disp._format_reject_summary([]), "")
+
+    def test_reject_summary_receipt_comment_round_trip(self) -> None:
+        from scripts.ci import _pr_owner_gate_dispatch as disp
+        from scripts.ci._release_train_diff_fingerprint import (
+            build_owner_gate_receipt_comment,
+            parse_trusted_receipts,
+        )
+
+        head_sha = "e" * 40
+        short_g = "B" * 300
+        dual_results = {
+            "owner_F": {"owner": "F", "returncode": 0, "validation_ok": True, "verdict": "REJECT", "verified_conversation_id": "conv-rt-f", "summary": "A" * 4200},
+            "owner_G": {"owner": "G", "returncode": 0, "validation_ok": True, "verdict": "REJECT", "verified_conversation_id": "conv-rt-g", "summary": short_g},
+        }
+        outcome = disp._evaluate_dispatch_results(4534, head_sha, dual_results)
+        comment_body = build_owner_gate_receipt_comment(1, head_sha, outcome.status, outcome.summary)
+        receipts = parse_trusted_receipts(
+            [{"author": {"login": "oahcom"}, "body": comment_body, "createdAt": "2026-12-23T10:00:00Z"}],
+            trusted_logins=frozenset({"oahcom"}),
+        )
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(receipts[0].run, 1)
+        self.assertEqual(receipts[0].head, head_sha)
+        self.assertEqual(receipts[0].status, "changes_requested")
+        self.assertEqual(receipts[0].author, "oahcom")
+        self.assertIn(f"owner_G: REJECT ({short_g})", comment_body)
+
 
 if __name__ == "__main__":
     unittest.main()

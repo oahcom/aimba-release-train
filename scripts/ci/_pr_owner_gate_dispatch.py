@@ -290,8 +290,21 @@ def _check_dispatch_session_uniqueness(
     return None
 
 def _format_reject_summary(reject_summaries: Sequence[str], *, max_chars: int = 4000) -> str:
-    joined = "; ".join(reject_summaries)
-    return joined if len(joined) <= max_chars else f"{joined[: max_chars - 16]} ... [truncated]"
+    if not reject_summaries:
+        return ""
+    sep, suffix = "; ", " ... [truncated]"
+    joined = sep.join(reject_summaries)
+    if len(joined) <= max_chars:
+        return joined
+    rem, out = max(0, max_chars - len(sep) * (len(reject_summaries) - 1)), [""] * len(reject_summaries)
+    for idx_pos, (orig_idx, item) in enumerate(sorted(enumerate(reject_summaries), key=lambda x: len(x[1]))):
+        share = rem // (len(reject_summaries) - idx_pos)
+        if len(item) <= share:
+            out[orig_idx] = item
+        else:
+            out[orig_idx] = f"{item[: share - len(suffix)]}{suffix}" if share > len(suffix) else suffix[:share]
+        rem -= len(out[orig_idx])
+    return sep.join(out)
 
 
 def _evaluate_dispatch_results(
