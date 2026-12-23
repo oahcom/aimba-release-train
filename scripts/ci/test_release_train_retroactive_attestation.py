@@ -827,11 +827,11 @@ class PartialBatchTailAttestationTests(unittest.TestCase):
 
         self.assertTrue(batch_state.get("partial_batch"))
         self.assertFalse(batch_state.get("cap_starved"))
+        # Under #471 Issue-based batch limits (max=2 distinct Issues), the attested pair (c0, #804)
+        # bills as 1 Issue and #801 bills as 1 Issue (total 2 Issues, 3 commits), while #802-#803
+        # remain un-replayed in the tail.
         self.assertEqual(batch_state.get("selected_commits"), 2)
-        # max_commits=2 is a hard cap on replayed commits. The atomic unit (c0, #804) has size 2
-        # and fits within the cap by deferring trailing independent commit #801 (c1), so head
-        # unblocks without starving while #801-#803 remain un-replayed.
-        self.assertEqual([pr.number for pr in prs], [804])
+        self.assertEqual([pr.number for pr in prs], [801, 804])
         tree_files = set(
             subprocess.check_output(
                 ["git", "ls-tree", "-r", "--name-only", base_sha],
@@ -839,12 +839,12 @@ class PartialBatchTailAttestationTests(unittest.TestCase):
                 text=True,
             ).splitlines()
         )
-        for kept_file in ("direct0.txt", "attest4.txt"):
+        for kept_file in ("direct0.txt", "f1.txt", "attest4.txt"):
             self.assertIn(kept_file, tree_files)
-        for deferred_file in ("f1.txt", "f2.txt", "f3.txt"):
+        for deferred_file in ("f2.txt", "f3.txt"):
             self.assertNotIn(deferred_file, tree_files)
         self.assertEqual(
-            set(batch_state.get("cap_deferred_commits") or []), {c1},
+            set(batch_state.get("cap_deferred_commits") or []), set(),
         )
 
     def test_partial_batch_tail_attestation_unverified_and_blocked_attestor_symmetry(self) -> None:
