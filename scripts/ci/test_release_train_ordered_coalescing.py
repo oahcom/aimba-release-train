@@ -338,9 +338,9 @@ class OrderedCoalescingTests(unittest.TestCase):
             ej_by_sha = {e["commit"]: e for e in replay_ej}
             self.assertIn(s1, ej_by_sha)
             self.assertIn(s3, ej_by_sha)
-            if s2 in ej_by_sha:
-                self.assertIn("merge_back_conflict_with_release_branch", ej_by_sha[s2].get("reason", ""))
-                self.assertTrue(ej_by_sha[s2].get("transient"))
+            self.assertIn(s2, ej_by_sha)
+            self.assertIn("merge_back_conflict_with_release_branch", ej_by_sha[s2].get("reason", ""))
+            self.assertTrue(ej_by_sha[s2].get("transient"))
             self.assertEqual(head, main_sha)
             tree_files = _ok(repo, "ls-tree", "--name-only", head).splitlines()
             self.assertNotIn("a.txt", tree_files)

@@ -464,6 +464,69 @@ class TestCapDeferredWindowRefill(unittest.TestCase):
             self.assertIsNone(capped_head)
             self.assertEqual(len(replayed_capped), 2)
 
+    def test_g_refill_draining_cap_deferred_clears_prefix_truncated_and_unblocks_batch_floor(self) -> None:
+        """(g) Draining cap_deferred clears latched prefix_truncated so batch floor tail-drain does not deadlock."""
+        from scripts.ci._release_train_batch_floor import REASON_TAIL_DRAIN, evaluate_run_batch_floor
+
+        with tempfile.TemporaryDirectory(prefix="art-refill-g-") as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base = _commit(repo, {"already1.txt": "v0\n", "already2.txt": "v0\n"}, "base")
+            _ok(repo, "checkout", "-b", "release/2026-12-24", base)
+            c_landed1 = _commit(repo, {"already1.txt": "on-main-1\n"}, "feat: landed 1 (#701)")
+            c_landed2 = _commit(repo, {"already2.txt": "on-main-2\n"}, "feat: landed 2 (#702)")
+            c_clean = _commit(repo, {"clean_703.txt": "ok\n"}, "feat: clean deferred (#703)")
+            _ok(repo, "checkout", "main")
+            main_sha = _commit(
+                repo,
+                {"already1.txt": "on-main-1\n", "already2.txt": "on-main-2\n"},
+                "main already has both",
+            )
+
+            all_shas = [c_landed1, c_landed2, c_clean]
+            verified = [
+                _verified_item(c_landed1, 701, issues=[7001]),
+                _verified_item(c_landed2, 702, issues=[7002]),
+                _verified_item(c_clean, 703, issues=[7003]),
+            ]
+            batch_state: Dict[str, Any] = {}
+            _base_sha, replayed, replay_ej = _initialize_and_top_up_staging_branch(
+                object(), str(repo), main_sha, "release/2026-12-24", "staging/refill-g",
+                "refs/heads/release/2026-12-24",
+                cut_sha=None, partial_batch=False,
+                raw_commit_shas=[base, *all_shas],
+                already_replayed_shas={base},
+                commit_shas=all_shas, commit_shas_count=len(all_shas),
+                verified_integrated=verified,
+                unverified_integrated=[], isolated_unverified=[],
+                effective_max=2, isolate_unverified=True,
+                ejected=[], batch_state=batch_state,
+                run_audit_fn=lambda shas: ([], []),
+                initialize_staging_branch_fn=rti.initialize_staging_branch,
+                eject_replay_failures_fn=lambda *_a, **_kw: None,
+            )
+
+            self.assertEqual([it["pr_number"] for it in replayed], [703])
+            self.assertEqual(replay_ej, [])
+            self.assertEqual(batch_state.get("cap_deferred_commits"), [])
+            self.assertIs(batch_state.get("prefix_truncated"), False)
+            self.assertIs(batch_state.get("partial_batch"), False)
+
+            class _OldTsGH:
+                def _run(self, _cmd, cwd=None):
+                    return "1700000000"
+
+            dec = evaluate_run_batch_floor(
+                _OldTsGH(), str(repo), "release/2026-12-24", True,
+                effective_max_commits=2, effective_min_commits=2, tail_drain_seconds=300,
+                integrated_prs=replayed, surviving_prs=[], eligible=[], skipped=[],
+                prefix_truncated=bool(batch_state.get("prefix_truncated")),
+                batch_state=batch_state, ejected=[],
+            )
+            self.assertTrue(dec.allow_promotion)
+            self.assertEqual(dec.reason, REASON_TAIL_DRAIN)
+            self.assertEqual(dec.net_effective_issues, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

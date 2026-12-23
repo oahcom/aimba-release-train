@@ -833,6 +833,7 @@ def _initialize_and_top_up_staging_branch(
     remaining_isolated = filter_remaining_isolated(isolated_unverified, prepared_before_truncation)
     remaining_unverified = filter_remaining_isolated(unverified_integrated, prepared_before_truncation)
     # Truncate atomic units before replay (distinct-Issue quota; single-slot attested pairs).
+    had_unscanned_prefix = bool(partial_batch or (batch_state or {}).get("prefix_truncated"))
     verified_integrated, cap_deferred = truncate_prepared_batch(prepared_before_truncation, effective_max)
     cap_deferred_sha_set = {sha.strip().lower() for sha in cap_deferred if sha}
     cap_deferred_items = [it for it in prepared_before_truncation if str(((it.get("commit") or {}).get("sha")) or "").strip().lower() in cap_deferred_sha_set]
@@ -918,19 +919,20 @@ def _initialize_and_top_up_staging_branch(
         expected_units=expected_units, landed_shas=landed_shas if "landed_shas_out" in init_kwargs else None,
         original_verified=verified_integrated,
     )
+    pending_cnt = sum(1 for s in raw_commit_shas if s not in already_replayed_shas and not (is_bridge is not None and is_bridge(s)))
     integration_base_sha, replayed_integrated, replay_ejections, verified_integrated = refill_cap_deferred_window(
         staging_branch, main_sha, integration_base_sha, verified_integrated, cap_deferred_items, cap_deferred,
         replayed_integrated, replay_ejections, replay_cap_deferred, landed_shas, expected_units,
         effective_max=effective_max, effective_convergence_ref=effective_convergence_ref,
         initialize_staging_branch_fn=initialize_staging_branch_fn, run_git=run_git,
         init_kwargs=init_kwargs, tail_supersedes_provider=tail_supersedes_provider, batch_state=batch_state,
+        had_unscanned_prefix=had_unscanned_prefix, all_pending_scanned=(commit_shas_count >= pending_cnt),
     )
     _log_staging_batch_summary(batch_state, prepared_before_truncation, verified_integrated, cap_deferred, replayed_before_rb, replayed_integrated, replay_ejections, landed_shas, configured_max=effective_max, replay_max=replay_max)
     topped_up = False
     if merge_replay_cap_deferred(cap_deferred, replay_cap_deferred, replayed_integrated, batch_state):
         partial_batch, aligned_cut_ref = True, None
     has_deferred_units = bool((batch_state or {}).get("deferred_issue_bundle_commits"))
-    pending_cnt = sum(1 for s in raw_commit_shas if s not in already_replayed_shas and not (is_bridge is not None and is_bridge(s)))
     if should_run_post_replay_top_up(
         replayed_integrated, verified_integrated,
         effective_max=effective_max, replay_ejections=replay_ejections, has_deferred_units=has_deferred_units,

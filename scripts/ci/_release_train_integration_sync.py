@@ -732,6 +732,13 @@ def _filter_unhandled_deferred(
     return [it for it in remaining_items if _raw_item_sha(it).lower() not in handled]
 
 
+def _merge_wave_cap_deferred(replay_cap_deferred: List[str], wave_cap_deferred: Sequence[str]) -> bool:
+    if wave_cap_deferred:
+        seen_rcd = {s.strip().lower() for s in replay_cap_deferred if s}
+        replay_cap_deferred.extend(s for s in wave_cap_deferred if s and s.strip().lower() not in seen_rcd)
+    return bool(wave_cap_deferred or replay_cap_deferred)
+
+
 def _finalize_cap_deferred_refill(
     remaining_items: Sequence[Dict[str, Any]],
     cap_deferred: List[str],
@@ -740,14 +747,30 @@ def _finalize_cap_deferred_refill(
     replay_ejections: Sequence[Dict[str, Any]],
     batch_state: Optional[Dict[str, Any]],
     *,
+    landed_shas: set[str],
+    replay_cap_deferred: Sequence[str],
+    had_unscanned_prefix: bool,
+    all_pending_scanned: bool,
     rounds_run: int,
     max_rounds: int,
 ) -> None:
-    cap_deferred[:] = [sha for it in remaining_items if (sha := _raw_item_sha(it))]
+    filtered = _filter_unhandled_deferred(remaining_items, replayed_integrated, replay_ejections, landed_shas)
+    cap_deferred[:] = [sha for it in filtered if (sha := _raw_item_sha(it))]
     if batch_state is not None:
         batch_state["selected_commits"] = len(attempt_verified)
         batch_state["cap_deferred_commits"] = list(cap_deferred)
         batch_state["cap_deferred_refill_rounds"] = rounds_run
+        if not cap_deferred and not replay_cap_deferred and not had_unscanned_prefix and all_pending_scanned:
+            batch_state["prefix_truncated"] = False
+            has_other_partial = bool(
+                replay_ejections
+                or batch_state.get("has_isolated_commits")
+                or batch_state.get("deferred_issue_bundle_commits")
+                or batch_state.get("deferred_attested_commits")
+                or batch_state.get("deferred_unverified_commits")
+            )
+            if not has_other_partial:
+                batch_state["partial_batch"] = False
     print(
         f"[release-train] event=cap_deferred_window_refill rounds={rounds_run} max_rounds={max_rounds} "
         f"replayed={len(replayed_integrated)} remaining_cap_deferred={len(cap_deferred)} "
@@ -777,6 +800,8 @@ def refill_cap_deferred_window(
     init_kwargs: Mapping[str, Any],
     tail_supersedes_provider: Callable[[str], Sequence[Mapping[str, Any]]],
     batch_state: Optional[Dict[str, Any]],
+    had_unscanned_prefix: bool = False,
+    all_pending_scanned: bool = False,
 ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Advance and refill from verified cap_deferred units in bounded waves when replay frees slots."""
     from _release_train_attested_replay import (
@@ -831,15 +856,13 @@ def refill_cap_deferred_window(
                 expected_units=expected_units, landed_shas=landed_shas if "landed_shas_out" in init_kwargs else None,
                 original_verified=attempt_verified,
             )
-        if wave_cap_deferred:
-            seen_rcd = {s.strip().lower() for s in replay_cap_deferred if s}
-            replay_cap_deferred.extend(s for s in wave_cap_deferred if s and s.strip().lower() not in seen_rcd)
+        if _merge_wave_cap_deferred(replay_cap_deferred, wave_cap_deferred) or not remaining_items:
             break
-        if not remaining_items:
-            break
-    if rounds_run > 0:
+    if rounds_run > 0 or len(remaining_items) < len(cap_deferred_items):
         _finalize_cap_deferred_refill(
             remaining_items, cap_deferred, attempt_verified, replayed_integrated, replay_ejections, batch_state,
+            landed_shas=landed_shas, replay_cap_deferred=replay_cap_deferred,
+            had_unscanned_prefix=had_unscanned_prefix, all_pending_scanned=all_pending_scanned,
             rounds_run=rounds_run, max_rounds=max_rounds,
         )
     return integration_base_sha, replayed_integrated, replay_ejections, attempt_verified
@@ -859,6 +882,8 @@ def _update_top_up_batch_state(
         batch_state["partial_batch"] = True
     if has_isolated:
         batch_state["has_isolated_commits"] = True
+    if not has_remaining and not batch_state.get("cap_deferred_commits"):
+        batch_state["prefix_truncated"] = False
 
 
 def _extract_rollup_checks(status_rollup: Sequence[Dict[str, Any]]) -> Dict[str, str]:

@@ -44,6 +44,7 @@ _BLOCKED_SKIP_PREFIXES = (
     "rebase tree verification failed", "rebase tree mismatch",
     "conflict", "merge_conflict", "ejected", "blocking_label:", "invalid_head_sha", "already_promoted_patch_id",
 )
+_GITHUB_PR_URL_REPO_RE = re.compile(r"^https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/\d+(?:[/?#].*)?$", re.IGNORECASE)
 
 
 def _get(item: Any, key: str, default: Any = None) -> Any:
@@ -151,7 +152,14 @@ def _collect_issue_keys_from_text(
         out.add(f"issue:{num}")
 
 
-def extract_item_issue_keys(item: Any) -> frozenset[str]:
+def _infer_repo_from_pr_url(raw_url: Any) -> str:
+    if not isinstance(raw_url, str):
+        return ""
+    match = _GITHUB_PR_URL_REPO_RE.match(raw_url.strip())
+    return match.group(1) if match else ""
+
+
+def extract_item_issue_keys(item: Any, repo_name: str = "") -> frozenset[str]:
     """Extract deduplicated ``issue:<N>`` keys from atomic_unit_id, issue fields, pr_meta, and PR title/body."""
     if item is None or isinstance(item, (str, bytes, int, float, bool)):
         return frozenset()
@@ -169,11 +177,15 @@ def extract_item_issue_keys(item: Any) -> frozenset[str]:
     if pr_num is None and isinstance(meta, Mapping):
         pr_num = _parse_positive_int(meta.get("number"))
     raw_repo = _get(item, "repo_name", "")
-    repo_name = raw_repo.strip() if isinstance(raw_repo, str) else ""
-    _collect_issue_keys_from_text(_get(item, "title"), _get(item, "body"), pr_num=pr_num, repo_name=repo_name, out=keys)
+    resolved_repo = raw_repo.strip() if isinstance(raw_repo, str) else ""
+    if not resolved_repo and isinstance(repo_name, str):
+        resolved_repo = repo_name.strip()
+    if not resolved_repo:
+        resolved_repo = _infer_repo_from_pr_url(meta.get("url") if isinstance(meta, Mapping) else None) or _infer_repo_from_pr_url(_get(item, "url"))
+    _collect_issue_keys_from_text(_get(item, "title"), _get(item, "body"), pr_num=pr_num, repo_name=resolved_repo, out=keys)
     if isinstance(meta, Mapping):
         _collect_issue_keys_from_seq(meta.get("closingIssuesReferences"), keys)
-        _collect_issue_keys_from_text(meta.get("title"), meta.get("body"), pr_num=pr_num, repo_name=repo_name, out=keys)
+        _collect_issue_keys_from_text(meta.get("title"), meta.get("body"), pr_num=pr_num, repo_name=resolved_repo, out=keys)
     return frozenset(keys)
 
 
