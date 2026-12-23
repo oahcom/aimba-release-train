@@ -16,6 +16,7 @@ try:
     import fcntl
 except ImportError:  # pragma: no cover
     fcntl = None  # type: ignore[assignment]
+import dataclasses
 import inspect
 import json
 import os
@@ -258,6 +259,9 @@ def _evaluate_pr_owner_gate_locked(
         released, suffix = _rollback_or_mark_attempt_on_error(attempt_state_path, repo, pr_number, run_no, head_sha, exc, stage="review")
         print(f"[owner-gate] WARNING: PR #{pr_number} run {run_no} failed safely ({suffix}): {exc}", file=sys.stderr)
         prev_run = 0 if run_no == 1 else 1
+        if released and isinstance(exc, _INTERNAL_CODE_ERROR_TYPES):
+            act = _make_unexpected_error_action(pr_number, head_sha, exc, run_number=prev_run)
+            return released, dataclasses.replace(act, status="internal_code_error_rolled_back")
         builder = _make_transient_rollback_action if released else _make_unexpected_error_action
         return released, builder(pr_number, head_sha, exc, run_number=prev_run)
 
