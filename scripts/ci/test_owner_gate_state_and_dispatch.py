@@ -800,6 +800,34 @@ class TestOwnerGateRejectSummaryPreservation(unittest.TestCase):
         self.assertIn(f"owner_F: REJECT ({long_f})", comment_body)
         self.assertIn(f"owner_G: REJECT ({short_g})", comment_body)
 
+    def test_stderr_excerpt_preserves_head_and_tail(self) -> None:
+        from scripts.ci import _pr_owner_gate_dispatch as disp
+
+        stderr = f"HTTP 403 Forbidden: {'usage: tool --flag ' * 25}\nRemoteDisconnected: peer closed"
+        results = {
+            "owner_F": {
+                "owner": "F",
+                "returncode": 1,
+                "validation_ok": False,
+                "validation_reason": "cli_error",
+                "stderr": stderr,
+            }
+        }
+        with self.assertRaises(RuntimeError) as ctx:
+            disp._evaluate_dispatch_results(4650, "f" * 40, results)
+        msg = str(ctx.exception)
+        excerpt = msg.split("stderr=", 1)[1]
+        self.assertLessEqual(len(excerpt), 240)
+        self.assertIn("HTTP 403 Forbidden", excerpt)
+        self.assertIn("RemoteDisconnected", excerpt)
+
+    def test_format_reject_summary_tiny_max_chars_bound(self) -> None:
+        from scripts.ci import _pr_owner_gate_dispatch as disp
+
+        out = disp._format_reject_summary(["a" * 20, "b" * 20, "c" * 20], max_chars=2)
+        self.assertLessEqual(len(out), 2)
+        self.assertEqual(disp._format_reject_summary(["a" * 20, "b" * 20], max_chars=0), "")
+
     def test_receipt_comment_enforces_github_65536_hard_limit_and_stays_parseable(self) -> None:
         from scripts.ci._release_train_diff_fingerprint import (
             build_owner_gate_receipt_comment,

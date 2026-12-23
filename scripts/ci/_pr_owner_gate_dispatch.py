@@ -289,13 +289,19 @@ def _check_dispatch_session_uniqueness(
     seen_sessions[sid] = owner_label
     return None
 
+def _excerpt_stderr(raw: Any, limit: int = 240) -> str:
+    text = " ".join(str(raw or "").split())
+    return text if len(text) <= limit else f"{text[:100]} ... {text[-(limit - 105):]}"
+
 def _format_reject_summary(reject_summaries: Sequence[str], *, max_chars: int = 48000) -> str:
-    if not reject_summaries:
+    if not reject_summaries or max_chars <= 0:
         return ""
     sep, suffix = "; ", " ... [truncated]"
     joined = sep.join(reject_summaries)
     if len(joined) <= max_chars:
         return joined
+    if len(sep) * (len(reject_summaries) - 1) >= max_chars:
+        return joined[:max_chars]
     rem, out = max(0, max_chars - len(sep) * (len(reject_summaries) - 1)), [""] * len(reject_summaries)
     for idx_pos, (orig_idx, item) in enumerate(sorted(enumerate(reject_summaries), key=lambda x: len(x[1]))):
         share = rem // (len(reject_summaries) - idx_pos)
@@ -336,7 +342,7 @@ def _evaluate_dispatch_results(
         canon_verdict, _cls, verdict_is_bug = classify_verdict(raw_verdict)
         rc = res.get("returncode")
         if rc != 0 or not bool(res.get("validation_ok")):
-            stderr_excerpt = " ".join(str(res.get("stderr") or "").split())[-240:]
+            stderr_excerpt = _excerpt_stderr(res.get("stderr"))
             detail = str(res.get("validation_reason") or rc)
             if stderr_excerpt:
                 detail = f"{detail} | stderr={stderr_excerpt}"
@@ -536,12 +542,8 @@ def _default_run_owner_review(
             diff_summary = ""
             if changed_files:
                 diff_summary = pr_preflight_cli._git_diff_stat(
-                    repo_root,
-                    base_sha,
-                    head_sha,
-                    resolved=True,
-                    deadline_monotonic=cycle_deadline,
-                    clock_fn=clock_fn,
+                    repo_root, base_sha, head_sha, resolved=True,
+                    deadline_monotonic=cycle_deadline, clock_fn=clock_fn,
                 )
             plan_kw: dict[str, Any] = {
                 "repo": repo, "repo_root": repo_root, "pr_number": pr_number, "base_sha": base_sha, "head_sha": head_sha,
@@ -719,10 +721,7 @@ def _try_acquire_owner_gate_inflight(
             except BlockingIOError:
                 return False
             except OSError as exc:
-                print(
-                    f"[owner-gate] ERROR: inflight lock failed for {lock_path}: {type(exc).__name__}: {exc}",
-                    file=sys.stderr,
-                )
+                print(f"[owner-gate] ERROR: inflight lock failed for {lock_path}: {type(exc).__name__}: {exc}", file=sys.stderr)
                 return False
         _INFLIGHT_OWNER_GATE_FDS[key] = fd
         return True
