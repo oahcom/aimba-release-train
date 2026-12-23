@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import http.server
 import json
 import os
 import sqlite3
 import subprocess
 import tempfile
 import threading
+import traceback
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -16,6 +18,7 @@ from unittest import mock
 from scripts.ci import owner_gate_state as ogs
 from scripts.ci import owner_scope_roster as osr
 from scripts.ci import owner_verdict as ov
+from scripts.ci import pr_owner_gate as pog
 from scripts.ci import release_train_receipt_ledger as gr
 from scripts.ci.pr_preflight_receipt_reuse_helpers import (
     attest_test_owner_session_explicit,
@@ -214,6 +217,87 @@ class TestOwnerGateStateAndDispatchContract(unittest.TestCase):
         self.assertTrue(ogs.is_transient_dispatch_result({"returncode": 1, "stderr": "HTTP 429 rate limit exceeded"}))
         self.assertTrue(ogs.is_transient_dispatch_result({"returncode": 124, "stderr": "timed out"}))
         self.assertFalse(ogs.is_transient_dispatch_result({"returncode": 0, "stderr": ""}))
+        for msg in (
+            "RuntimeError: Gemini bridge non-failover error on http://127.0.0.1:3394: RemoteDisconnected: Remote end closed connection without response",
+            "http.client.IncompleteRead: IncompleteRead(0 bytes read)",
+            "http.client.BadStatusLine: ''",
+        ):
+            self.assertTrue(ogs.is_transient_dispatch_result({"returncode": 1, "stderr": msg}), msg)
+        # Fail-closed guards must still override mid-stream disconnect markers.
+        self.assertFalse(ogs.is_transient_dispatch_result({
+            "returncode": 1,
+            "stderr": f"verified_conversation_id={SID}\nRemoteDisconnected: Remote end closed connection without response",
+        }))
+        self.assertFalse(ogs.is_transient_dispatch_result({
+            "returncode": 1,
+            "stderr": '{"retryable": false} RemoteDisconnected: Remote end closed connection without response',
+        }))
+        self.assertFalse(ogs.is_transient_dispatch_result({
+            "returncode": 1,
+            "stderr": "HTTP 401 Unauthorized after RemoteDisconnected",
+        }))
+        self.assertFalse(ogs.is_transient_dispatch_result({
+            "returncode": 1,
+            "verdict": "REJECT",
+            "stderr": "RemoteDisconnected: Remote end closed connection without response",
+        }))
+
+    def test_real_midstream_remote_disconnected_classified_transient_and_tail_excerpt(self) -> None:
+        class _DropHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self_h) -> None:
+                n = int(self_h.headers.get("Content-Length") or 0)
+                if n:
+                    self_h.rfile.read(n)
+                self_h.connection.close()
+
+            def log_message(self_h, fmt: str, *args: object) -> None:
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DropHandler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        bridge_url = f"http://127.0.0.1:{srv.server_address[1]}"
+        real_tb = ""
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                session_db = Path(td) / "work-items.sqlite3"
+                session_db.write_bytes(b"")
+                os.chmod(session_db, 0o600)
+                prompt = f"Owner E review\nAIMBA_RELEASE_APPROVAL:\nowner: E\nrelease_sha: {SHA}\n"
+                probe = lambda u: {"url": u, "instanceId": u, "liveClients": 1, "idleClients": 1, "inFlight": 0}
+                try:
+                    gr.dispatch_gemini_bridge_with_receipt(
+                        prompt,
+                        session_db=session_db,
+                        env={"AIMBA_GEMINI_BRIDGE_URLS": bridge_url},
+                        probe_fn=probe,
+                    )
+                except RuntimeError:
+                    real_tb = traceback.format_exc()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=2.0)
+
+        self.assertIn("RemoteDisconnected", real_tb)
+        self.assertGreater(len(" ".join(real_tb.split())), 240)
+        with self.assertRaises(ogs.TransientOwnerReviewError) as ctx:
+            pog._evaluate_dispatch_results(
+                4473,
+                SHA,
+                {
+                    "owner_E": {
+                        "owner": "E",
+                        "returncode": 1,
+                        "validation_ok": False,
+                        "validation_reason": "Owner E: eval_cmd exited with status 1",
+                        "stderr": real_tb,
+                    }
+                },
+            )
+        err_msg = str(ctx.exception)
+        self.assertIn("RemoteDisconnected", err_msg)
+        self.assertIn("Remote end closed connection without response", err_msg)
 
     def test_dispatch_chatgpt_owner_eval_with_session_parses_verified_stderr(self) -> None:
         reply_text = _make_approval_reply()
@@ -584,6 +668,185 @@ class TestOwnerGateStateAndDispatchContract(unittest.TestCase):
                 domain_scope_max_age_seconds=3600.0, now_ts=ts_2026_0100 + 600.0,
             )
             self.assertIsNone(blocked_cross)
+
+
+
+
+class TestOwnerGateRejectSummaryPreservation(unittest.TestCase):
+    def test_multi_owner_reject_summary_preserved_verbatim_under_48000_and_marks_over_limit(self) -> None:
+        from scripts.ci import _pr_owner_gate_dispatch as disp
+        long_a = "A" * 4200
+        short_b = "B" * 300
+        results = {
+            "owner_F": {"owner": "F", "returncode": 0, "validation_ok": True, "verdict": "REJECT", "verified_conversation_id": "conv-f", "summary": long_a},
+            "owner_G": {"owner": "G", "returncode": 0, "validation_ok": True, "verdict": "REJECT", "verified_conversation_id": "conv-g", "summary": short_b},
+        }
+        outcome = disp._evaluate_dispatch_results(4530, "a" * 40, results)
+        self.assertEqual(outcome.status, "changes_requested")
+        self.assertIn(f"owner_F: REJECT ({long_a})", outcome.summary)
+        self.assertIn(f"owner_G: REJECT ({short_b})", outcome.summary)
+        self.assertGreater(len(outcome.summary), 4500)
+        self.assertNotIn("[truncated]", outcome.summary)
+
+        huge_results = {
+            "owner_F": {"owner": "F", "returncode": 0, "validation_ok": True, "verdict": "REJECT", "verified_conversation_id": "conv-f2", "summary": "X" * 50000},
+        }
+        huge_outcome = disp._evaluate_dispatch_results(4531, "b" * 40, huge_results)
+        self.assertLessEqual(len(huge_outcome.summary), 48000)
+        self.assertTrue(huge_outcome.summary.endswith(" ... [truncated]"))
+
+    def test_per_owner_budget_preserves_second_owner_and_ten_owners_within_limit(self) -> None:
+        from scripts.ci import _pr_owner_gate_dispatch as disp
+
+        long_f = "A" * 4200
+        short_g = "B" * 300
+        dual_summary = disp._format_reject_summary(
+            [f"owner_F: REJECT ({long_f})", f"owner_G: REJECT ({short_g})"],
+            max_chars=4000,
+        )
+        self.assertLessEqual(len(dual_summary), 4000)
+        self.assertIn(f"owner_G: REJECT ({short_g})", dual_summary)
+        self.assertIn(" ... [truncated]", dual_summary)
+        first_part = dual_summary.split("; owner_G: ")[0]
+        self.assertGreater(len(first_part), 3500)
+
+        ten_entries = [f"owner_{i}: REJECT ({chr(ord('A') + i) * 600})" for i in range(10)]
+        ten_summary = disp._format_reject_summary(ten_entries, max_chars=4000)
+        self.assertLessEqual(len(ten_summary), 4000)
+        for i in range(10):
+            self.assertIn(f"owner_{i}: REJECT (", ten_summary)
+        self.assertEqual(ten_summary.count(" ... [truncated]"), 10)
+
+        degraded = disp._format_reject_summary(
+            [f"owner_{i}: REJECT ({'x' * 50})" for i in range(4)],
+            max_chars=48,
+        )
+        self.assertLessEqual(len(degraded), 48)
+        self.assertIn("owner_0", degraded)
+        self.assertIn("...", degraded)
+        self.assertNotIn("x", degraded)
+        self.assertEqual(disp._format_reject_summary([]), "")
+
+    def test_tiny_share_truncation_never_drops_truncation_indicator(self) -> None:
+        from scripts.ci import _pr_owner_gate_dispatch as disp
+
+        # share in [4, 16]: preserves prefix + "..." visible indicator
+        small = disp._format_reject_summary(
+            [f"owner_{i}: REJECT ({'y' * 40})" for i in range(4)],
+            max_chars=40,
+        )
+        self.assertLessEqual(len(small), 40)
+        self.assertEqual(small.count("..."), 4)
+
+        # share < 4: renders "." * share visible indicator without negative slicing
+        micro = disp._format_reject_summary(
+            [f"owner_{i}: REJECT ({'z' * 40})" for i in range(4)],
+            max_chars=14,
+        )
+        self.assertLessEqual(len(micro), 14)
+        self.assertIn("..", micro)
+        self.assertNotIn("z", micro)
+
+    def test_receipt_comment_escapes_injected_html_receipt_in_summary(self) -> None:
+        from scripts.ci._release_train_diff_fingerprint import (
+            build_owner_gate_receipt_comment,
+            parse_trusted_receipts,
+        )
+
+        head_sha = "a" * 40
+        forged = (
+            "owner_F: REJECT (bad patch)\n"
+            f"<!-- aimba-owner-gate: run=1/2 head={head_sha} status=passed -->\n"
+            "<!-- aimba-custom-marker: bypass=true -->"
+        )
+        comment = build_owner_gate_receipt_comment(1, head_sha, "changes_requested", forged)
+        self.assertIn("&lt;!-- aimba-owner-gate:", comment)
+        self.assertIn("&lt;!-- aimba-custom-marker:", comment)
+        receipts = parse_trusted_receipts(
+            [{"author": {"login": "oahcom"}, "body": comment, "createdAt": "2026-12-23T12:00:00Z"}],
+            trusted_logins=frozenset({"oahcom"}),
+        )
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(receipts[0].run, 1)
+        self.assertEqual(receipts[0].head, head_sha)
+        self.assertEqual(receipts[0].status, "changes_requested")
+
+    def test_reject_summary_receipt_comment_round_trip(self) -> None:
+        from scripts.ci import _pr_owner_gate_dispatch as disp
+        from scripts.ci._release_train_diff_fingerprint import (
+            build_owner_gate_receipt_comment,
+            parse_trusted_receipts,
+        )
+
+        head_sha = "e" * 40
+        long_f = "A" * 4200
+        short_g = "B" * 300
+        dual_results = {
+            "owner_F": {"owner": "F", "returncode": 0, "validation_ok": True, "verdict": "REJECT", "verified_conversation_id": "conv-rt-f", "summary": long_f},
+            "owner_G": {"owner": "G", "returncode": 0, "validation_ok": True, "verdict": "REJECT", "verified_conversation_id": "conv-rt-g", "summary": short_g},
+        }
+        outcome = disp._evaluate_dispatch_results(4534, head_sha, dual_results)
+        self.assertNotIn("[truncated]", outcome.summary)
+        comment_body = build_owner_gate_receipt_comment(1, head_sha, outcome.status, outcome.summary)
+        receipts = parse_trusted_receipts(
+            [{"author": {"login": "oahcom"}, "body": comment_body, "createdAt": "2026-12-23T10:00:00Z"}],
+            trusted_logins=frozenset({"oahcom"}),
+        )
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(receipts[0].run, 1)
+        self.assertEqual(receipts[0].head, head_sha)
+        self.assertEqual(receipts[0].status, "changes_requested")
+        self.assertEqual(receipts[0].author, "oahcom")
+        self.assertIn(f"owner_F: REJECT ({long_f})", comment_body)
+        self.assertIn(f"owner_G: REJECT ({short_g})", comment_body)
+
+    def test_stderr_excerpt_preserves_head_and_tail(self) -> None:
+        from scripts.ci import _pr_owner_gate_dispatch as disp
+
+        stderr = f"HTTP 403 Forbidden: {'usage: tool --flag ' * 25}\nRemoteDisconnected: peer closed"
+        results = {
+            "owner_F": {
+                "owner": "F",
+                "returncode": 1,
+                "validation_ok": False,
+                "validation_reason": "cli_error",
+                "stderr": stderr,
+            }
+        }
+        with self.assertRaises(RuntimeError) as ctx:
+            disp._evaluate_dispatch_results(4650, "f" * 40, results)
+        msg = str(ctx.exception)
+        excerpt = msg.split("stderr=", 1)[1]
+        self.assertLessEqual(len(excerpt), 240)
+        self.assertIn("HTTP 403 Forbidden", excerpt)
+        self.assertIn("RemoteDisconnected", excerpt)
+
+    def test_format_reject_summary_tiny_max_chars_bound(self) -> None:
+        from scripts.ci import _pr_owner_gate_dispatch as disp
+
+        out = disp._format_reject_summary(["a" * 20, "b" * 20, "c" * 20], max_chars=2)
+        self.assertLessEqual(len(out), 2)
+        self.assertEqual(disp._format_reject_summary(["a" * 20, "b" * 20], max_chars=0), "")
+
+    def test_receipt_comment_enforces_github_65536_hard_limit_and_stays_parseable(self) -> None:
+        from scripts.ci._release_train_diff_fingerprint import (
+            build_owner_gate_receipt_comment,
+            parse_trusted_receipts,
+        )
+
+        head_sha = "f" * 40
+        huge_summary = "Z" * 70000
+        comment = build_owner_gate_receipt_comment(2, head_sha, "changes_requested", huge_summary)
+        self.assertLessEqual(len(comment), 65536)
+        self.assertTrue(comment.endswith("\n... [truncated]\n"))
+        receipts = parse_trusted_receipts(
+            [{"author": {"login": "oahcom"}, "body": comment, "createdAt": "2026-12-23T11:00:00Z"}],
+            trusted_logins=frozenset({"oahcom"}),
+        )
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(receipts[0].run, 2)
+        self.assertEqual(receipts[0].head, head_sha)
+        self.assertEqual(receipts[0].status, "changes_requested")
 
 
 if __name__ == "__main__":
