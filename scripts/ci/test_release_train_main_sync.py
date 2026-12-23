@@ -256,12 +256,21 @@ class TestMainSyncLogic(unittest.TestCase):
         captured_env: dict[str, str] = {}
         ctx = msync.ConflictContext(
             repo="oahcom/AiMemoryBrainArchitecture", active_release_branch="release/2026-12-13",
-            main_sha="a" * 40, release_sha="b" * 40, conflict_files={"a.txt": "conflict"}, main_hotfix_diff="diff",
+            main_sha="a" * 40, release_sha="b" * 40,
+            conflict_files={"a.txt": "<<<<<<< HEAD\nold\n=======\nnew\n>>>>>>> main\n"},
+            main_hotfix_diff="diff",
         )
-        with mock.patch("subprocess.run", side_effect=lambda cmd, **kw: (captured_env.update(kw.get("env") or {}), subprocess.CompletedProcess(cmd, 0, json.dumps({"files": {"a.txt": "clean\n"}}), ""))[1]):
+        resolved_payload = {
+            "status": "resolved",
+            "resolutions": [{"path": "a.txt", "hunk_id": "H1", "resolved_content": "clean\n"}],
+        }
+        with mock.patch("subprocess.run", side_effect=lambda cmd, **kw: (captured_env.update(kw.get("env") or {}), subprocess.CompletedProcess(cmd, 0, json.dumps(resolved_payload), ""))[1]):
             out = msync.default_ai_conflict_resolver(ctx, eval_cmd="fake-eval")
         self.assertEqual(out, {"a.txt": "clean\n"})
         self.assertEqual(captured_env.get("AIMBA_EXPECTED_MAIN_SHA"), "a" * 40)
+        with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["fake-eval"], 0, json.dumps({"files": {"a.txt": "clean\n"}}), "")):
+            with self.assertRaisesRegex(ValueError, "Legacy 'files'"):
+                msync.default_ai_conflict_resolver(ctx, eval_cmd="fake-eval")
 
 
     def test_ensure_managed_target_repo_cold_clone_and_rev_parse_guard(self) -> None:
@@ -973,6 +982,81 @@ class TestMainSyncLogic(unittest.TestCase):
             self.assertEqual(_git(wt_dir, "rev-parse", "HEAD"), rel_sha)
         finally:
             _git(self.work, "worktree", "remove", "--force", str(wt_dir))
+
+    def test_hunk_extraction_diff3_malformed_and_apply_crlf_preservation(self) -> None:
+        diff3_text = "top\r\n<<<<<<< HEAD\r\nours\r\n||||||| base\r\nbase\r\n=======\r\ntheirs\r\n>>>>>>> main\r\nbottom\r\n"
+        hunks = msync.extract_conflict_hunks(diff3_text)
+        self.assertEqual(len(hunks), 1)
+        self.assertEqual(hunks[0].hunk_id, "H1")
+        resolved = msync.apply_hunk_resolutions(diff3_text, "a.txt", {"H1": "merged"})
+        self.assertEqual(resolved, "top\r\nmerged\r\nbottom\r\n")
+
+        for bad in (
+            "<<<<<<< HEAD\nno-end\n=======\nother\n",
+            "<<<<<<< HEAD\n<<<<<<< nested\n=======\nx\n>>>>>>> main\n",
+            "plain\n=======\nstray\n",
+            "<<<<<<< HEAD\na\n=======\nb\n||||||| bad-base\n>>>>>>> main\n",
+        ):
+            with self.assertRaises(ValueError):
+                msync.extract_conflict_hunks(bad)
+
+        with self.assertRaisesRegex(ValueError, "omitted hunk"):
+            msync.apply_hunk_resolutions(diff3_text, "a.txt", {})
+        with self.assertRaisesRegex(ValueError, "unknown hunk_id"):
+            msync.apply_hunk_resolutions(diff3_text, "a.txt", {"H1": "ok", "H9": "extra"})
+        with self.assertRaisesRegex(ValueError, "Unresolved conflict markers"):
+            msync.apply_hunk_resolutions(diff3_text, "a.txt", {"H1": "<<<<<<< bad\n"})
+
+    def test_large_file_small_hunk_resolves_and_total_hunk_cap_enforced(self) -> None:
+        pad = "\n".join(f"line-{i:04d}: " + ("p" * 60) for i in range(450))
+        _git(self.work, "checkout", "main")
+        (self.work / "big.txt").write_text(f"top: base\n{pad}\n", encoding="utf-8")
+        _git(self.work, "add", "big.txt")
+        _git(self.work, "commit", "-m", "chore: add big file")
+        _git(self.work, "push", "origin", "main")
+        _git(self.work, "checkout", "release/2026-12-13")
+        _git(self.work, "merge", "--ff-only", "main")
+        (self.work / "big.txt").write_text(f"top: release\n{pad}\n", encoding="utf-8")
+        _git(self.work, "commit", "-am", "feat: release edit top")
+        _git(self.work, "push", "origin", "release/2026-12-13")
+        _git(self.work, "checkout", "main")
+        (self.work / "big.txt").write_text(f"top: hotfix\n{pad}\n", encoding="utf-8")
+        _git(self.work, "commit", "-am", "fix: hotfix edit top")
+        _git(self.work, "push", "origin", "main")
+
+        captured_prompts: list[str] = []
+        def _resolver(ctx: msync.ConflictContext) -> dict[str, str]:
+            prompt = msync.build_conflict_resolution_prompt(ctx)
+            captured_prompts.append(prompt)
+            return {p: msync.apply_hunk_resolutions(c, p, {"H1": "top: merged\n"}) for p, c in ctx.conflict_files.items()}
+
+        pushed: list[str] = []
+        res = msync.sync_main_to_active_release(
+            "oahcom/AiMemoryBrainArchitecture", self.work, active_release_branch="release/2026-12-13",
+            required_checks=REQUIRED_CHECKS, max_conflict_file_chars=20000,
+            find_open_sync_pr_fn=lambda *_a: None,
+            ai_conflict_resolver=_resolver,
+            push_sync_branch_fn=lambda wt, *, sync_branch, commit_sha: (pushed.append(commit_sha), _git(wt, "push", "origin", f"{commit_sha}:refs/heads/{sync_branch}"))[1],
+            create_or_update_pr_fn=lambda *_a, **_k: 4599,
+        )
+        self.assertEqual(res.action, "pr_created")
+        self.assertTrue(res.had_conflicts)
+        self.assertEqual(len(captured_prompts), 1)
+        self.assertIn("Hunk ID: `H1`", captured_prompts[0])
+        self.assertLess(len(captured_prompts[0]), 6000)
+        _git(self.work, "fetch", "origin", "sync/main-to-release-2026-12-13")
+        self.assertTrue(_git(self.work, "show", f"{pushed[0]}:big.txt").startswith("top: merged\nline-0000:"))
+
+        # Escalation status fails closed
+        ctx = msync.ConflictContext(
+            repo="oahcom/AiMemoryBrainArchitecture", active_release_branch="release/2026-12-13",
+            main_sha="a" * 40, release_sha="b" * 40,
+            conflict_files={"a.txt": "<<<<<<< HEAD\nold\n=======\nnew\n>>>>>>> main\n"},
+            main_hotfix_diff="diff",
+        )
+        with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["fake"], 0, json.dumps({"status": "escalate", "reason": "ambiguous"}), "")):
+            with self.assertRaisesRegex(RuntimeError, "escalated"):
+                msync.default_ai_conflict_resolver(ctx, eval_cmd="fake")
 
 
 if __name__ == "__main__":

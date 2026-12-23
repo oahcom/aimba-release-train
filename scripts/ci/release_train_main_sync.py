@@ -47,10 +47,14 @@ SYNC_BRANCH_PREFIX = "sync/main-to-release-"
 SYNC_LABEL = "sync-main-to-release"
 SYNCED_TRAILER_RE = re.compile(r"(?im)^Synced-Main-SHA:\s*([0-9a-f]{40})\s*$")
 CHERRY_PICK_FOOTER_RE = re.compile(r"(?m)^\(cherry picked from commit ([0-9a-f]{40})\)$")
-CONFLICT_MARKER_RE = re.compile(r"^(<{7}\s|={7}\s*$|>{7}\s)", re.MULTILINE)
+CONFLICT_MARKER_RE = re.compile(r"^(<{7}\s|\|{7}\s|={7}\s*$|>{7}\s)", re.MULTILINE)
+_HUNK_START_RE, _HUNK_BASE_RE = re.compile(r"^<{7}(?: |\r?\n|$)"), re.compile(r"^\|{7}(?: |\r?\n|$)")
+_HUNK_SEP_RE, _HUNK_END_RE = re.compile(r"^={7}\r?\n?$"), re.compile(r"^>{7}(?: |\r?\n|$)")
 FAILED_CHECK_CONCLUSIONS = frozenset({"failure", "cancelled", "timed_out", "action_required", "startup_failure", "stale"})
 REGULAR_FILE_MODES = frozenset({"100644", "100755"})
 MAX_CONFLICT_FILE_CHARS = 20000
+MAX_CONFLICT_FILE_BYTES = 2 * 1024 * 1024
+CONFLICT_HUNK_CONTEXT_LINES = 8
 DEFAULT_SYNC_GIT_NAME = "oahcom"
 DEFAULT_SYNC_GIT_EMAIL = "81014746+oahcom@users.noreply.github.com"
 MAIN_SYNC_GIT_TIMEOUT_ENV = "AIMBA_MAIN_SYNC_GIT_TIMEOUT_SECONDS"
@@ -75,6 +79,107 @@ class MainSyncResult:
     action: str; active_release_branch: str; sync_branch: str
     main_sha: str = ""; release_sha: str = ""; pr_number: int | None = None
     had_conflicts: bool = False; detail: str = ""
+
+
+@dataclass(frozen=True)
+class ConflictHunk:
+    hunk_id: str; start_line: int; end_line: int
+    before_context: str; raw_block: str; after_context: str
+
+
+def extract_conflict_hunks(
+    content: str, *, context_lines: int = CONFLICT_HUNK_CONTEXT_LINES,
+) -> list[ConflictHunk]:
+    """Extract valid Git conflict hunks (standard & diff3) with bounded context (Fail-Closed)."""
+    lines, hunks, i = content.splitlines(keepends=True), [], 0
+    total = len(lines)
+    while i < total:
+        if not _HUNK_START_RE.match(lines[i]):
+            if _HUNK_SEP_RE.match(lines[i]) or _HUNK_END_RE.match(lines[i]) or _HUNK_BASE_RE.match(lines[i]):
+                raise ValueError(f"Stray Git conflict marker at line {i + 1}")
+            i += 1
+            continue
+        start, end, saw_base, saw_sep = i, i + 1, False, False
+        while end < total and not _HUNK_END_RE.match(lines[end]):
+            ln = lines[end]
+            if _HUNK_START_RE.match(ln):
+                raise ValueError(f"Nested/malformed Git conflict marker at line {end + 1}")
+            if _HUNK_BASE_RE.match(ln):
+                if saw_base or saw_sep:
+                    raise ValueError(f"Malformed diff3 base marker at line {end + 1}")
+                saw_base = True
+            elif _HUNK_SEP_RE.match(ln):
+                if saw_sep:
+                    raise ValueError(f"Duplicate Git conflict separator at line {end + 1}")
+                saw_sep = True
+            end += 1
+        if end >= total or not saw_sep:
+            raise ValueError(f"Unterminated or malformed Git conflict marker starting at line {start + 1}")
+        end += 1
+        hunks.append(ConflictHunk(
+            hunk_id=f"H{len(hunks) + 1}", start_line=start + 1, end_line=end,
+            before_context="".join(lines[max(0, start - context_lines):start]),
+            raw_block="".join(lines[start:end]),
+            after_context="".join(lines[end:min(total, end + context_lines)]),
+        ))
+        i = end
+    return hunks
+
+
+def _fenced_text(body: str) -> str:
+    clean = body.rstrip("\n")
+    fence = "`" * (max((len(r) for r in re.findall(r"`{3,}", clean)), default=2) + 1)
+    return f"{fence}text\n{clean}\n{fence}"
+
+
+def format_conflict_hunks_payload(
+    conflict_files: Mapping[str, str], *, context_lines: int = CONFLICT_HUNK_CONTEXT_LINES,
+) -> str:
+    """Render bounded hunk-only conflict context for all conflicted files (Fail-Closed on 0 hunks)."""
+    sections: list[str] = []
+    for rel_path, content in sorted(conflict_files.items()):
+        total_lines = len(content.splitlines())
+        hunks = extract_conflict_hunks(content, context_lines=context_lines)
+        if not hunks:
+            raise ValueError(f"No conflict hunks found in {rel_path!r}")
+        for h in hunks:
+            sections.append(
+                f"- FILE: `{rel_path}` | Hunk ID: `{h.hunk_id}` | Lines: L{h.start_line}-L{h.end_line} (total {total_lines} lines)\n"
+                f"  - Context before:\n{_fenced_text(h.before_context)}\n"
+                f"  - Conflict hunk:\n{_fenced_text(h.raw_block)}\n"
+                f"  - Context after:\n{_fenced_text(h.after_context)}"
+            )
+    return "\n".join(sections) if sections else "(no conflicted files)"
+
+
+def apply_hunk_resolutions(
+    original_content: str, path: str, hunk_resolutions: Mapping[str, str],
+) -> str:
+    """Replace every conflict hunk in ``original_content`` by exact line span (Fail-Closed)."""
+    hunks = extract_conflict_hunks(original_content)
+    if not hunks:
+        raise ValueError(f"No conflict hunks found in {path!r}")
+    expected_ids = {h.hunk_id for h in hunks}
+    missing = [h.hunk_id for h in hunks if h.hunk_id not in hunk_resolutions]
+    if missing:
+        raise ValueError(f"AI conflict resolver omitted hunk(s) in {path!r}: {', '.join(missing)}")
+    extra = sorted(set(hunk_resolutions) - expected_ids)
+    if extra:
+        raise ValueError(f"AI conflict resolver returned unknown hunk_id(s) in {path!r}: {', '.join(extra)}")
+    lines, out_parts, cursor = original_content.splitlines(keepends=True), [], 0
+    for h in hunks:
+        start_idx, end_idx = h.start_line - 1, h.end_line
+        out_parts.append("".join(lines[cursor:start_idx]))
+        replacement = str(hunk_resolutions[h.hunk_id])
+        if CONFLICT_MARKER_RE.search(replacement):
+            raise ValueError(f"Unresolved conflict markers remain in {path}:{h.hunk_id}")
+        orig_end = lines[end_idx - 1]
+        if replacement and not replacement.endswith("\n") and orig_end.endswith("\n"):
+            replacement += "\r\n" if orig_end.endswith("\r\n") else "\n"
+        out_parts.append(replacement)
+        cursor = end_idx
+    out_parts.append("".join(lines[cursor:]))
+    return "".join(out_parts)
 
 
 def sync_branch_for_release(active_release_branch: str) -> str:
@@ -375,12 +480,11 @@ def build_conflict_resolution_prompt(ctx: ConflictContext) -> str:
         "MANDATORY RULES:",
         "1. PRESERVE all emergency hotfix logic from `main` — never drop or revert hotfix fixes.",
         "2. PRESERVE non-conflicting and compatible changes already on the active `release/*` branch.",
-        '3. Output ONLY valid JSON: {"files": {"<relative_path>": "<full resolved file content>"}}.',
-        "4. Resolved files MUST contain ZERO Git conflict markers (<<<<<<<, =======, >>>>>>>).",
-        "\n### Main Hotfix Diff Context (truncated)", ctx.main_hotfix_diff[:20000], "\n### Conflicted Files",
+        '3. Output ONLY valid JSON: {"status": "resolved", "resolutions": [{"path": "<relative_path>", "hunk_id": "H1", "resolved_content": "<resolved hunk text>"}]} or {"status": "escalate", "reason": "<why>"}.',
+        "4. Resolved hunks MUST contain ZERO Git conflict markers (<<<<<<<, |||||||, =======, >>>>>>>).",
+        "\n### Main Hotfix Diff Context (truncated)", ctx.main_hotfix_diff[:12000], "\n### Conflict Hunks",
+        format_conflict_hunks_payload(ctx.conflict_files),
     ]
-    for path, content in sorted(ctx.conflict_files.items()):
-        parts.append(f"--- FILE: {path} ---\n{content}")
     return "\n".join(parts)
 
 
@@ -395,13 +499,12 @@ def build_revert_conflict_resolution_prompt(ctx: ConflictContext) -> str:
         "2. Preserve all valid downstream PR changes and later commits that are not part of target_sha.",
         "3. Where the same lines conflict, choose content that excludes target_sha's contribution while retaining downstream intent.",
         "4. Do not restore target_sha's feature/hotfix logic merely because it appears in the conflict context.",
-        '5. Output ONLY valid JSON: {"files": {"<relative_path>": "<full resolved file content>"}}.',
-        "6. Resolved files MUST contain ZERO Git conflict markers (<<<<<<<, =======, >>>>>>>).",
-        "\n### Target commit diff (the changes to remove)", ctx.main_hotfix_diff[:20000],
-        "\n### Conflicted files",
+        '5. Output ONLY valid JSON: {"status": "resolved", "resolutions": [{"path": "<relative_path>", "hunk_id": "H1", "resolved_content": "<resolved hunk text>"}]} or {"status": "escalate", "reason": "<why>"}.',
+        "6. Resolved hunks MUST contain ZERO Git conflict markers (<<<<<<<, |||||||, =======, >>>>>>>).",
+        "\n### Target commit diff (the changes to remove)", ctx.main_hotfix_diff[:12000],
+        "\n### Conflict Hunks",
+        format_conflict_hunks_payload(ctx.conflict_files),
     ]
-    for path, content in sorted(ctx.conflict_files.items()):
-        parts.append(f"--- FILE: {path} ---\n{content}")
     return "\n".join(parts)
 
 def _extract_json_object(raw: str) -> dict[str, Any]:
@@ -413,9 +516,14 @@ def _extract_json_object(raw: str) -> dict[str, Any]:
         if s != -1 and e > s:
             candidate = candidate[s : e + 1]
     parsed = json.loads(candidate)
-    if not isinstance(parsed, dict) or not isinstance(parsed.get("files"), dict):
-        raise ValueError("AI conflict resolver output must be JSON object with 'files' mapping")
-    return parsed
+    if not isinstance(parsed, dict):
+        raise ValueError("AI conflict resolver output must be a JSON object")
+    if "files" in parsed:
+        raise ValueError("Legacy 'files' full-file overwrite protocol is rejected (Fail-Closed); use status='resolved' with 'resolutions'")
+    status = str(parsed.get("status") or "").strip().lower()
+    if status in ("resolved", "escalate"):
+        return parsed
+    raise ValueError("AI conflict resolver output must contain valid 'status' ('resolved' or 'escalate')")
 
 
 def default_ai_conflict_resolver(
@@ -432,7 +540,30 @@ def default_ai_conflict_resolver(
     )
     if proc.returncode != 0:
         raise RuntimeError(f"AI conflict resolver exited {proc.returncode}: {proc.stderr.strip()[:300]}")
-    return {str(k): str(v) for k, v in _extract_json_object(proc.stdout)["files"].items()}
+    parsed = _extract_json_object(proc.stdout)
+    status = str(parsed.get("status") or "").strip().lower()
+    if status == "escalate":
+        reason = str(parsed.get("reason") or "unspecified").strip()
+        raise RuntimeError(f"AI conflict resolver escalated (Fail-Closed): {reason}")
+    if status == "resolved":
+        raw_res = parsed.get("resolutions")
+        if not isinstance(raw_res, list) or not raw_res:
+            raise ValueError("AI conflict resolver 'resolved' output requires non-empty 'resolutions' list")
+        by_path: dict[str, dict[str, str]] = {}
+        for item in raw_res:
+            if not isinstance(item, Mapping):
+                raise ValueError("Each resolution entry must be a JSON object")
+            r_path, r_hid, raw_content = str(item.get("path") or "").strip(), str(item.get("hunk_id") or "").strip(), item.get("resolved_content")
+            if not r_path or not r_hid or not isinstance(raw_content, str):
+                raise ValueError(f"Malformed hunk resolution item: {item!r}")
+            if r_path not in ctx.conflict_files:
+                raise ValueError(f"AI conflict resolver returned non-conflicted path: {r_path!r}")
+            path_map = by_path.setdefault(r_path, {})
+            if r_hid in path_map:
+                raise ValueError(f"Duplicate hunk resolution for {r_path!r}:{r_hid}")
+            path_map[r_hid] = raw_content
+        return {rel_path: apply_hunk_resolutions(orig, rel_path, by_path.get(rel_path, {})) for rel_path, orig in ctx.conflict_files.items()}
+    raise RuntimeError(f"AI conflict resolver returned unsupported status {status!r} for local apply")
 
 
 def _validate_safe_conflict_paths(root: Path, conflict_paths: Sequence[str]) -> tuple[str, str]:
@@ -472,6 +603,7 @@ def _collect_safe_conflict_files(
             stages_by_path.setdefault(rel, {})[parts[2]] = parts[0]
 
     conflict_files: dict[str, str] = {}
+    total_hunk_chars = 0
     for rel in conflict_paths:
         stages = stages_by_path.get(rel, {})
         if "2" not in stages or "3" not in stages:
@@ -481,8 +613,8 @@ def _collect_safe_conflict_files(
         fp = wt_dir / rel
         if fp.is_symlink() or not fp.is_file():
             return None, "unsupported_conflict_type", f"missing or non-regular file on disk: {rel}"
-        if fp.stat().st_size > max_chars * 4:
-            return None, "conflict_file_too_large", f"{rel} size {fp.stat().st_size} bytes > {max_chars * 4}"
+        if fp.stat().st_size > MAX_CONFLICT_FILE_BYTES:
+            return None, "conflict_file_too_large", f"{rel} size {fp.stat().st_size} bytes > {MAX_CONFLICT_FILE_BYTES}"
         raw = fp.read_bytes()
         if b"\x00" in raw:
             return None, "unsupported_conflict_type", f"binary file conflict on {rel}"
@@ -490,8 +622,18 @@ def _collect_safe_conflict_files(
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
             return None, "unsupported_conflict_type", f"non-UTF-8 file conflict on {rel}"
-        if len(text) > max_chars:
-            return None, "conflict_file_too_large", f"{rel} length {len(text)} > {max_chars} chars"
+        try:
+            hunks = extract_conflict_hunks(text)
+        except ValueError as exc:
+            return None, "malformed_conflict_markers", f"{rel}: {exc}"
+        if not hunks:
+            return None, "unsupported_conflict_type", f"no standard conflict markers in {rel}"
+        hunk_chars = sum(len(h.before_context) + len(h.raw_block) + len(h.after_context) for h in hunks)
+        if hunk_chars > max_chars:
+            return None, "conflict_file_too_large", f"{rel} conflict hunks length {hunk_chars} > {max_chars} chars"
+        total_hunk_chars += hunk_chars
+        if total_hunk_chars > max_chars:
+            return None, "conflict_file_too_large", f"total conflict hunks length {total_hunk_chars} > {max_chars} chars (at {rel})"
         conflict_files[rel] = text
     return conflict_files, "", ""
 
