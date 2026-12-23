@@ -75,5 +75,184 @@ class IssueUnitCapTests(unittest.TestCase):
             self.assertIn(token, line)
         self.assertEqual(bs, {})
 
+    def test_attested_pair_with_issue_bills_one_quota_and_expands_replay_max(self) -> None:
+        items = [_item(i, 1000 + i, f"unit:issue:{i}") for i in range(1, 30)]
+        items.append({"commit": {"sha": f"{30:040x}"}, "pr_number": None, "attested_by_pr": 2030})
+        items.append({"commit": {"sha": f"{31:040x}"}, "pr_number": 2030, "closing_issues": [30]})
+        kept, deferred = truncate_prepared_batch(items, 30)
+        self.assertEqual(len(kept), 31)
+        self.assertEqual(deferred, [])
+        self.assertEqual(resolve_replay_max(kept, 30), 31)
+
+        attested_only = [
+            {"commit": {"sha": f"{1:040x}"}, "pr_number": None, "attested_by_pr": 3001},
+            {"commit": {"sha": f"{2:040x}"}, "pr_number": 3001},
+        ]
+        self.assertEqual(resolve_replay_max(attested_only, 1), 2)
+
+    def test_30_issues_55_commits_packed_and_replayed_without_truncation(self) -> None:
+        items = []
+        idx = 1
+        for issue_id in range(1, 31):
+            commits_for_issue = 2 if issue_id <= 25 else 1
+            for _ in range(commits_for_issue):
+                items.append(_item(idx, 5000 + idx, f"unit:issue:{issue_id}"))
+                idx += 1
+        self.assertEqual(len(items), 55)
+        kept, deferred = truncate_prepared_batch(items, 30)
+        self.assertEqual(len(kept), 55)
+        self.assertEqual(deferred, [])
+        self.assertGreaterEqual(resolve_replay_max(kept, 30), 55)
+
+        items.append(_item(56, 5056, "unit:issue:31"))
+        kept2, deferred2 = truncate_prepared_batch(items, 30)
+        self.assertEqual(len(kept2), 55)
+        self.assertEqual(deferred2, [f"{56:040x}"])
+
+    def test_ssot_upper_cap_matches_lower_floor_across_all_edge_cases(self) -> None:
+        from scripts.ci._release_train_attested_replay import _atomic_batch_units
+        from scripts.ci._release_train_batch_floor import bill_unit_issue_quota, count_net_effective_issues
+
+        def _upper_cost(items: list[dict]) -> int:
+            seen: set[str] = set()
+            return sum(bill_unit_issue_quota([items[i] for i in unit], seen) for unit in _atomic_batch_units(items))
+
+        mega_ids_1 = ",".join(str(991 + i) for i in range(15))
+        mega_ids_2 = ",".join(str(4210 + i) for i in range(15))
+        mega_1 = [_item(1, 9001, f"unit:issue:{mega_ids_1}")]
+        mega_2 = [mega_1[0], _item(2, 9002, f"unit:issue:{mega_ids_2}")]
+        no_issue_pair = [
+            {"commit": {"sha": f"{10:040x}"}, "pr_number": None, "attested_by_pr": 804},
+            {"commit": {"sha": f"{11:040x}"}, "pr_number": 804},
+        ]
+        same_issue_pair = [
+            {"commit": {"sha": f"{12:040x}"}, "pr_number": None, "attested_by_pr": 805, "closing_issues": [101]},
+            {"commit": {"sha": f"{13:040x}"}, "pr_number": 805},
+        ]
+        fifteen_x2 = [_item(i * 2 + j + 1, 3000 + i * 2 + j, f"unit:issue:{500 + i}") for i in range(15) for j in range(2)]
+        thirty_55 = [_item(k, 4000 + k, f"unit:issue:{1 + (k - 1) // 2 if k <= 50 else 26 + (k - 51)}") for k in range(1, 56)]
+
+        for name, items, expected in (
+            ("mega_15_single", mega_1, 15),
+            ("mega_15_double", mega_2, 30),
+            ("no_issue_attested_pair", no_issue_pair, 2),
+            ("same_issue_attested_pair", same_issue_pair, 1),
+            ("15_issues_x_2_commits", fifteen_x2, 15),
+            ("30_issues_55_commits", thirty_55, 30),
+        ):
+            with self.subTest(case=name):
+                self.assertEqual(_upper_cost(items), expected)
+                self.assertEqual(count_net_effective_issues(items), expected)
+                kept_exact, deferred_exact = truncate_prepared_batch(items, expected)
+                self.assertEqual((len(kept_exact), deferred_exact), (len(items), []))
+                if expected > 1 and name != "mega_15_single":
+                    kept_tight, deferred_tight = truncate_prepared_batch(items, expected - 1)
+                    self.assertTrue(bool(deferred_tight) and len(kept_tight) < len(items))
+
+    def test_hard_max_commits_caps_150_commit_explosion_while_allowing_55(self) -> None:
+        items_150 = [
+            _item(i * 5 + j + 1, 7000 + i * 5 + j, f"unit:issue:{i + 1}")
+            for i in range(30)
+            for j in range(5)
+        ]
+        kept, deferred = truncate_prepared_batch(items_150, 30)
+        self.assertEqual(len(kept), 120)
+        self.assertEqual(len(deferred), 30)
+        self.assertEqual(resolve_replay_max(items_150, 30), 120)
+
+        items_55 = [
+            _item(k, 8000 + k, f"unit:issue:{1 + (k - 1) // 2 if k <= 50 else 26 + (k - 51)}")
+            for k in range(1, 56)
+        ]
+        kept_55, deferred_55 = truncate_prepared_batch(items_55, 30)
+        self.assertEqual(len(kept_55), 55)
+        self.assertEqual(deferred_55, [])
+        self.assertEqual(resolve_replay_max(kept_55, 30), 55)
+
+    def test_oversized_head_issue_unit_admitted_up_to_hard_cap_prevents_hol_deadlock(self) -> None:
+        mega_35 = ",".join(str(100 + i) for i in range(35))
+        items = [
+            _item(1, 9101, f"unit:issue:{mega_35}"),
+            _item(2, 9102, "unit:solo:pr:9102"),
+        ]
+        kept, deferred = truncate_prepared_batch(items, 30)
+        self.assertEqual([x["commit"]["sha"] for x in kept], [f"{1:040x}"])
+        self.assertEqual(deferred, [f"{2:040x}"])
+
+        # If a single head issue unit itself exceeds hard_cap (120 commits), remain Fail-Closed.
+        huge_head = [_item(k, 9200 + k, f"unit:issue:{mega_35}") for k in range(1, 122)]
+        kept_huge, deferred_huge = truncate_prepared_batch(huge_head, 30)
+        self.assertEqual(kept_huge, [])
+        self.assertEqual(len(deferred_huge), 121)
+
+    def test_extract_item_issue_keys_ignores_non_issue_tokens_in_unit_id(self) -> None:
+        from scripts.ci._release_train_batch_floor import extract_item_issue_keys
+
+        self.assertEqual(extract_item_issue_keys({"atomic_unit_id": "unit:issue:101,202"}), frozenset({"issue:101", "issue:202"}))
+        self.assertEqual(extract_item_issue_keys({"atomic_unit_id": "unit:issue:v2.1"}), frozenset())
+        self.assertEqual(extract_item_issue_keys({"atomic_unit_id": "unit:issue:sha123"}), frozenset())
+
+    def test_oversized_head_admits_followup_zero_cost_same_issue_unit(self) -> None:
+        from unittest import mock
+
+        mega_35 = ",".join(str(100 + i) for i in range(35))
+        items = [
+            _item(1, 9301, f"unit:issue:{mega_35}"),
+            {"commit": {"sha": f"{2:040x}"}, "pr_number": 9302, "closing_issues": [100]},
+            _item(3, 9303, "unit:solo:pr:9303"),
+        ]
+        # Even if a follow-up unit arrives separately with unit_cost == 0 after used_quota == 35 > 30,
+        # it must not be broken out of the batch while within hard_cap.
+        with mock.patch("scripts.ci._release_train_attested_replay._atomic_batch_units", return_value=[[0], [1], [2]]):
+            kept, deferred = truncate_prepared_batch(items, 30)
+        self.assertEqual([x["commit"]["sha"] for x in kept], [f"{1:040x}", f"{2:040x}"])
+        self.assertEqual(deferred, [f"{3:040x}"])
+
+    def test_resolve_hard_max_commits_rejects_invalid_env_fail_closed(self) -> None:
+        import os
+        from unittest import mock
+        from scripts.ci._release_train_attested_replay import HARD_MAX_COMMITS_ENV_VAR, _resolve_hard_max_commits
+
+        for bad_val in ("abc", "-5", "10", "1001"):
+            with self.subTest(val=bad_val):
+                with mock.patch.dict(os.environ, {HARD_MAX_COMMITS_ENV_VAR: bad_val}, clear=False):
+                    with self.assertRaises(ValueError):
+                        _resolve_hard_max_commits(30)
+
+    def test_single_unit_exceeding_hard_cap_emits_stderr_warning(self) -> None:
+        mega_35 = ",".join(str(100 + i) for i in range(35))
+        huge_head = [_item(k, 9400 + k, f"unit:issue:{mega_35}") for k in range(1, 122)]
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            kept, deferred = truncate_prepared_batch(huge_head, 30)
+        self.assertEqual(kept, [])
+        self.assertEqual(len(deferred), 121)
+        self.assertIn(
+            "[release-train] WARNING: head atomic unit size=121 exceeds hard_max_commits=120; refusing batch fail-closed",
+            buf.getvalue(),
+        )
+
+    def test_extract_item_issue_keys_supports_legacy_issue_prefix(self) -> None:
+        from scripts.ci._release_train_batch_floor import bill_unit_issue_quota, extract_item_issue_keys
+
+        item = _item(1, 9501, "issue:4200")
+        self.assertEqual(extract_item_issue_keys(item), frozenset({"issue:4200"}))
+        self.assertEqual(extract_item_issue_keys({"atomic_unit_id": "issue:v2.1"}), frozenset())
+        seen: set[str] = set()
+        self.assertEqual(bill_unit_issue_quota([item], seen), 1)
+        self.assertEqual(seen, {"issue:4200"})
+
+    def test_truncate_prepared_batch_validates_hard_max_env_when_effective_max_zero(self) -> None:
+        import os
+        from unittest import mock
+        from scripts.ci._release_train_attested_replay import HARD_MAX_COMMITS_ENV_VAR
+
+        items = [_item(1, 9601, "unit:issue:4201")]
+        for bad_val in ("abc", "-5", "0"):
+            with self.subTest(val=bad_val):
+                with mock.patch.dict(os.environ, {HARD_MAX_COMMITS_ENV_VAR: bad_val}, clear=False):
+                    with self.assertRaises(ValueError):
+                        truncate_prepared_batch(items, 0)
+
 if __name__ == "__main__":
     unittest.main()

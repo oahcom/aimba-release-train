@@ -13,14 +13,16 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _release_train_batch_floor import (
-    BATCH_FLOOR_BLOCKER_KIND, READY_FOR_RELEASE_LABEL, REASON_BATCH_CAPACITY_PACKED,
+    BATCH_FLOOR_BLOCKER_KIND, MIN_COMMITS_ENV_VAR, MIN_ISSUES_ENV_VAR, READY_FOR_RELEASE_LABEL, REASON_BATCH_CAPACITY_PACKED,
     REASON_BATCH_FULL_30, REASON_EMPTY_BATCH, REASON_EXHAUSTED_WITH_BLOCKERS,
     REASON_FLOOR_DISABLED, REASON_PRIORITY_HOTFIX, REASON_TAIL_DRAIN,
     REASON_UNDERFILLED_WAITING, _classify_skipped_prs, _latest_timestamp,
     _parse_epoch_seconds, _resolve_quiet_elapsed, batch_floor_result_fields,
-    classify_run_with_batch_floor, count_net_effective_commits, deferred_promotion_stub,
-    evaluate_batch_floor, evaluate_run_batch_floor, resolve_min_commits, resolve_tail_drain_seconds,
+    classify_run_with_batch_floor, count_net_effective_commits, count_net_effective_issues, deferred_promotion_stub,
+    evaluate_batch_floor, evaluate_run_batch_floor, extract_item_issue_keys, resolve_min_commits, resolve_tail_drain_seconds,
 )
+from release_train_selection import MAX_COMMITS_ENV_VAR, MAX_ISSUES_ENV_VAR, CandidatePR, resolve_max_commits
+from release_train_selection_replay import _build_replayed_candidate_prs
 from _release_train_turbo_helpers import (
     STALL_BREAKER_BOUNDED_THRESHOLDS, STALL_BREAKER_EXEMPT_BLOCKERS,
     SameStateStallBreaker, classify_retry_outcome_impl, resolve_stall_breaker_threshold,
@@ -224,6 +226,148 @@ class TestRunBatchFloorAndTurbo(unittest.TestCase):
         self.assertEqual([b["number"] for b in blocked], [2, 3])
         self.assertEqual(_item_identifier("  ABC123  "), "sha:abc123")
         self.assertIsNone(_parse_epoch_seconds("not-an-iso-timestamp"))
+
+
+class TestBatchFloorByIssueContract(unittest.TestCase):
+    def test_extract_item_issue_keys_all_sources_and_non_matching_unit_id(self) -> None:
+        self.assertEqual(extract_item_issue_keys({"atomic_unit_id": "unit:issue:101,102"}), frozenset({"issue:101", "issue:102"}))
+        self.assertEqual(extract_item_issue_keys({"atomic_unit_id": "unit:issue:101,202"}), frozenset({"issue:101", "issue:202"}))
+        self.assertEqual(extract_item_issue_keys({"atomic_unit_id": "unit:issue:v2.1"}), frozenset())
+        self.assertEqual(extract_item_issue_keys({"atomic_unit_id": "unit:issue:sha123"}), frozenset())
+        self.assertEqual(extract_item_issue_keys({"atomic_unit_id": "unit:issue:101,v2.1,sha123,202"}), frozenset({"issue:101", "issue:202"}))
+        self.assertEqual(extract_item_issue_keys({"atomic_unit_id": "issue:4200"}), frozenset({"issue:4200"}))
+        self.assertEqual(extract_item_issue_keys({"issue_bundle_keys": ["issue:7", 8], "closing_issues": [8, 9], "issue_ids": ["10"]}), frozenset({"issue:7", "issue:8", "issue:9", "issue:10"}))
+        self.assertEqual(extract_item_issue_keys({"pr_meta": {"closingIssuesReferences": [{"number": 55}, {"number": 56}]}}), frozenset({"issue:55", "issue:56"}))
+        self.assertEqual(extract_item_issue_keys({"pr_meta": {"closingIssuesReferences": {"nodes": [{"number": 77}]}}}), frozenset({"issue:77"}))
+        self.assertEqual(extract_item_issue_keys({"number": 1}), frozenset())
+
+    def test_15_issues_times_2_commits_waits_and_logs_net_issues(self) -> None:
+        items = [
+            {"number": i * 2 + j + 1, "closing_issues": [1000 + i]}
+            for i in range(15)
+            for j in range(2)
+        ]
+        d = _eval(integrated_prs=items, open_pr_count_on_today_branch=1)
+        self.assertEqual((d.allow_promotion, d.reason, d.net_effective_commits, d.net_effective_issues), (False, REASON_UNDERFILLED_WAITING, 30, 15))
+        self.assertEqual(d.to_dict()["net_effective_issues"], 15)
+        self.assertEqual(batch_floor_result_fields(d)["net_effective_issues"], 15)
+
+        now = int(time.time())
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            dec_run = _eval_run(str(now - 10), integrated_prs=items, surviving_prs=[])
+        self.assertEqual((dec_run.allow_promotion, dec_run.reason, dec_run.net_effective_issues, dec_run.net_effective_commits), (False, REASON_UNDERFILLED_WAITING, 15, 30))
+        self.assertIn("net_issues=15 net=30", buf.getvalue())
+
+    def test_attested_pair_same_issue_counts_as_one_and_orphan_fallback(self) -> None:
+        items = [
+            {"commit": {"sha": "a" * 40}, "pr_number": None, "attested_by_pr": 200},
+            {"commit": {"sha": "b" * 40}, "pr_number": 200, "closing_issues": [42]},
+            {"commit": {"sha": "c" * 40}, "pr_number": 201, "closing_issues": [42]},
+            {"commit": {"sha": "d" * 40}, "pr_number": 202},
+            {"commit": {"sha": "e" * 40}, "pr_number": 203, "tree_equivalent_skip": True},
+        ]
+        self.assertEqual(count_net_effective_commits(items), 4)
+        self.assertEqual(count_net_effective_issues(items), 2)
+
+    def test_30_issues_55_commits_promotes_and_four_bypasses_preserved(self) -> None:
+        full_items = []
+        pr_id = 1
+        for issue_idx in range(30):
+            cnt = 2 if issue_idx < 25 else 1
+            for _ in range(cnt):
+                full_items.append({"number": pr_id, "closing_issues": [5000 + issue_idx]})
+                pr_id += 1
+        self.assertEqual(len(full_items), 55)
+        d_full = _eval(integrated_prs=full_items, open_pr_count_on_today_branch=2)
+        self.assertEqual((d_full.allow_promotion, d_full.reason, d_full.net_effective_commits, d_full.net_effective_issues), (True, REASON_BATCH_FULL_30, 55, 30))
+
+        under = [{"number": i * 2 + j + 1, "closing_issues": [6000 + i]} for i in range(15) for j in range(2)]
+        under_hotfix = [dict(under[0], labels=["priority:p0-hotfix"]), *under[1:]]
+        bypass_cases = [
+            ("hotfix", dict(integrated_prs=under_hotfix, open_pr_count_on_today_branch=2), REASON_PRIORITY_HOTFIX),
+            ("cap_packed", dict(integrated_prs=under, open_pr_count_on_today_branch=2, cap_deferred=True), REASON_BATCH_CAPACITY_PACKED),
+            ("tail_drain", dict(integrated_prs=under, open_pr_count_on_today_branch=0, latest_commit_timestamp=1000, now_epoch=1305, tail_drain_seconds=300), REASON_TAIL_DRAIN),
+            ("exhausted_blockers", dict(integrated_prs=under, open_pr_count_on_today_branch=0, blocked_commits=[{"sha": "f" * 40}]), REASON_EXHAUSTED_WITH_BLOCKERS),
+        ]
+        for name, kw, expected_reason in bypass_cases:
+            with self.subTest(bypass=name):
+                dec = _eval(**kw)
+                self.assertEqual((dec.allow_promotion, dec.reason, dec.net_effective_issues), (True, expected_reason, 15))
+
+    def test_issues_env_vars_precedence_over_commits_env_vars(self) -> None:
+        with mock.patch.dict(os.environ, {MIN_ISSUES_ENV_VAR: "12", MIN_COMMITS_ENV_VAR: "25"}, clear=False):
+            self.assertEqual(resolve_min_commits(30), 12)
+        with mock.patch.dict(os.environ, {MIN_ISSUES_ENV_VAR: "", MIN_COMMITS_ENV_VAR: "25"}, clear=False):
+            self.assertEqual(resolve_min_commits(30), 25)
+        with mock.patch.dict(os.environ, {MIN_ISSUES_ENV_VAR: "bad"}, clear=False):
+            with self.assertRaises(ValueError):
+                resolve_min_commits(30)
+        with mock.patch.dict(os.environ, {MAX_ISSUES_ENV_VAR: "18", MAX_COMMITS_ENV_VAR: "30"}, clear=False):
+            self.assertEqual(resolve_max_commits(), 18)
+        with mock.patch.dict(os.environ, {MAX_ISSUES_ENV_VAR: "", MAX_COMMITS_ENV_VAR: "30"}, clear=False):
+            self.assertEqual(resolve_max_commits(), 30)
+        with mock.patch.dict(os.environ, {MAX_ISSUES_ENV_VAR: "bad"}, clear=False):
+            with self.assertRaises(ValueError):
+                resolve_max_commits()
+
+    def test_build_replayed_candidate_prs_preserves_attested_and_atomic_unit(self) -> None:
+        replayed = [
+            {"commit": {"sha": "1" * 40}, "pr_number": 10, "attested_by_pr": 11, "atomic_unit_id": "unit:issue:88", "pr_meta": {"number": 10, "title": "a", "headRefOid": "1" * 40, "createdAt": "2026-12-23T00:00:00Z"}},
+            {"commit": {"sha": "2" * 40}, "pr_number": 11, "atomic_unit_id": "unit:issue:88", "pr_meta": {"number": 11, "title": "b", "headRefOid": "2" * 40, "createdAt": "2026-12-23T00:01:00Z", "closingIssuesReferences": [{"number": 88, "repository": {"nameWithOwner": "oahcom/aimba-release-train"}}]}},
+        ]
+        prs = _build_replayed_candidate_prs(replayed, "release/2026-12-23", {}, CandidatePR, repo_name="oahcom/aimba-release-train")
+        self.assertEqual((prs[0].attested_by_pr, prs[0].atomic_unit_id, prs[1].closing_issues), (11, "unit:issue:88", [88]))
+        self.assertEqual(count_net_effective_issues(prs), 1)
+
+    def test_ssot_upper_and_lower_issue_quota_parity(self) -> None:
+        from scripts.ci._release_train_attested_replay import _atomic_batch_units
+        from scripts.ci._release_train_batch_floor import bill_unit_issue_quota
+
+        def _upper_cost(items: list[dict]) -> int:
+            seen: set[str] = set()
+            return sum(bill_unit_issue_quota([items[i] for i in unit], seen) for unit in _atomic_batch_units(items))
+
+        mega_ids_1 = ",".join(str(991 + i) for i in range(15))
+        mega_ids_2 = ",".join(str(4210 + i) for i in range(15))
+        cases = [
+            ("mega_15_single", [{"commit": {"sha": "1" * 40}, "pr_number": 9001, "atomic_unit_id": f"unit:issue:{mega_ids_1}"}], 15),
+            ("mega_15_double", [
+                {"commit": {"sha": "1" * 40}, "pr_number": 9001, "atomic_unit_id": f"unit:issue:{mega_ids_1}"},
+                {"commit": {"sha": "2" * 40}, "pr_number": 9002, "atomic_unit_id": f"unit:issue:{mega_ids_2}"},
+            ], 30),
+            ("attested_no_issue_pair", [
+                {"commit": {"sha": "a" * 40}, "pr_number": None, "attested_by_pr": 804},
+                {"commit": {"sha": "b" * 40}, "pr_number": 804},
+            ], 2),
+            ("attested_same_issue_pair", [
+                {"commit": {"sha": "a" * 40}, "pr_number": None, "attested_by_pr": 805, "closing_issues": [101]},
+                {"commit": {"sha": "b" * 40}, "pr_number": 805},
+            ], 1),
+            ("15_issues_x_2_commits", [{"commit": {"sha": f"{i * 2 + j + 1:040x}"}, "pr_number": 1000 + i * 2 + j, "atomic_unit_id": f"unit:issue:{100 + i}"} for i in range(15) for j in range(2)], 15),
+            ("30_issues_55_commits", [{"commit": {"sha": f"{k:040x}"}, "pr_number": 2000 + k, "atomic_unit_id": f"unit:issue:{1 + (k - 1) // 2 if k <= 50 else 26 + (k - 51)}"} for k in range(1, 56)], 30),
+        ]
+        for name, items, expected in cases:
+            with self.subTest(case=name):
+                self.assertEqual(_upper_cost(items), expected)
+                self.assertEqual(count_net_effective_issues(items), expected)
+                self.assertEqual(_upper_cost(items), count_net_effective_issues(items))
+
+    def test_unified_union_find_merges_shared_closing_issues_with_empty_or_distinct_unit_ids(self) -> None:
+        from scripts.ci._release_train_attested_replay import _atomic_batch_units
+        from scripts.ci._release_train_batch_floor import bill_unit_issue_quota, count_net_effective_issues
+
+        items = [
+            {"commit": {"sha": "a" * 40}, "pr_number": 9501, "atomic_unit_id": "", "closing_issues": [101]},
+            {"commit": {"sha": "b" * 40}, "pr_number": 9502, "atomic_unit_id": "unit:solo:pr:9502", "closing_issues": [101]},
+        ]
+        units = _atomic_batch_units(items)
+        self.assertEqual(units, [[0, 1]])
+        seen: set[str] = set()
+        upper_cost = sum(bill_unit_issue_quota([items[i] for i in u], seen) for u in units)
+        lower_cost = count_net_effective_issues(items)
+        self.assertEqual(upper_cost, 1)
+        self.assertEqual(lower_cost, 1)
 
 
 if __name__ == "__main__":

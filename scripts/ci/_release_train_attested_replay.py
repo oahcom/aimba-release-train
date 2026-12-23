@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import inspect
+import os
 import subprocess
 import sys
 from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -14,6 +15,11 @@ try:
         _collect_verified_attestors,
         _match_verified_attestor,
         _promote_attested_blocked_records,
+    )
+    from scripts.ci._release_train_batch_floor import (
+        bill_unit_issue_quota,
+        extract_item_issue_keys,
+        group_atomic_issue_unit_indices,
     )
     from scripts.ci._release_train_conflict_reconciliation import (
         load_tail_supersedes_candidates,
@@ -33,6 +39,11 @@ except ImportError:  # pragma: no cover
         _collect_verified_attestors,
         _match_verified_attestor,
         _promote_attested_blocked_records,
+    )
+    from _release_train_batch_floor import (  # type: ignore[no-redef]
+        bill_unit_issue_quota,
+        extract_item_issue_keys,
+        group_atomic_issue_unit_indices,
     )
     from _release_train_conflict_reconciliation import (  # type: ignore[no-redef]
         load_tail_supersedes_candidates,
@@ -467,48 +478,39 @@ def prepare_staging_attested_batch(
 
 
 def _atomic_batch_units(items: Sequence[Dict[str, Any]]) -> List[List[int]]:
-    """Group prepared items into atomic attested (A, B) chains."""
-    parent = list(range(len(items)))
-
-    def find(idx: int) -> int:
-        while parent[idx] != idx:
-            parent[idx] = parent[parent[idx]]
-            idx = parent[idx]
-        return idx
-
-    def union(left: int, right: int) -> None:
-        left, right = find(left), find(right)
-        if left != right:
-            parent[max(left, right)] = min(left, right)
-
-    by_pr: Dict[int, int] = {}
-    for idx, item in enumerate(items):
-        if is_positive_int(item.get("pr_number")):
-            by_pr.setdefault(int(item["pr_number"]), idx)
-    by_unit: Dict[str, int] = {}
-    for idx, item in enumerate(items):
-        attestor = item.get("attested_by_pr")
-        if is_positive_int(attestor) and int(attestor) in by_pr:
-            union(idx, by_pr[int(attestor)])
-        uid = str(item.get("atomic_unit_id") or "").strip()
-        if uid:
-            if uid in by_unit:
-                union(idx, by_unit[uid])
-            else:
-                by_unit[uid] = idx
-    units: Dict[int, List[int]] = {}
-    for idx in range(len(items)):
-        units.setdefault(find(idx), []).append(idx)
-    return [units[root] for root in sorted(units)]
+    """Group prepared items into unified atomic attested/issue-unit connected components."""
+    return group_atomic_issue_unit_indices(items)
 
 
 def _issue_unit_ids_for(items: Sequence[Dict[str, Any]], indices: Sequence[int] | set[int]) -> set[str]:
-    """Return distinct Tier-1 ``unit:issue:*`` identifiers present in ``indices``."""
-    return {
-        uid
-        for idx in indices
-        if (uid := str(items[idx].get("atomic_unit_id") or "").strip()).startswith("unit:issue:")
-    }
+    """Return distinct normalized ``issue:<N>`` keys present in ``indices``."""
+    keys: set[str] = set()
+    for idx in indices:
+        keys.update(extract_item_issue_keys(items[idx]))
+    return keys
+
+
+HARD_MAX_COMMITS_ENV_VAR = "AIMBA_HARD_MAX_COMMITS_PER_BATCH"
+DEFAULT_HARD_MAX_COMMITS_MULTIPLIER = 4
+MIN_HARD_MAX_COMMITS = 120
+MAX_HARD_MAX_COMMITS = 1000
+
+
+def _resolve_hard_max_commits(effective_max: int) -> int:
+    """Resolve bounded commit hard cap protecting against per-issue commit explosion."""
+    default_cap = max(effective_max * DEFAULT_HARD_MAX_COMMITS_MULTIPLIER, MIN_HARD_MAX_COMMITS)
+    raw = (os.environ.get(HARD_MAX_COMMITS_ENV_VAR) or "").strip()
+    if raw:
+        if not (raw.isascii() and raw.isdigit()):
+            raise ValueError(f"{HARD_MAX_COMMITS_ENV_VAR} must be a decimal integer, got {raw!r}")
+        parsed = int(raw)
+        min_allowed = effective_max if effective_max > 0 else 1
+        if parsed < min_allowed or parsed > MAX_HARD_MAX_COMMITS:
+            raise ValueError(
+                f"{HARD_MAX_COMMITS_ENV_VAR} must be in [{min_allowed}, {MAX_HARD_MAX_COMMITS}], got {parsed}"
+            )
+        return parsed
+    return default_cap
 
 
 def truncate_prepared_batch(
@@ -516,27 +518,38 @@ def truncate_prepared_batch(
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Cap a prepared batch at ``effective_max`` without splitting an atomic unit.
 
-    Contract: pack by union-find membership without transitive interval closure. Pure Tier-1
-    ``unit:issue:*`` bundles bill by distinct issue ID; solo commits and retroactive attested
-    pairs (``attested_by_pr > 0``) bill by commit count. Detection boundary: cherry-pick rollback
-    catches text conflicts only; non-textual semantic dependencies rely on post-replay CI gates.
+    Contract (#471): pack by union-find membership without transitive interval closure. Every
+    atomic unit (including retroactive attested pairs) bills by distinct ``issue:<N>`` keys;
+    units with no issue metadata fall back to ``len(unit)``. Detection boundary: cherry-pick
+    rollback catches text conflicts only; non-textual semantic dependencies rely on post-replay CI.
     """
     items = list(prepared)
-    if effective_max <= 0 or len(items) <= effective_max:
+    if effective_max <= 0 and (os.environ.get(HARD_MAX_COMMITS_ENV_VAR) or "").strip():
+        _resolve_hard_max_commits(effective_max)
+    if effective_max <= 0 or not items:
         return items, []
     units = _atomic_batch_units(items)
+    hard_cap = _resolve_hard_max_commits(effective_max)
     kept_indices: set[int] = set()
     kept_issue_ids: set[str] = set()
     used_quota = 0
     for unit in units:
-        is_attested = any(is_positive_int(items[idx].get("attested_by_pr")) for idx in unit)
-        unit_issue_ids = set() if is_attested else _issue_unit_ids_for(items, unit)
-        new_issue_ids = unit_issue_ids - kept_issue_ids
-        unit_cost = len(new_issue_ids) if unit_issue_ids else len(unit)
-        if used_quota + unit_cost > effective_max:
+        if len(kept_indices) + len(unit) > hard_cap:
+            if not kept_indices and len(unit) > hard_cap:
+                print(
+                    f"[release-train] WARNING: head atomic unit size={len(unit)} exceeds "
+                    f"hard_max_commits={hard_cap}; refusing batch fail-closed",
+                    file=sys.stderr,
+                    flush=True,
+                )
             break
+        probe_issue_ids = set(kept_issue_ids)
+        unit_cost = bill_unit_issue_quota([items[idx] for idx in unit], probe_issue_ids)
+        if unit_cost > 0 and used_quota + unit_cost > effective_max:
+            if kept_indices or not probe_issue_ids:
+                break
         kept_indices.update(unit)
-        kept_issue_ids.update(new_issue_ids)
+        kept_issue_ids = probe_issue_ids
         used_quota += unit_cost
     kept = [items[idx] for idx in range(len(items)) if idx in kept_indices]
     deferred = [
@@ -549,9 +562,12 @@ def truncate_prepared_batch(
 
 
 def resolve_replay_max(verified_integrated: Sequence[Dict[str, Any]], effective_max: int) -> int:
-    """Expand replay cap to admitted batch size when Tier-1 issue-unit packing is active."""
-    if effective_max > 0 and _issue_unit_ids_for(verified_integrated, range(len(verified_integrated))):
-        return max(effective_max, len(verified_integrated))
+    """Expand replay cap to admitted batch size when issue-unit or attested packing is active."""
+    if effective_max > 0 and (
+        _issue_unit_ids_for(verified_integrated, range(len(verified_integrated)))
+        or any(is_positive_int(item.get("attested_by_pr")) for item in verified_integrated)
+    ):
+        return min(max(effective_max, len(verified_integrated)), _resolve_hard_max_commits(effective_max))
     return effective_max
 
 
