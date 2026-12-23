@@ -41,9 +41,9 @@ except ImportError:  # pragma: no cover
 try:
     from scripts.ci._release_train_issue_bundle import _build_combined_bundle_tree, try_fold_same_issue_bundle_after_conflict
     from scripts.ci._release_train_combine_commit import try_upfront_combine_with_commit_replay
-    from scripts.ci._release_train_conflict_reconciliation import (_credit_shas_for, _evidence_matches_item, _has_verifiable_non_retroactive_evidence,
+    from scripts.ci._release_train_conflict_reconciliation import (_credit_shas_for, _fmt_conflict_detail, _evidence_matches_item, _has_verifiable_non_retroactive_evidence,
         _changed_files_for_commit, _extract_superseded_commit_refs,
-        _extract_verified_pr_body, _has_verifiable_non_retroactive_evidence,
+        _extract_verified_pr_body,
         _item_commit_sha,
         _matches_commit_sha,
         _path_exists_in_ref,
@@ -59,9 +59,9 @@ try:
 except ImportError:  # pragma: no cover
     from _release_train_issue_bundle import _build_combined_bundle_tree, try_fold_same_issue_bundle_after_conflict  # type: ignore[no-redef]
     from _release_train_combine_commit import try_upfront_combine_with_commit_replay  # type: ignore[no-redef]
-    from _release_train_conflict_reconciliation import (_credit_shas_for, _evidence_matches_item, _has_verifiable_non_retroactive_evidence,  # type: ignore[no-redef]
+    from _release_train_conflict_reconciliation import (_credit_shas_for, _fmt_conflict_detail, _evidence_matches_item, _has_verifiable_non_retroactive_evidence,  # type: ignore[no-redef]
         _changed_files_for_commit, _extract_superseded_commit_refs,
-        _extract_verified_pr_body, _has_verifiable_non_retroactive_evidence,
+        _extract_verified_pr_body,
         _item_commit_sha,
         _matches_commit_sha,
         _path_exists_in_ref,
@@ -628,7 +628,7 @@ def _init_convergence_baseline(
     base_conflict_set = set(base_files) if base_had_conflict else set()
     if base_had_conflict:
         print(
-            f"WARNING: base main/release already conflicts on {base_files[:5]}; "
+            f"WARNING: base main/release already conflicts on {len(base_files)} files ({base_files[:5]}); "
             "checking incremental merge-tree conflicts beyond baseline",
             file=sys.stderr,
         )
@@ -667,7 +667,7 @@ def _isolate_convergence_conflicts(
     if not has_incremental_conflict:
         return replayed
     conflict_set = set(new_conflict_files)
-    detail = f": {', '.join(new_conflict_files[:5])}" if new_conflict_files else ""
+    detail = _fmt_conflict_detail(new_conflict_files)
     conflicting_items, keep_items = partition_convergence_conflicts(replayed, conflict_set, run_git)
     ejected_entries: List[Dict[str, Any]] = list(ejected)
     reset_proc = run_git(["reset", "--hard", base_head])

@@ -267,17 +267,80 @@ def _rollback_entry(item: Mapping[str, Any], reason: str) -> Dict[str, Any]:
     return entry
 
 
+def _item_commit_sha(item: Mapping[str, Any]) -> str:
+    commit_obj = item.get("commit")
+    raw = commit_obj.get("sha") if isinstance(commit_obj, Mapping) else commit_obj
+    return str(raw or "").strip().lower()
+
+
+def _norm_sha_set(values: Optional[Collection[Any]]) -> set[str]:
+    return {sha for v in (values or ()) if (sha := str(v or "").strip().lower())}
+
+
+def resolve_landed_attestor_prs(
+    original_verified: Optional[Sequence[Mapping[str, Any]]],
+    replayed_integrated: Sequence[Mapping[str, Any]],
+    replay_ejections: Sequence[Mapping[str, Any]],
+    landed_shas: Optional[Collection[str]] = None,
+) -> set[int]:
+    """Return PR numbers whose every verified commit is landed and none is ejected."""
+    if not original_verified or not landed_shas:
+        return set()
+    replayed_shas = {sha for item in replayed_integrated if (sha := _item_commit_sha(item))}
+    effective_landed = replayed_shas | _norm_sha_set(landed_shas)
+    ejected_shas = _norm_sha_set([e.get("commit") for e in replay_ejections])
+    ejected_prs = {
+        int(e["number"]) for e in replay_ejections if is_positive_int(e.get("number"))
+    }
+    replayed_prs = {int(it["pr_number"]) for it in replayed_integrated if is_positive_int(it.get("pr_number"))}
+    commits_by_pr: Dict[int, set[str]] = {}
+    attestor_deps: Dict[int, set[int]] = {}
+    malformed_prs: set[int] = set()
+    for item in original_verified:
+        pr_num = item.get("pr_number")
+        if not is_positive_int(pr_num):
+            continue
+        sha = _item_commit_sha(item)
+        if not sha:
+            malformed_prs.add(int(pr_num))
+            continue
+        commits_by_pr.setdefault(int(pr_num), set()).add(sha)
+        att_pr = item.get("attested_by_pr")
+        if is_positive_int(att_pr):
+            attestor_deps.setdefault(int(pr_num), set()).add(int(att_pr))
+    landed = {
+        pr_num for pr_num, shas in commits_by_pr.items()
+        if pr_num not in ejected_prs and pr_num not in malformed_prs and shas
+        and all(s in effective_landed and s not in ejected_shas for s in shas)
+    }
+    return _prune_broken_landed_attestors(landed, replayed_prs, ejected_prs, attestor_deps)
+
+
+def _prune_broken_landed_attestors(
+    landed: set[int], replayed_prs: set[int], ejected_prs: set[int], attestor_deps: Mapping[int, set[int]],
+) -> set[int]:
+    while True:
+        valid = replayed_prs | landed
+        bad = {p for p in landed if any(d in ejected_prs or d not in valid for d in attestor_deps.get(p, ()))}
+        if not bad:
+            return landed
+        landed -= bad
+
+
 def enforce_replayed_pair_atomicity(
     replayed_integrated: Sequence[Mapping[str, Any]],
     replay_ejections: Sequence[Mapping[str, Any]],
     *,
     expected_units: Optional[Mapping[str, Collection[str]]] = None,
     landed_shas: Optional[Collection[str]] = None,
+    landed_prs: Optional[Collection[int]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]:
     """Ensure atomic (A, B) and unified atomic_unit_id replay in a single fixed-point step."""
     replayed_prs = {
         int(item["pr_number"]) for item in replayed_integrated if is_positive_int(item.get("pr_number"))
     }
+    if landed_prs:
+        replayed_prs |= {int(pr) for pr in landed_prs if is_positive_int(pr)}
     ejected_prs = {
         int(item["number"]) for item in replay_ejections if is_positive_int(item.get("number"))
     }
@@ -288,19 +351,11 @@ def enforce_replayed_pair_atomicity(
     }
     broken_units: set[str] = set()
     if expected_units:
-        replayed_shas = {
-            str((item.get("commit") or {}).get("sha") if isinstance(item.get("commit"), Mapping) else "").strip().lower()
-            for item in replayed_integrated
-        }
-        replayed_shas.discard("")
-        effective_landed = replayed_shas | {str(s).strip().lower() for s in (landed_shas or ()) if str(s).strip()}
-        ejected_shas = {
-            str(e.get("commit") or "").strip().lower()
-            for e in replay_ejections
-            if str(e.get("commit") or "").strip()
-        }
+        replayed_shas = {sha for item in replayed_integrated if (sha := _item_commit_sha(item))}
+        effective_landed = replayed_shas | _norm_sha_set(landed_shas)
+        ejected_shas = _norm_sha_set([e.get("commit") for e in replay_ejections])
         for unit_id, members in expected_units.items():
-            norm_members = {str(s).strip().lower() for s in members if str(s).strip()}
+            norm_members = _norm_sha_set(members)
             if any(m in ejected_shas or m not in effective_landed for m in norm_members):
                 broken_units.add(unit_id)
     safe: List[Dict[str, Any]] = []

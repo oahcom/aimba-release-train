@@ -9,10 +9,12 @@ from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Seq
 
 try:
     from scripts.ci._release_train_attestation_helpers import _is_retroactively_promoted
+    from scripts.ci._release_train_combine_commit import is_item_supersedes_disallowed
     from scripts.ci._release_train_issue_bundle import find_same_issue_bundle_reconciler
     from scripts.ci.release_train_common import is_hex40, is_positive_int
 except ImportError:  # pragma: no cover
     from _release_train_attestation_helpers import _is_retroactively_promoted  # type: ignore[no-redef]
+    from _release_train_combine_commit import is_item_supersedes_disallowed  # type: ignore[no-redef]
     from _release_train_issue_bundle import find_same_issue_bundle_reconciler  # type: ignore[no-redef]
     from release_train_common import is_hex40, is_positive_int  # type: ignore[no-redef]
 
@@ -266,6 +268,50 @@ def _restore_paths_from_ref(
     return True
 
 
+def _pick_valid_superseder_candidate(
+    sha: str,
+    unmerged_files: set[str],
+    candidates: Sequence[Mapping[str, Any]],
+    known_shas: Sequence[str],
+    head_ref: str,
+    run_git: Callable[[Sequence[str]], Any],
+    *,
+    cut_still_conflicts: bool,
+    matched_external: bool,
+    merge_tree_conflicts_fn: Callable[[str, str, Callable[[Sequence[str]], Any]], Tuple[Optional[bool], list[str]]],
+    extract_superseded_refs_fn: Callable[..., Tuple[str, ...]],
+    matches_commit_sha_fn: Callable[..., bool],
+    supersedes_credit_out: Optional[Dict[str, Any]],
+    pulled_superseder_out: Optional[List[Mapping[str, Any]]],
+) -> Optional[str]:
+    for cand in candidates:
+        if not matches_commit_sha_fn(
+            sha, extract_superseded_refs_fn(cand, run_git=run_git), run_git=run_git, known_shas=known_shas,
+        ):
+            continue
+        sup_disallowed, _sup_reason = is_item_supersedes_disallowed(cand)
+        if sup_disallowed:
+            continue
+        supersedes_sha = _item_commit_sha(cand)
+        if not supersedes_sha:
+            continue
+        already_landed = bool(cand.get("supersedes_already_landed_on_main")) and _is_commit_already_landed_on_head(
+            supersedes_sha, head_ref, run_git,
+        )
+        if cut_still_conflicts and not already_landed:
+            ext_mt_conflict, ext_mt_files = merge_tree_conflicts_fn(supersedes_sha, head_ref, run_git)
+            if ext_mt_conflict is None or (unmerged_files & set(ext_mt_files)):
+                continue
+        selected = _commit_supersedes_selection(
+            sha, cand, supersedes_sha, head_ref, run_git,
+            matched_external=matched_external, supersedes_credit_out=supersedes_credit_out,
+            pulled_superseder_out=pulled_superseder_out,
+        )
+        if selected is not None:
+            return selected
+    return None
+
+
 def select_conflict_reconciliation_strategy(
     sha: str,
     unmerged_files: set[str],
@@ -318,22 +364,22 @@ def select_conflict_reconciliation_strategy(
     known_shas = [
         s for s in (sha, convergence_ref or "", *(_item_commit_sha(later) or "" for later in later_items)) if s
     ]
-    matching_later = None
     if not cut_still_conflicts:
-        matching_later = next((
-            later for later in later_items
-            if matches_commit_sha_fn(
-                sha,
-                extract_superseded_refs_fn(later, run_git=run_git),
-                run_git=run_git,
-                known_shas=known_shas,
-            )
-        ), None)
         # Issue #412 / #407: Case B same-Issue bundle conflicts are never dropped via "ours";
         # they are combined as a net-diff unit (A + B) via try_combine_same_issue_bundle_replay.
         _ = current_item
-    matched_external = False
-    if matching_later is None and external_later_items_fn is not None:
+        selected = _pick_valid_superseder_candidate(
+            sha, unmerged_files, later_items, known_shas, head_ref, run_git,
+            cut_still_conflicts=False, matched_external=False,
+            merge_tree_conflicts_fn=merge_tree_conflicts_fn,
+            extract_superseded_refs_fn=extract_superseded_refs_fn,
+            matches_commit_sha_fn=matches_commit_sha_fn,
+            supersedes_credit_out=supersedes_credit_out,
+            pulled_superseder_out=pulled_superseder_out,
+        )
+        if selected is not None:
+            return selected
+    if external_later_items_fn is not None:
         external_candidates = [
             cand for cand in (external_later_items_fn(sha) or ())
             if isinstance(cand, Mapping)
@@ -346,36 +392,16 @@ def select_conflict_reconciliation_strategy(
                 *known_shas,
                 *(_item_commit_sha(cand) for cand in external_candidates if _item_commit_sha(cand)),
             ]
-            matching_later = next((
-                cand for cand in external_candidates
-                if matches_commit_sha_fn(
-                    sha,
-                    extract_superseded_refs_fn(cand, run_git=run_git),
-                    run_git=run_git,
-                    known_shas=ext_known_shas,
-                )
-            ), None)
-            if matching_later is not None:
-                matched_external = True
-    if matching_later is None:
-        return None
-    from _release_train_combine_commit import is_item_supersedes_disallowed
-    sup_disallowed, _sup_reason = is_item_supersedes_disallowed(matching_later)
-    if sup_disallowed:
-        return None
-    supersedes_sha = _item_commit_sha(matching_later)
-    if not supersedes_sha:
-        return None
-    if cut_still_conflicts:
-        ext_mt_conflict, ext_mt_files = merge_tree_conflicts_fn(supersedes_sha, head_ref, run_git)
-        if ext_mt_conflict is None or (unmerged_files & set(ext_mt_files)):
-            return None
-    return _commit_supersedes_selection(
-        sha, matching_later, supersedes_sha, head_ref, run_git,
-        matched_external=matched_external,
-        supersedes_credit_out=supersedes_credit_out,
-        pulled_superseder_out=pulled_superseder_out,
-    )
+            return _pick_valid_superseder_candidate(
+                sha, unmerged_files, external_candidates, ext_known_shas, head_ref, run_git,
+                cut_still_conflicts=cut_still_conflicts, matched_external=True,
+                merge_tree_conflicts_fn=merge_tree_conflicts_fn,
+                extract_superseded_refs_fn=extract_superseded_refs_fn,
+                matches_commit_sha_fn=matches_commit_sha_fn,
+                supersedes_credit_out=supersedes_credit_out,
+                pulled_superseder_out=pulled_superseder_out,
+            )
+    return None
 
 
 def append_pulled_superseders_ordered(
@@ -897,3 +923,10 @@ def _matches_commit_sha(
                 continue
         return True
     return False
+
+
+def _fmt_conflict_detail(files: Sequence[str]) -> str:
+    if not files:
+        return ""
+    extra = f" (+{len(files) - 5} more, total={len(files)})" if len(files) > 5 else ""
+    return f": {', '.join(files[:5])}{extra}"

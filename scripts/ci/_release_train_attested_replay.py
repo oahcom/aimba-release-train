@@ -27,6 +27,7 @@ try:
     from scripts.ci.release_train_convergence import (
         bundle_attested_convergence_pairs,
         enforce_replayed_pair_atomicity,
+        resolve_landed_attestor_prs,
     )
 except ImportError:  # pragma: no cover
     from _release_train_attestation_helpers import (  # type: ignore[no-redef]
@@ -46,6 +47,7 @@ except ImportError:  # pragma: no cover
     from release_train_convergence import (  # type: ignore[no-redef]
         bundle_attested_convergence_pairs,
         enforce_replayed_pair_atomicity,
+        resolve_landed_attestor_prs,
     )
 
 
@@ -701,9 +703,13 @@ def rollback_unpaired_replayed_commits(
         safe_replayed = cur_replayed
         extra_ejections: List[Dict[str, Any]] = []
         while True:
+            step_landed_prs = resolve_landed_attestor_prs(
+                original_verified, safe_replayed, cur_new_ejections, cur_landed,
+            )
             safe_replayed, step_ejections, step_needed = enforce_replayed_pair_atomicity(
                 safe_replayed, cur_new_ejections,
                 expected_units=expected_units, landed_shas=cur_landed,
+                landed_prs=step_landed_prs,
             )
             if not step_needed:
                 break

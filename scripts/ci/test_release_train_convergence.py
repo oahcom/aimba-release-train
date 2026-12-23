@@ -369,6 +369,262 @@ class ReleaseTrainConvergenceTests(unittest.TestCase):
         self.assertEqual(len(payload), 1)
         self.assertIn("owner-reject", payload[0]["labels"])
 
+    def test_12_landed_shas_attestor_pair_atomicity_and_fail_closed_edges(self) -> None:
+        from types import SimpleNamespace
+        from _release_train_attested_replay import rollback_unpaired_replayed_commits
+        from release_train_convergence import (
+            enforce_replayed_pair_atomicity,
+            resolve_landed_attestor_prs,
+        )
+
+        sha_a = "57752862f0ec" + "0" * 28
+        sha_b1 = "cc99151a630a" + "1" * 28
+        sha_b2 = "deadbeef0000" + "2" * 28
+        item_a = {"pr_number": 3971, "attested_by_pr": 4495, "commit": {"sha": sha_a}}
+        item_b1 = {"pr_number": 4495, "commit": {"sha": sha_b1}}
+        item_b2 = {"pr_number": 4495, "commit": {"sha": sha_b2}}
+        run_git = lambda _args: SimpleNamespace(returncode=0, stdout="", stderr="")
+        reinit_calls: list = []
+
+        def fake_init(staging_branch, main_sha, items, _run_git, landed_shas_out=None, **_kwargs):
+            reinit_calls.append([it["pr_number"] for it in items])
+            if landed_shas_out is not None:
+                landed_shas_out.clear()
+            return "1" * 40, list(items), []
+
+        # (a) Attestor B (#4495) cleanly skipped into landed_shas -> A (#3971) stays replayed
+        landed_a = {sha_a, sha_b1}
+        base_a, replayed_a, ej_a = rollback_unpaired_replayed_commits(
+            "staging", "0" * 40, "2" * 40, [dict(item_a)], [],
+            fake_init, run_git, {},
+            landed_shas=landed_a, original_verified=[item_a, item_b1],
+        )
+        self.assertEqual(base_a, "2" * 40)
+        self.assertEqual([it["pr_number"] for it in replayed_a], [3971])
+        self.assertEqual(ej_a, [])
+        self.assertEqual(landed_a, {sha_a, sha_b1})
+        self.assertEqual(reinit_calls, [])
+
+        # (b) Attestor B ejected -> A rolled back fail-closed (even if landed_prs includes B)
+        safe_b, extra_b, needed_b = enforce_replayed_pair_atomicity(
+            [dict(item_a)],
+            [{"number": 4495, "commit": sha_b1, "reason": "conflict"}],
+            landed_shas={sha_b1},
+            landed_prs={4495},
+        )
+        self.assertTrue(needed_b)
+        self.assertEqual(safe_b, [])
+        self.assertEqual(extra_b[0]["number"], 3971)
+        self.assertEqual(extra_b[0]["reason"], "attested_pair_ejected_atomic_rollback:#4495")
+
+        # (c) Multi-commit attestor B: 1 landed + 1 ejected -> A rolled back fail-closed
+        landed_c = {sha_a, sha_b1}
+        ej_c = [{"number": 4495, "commit": sha_b2, "reason": "conflict"}]
+        self.assertNotIn(4495, resolve_landed_attestor_prs([item_a, item_b1, item_b2], [item_a], ej_c, landed_c))
+        _base_c, replayed_c, final_ej_c = rollback_unpaired_replayed_commits(
+            "staging", "0" * 40, "2" * 40, [dict(item_a)], list(ej_c),
+            fake_init, run_git, {},
+            landed_shas=landed_c, original_verified=[item_a, item_b1, item_b2],
+        )
+        self.assertEqual(replayed_c, [])
+        self.assertTrue(any(e.get("number") == 3971 and "attested_pair_ejected_atomic_rollback:#4495" in e.get("reason", "") for e in final_ej_c))
+
+        # (d) Multi-commit attestor B: 1 landed + 1 silently missing -> A rolled back fail-closed
+        self.assertNotIn(4495, resolve_landed_attestor_prs([item_a, item_b1, item_b2], [item_a], [], {sha_a, sha_b1}))
+        _base_d, replayed_d, final_ej_d = rollback_unpaired_replayed_commits(
+            "staging", "0" * 40, "2" * 40, [dict(item_a)], [],
+            fake_init, run_git, {},
+            landed_shas={sha_a, sha_b1}, original_verified=[item_a, item_b1, item_b2],
+        )
+        self.assertEqual(replayed_d, [])
+        self.assertTrue(any(e.get("number") == 3971 for e in final_ej_d))
+
+        # (e) Symmetric: attested ancestor A cleanly skipped in landed_shas -> B stays replayed
+        safe_e, extra_e, needed_e = enforce_replayed_pair_atomicity(
+            [dict(item_b1)], [], landed_shas={sha_a}, landed_prs={3971},
+        )
+        self.assertFalse(needed_e)
+        self.assertEqual([it["pr_number"] for it in safe_e], [4495])
+        self.assertEqual(extra_e, [])
+
+        # (f) Empty replayed_integrated (all skipped as landed) -> no false rollback
+        landed_f = {sha_a, sha_b1}
+        base_f, replayed_f, ej_f = rollback_unpaired_replayed_commits(
+            "staging", "0" * 40, "2" * 40, [], [],
+            fake_init, run_git, {},
+            landed_shas=landed_f, original_verified=[item_a, item_b1],
+        )
+        self.assertEqual(base_f, "2" * 40)
+        self.assertEqual(replayed_f, [])
+        self.assertEqual(ej_f, [])
+        self.assertEqual(landed_f, {sha_a, sha_b1})
+
+        # (g) Malformed entry for attestor B (empty commit SHA) -> fail-closed
+        item_b_bad = {"pr_number": 4495, "commit": {"sha": ""}}
+        self.assertNotIn(4495, resolve_landed_attestor_prs([item_a, item_b1, item_b_bad], [item_a], [], {sha_a, sha_b1}))
+
+
+    def test_13_resolve_landed_attestor_prs_prunes_broken_transitive_chain(self) -> None:
+        from scripts.ci.release_train_convergence import resolve_landed_attestor_prs
+        orig = [
+            {"pr_number": 100, "commit": {"sha": "a" * 40}, "attested_by_pr": 200},
+            {"pr_number": 200, "commit": {"sha": "b" * 40}, "attested_by_pr": 300},
+            {"pr_number": 300, "commit": {"sha": "c" * 40}},
+        ]
+        replayed = [{"pr_number": 100, "commit": {"sha": "a" * 40}, "attested_by_pr": 200}]
+        ejections = [{"number": 300, "commit": "c" * 40, "reason": "conflict"}]
+        landed = resolve_landed_attestor_prs(orig, replayed, ejections, landed_shas={"b" * 40})
+        self.assertEqual(landed, set())
+
+
+    def test_14_real_git_cherry_pick_skipped_empty_attestor_preserves_pair_in_rollback(self) -> None:
+        from scripts.ci._release_train_attested_replay import rollback_unpaired_replayed_commits
+        from scripts.ci._release_train_integration_sync import initialize_staging_branch
+
+        def _mk_rg(root: Path):
+            return lambda args: subprocess.run(
+                ["git", *args], cwd=str(root), capture_output=True, text=True, check=False,
+            )
+
+        # (1) Positive: real git cherry-pick where attestor #4495 is skipped_empty on main
+        with tempfile.TemporaryDirectory() as td:
+            repo = _MiniGitRepo(Path(td))
+            rg = _mk_rg(repo.root)
+            _git(repo.root, "checkout", "-b", "rel")
+            sha_a = repo.commit("a.txt", "from_a\n", "feat: attested A (#3971)")
+            sha_b = repo.commit("b.txt", "from_b\n", "feat: attestor B (#4495)")
+            _git(repo.root, "checkout", "main")
+            main_sha = repo.commit("b.txt", "from_b\n", "feat: attestor B already on main (#4495)")
+
+            item_a: Dict[str, Any] = {"pr_number": 3971, "commit": {"sha": sha_a}, "attested_by_pr": 4495}
+            item_b: Dict[str, Any] = {"pr_number": 4495, "commit": {"sha": sha_b}}
+            landed: set[str] = set()
+            base_sha, replayed, ejected = initialize_staging_branch(
+                "staging", main_sha, [item_a, item_b], rg, landed_shas_out=landed,
+            )
+            self.assertEqual([it["pr_number"] for it in replayed], [3971])
+            self.assertEqual(ejected, [])
+            self.assertIn(sha_b.lower(), landed)
+
+            final_base, final_replayed, final_ej = rollback_unpaired_replayed_commits(
+                "staging", main_sha, base_sha, replayed, ejected,
+                initialize_staging_branch, rg, {},
+                landed_shas=landed, original_verified=[item_a, item_b],
+            )
+            self.assertEqual(final_base, base_sha)
+            self.assertEqual([it["pr_number"] for it in final_replayed], [3971])
+            self.assertEqual(final_ej, [])
+            self.assertEqual((repo.root / "a.txt").read_text(), "from_a\n")
+            self.assertEqual((repo.root / "b.txt").read_text(), "from_b\n")
+
+        # (2) Negative: attestor #4495 conflicts on real git cherry-pick -> #3971 rolled back to main_sha
+        with tempfile.TemporaryDirectory() as td:
+            repo = _MiniGitRepo(Path(td))
+            rg = _mk_rg(repo.root)
+            repo.commit("b.txt", "base_b\n", "chore: seed b.txt")
+            _git(repo.root, "checkout", "-b", "rel")
+            sha_a = repo.commit("a.txt", "from_a\n", "feat: attested A (#3971)")
+            sha_b = repo.commit("b.txt", "rel_b\n", "feat: attestor B (#4495)")
+            _git(repo.root, "checkout", "main")
+            main_sha = repo.commit("b.txt", "main_b_conflict\n", "fix: conflicting main b.txt")
+
+            item_a = {"pr_number": 3971, "commit": {"sha": sha_a}, "attested_by_pr": 4495}
+            item_b = {"pr_number": 4495, "commit": {"sha": sha_b}}
+            landed_neg: set[str] = set()
+            base_neg, rep_neg, ej_neg = initialize_staging_branch(
+                "staging-neg", main_sha, [item_a, item_b], rg, landed_shas_out=landed_neg,
+            )
+            self.assertEqual([it["pr_number"] for it in rep_neg], [3971])
+            self.assertTrue(any(e.get("number") == 4495 for e in ej_neg))
+
+            final_base_neg, final_rep_neg, final_ej_neg = rollback_unpaired_replayed_commits(
+                "staging-neg", main_sha, base_neg, rep_neg, ej_neg,
+                initialize_staging_branch, rg, {},
+                landed_shas=landed_neg, original_verified=[item_a, item_b],
+            )
+            self.assertEqual(final_rep_neg, [])
+            self.assertEqual(final_base_neg, main_sha)
+            self.assertEqual(_git(repo.root, "rev-parse", "HEAD"), main_sha)
+            self.assertFalse((repo.root / "a.txt").exists())
+            self.assertTrue(
+                any(
+                    e.get("number") == 3971
+                    and "attested_pair_ejected_atomic_rollback:#4495" in e.get("reason", "")
+                    for e in final_ej_neg
+                )
+            )
+
+        # (3a) Transitive positive: A -> B (skipped_empty) -> C (skipped_empty) => A preserved
+        with tempfile.TemporaryDirectory() as td:
+            repo = _MiniGitRepo(Path(td))
+            rg = _mk_rg(repo.root)
+            _git(repo.root, "checkout", "-b", "rel")
+            sha_a = repo.commit("a.txt", "a_val\n", "feat: A (#100)")
+            sha_b = repo.commit("b.txt", "b_val\n", "feat: B (#200)")
+            sha_c = repo.commit("c.txt", "c_val\n", "feat: C (#300)")
+            _git(repo.root, "checkout", "main")
+            repo.commit("b.txt", "b_val\n", "feat: B on main (#200)")
+            main_sha = repo.commit("c.txt", "c_val\n", "feat: C on main (#300)")
+
+            orig = [
+                {"pr_number": 100, "commit": {"sha": sha_a}, "attested_by_pr": 200},
+                {"pr_number": 200, "commit": {"sha": sha_b}, "attested_by_pr": 300},
+                {"pr_number": 300, "commit": {"sha": sha_c}},
+            ]
+            landed_t: set[str] = set()
+            base_t, rep_t, ej_t = initialize_staging_branch(
+                "staging-t", main_sha, orig, rg, landed_shas_out=landed_t,
+            )
+            self.assertEqual([it["pr_number"] for it in rep_t], [100])
+            self.assertEqual(ej_t, [])
+            final_base_t, final_rep_t, final_ej_t = rollback_unpaired_replayed_commits(
+                "staging-t", main_sha, base_t, rep_t, ej_t,
+                initialize_staging_branch, rg, {},
+                landed_shas=landed_t, original_verified=orig,
+            )
+            self.assertEqual([it["pr_number"] for it in final_rep_t], [100])
+            self.assertEqual(final_ej_t, [])
+            self.assertEqual((repo.root / "a.txt").read_text(), "a_val\n")
+            self.assertEqual((repo.root / "b.txt").read_text(), "b_val\n")
+            self.assertEqual((repo.root / "c.txt").read_text(), "c_val\n")
+
+        # (3b) Transitive negative: A -> B (skipped_empty) -> C (ejected on conflict) => B pruned => A rolled back
+        with tempfile.TemporaryDirectory() as td:
+            repo = _MiniGitRepo(Path(td))
+            rg = _mk_rg(repo.root)
+            repo.commit("c.txt", "base_c\n", "chore: seed c.txt")
+            _git(repo.root, "checkout", "-b", "rel")
+            sha_a = repo.commit("a.txt", "a_val\n", "feat: A (#100)")
+            sha_b = repo.commit("b.txt", "b_val\n", "feat: B (#200)")
+            sha_c = repo.commit("c.txt", "rel_c\n", "feat: C (#300)")
+            _git(repo.root, "checkout", "main")
+            repo.commit("b.txt", "b_val\n", "feat: B on main (#200)")
+            main_sha = repo.commit("c.txt", "main_c_conflict\n", "fix: conflicting C on main")
+
+            orig = [
+                {"pr_number": 100, "commit": {"sha": sha_a}, "attested_by_pr": 200},
+                {"pr_number": 200, "commit": {"sha": sha_b}, "attested_by_pr": 300},
+                {"pr_number": 300, "commit": {"sha": sha_c}},
+            ]
+            landed_tn: set[str] = set()
+            base_tn, rep_tn, ej_tn = initialize_staging_branch(
+                "staging-tn", main_sha, orig, rg, landed_shas_out=landed_tn,
+            )
+            self.assertEqual([it["pr_number"] for it in rep_tn], [100])
+            self.assertIn(sha_b.lower(), landed_tn)
+            self.assertTrue(any(e.get("number") == 300 for e in ej_tn))
+
+            final_base_tn, final_rep_tn, final_ej_tn = rollback_unpaired_replayed_commits(
+                "staging-tn", main_sha, base_tn, rep_tn, ej_tn,
+                initialize_staging_branch, rg, {},
+                landed_shas=landed_tn, original_verified=orig,
+            )
+            self.assertEqual(final_rep_tn, [])
+            self.assertEqual(final_base_tn, main_sha)
+            self.assertEqual(_git(repo.root, "rev-parse", "HEAD"), main_sha)
+            self.assertFalse((repo.root / "a.txt").exists())
+            self.assertTrue(any(e.get("number") == 100 for e in final_ej_tn))
+
 
 if __name__ == "__main__":
     unittest.main()
