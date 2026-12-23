@@ -50,31 +50,22 @@ except ImportError:  # pragma: no cover
     )
 
 try:
+    from scripts.ci._release_train_cumulative_convergence import maybe_apply_cumulative_verified_range_convergence
     from scripts.ci._release_train_integrated_conflict_guard import invoke_eject_replay_failures
     from scripts.ci._release_train_integration_sync import _resolve_partial_batch_convergence_ref, bind_staging_init_kwargs, merge_replay_cap_deferred
+    from scripts.ci._release_train_issue_bundle import check_top_up_atomic_units, collect_expected_atomic_units, normalize_prior_ejection_nodes, partition_top_up_atomic_units
     from scripts.ci._release_train_tree_prefix_skip import _compute_verbatim_patch_id, _find_tree_equivalent_squash_prefix_shas
 except ImportError:  # pragma: no cover
+    from _release_train_cumulative_convergence import maybe_apply_cumulative_verified_range_convergence  # type: ignore[no-redef]
     from _release_train_integrated_conflict_guard import invoke_eject_replay_failures  # type: ignore[no-redef]
     from _release_train_integration_sync import _resolve_partial_batch_convergence_ref, bind_staging_init_kwargs, merge_replay_cap_deferred  # type: ignore[no-redef]
-    from _release_train_tree_prefix_skip import _compute_verbatim_patch_id, _find_tree_equivalent_squash_prefix_shas  # type: ignore[no-redef]
-try:
-    from scripts.ci._release_train_issue_bundle import check_top_up_atomic_units, collect_expected_atomic_units, normalize_prior_ejection_nodes, partition_top_up_atomic_units
-except ImportError:  # pragma: no cover
     from _release_train_issue_bundle import check_top_up_atomic_units, collect_expected_atomic_units, normalize_prior_ejection_nodes, partition_top_up_atomic_units  # type: ignore[no-redef]
+    from _release_train_tree_prefix_skip import _compute_verbatim_patch_id, _find_tree_equivalent_squash_prefix_shas  # type: ignore[no-redef]
 
 from release_train_common import IntegrationLookupCache, extract_pr_comment_bodies
 from release_train_evidence import normalize_timestamp_field
-from release_train_issue_close import (
-    _parse_closing_issue_refs,
-    make_github_issue_verifier,
-    verify_pr_issue_binding,
-)
-from release_train_integration import (
-    IntegrationAuditBlockedError,
-    _parse_release_branch_date,
-    _zero_diff_bridge_release_parent,
-    extract_pr_numbers_from_commits,
-)
+from release_train_issue_close import _parse_closing_issue_refs, make_github_issue_verifier, verify_pr_issue_binding
+from release_train_integration import IntegrationAuditBlockedError, _parse_release_branch_date, _zero_diff_bridge_release_parent, extract_pr_numbers_from_commits
 
 _CHERRY_PICK_FOOTER_RE = re.compile(r"(?m)^\(cherry picked from commit ([0-9a-f]{40})\)$")
 
@@ -990,9 +981,11 @@ def _initialize_and_top_up_staging_branch(
         batch_state["has_isolated_commits"] = True
     if convergence_ref_out is not None:
         convergence_ref_out[:] = [aligned_cut_ref] if (aligned_cut_ref and not topped_up) else []
-    invoke_eject_replay_failures(
-        eject_replay_failures_fn, gh, replay_ejections, today_branch,
-        main_sha=main_sha, lock_file=lock_file,
+    integration_base_sha, replayed_integrated, replay_ejections = maybe_apply_cumulative_verified_range_convergence(
+        staging_branch, main_sha, raw_commit_shas, already_replayed_shas, integration_base_sha, replayed_integrated, replay_ejections,
+        run_git=run_git, prepared_before_truncation=prepared_before_truncation, remaining_isolated=remaining_isolated,
+        remaining_unverified=remaining_unverified, batch_state=batch_state, expected_units=expected_units, run_audit_fn=run_audit_fn, convergence_ref_out=convergence_ref_out,
     )
+    invoke_eject_replay_failures(eject_replay_failures_fn, gh, replay_ejections, today_branch, main_sha=main_sha, lock_file=lock_file)
     ejected.extend(replay_ejections)
     return integration_base_sha, replayed_integrated, replay_ejections

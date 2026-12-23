@@ -1,0 +1,449 @@
+"""Real-git integration and invariant tests for Cumulative Verified-Range Convergence."""
+from __future__ import annotations
+
+import contextlib
+import io
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+from unittest import mock
+
+_CI_DIR = str(Path(__file__).resolve().parent)
+if _CI_DIR not in sys.path:
+    sys.path.insert(0, _CI_DIR)
+
+from scripts.ci._release_train_cumulative_convergence import (
+    CUMULATIVE_CONVERGENCE_ENV_VAR,
+    parse_cumulative_convergence_max_commits,
+    select_verified_convergence_prefix,
+    try_cumulative_verified_range_merge,
+)
+from scripts.ci._release_train_integration_sync import initialize_staging_branch
+from scripts.ci.release_train_selection_replay import _initialize_and_top_up_staging_branch
+
+
+def _git(cwd: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _make_run_git(cwd: Path):
+    def _run(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    return _run
+
+
+def _init_repo(root: Path) -> Tuple[Path, str]:
+    repo = root / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "tester@example.com")
+    _git(repo, "config", "user.name", "Tester")
+    (repo / "shared.txt").write_text("line1\nline2\nline3\n", encoding="utf-8")
+    _git(repo, "add", "shared.txt")
+    _git(repo, "commit", "-m", "chore: initial base")
+    return repo, _git(repo, "rev-parse", "HEAD")
+
+
+def _commit_file(repo: Path, filename: str, content: str, msg: str) -> str:
+    (repo / filename).write_text(content, encoding="utf-8")
+    _git(repo, "add", filename)
+    _git(repo, "commit", "-m", msg)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _verified_item(
+    sha: str,
+    pr_number: int,
+    *,
+    labels: Sequence[str] = (),
+    comments: Sequence[str] = (),
+    attested_by_pr: Optional[int] = None,
+    atomic_unit_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    item: Dict[str, Any] = {
+        "commit": {"sha": sha, "subject": f"feat: pr #{pr_number}"},
+        "pr_number": pr_number,
+        "pr_meta": {
+            "number": pr_number,
+            "title": f"feat: pr #{pr_number}",
+            "headRefOid": sha,
+            "labels": [{"name": lbl} for lbl in labels],
+            "comments": [{"body": c} for c in comments],
+        },
+    }
+    if attested_by_pr is not None:
+        item["attested_by_pr"] = attested_by_pr
+    if atomic_unit_id is not None:
+        item["atomic_unit_id"] = atomic_unit_id
+    return item
+
+
+class TestParseCumulativeConvergenceMaxCommits(unittest.TestCase):
+    def test_valid_and_disabled_values(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(CUMULATIVE_CONVERGENCE_ENV_VAR, None)
+            self.assertEqual(parse_cumulative_convergence_max_commits(), 0)
+        self.assertEqual(parse_cumulative_convergence_max_commits(""), 0)
+        self.assertEqual(parse_cumulative_convergence_max_commits("   "), 0)
+        self.assertEqual(parse_cumulative_convergence_max_commits("0"), 0)
+        self.assertEqual(parse_cumulative_convergence_max_commits("1"), 1)
+        self.assertEqual(parse_cumulative_convergence_max_commits("500"), 500)
+        with mock.patch.dict(os.environ, {CUMULATIVE_CONVERGENCE_ENV_VAR: "42"}):
+            self.assertEqual(parse_cumulative_convergence_max_commits(), 42)
+
+    def test_malformed_and_out_of_range_raise_value_error(self) -> None:
+        for bad in ("-1", "+5", "abc", "501", "9999", "1.5", "10_0", "-0"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    parse_cumulative_convergence_max_commits(bad)
+
+
+class TestSelectVerifiedConvergencePrefix(unittest.TestCase):
+    def setUp(self) -> None:
+        self.s1 = "1" * 40
+        self.s2 = "2" * 40
+        self.s3 = "3" * 40
+        self.s4 = "4" * 40
+
+    def test_unverified_hole_stops_prefix_before_hole(self) -> None:
+        verified = {
+            self.s1: _verified_item(self.s1, 101),
+            self.s3: _verified_item(self.s3, 103),
+        }
+        prefix = select_verified_convergence_prefix(
+            [self.s1, self.s2, self.s3],
+            already_replayed_shas=set(),
+            verified_by_sha=verified,
+            blocking_shas={self.s2},
+            max_commits=10,
+        )
+        self.assertIsNotNone(prefix)
+        self.assertEqual([it["pr_number"] for it in prefix or ()], [101])
+
+    def test_hard_labels_always_block_even_if_attested(self) -> None:
+        for hard_label in ("do-not-merge", "needs-owner-triage", "owner-reject", "owner-rejected"):
+            with self.subTest(hard_label=hard_label):
+                verified = {
+                    self.s1: _verified_item(self.s1, 101),
+                    self.s2: _verified_item(self.s2, 102, labels=[hard_label], attested_by_pr=103),
+                    self.s3: _verified_item(self.s3, 103),
+                }
+                prefix = select_verified_convergence_prefix(
+                    [self.s1, self.s2, self.s3],
+                    already_replayed_shas=set(),
+                    verified_by_sha=verified,
+                    max_commits=10,
+                )
+                self.assertEqual([it["pr_number"] for it in prefix or ()], [101])
+
+        # Also verify aimba-owner-reject-isolation comment always blocks even when attested.
+        verified_comment = {
+            self.s1: _verified_item(self.s1, 101),
+            self.s2: _verified_item(
+                self.s2, 102,
+                comments=["<!-- aimba-owner-reject-isolation: pr=#102 owner=gemini -->"],
+                attested_by_pr=103,
+            ),
+            self.s3: _verified_item(self.s3, 103),
+        }
+        prefix_c = select_verified_convergence_prefix(
+            [self.s1, self.s2, self.s3],
+            already_replayed_shas=set(),
+            verified_by_sha=verified_comment,
+            max_commits=10,
+        )
+        self.assertEqual([it["pr_number"] for it in prefix_c or ()], [101])
+
+    def test_attested_soft_ejection_allowed_while_unattested_blocks(self) -> None:
+        # Unattested release-ejected blocks.
+        verified_unattested = {
+            self.s1: _verified_item(self.s1, 101),
+            self.s2: _verified_item(self.s2, 102, labels=["release-ejected"]),
+            self.s3: _verified_item(self.s3, 103),
+        }
+        prefix_blocked = select_verified_convergence_prefix(
+            [self.s1, self.s2, self.s3],
+            already_replayed_shas=set(),
+            verified_by_sha=verified_unattested,
+            max_commits=10,
+        )
+        self.assertEqual([it["pr_number"] for it in prefix_blocked or ()], [101])
+
+        # Attested release-ejected with attestor PR inside prefix IS allowed.
+        verified_attested = {
+            self.s1: _verified_item(self.s1, 101),
+            self.s2: _verified_item(self.s2, 102, labels=["release-ejected"], attested_by_pr=103),
+            self.s3: _verified_item(self.s3, 103),
+        }
+        prefix_ok = select_verified_convergence_prefix(
+            [self.s1, self.s2, self.s3],
+            already_replayed_shas=set(),
+            verified_by_sha=verified_attested,
+            max_commits=10,
+        )
+        self.assertEqual([it["pr_number"] for it in prefix_ok or ()], [101, 102, 103])
+
+    def test_split_atomic_unit_and_attested_pair_trimmed_at_boundary(self) -> None:
+        # s2 and s4 share atomic_unit_id, s3 is unverified -> s2 must be trimmed back so only s1 remains.
+        verified_unit = {
+            self.s1: _verified_item(self.s1, 101, atomic_unit_id="unit:issue:500"),
+            self.s2: _verified_item(self.s2, 102, atomic_unit_id="unit:issue:600"),
+            self.s4: _verified_item(self.s4, 104, atomic_unit_id="unit:issue:600"),
+        }
+        prefix_unit = select_verified_convergence_prefix(
+            [self.s1, self.s2, self.s3, self.s4],
+            already_replayed_shas=set(),
+            verified_by_sha=verified_unit,
+            blocking_shas={self.s3},
+            max_commits=10,
+            expected_units={"unit:issue:600": frozenset({self.s2, self.s4})},
+        )
+        self.assertEqual([it["pr_number"] for it in prefix_unit or ()], [101])
+
+        # s2 is attested by PR 104, s3 is unverified -> s2 is unpaired at boundary -> trimmed to [s1].
+        verified_pair = {
+            self.s1: _verified_item(self.s1, 101),
+            self.s2: _verified_item(self.s2, 102, labels=["release-ejected"], attested_by_pr=104),
+            self.s4: _verified_item(self.s4, 104),
+        }
+        prefix_pair = select_verified_convergence_prefix(
+            [self.s1, self.s2, self.s3, self.s4],
+            already_replayed_shas=set(),
+            verified_by_sha=verified_pair,
+            blocking_shas={self.s3},
+            max_commits=10,
+        )
+        self.assertEqual([it["pr_number"] for it in prefix_pair or ()], [101])
+
+    def test_missing_metadata_blocks_and_over_max_commits_returns_none(self) -> None:
+        bad_meta = {"commit": {"sha": self.s2}, "pr_number": 102}
+        prefix_meta = select_verified_convergence_prefix(
+            [self.s1, self.s2],
+            already_replayed_shas=set(),
+            verified_by_sha={self.s1: _verified_item(self.s1, 101), self.s2: bad_meta},
+            max_commits=10,
+        )
+        self.assertEqual([it["pr_number"] for it in prefix_meta or ()], [101])
+
+        # Exceeding max_commits returns None fail-closed.
+        verified_all = {
+            self.s1: _verified_item(self.s1, 101),
+            self.s2: _verified_item(self.s2, 102),
+            self.s3: _verified_item(self.s3, 103),
+        }
+        self.assertIsNone(
+            select_verified_convergence_prefix(
+                [self.s1, self.s2, self.s3],
+                already_replayed_shas=set(),
+                verified_by_sha=verified_all,
+                max_commits=2,
+            )
+        )
+
+
+class TestCumulativeVerifiedRangeRealGit(unittest.TestCase):
+    def _build_reconciled_conflict_repo(self, root: Path) -> Tuple[Path, str, str, str]:
+        """Create real git repo: main hotfix conflicts with c1, but c2 reconciles cleanly."""
+        repo, base_sha = _init_repo(root)
+        # Release branch off base: c1 edits shared.txt line1, c2 reconciles shared.txt to match main hotfix + feature.
+        _git(repo, "checkout", "-b", "release/2026-12-23", base_sha)
+        c1 = _commit_file(repo, "shared.txt", "line1-rel-v1\nline2\nline3\n", "feat: c1 (#3945)")
+        c2 = _commit_file(repo, "shared.txt", "line1-main-hotfix\nline2\nline3\nfeature-reconciled\n", "fix: reconcile c1 (#4153)")
+
+        # Main receives a hotfix on line1 that conflicts with c1, and already matches c2's line1.
+        _git(repo, "checkout", "main")
+        main_hotfix_sha = _commit_file(repo, "shared.txt", "line1-main-hotfix\nline2\nline3\n", "hotfix: main line1")
+        return repo, main_hotfix_sha, c1, c2
+
+    def test_positive_convergence_after_main_hotfix_and_reconciling_commit(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aimba-cumconv-pos-") as tmp:
+            repo, main_sha, c1, c2 = self._build_reconciled_conflict_repo(Path(tmp))
+            run_git = _make_run_git(repo)
+            items = [_verified_item(c1, 3945), _verified_item(c2, 4153)]
+
+            # Verify linear cherry-pick of c1 onto main_sha fails with cherry_pick_conflict_after_main_hotfix.
+            staging_linear = "release-staging/linear-check"
+            _, lin_replayed, lin_ejected = initialize_staging_branch(
+                staging_linear, main_sha, items, run_git,
+            )
+            self.assertEqual(lin_ejected[0]["reason"], "cherry_pick_conflict_after_main_hotfix")
+            self.assertEqual(lin_ejected[0]["commit"], c1)
+
+            # Now run through _initialize_and_top_up_staging_branch with env var enabled.
+            staging_branch = "release-staging/cumconv"
+            ejected_out: List[Dict[str, Any]] = []
+            eject_calls: List[Any] = []
+            batch_state: Dict[str, Any] = {}
+            stderr_buf = io.StringIO()
+            with mock.patch.dict(os.environ, {CUMULATIVE_CONVERGENCE_ENV_VAR: "50"}):
+                with contextlib.redirect_stderr(stderr_buf):
+                    new_head, replayed, replay_ej = _initialize_and_top_up_staging_branch(
+                        gh=None,
+                        tmpdir=str(repo),
+                        main_sha=main_sha,
+                        today_branch="release/2026-12-23",
+                        staging_branch=staging_branch,
+                        integration_ref="release/2026-12-23",
+                        cut_sha=None,
+                        partial_batch=False,
+                        raw_commit_shas=[c1, c2],
+                        already_replayed_shas=set(),
+                        commit_shas=[c1, c2],
+                        commit_shas_count=2,
+                        verified_integrated=list(items),
+                        unverified_integrated=[],
+                        isolated_unverified=[],
+                        effective_max=30,
+                        isolate_unverified=True,
+                        ejected=ejected_out,
+                        batch_state=batch_state,
+                        run_audit_fn=lambda shas: ([], []),
+                        initialize_staging_branch_fn=initialize_staging_branch,
+                        eject_replay_failures_fn=lambda _gh, ej, _br, **_kw: eject_calls.extend(ej),
+                    )
+
+            self.assertEqual(replay_ej, [])
+            self.assertEqual(eject_calls, [])
+            self.assertEqual(len(replayed), 2)
+            self.assertEqual([r["pr_number"] for r in replayed], [3945, 4153])
+            self.assertTrue(all(r["replayed_sha"] == new_head for r in replayed))
+            self.assertEqual(_git(repo, "rev-parse", staging_branch), new_head)
+            # Single-parent commit on top of main_sha.
+            parents = _git(repo, "rev-list", "--parents", "-n", "1", new_head).split()[1:]
+            self.assertEqual(parents, [main_sha])
+            # Exact reconciled file content.
+            self.assertEqual(
+                _git(repo, "show", f"{new_head}:shared.txt"),
+                "line1-main-hotfix\nline2\nline3\nfeature-reconciled",
+            )
+            # Footers for every commit in prefix_items.
+            commit_msg = _git(repo, "show", "-s", "--format=%B", new_head)
+            self.assertIn(f"(cherry picked from commit {c1})", commit_msg)
+            self.assertIn(f"(cherry picked from commit {c2})", commit_msg)
+            # Structured log emitted.
+            self.assertIn("[release-train] event=cumulative_verified_range_converged count=2", stderr_buf.getvalue())
+            self.assertTrue(batch_state.get("cumulative_verified_range_converged"))
+
+    def test_mid_batch_main_drift_aborts_fail_closed_without_mutating_staging(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aimba-cumconv-drift-") as tmp:
+            repo, main_sha, c1, c2 = self._build_reconciled_conflict_repo(Path(tmp))
+            staging_branch = "release-staging/drift-test"
+            _git(repo, "branch", staging_branch, main_sha)
+            real_run_git = _make_run_git(repo)
+            drifted = False
+
+            def drifting_run_git(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+                nonlocal drifted
+                res = real_run_git(args)
+                # Simulate main advancing right after commit-tree, before checkout -B.
+                if not drifted and "commit-tree" in args and res.returncode == 0:
+                    drifted = True
+                    _git(repo, "checkout", "main")
+                    _commit_file(repo, "drift.txt", "drifted\n", "hotfix: concurrent main push")
+                return res
+
+            result = try_cumulative_verified_range_merge(
+                staging_branch,
+                main_sha,
+                [_verified_item(c1, 3945), _verified_item(c2, 4153)],
+                drifting_run_git,
+                expected_main_sha="refs/heads/main",
+            )
+            self.assertIsNone(result)
+            self.assertTrue(drifted)
+            # staging_branch must remain untouched at original main_sha.
+            self.assertEqual(_git(repo, "rev-parse", staging_branch), main_sha)
+
+    def test_real_merge_tree_conflict_returns_none_and_preserves_linear_ejection(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aimba-cumconv-conflict-") as tmp:
+            repo, base_sha = _init_repo(Path(tmp))
+            _git(repo, "checkout", "-b", "release/2026-12-23", base_sha)
+            c1 = _commit_file(repo, "shared.txt", "line1-rel-incompatible\nline2\nline3\n", "feat: c1 (#5001)")
+            _git(repo, "checkout", "main")
+            main_sha = _commit_file(repo, "shared.txt", "line1-main-incompatible\nline2\nline3\n", "hotfix: main")
+
+            staging_branch = "release-staging/conflict-test"
+            items = [_verified_item(c1, 5001)]
+            ejected_out: List[Dict[str, Any]] = []
+            with mock.patch.dict(os.environ, {CUMULATIVE_CONVERGENCE_ENV_VAR: "50"}):
+                head, replayed, replay_ej = _initialize_and_top_up_staging_branch(
+                    gh=None,
+                    tmpdir=str(repo),
+                    main_sha=main_sha,
+                    today_branch="release/2026-12-23",
+                    staging_branch=staging_branch,
+                    integration_ref="release/2026-12-23",
+                    cut_sha=None,
+                    partial_batch=False,
+                    raw_commit_shas=[c1],
+                    already_replayed_shas=set(),
+                    commit_shas=[c1],
+                    commit_shas_count=1,
+                    verified_integrated=list(items),
+                    unverified_integrated=[],
+                    isolated_unverified=[],
+                    effective_max=30,
+                    isolate_unverified=True,
+                    ejected=ejected_out,
+                    batch_state={},
+                    run_audit_fn=lambda shas: ([], []),
+                    initialize_staging_branch_fn=initialize_staging_branch,
+                    eject_replay_failures_fn=lambda *_a, **_kw: None,
+                )
+            self.assertEqual(head, main_sha)
+            self.assertEqual(replayed, [])
+            self.assertEqual(len(replay_ej), 1)
+            self.assertEqual(replay_ej[0]["reason"], "cherry_pick_conflict_after_main_hotfix")
+            self.assertEqual(replay_ej[0]["commit"], c1)
+
+    def test_rollback_atomicity_resets_staging_branch_to_exact_main_sha(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aimba-cumconv-rollback-") as tmp:
+            repo, main_sha, c1, c2 = self._build_reconciled_conflict_repo(Path(tmp))
+            staging_branch = "release-staging/rollback-test"
+            # Start staging_branch on c1 (a different commit than main_sha) to prove rollback resets to main_sha.
+            _git(repo, "checkout", "-B", staging_branch, c1)
+            real_run_git = _make_run_git(repo)
+            checkout_count = 0
+
+            def failing_checkout_run_git(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+                nonlocal checkout_count
+                if args and args[0] == "checkout":
+                    checkout_count += 1
+                    if checkout_count == 1:
+                        # Perform checkout, then simulate post-checkout error (non-zero returncode).
+                        real_run_git(args)
+                        return subprocess.CompletedProcess(list(args), 1, "", "simulated checkout failure")
+                return real_run_git(args)
+
+            result = try_cumulative_verified_range_merge(
+                staging_branch,
+                main_sha,
+                [_verified_item(c1, 3945), _verified_item(c2, 4153)],
+                failing_checkout_run_git,
+                expected_main_sha=main_sha,
+            )
+            self.assertIsNone(result)
+            self.assertEqual(checkout_count, 2)
+            self.assertEqual(_git(repo, "rev-parse", staging_branch), main_sha)
+            self.assertEqual(_git(repo, "rev-parse", "HEAD"), main_sha)
+
+
+if __name__ == "__main__":
+    unittest.main()
