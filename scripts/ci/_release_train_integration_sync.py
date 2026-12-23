@@ -716,19 +716,27 @@ def _replay_cap_deferred_wave(
     return integration_base_sha, replayed_integrated, wave_cap_deferred
 
 
-def _filter_unhandled_deferred(
-    remaining_items: Sequence[Dict[str, Any]],
+def _handled_replay_shas(
     replayed_integrated: Sequence[Mapping[str, Any]],
     replay_ejections: Sequence[Mapping[str, Any]],
     landed_shas: set[str],
-) -> List[Dict[str, Any]]:
-    handled = {
+) -> set[str]:
+    return {
         _raw_item_sha(it).lower() for it in replayed_integrated if _raw_item_sha(it)
     } | {
         str(e.get("commit") or "").strip().lower() for e in replay_ejections if isinstance(e, Mapping) and e.get("commit")
     } | {
         str(s).strip().lower() for s in landed_shas if s
     }
+
+
+def _filter_unhandled_deferred(
+    remaining_items: Sequence[Dict[str, Any]],
+    replayed_integrated: Sequence[Mapping[str, Any]],
+    replay_ejections: Sequence[Mapping[str, Any]],
+    landed_shas: set[str],
+) -> List[Dict[str, Any]]:
+    handled = _handled_replay_shas(replayed_integrated, replay_ejections, landed_shas)
     return [it for it in remaining_items if _raw_item_sha(it).lower() not in handled]
 
 
@@ -748,13 +756,15 @@ def _finalize_cap_deferred_refill(
     batch_state: Optional[Dict[str, Any]],
     *,
     landed_shas: set[str],
-    replay_cap_deferred: Sequence[str],
+    replay_cap_deferred: List[str],
     had_unscanned_prefix: bool,
     all_pending_scanned: bool,
     rounds_run: int,
     max_rounds: int,
 ) -> None:
-    filtered = _filter_unhandled_deferred(remaining_items, replayed_integrated, replay_ejections, landed_shas)
+    handled = _handled_replay_shas(replayed_integrated, replay_ejections, landed_shas)
+    replay_cap_deferred[:] = [sha for sha in replay_cap_deferred if sha and sha.strip().lower() not in handled]
+    filtered = [it for it in remaining_items if _raw_item_sha(it).lower() not in handled]
     cap_deferred[:] = [sha for it in filtered if (sha := _raw_item_sha(it))]
     if batch_state is not None:
         batch_state["selected_commits"] = len(attempt_verified)
@@ -809,6 +819,7 @@ def refill_cap_deferred_window(
         resolve_replay_max,
         rollback_unpaired_replayed_commits,
     )
+    from _release_train_batch_floor import count_net_effective_issues
     from _release_train_issue_bundle import collect_expected_atomic_units
 
     max_rounds = resolve_max_cap_deferred_refill_rounds()
@@ -834,7 +845,11 @@ def refill_cap_deferred_window(
         )
         if not next_window:
             break
-        wave_replay_max = min(resolve_replay_max(next_window, effective_max), max(0, hard_cap - len(replayed_integrated)))
+        remaining_quota = max(0, effective_max - count_net_effective_issues(replayed_integrated))
+        wave_replay_max = min(
+            resolve_replay_max(next_window, remaining_quota),
+            max(0, hard_cap - len(replayed_integrated)),
+        )
         if wave_replay_max <= 0:
             remaining_items = [*next_window, *remaining_items]
             break
@@ -848,6 +863,7 @@ def refill_cap_deferred_window(
             initialize_staging_branch_fn=initialize_staging_branch_fn, run_git=run_git,
             init_kwargs=init_kwargs, tail_supersedes_provider=tail_supersedes_provider,
         )
+        _merge_wave_cap_deferred(replay_cap_deferred, wave_cap_deferred)
         if replayed_integrated:
             rb_kwargs: Dict[str, Any] = {**init_kwargs, "integration_ref": None, "has_unverified": True}
             if "max_replayed" in rb_kwargs:
@@ -858,7 +874,7 @@ def refill_cap_deferred_window(
                 expected_units=expected_units, landed_shas=landed_shas if "landed_shas_out" in init_kwargs else None,
                 original_verified=attempt_verified,
             )
-        if _merge_wave_cap_deferred(replay_cap_deferred, wave_cap_deferred) or not remaining_items:
+        if replay_cap_deferred or not remaining_items:
             break
     if rounds_run > 0 or len(remaining_items) < len(cap_deferred_items):
         _finalize_cap_deferred_refill(
