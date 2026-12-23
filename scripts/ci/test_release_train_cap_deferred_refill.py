@@ -22,7 +22,11 @@ from scripts.ci._release_train_integration_sync import (
     MAX_CAP_DEFERRED_REFILL_ROUNDS_ENV_VAR,
     resolve_max_cap_deferred_refill_rounds,
 )
-from scripts.ci.release_train_selection_replay import _initialize_and_top_up_staging_branch
+from scripts.ci.release_train_selection_replay import (
+    _audit_with_isolation_slot_budget,
+    _initialize_and_top_up_staging_branch,
+    _top_up_replayed_slots,
+)
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -346,6 +350,119 @@ class TestCapDeferredWindowRefill(unittest.TestCase):
             self.assertEqual(replayed_zero, [])
             self.assertEqual(batch_state_zero.get("cap_deferred_commits"), bad_shas[1:])
             self.assertEqual({e["commit"] for e in replay_ej_zero}, {bad_shas[0]})
+
+    def test_e_isolation_slot_budget_scans_by_distinct_effective_issues_bounded_by_hard_cap(self) -> None:
+        """(e) _audit_with_isolation_slot_budget counts distinct effective Issues, bounded by hard_max_commits."""
+        with tempfile.TemporaryDirectory(prefix="art-iso-issue-") as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base = _commit(repo, {"base.txt": "0\n"}, "base")
+            _ok(repo, "checkout", "-b", "release/2026-12-24", base)
+            # 6 commits across 3 distinct Issues (2 commits per Issue)
+            shas = [
+                _commit(repo, {f"f{i}.txt": f"{i}\n"}, f"feat: c{i} (#{500 + i})")
+                for i in range(6)
+            ]
+            _ok(repo, "checkout", "main")
+
+            items_by_sha = {
+                shas[i]: _verified_item(shas[i], 500 + i, issues=[9000 + (i // 2)])
+                for i in range(6)
+            }
+
+            class _GitGH:
+                def _run(self, cmd, cwd=None):
+                    proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=False)
+                    return proc.stdout
+
+            def _run_audit(batch_shas, **_kw):
+                return [items_by_sha[s] for s in batch_shas if s in items_by_sha], []
+
+            # With effective_max=3, initial slice has 3 commits (only 2 Issues: 9000 x2, 9001 x1).
+            # Scan must continue past 3 commits until 3 distinct Issues (shas[:5]) are verified!
+            batch_state: Dict[str, Any] = {}
+            commit_shas, partial, _cut, verified, unverified = _audit_with_isolation_slot_budget(
+                _GitGH(), str(repo), base, shas, set(),
+                effective_max=3, bridge_expanded=False, isolate_unverified=True,
+                get_subject=lambda _s: "", get_pr_meta=lambda _n: None,
+                resolve_pr_num=lambda _s: None, is_bridge=lambda _s: False,
+                batch_state=batch_state, run_audit_fn=_run_audit,
+            )
+            self.assertEqual(unverified, [])
+            self.assertEqual(len(verified), 5)
+            self.assertEqual(commit_shas, shas[:5])
+            self.assertTrue(partial)
+
+            # Bounded by AIMBA_HARD_MAX_COMMITS_PER_BATCH=4: stops at 4 commits even though only 2 Issues verified.
+            batch_state_cap: Dict[str, Any] = {}
+            with mock.patch.dict(os.environ, {"AIMBA_HARD_MAX_COMMITS_PER_BATCH": "4"}, clear=False):
+                commit_shas_cap, _p2, _c2, verified_cap, _u2 = _audit_with_isolation_slot_budget(
+                    _GitGH(), str(repo), base, shas, set(),
+                    effective_max=3, bridge_expanded=False, isolate_unverified=True,
+                    get_subject=lambda _s: "", get_pr_meta=lambda _n: None,
+                    resolve_pr_num=lambda _s: None, is_bridge=lambda _s: False,
+                    batch_state=batch_state_cap, run_audit_fn=_run_audit,
+                )
+            self.assertEqual(len(verified_cap), 4)
+            self.assertEqual(commit_shas_cap, shas[:4])
+
+    def test_f_top_up_replayed_slots_counts_by_distinct_effective_issues_bounded_by_hard_cap(self) -> None:
+        """(f) _top_up_replayed_slots counts replayed quota by distinct Issues (not raw commits)."""
+        with tempfile.TemporaryDirectory(prefix="art-topup-issue-") as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base = _commit(repo, {"base.txt": "0\n"}, "base")
+            _ok(repo, "checkout", "-b", "release/2026-12-24", base)
+            c1 = _commit(repo, {"c1.txt": "1\n"}, "feat: issue 9500 part 1 (#601)")
+            c2 = _commit(repo, {"c2.txt": "2\n"}, "feat: issue 9500 part 2 (#602)")
+            c3 = _commit(repo, {"c3.txt": "3\n"}, "feat: issue 9501 part 1 (#603)")
+            c4 = _commit(repo, {"c4.txt": "4\n"}, "feat: issue 9501 part 2 (#604)")
+            c5 = _commit(repo, {"c5.txt": "5\n"}, "feat: issue 9502 (#605)")
+            _ok(repo, "checkout", "-b", "staging/topup", base)
+            _ok(repo, "cherry-pick", c1, c2)
+
+            # Already replayed: 2 commits (c1, c2) for 1 Issue (#9500). With effective_max=2,
+            # 1 Issue slot remains, so _top_up_replayed_slots must pull in Issue #9501 (c3)
+            # instead of stopping early because len(replayed)==2 >= effective_max(2).
+            replayed = [
+                _verified_item(c1, 601, issues=[9500]),
+                _verified_item(c2, 602, issues=[9500]),
+            ]
+            items_by_sha = {
+                c3: _verified_item(c3, 603, issues=[9501]),
+                c4: _verified_item(c4, 604, issues=[9501]),
+                c5: _verified_item(c5, 605, issues=[9502]),
+            }
+            batch_state: Dict[str, Any] = {}
+            replay_ejections: List[Dict[str, Any]] = []
+            new_head = _top_up_replayed_slots(
+                object(), str(repo), [c1, c2, c3, c4, c5], set(), 2,
+                replayed, replay_ejections,
+                effective_max=2, convergence_ref="refs/heads/release/2026-12-24",
+                run_audit_fn=lambda shas, **_kw: ([items_by_sha[s] for s in shas if s in items_by_sha], []),
+                run_git=lambda args: _git(repo, *args),
+                batch_state=batch_state,
+            )
+            self.assertIsNotNone(new_head)
+            self.assertEqual([it["pr_number"] for it in replayed], [601, 602, 603])
+            self.assertEqual(replay_ejections, [])
+
+            # Respect hard_max_commits: if hard_cap == 2, top-up does not add commits beyond 2.
+            replayed_capped = [
+                _verified_item(c1, 601, issues=[9500]),
+                _verified_item(c2, 602, issues=[9500]),
+            ]
+            with mock.patch.dict(os.environ, {"AIMBA_HARD_MAX_COMMITS_PER_BATCH": "2"}, clear=False):
+                capped_head = _top_up_replayed_slots(
+                    object(), str(repo), [c1, c2, c3, c4, c5], set(), 2,
+                    replayed_capped, [],
+                    effective_max=2, convergence_ref="refs/heads/release/2026-12-24",
+                    run_audit_fn=lambda shas, **_kw: ([items_by_sha[s] for s in shas if s in items_by_sha], []),
+                    run_git=lambda args: _git(repo, *args),
+                    batch_state={},
+                )
+            self.assertIsNone(capped_head)
+            self.assertEqual(len(replayed_capped), 2)
 
 
 if __name__ == "__main__":

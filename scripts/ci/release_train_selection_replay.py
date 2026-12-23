@@ -21,6 +21,7 @@ try:
     from scripts.ci._release_train_attested_replay import (
         _can_bridge_already_replayed_commits,
         _invoke_run_audit_with_tail,
+        _resolve_hard_max_commits,
         build_tail_supersedes_provider,
         filter_remaining_isolated,
         prepare_staging_attested_batch,
@@ -37,6 +38,7 @@ except ImportError:  # pragma: no cover
     from _release_train_attested_replay import (  # type: ignore[no-redef]
         _can_bridge_already_replayed_commits,
         _invoke_run_audit_with_tail,
+        _resolve_hard_max_commits,
         build_tail_supersedes_provider,
         filter_remaining_isolated,
         prepare_staging_attested_batch,
@@ -51,12 +53,20 @@ except ImportError:  # pragma: no cover
 
 try:
     from scripts.ci._release_train_integrated_conflict_guard import invoke_eject_replay_failures
-    from scripts.ci._release_train_integration_sync import _resolve_partial_batch_convergence_ref, _update_top_up_batch_state, bind_staging_init_kwargs, merge_replay_cap_deferred, refill_cap_deferred_window
+    from scripts.ci._release_train_batch_floor import (
+        build_top_up_rollback_kwargs, compute_top_up_slot_budget, count_net_effective_issues,
+        eval_isolation_scan_start, resolve_quota_hard_cap, should_run_post_replay_top_up,
+    )
+    from scripts.ci._release_train_integration_sync import _build_replayed_candidate_prs, _extract_rollup_checks, _resolve_partial_batch_convergence_ref, _update_top_up_batch_state, bind_staging_init_kwargs, merge_replay_cap_deferred, refill_cap_deferred_window
     from scripts.ci._release_train_git_probes import run_replay_git
     from scripts.ci._release_train_tree_prefix_skip import _compute_verbatim_patch_id, _find_tree_equivalent_squash_prefix_shas
 except ImportError:  # pragma: no cover
     from _release_train_integrated_conflict_guard import invoke_eject_replay_failures  # type: ignore[no-redef]
-    from _release_train_integration_sync import _resolve_partial_batch_convergence_ref, _update_top_up_batch_state, bind_staging_init_kwargs, merge_replay_cap_deferred, refill_cap_deferred_window  # type: ignore[no-redef]
+    from _release_train_batch_floor import (  # type: ignore[no-redef]
+        build_top_up_rollback_kwargs, compute_top_up_slot_budget, count_net_effective_issues,
+        eval_isolation_scan_start, resolve_quota_hard_cap, should_run_post_replay_top_up,
+    )
+    from _release_train_integration_sync import _build_replayed_candidate_prs, _extract_rollup_checks, _resolve_partial_batch_convergence_ref, _update_top_up_batch_state, bind_staging_init_kwargs, merge_replay_cap_deferred, refill_cap_deferred_window  # type: ignore[no-redef]
     from _release_train_git_probes import run_replay_git  # type: ignore[no-redef]
     from _release_train_tree_prefix_skip import _compute_verbatim_patch_id, _find_tree_equivalent_squash_prefix_shas  # type: ignore[no-redef]
 try:
@@ -476,55 +486,6 @@ def _resolve_unverified_isolation(
     return kept_verified, isolated_unverified, is_partial
 
 
-def _extract_rollup_checks(status_rollup: Sequence[Dict[str, Any]]) -> Dict[str, str]:
-    """Extract lowercase check-conclusion mapping from statusCheckRollup entries."""
-    checks: Dict[str, str] = {}
-    for entry in status_rollup:
-        check_name = str(entry.get("name") or entry.get("context") or "")
-        if check_name:
-            checks[check_name] = str(entry.get("conclusion") or entry.get("state") or "").lower()
-    return checks
-
-
-def _build_replayed_candidate_prs(
-    replayed_integrated: Sequence[Dict[str, Any]],
-    today_branch: str,
-    integrated_commit_shas_out: Optional[Dict[int, str]],
-    candidate_cls: Any,
-    *,
-    repo_name: str = "",
-) -> List[Any]:
-    """Convert replayed integration records to CandidatePRs and populate commit SHA mapping."""
-    integrated_prs: List[Any] = []
-    for item in replayed_integrated:
-        meta = item.get("pr_meta")
-        if not isinstance(meta, dict) or not meta.get("number"):
-            continue
-        pr_num = int(meta["number"])
-        commit_sha = str(item.get("replayed_sha") or (item.get("commit") or {}).get("sha") or "").strip()
-        if commit_sha and integrated_commit_shas_out is not None:
-            integrated_commit_shas_out[pr_num] = commit_sha
-        cand = candidate_cls(
-            number=pr_num,
-            title=str(meta.get("title") or ""),
-            head_sha=str(meta.get("headRefOid") or ""),
-            created_at=str(meta.get("createdAt") or ""),
-            is_draft=False,
-            labels=[str(label.get("name") or "") for label in (meta.get("labels") or [])],
-            checks=_extract_rollup_checks(meta.get("statusCheckRollup") or []),
-            comments=extract_pr_comment_bodies(meta),
-            base_branch=today_branch,
-            body=str(meta.get("body") or ""),
-            closing_issues=_parse_closing_issue_refs(meta.get("closingIssuesReferences"), repo_name),
-        )
-        if is_positive_int(item.get("attested_by_pr")):
-            cand.attested_by_pr = int(item["attested_by_pr"])
-        if (uid := str(item.get("atomic_unit_id") or "").strip()):
-            cand.atomic_unit_id = uid
-        integrated_prs.append(cand)
-    return integrated_prs
-
-
 def _audit_with_isolation_slot_budget(
     gh: Any,
     tmpdir: str,
@@ -559,9 +520,10 @@ def _audit_with_isolation_slot_budget(
     verified, unverified = _invoke_run_audit_with_tail(
         run_audit_fn, commit_shas, pending_auditable[len(commit_shas):] if partial_batch else (),
     )
-    skipped_in_audit = len(verified) + len(unverified) < len(commit_shas)
-    only_excluded = bool(unverified) and all(isinstance(u, dict) and (u.get("structural_skip") or u.get("blocked_attestor")) for u in unverified)
-    do_scan = partial_batch and effective_max > 0 and len(verified) < effective_max and ((isolate_unverified and unverified) or skipped_in_audit or only_excluded)
+    verified_quota, hard_cap, do_scan = eval_isolation_scan_start(
+        verified, unverified, commit_shas,
+        partial_batch=partial_batch, effective_max=effective_max, isolate_unverified=isolate_unverified,
+    )
     if do_scan:
         cursor = len(commit_shas)
         default_scan_cap = max(effective_max * 20, 600)
@@ -569,8 +531,8 @@ def _audit_with_isolation_slot_budget(
         parsed_cap = int(raw_scan_cap) if re.fullmatch(r"[0-9]+", raw_scan_cap) and int(raw_scan_cap) > 0 else default_scan_cap
         scan_cap = max(effective_max, min(5000, parsed_cap))
         max_scan = min(len(pending_auditable), scan_cap)
-        while cursor < max_scan and len(verified) < effective_max:
-            need = effective_max - len(verified)
+        while cursor < max_scan and verified_quota < effective_max and len(verified) < hard_cap:
+            need = min(effective_max - verified_quota, hard_cap - len(verified))
             next_end = min(max_scan, cursor + need)
             expanded = pending_auditable[:next_end]
             if len(expanded) <= cursor:
@@ -580,6 +542,7 @@ def _audit_with_isolation_slot_budget(
                 run_audit_fn, commit_shas, pending_auditable[len(commit_shas):],
             )
             cursor = len(commit_shas)
+            verified_quota = count_net_effective_issues(verified)
             if not isolate_unverified and not all(isinstance(u, dict) and (u.get("structural_skip") or u.get("blocked_attestor")) for u in unverified):
                 break
 
@@ -738,9 +701,12 @@ def _top_up_replayed_slots(
     cursor = initial_cursor
     added_any, isolated_any = False, False
     deferred_any = bool((batch_state or {}).get("deferred_issue_bundle_commits") or (batch_state or {}).get("deferred_attested_commits"))
-    while cursor < len(pending) and len(replayed) < effective_max:
-        need = effective_max - len(replayed)
-        next_end = min(len(pending), cursor + need)
+    hard_cap = resolve_quota_hard_cap(effective_max)
+    while cursor < len(pending):
+        need, rem_commits, seen_replayed_issues = compute_top_up_slot_budget(replayed, effective_max=effective_max, hard_cap=hard_cap)
+        if need <= 0 or rem_commits <= 0:
+            break
+        next_end = min(len(pending), cursor + min(need, rem_commits))
         raw_chunk = pending[cursor:next_end]
         if not raw_chunk:
             break
@@ -769,6 +735,7 @@ def _top_up_replayed_slots(
             kept_more, deferred_more = partition_top_up_atomic_units(
                 more_verified, [*more_unverified, *blocking_pool, *prior_ej], pending[cursor:],
                 need=need, repo_name=repo_name, resolve_pr_num=resolve_pr_num, get_pr_meta=get_pr_meta,
+                max_commits=rem_commits, seen_issue_ids=seen_replayed_issues,
             )
             if deferred_more:
                 deferred_any = True
@@ -793,7 +760,8 @@ def _top_up_replayed_slots(
         if more_verified:
             chunk_landed: set[str] = set()
             more_replayed, more_ejected = replay_verified_commits(
-                more_verified, run_git, convergence_ref=convergence_ref, max_replayed=need,
+                more_verified, run_git, convergence_ref=convergence_ref,
+                max_replayed=min(max(need, len(more_verified)), rem_commits),
                 landed_shas_out=chunk_landed,
             )
             if landed_shas is not None:
@@ -811,9 +779,12 @@ def _top_up_replayed_slots(
             and main_sha
             and initialize_staging_branch_fn is not None
         ):
+            rb_kwargs = build_top_up_rollback_kwargs(
+                init_kwargs, effective_max=effective_max, batch_verified=batch_verified, replayed=replayed, hard_cap=hard_cap,
+            )
             rolled_base, rolled_replayed, _ = rollback_unpaired_replayed_commits(
                 staging_branch, main_sha, "", replayed, replay_ejections,
-                initialize_staging_branch_fn, run_git, init_kwargs or {},
+                initialize_staging_branch_fn, run_git, rb_kwargs,
                 expected_units=expected_units, landed_shas=landed_shas,
                 original_verified=batch_verified,
             )
@@ -861,7 +832,7 @@ def _initialize_and_top_up_staging_branch(
     )
     remaining_isolated = filter_remaining_isolated(isolated_unverified, prepared_before_truncation)
     remaining_unverified = filter_remaining_isolated(unverified_integrated, prepared_before_truncation)
-    # Truncate atomic units before replay (issue-unit quota; attested pairs by commit count).
+    # Truncate atomic units before replay (distinct-Issue quota; single-slot attested pairs).
     verified_integrated, cap_deferred = truncate_prepared_batch(prepared_before_truncation, effective_max)
     cap_deferred_sha_set = {sha.strip().lower() for sha in cap_deferred if sha}
     cap_deferred_items = [it for it in prepared_before_truncation if str(((it.get("commit") or {}).get("sha")) or "").strip().lower() in cap_deferred_sha_set]
@@ -960,8 +931,12 @@ def _initialize_and_top_up_staging_branch(
         partial_batch, aligned_cut_ref = True, None
     has_deferred_units = bool((batch_state or {}).get("deferred_issue_bundle_commits"))
     pending_cnt = sum(1 for s in raw_commit_shas if s not in already_replayed_shas and not (is_bridge is not None and is_bridge(s)))
-    has_slot_shortfall = commit_shas_count < pending_cnt and (len(replayed_integrated) < len(verified_integrated) or (isolate_unverified and len(replayed_integrated) < effective_max))
-    if effective_max > 0 and (replay_ejections or has_deferred_units or has_slot_shortfall) and len(replayed_integrated) < effective_max and not cap_deferred:
+    if should_run_post_replay_top_up(
+        replayed_integrated, verified_integrated,
+        effective_max=effective_max, replay_ejections=replay_ejections, has_deferred_units=has_deferred_units,
+        commit_shas_count=commit_shas_count, pending_cnt=pending_cnt,
+        isolate_unverified=isolate_unverified, cap_deferred=cap_deferred,
+    ):
         if "convergence_ref" in init_kwargs:
             init_kwargs["convergence_ref"] = integration_ref
         new_head = _top_up_replayed_slots(

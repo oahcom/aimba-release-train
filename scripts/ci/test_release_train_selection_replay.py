@@ -642,30 +642,31 @@ class AuditAndReplayIntegrationBranchBareGitTest(unittest.TestCase):
             return initialize_staging_branch(staging_branch, main_sha, verified, run_git, **kwargs)
 
         batch_state: Dict[str, Any] = {}
-        base_sha, replayed, replay_ejections = _initialize_and_top_up_staging_branch(
-            _LocalGitGH(self.harness.work, {}),
-            str(self.harness.work),
-            self.harness.main_sha,
-            self.harness.today,
-            "release-staging/tail-pull-in",
-            f"refs/heads/{self.harness.today}",
-            cut_sha=c1,
-            partial_batch=True,
-            raw_commit_shas=[c1, c2],
-            already_replayed_shas=set(),
-            commit_shas=[c1],
-            commit_shas_count=1,
-            verified_integrated=[item_c1],
-            unverified_integrated=[],
-            isolated_unverified=[],
-            effective_max=1,
-            isolate_unverified=False,
-            ejected=[],
-            batch_state=batch_state,
-            run_audit_fn=lambda shas: ([item_c2] if c2 in shas else [], []),
-            initialize_staging_branch_fn=_wrap_init,
-            eject_replay_failures_fn=lambda *_a, **_kw: None,
-        )
+        with mock.patch.dict("os.environ", {"AIMBA_HARD_MAX_COMMITS_PER_BATCH": "1"}, clear=False):
+            base_sha, replayed, replay_ejections = _initialize_and_top_up_staging_branch(
+                _LocalGitGH(self.harness.work, {}),
+                str(self.harness.work),
+                self.harness.main_sha,
+                self.harness.today,
+                "release-staging/tail-pull-in",
+                f"refs/heads/{self.harness.today}",
+                cut_sha=c1,
+                partial_batch=True,
+                raw_commit_shas=[c1, c2],
+                already_replayed_shas=set(),
+                commit_shas=[c1],
+                commit_shas_count=1,
+                verified_integrated=[item_c1],
+                unverified_integrated=[],
+                isolated_unverified=[],
+                effective_max=1,
+                isolate_unverified=False,
+                ejected=[],
+                batch_state=batch_state,
+                run_audit_fn=lambda shas: ([item_c2] if c2 in shas else [], []),
+                initialize_staging_branch_fn=_wrap_init,
+                eject_replay_failures_fn=lambda *_a, **_kw: None,
+            )
         # max_commits=1 is a hard cap on replayed commits. The (A, B) pair needs two commits
         # (#911 + its tail attestor #912), so it cannot fit and the batch fails closed: nothing
         # is replayed, neither commit reaches staging, and the pair is recorded as cap-deferred.
