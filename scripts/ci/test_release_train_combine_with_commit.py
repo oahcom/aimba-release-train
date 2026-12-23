@@ -562,6 +562,29 @@ class TestSupersedesCutoffAnd4432Guard(unittest.TestCase):
         self.assertTrue(_comb.has_combine_with_commit_marker(sneaky_comb))
         self.assertEqual(_comb.parse_combine_with_commit_refs(sneaky_comb), frozenset({sha}))
 
+    def test_combine_commit_preserves_attestation_and_supersedes_markers(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-comb-markers-") as td:
+            work, _ = _init_repo(Path(td))
+            _git_ok(work, "checkout", "-b", "release/2026-12-21")
+            ref_sha = "c" * 40
+            (work / "m.txt").write_text("a\n", encoding="utf-8")
+            _git_ok(work, "add", "m.txt")
+            _git_ok(work, "commit", "-m", f"feat: A\n\n<!-- aimba-retroactive-attestation: {ref_sha} -->\n")
+            sha_a = _git_ok(work, "rev-parse", "HEAD")
+            (work / "m.txt").write_text("b\n", encoding="utf-8")
+            _git_ok(work, "add", "m.txt")
+            _git_ok(work, "commit", "-m", f"fix: B\n\nAimba-Supersedes-Commit: {ref_sha}\n")
+            sha_b = _git_ok(work, "rev-parse", "HEAD")
+            _git_ok(work, "checkout", "main")
+            item_a = _make_item(sha_a, 951, created_at=PRE_CUTOFF_TS)
+            item_b = _make_item(sha_b, 952, combine_with=[sha_a], created_at=POST_CUTOFF_TS)
+            replayed, ejected = replay_verified_commits([item_a, item_b], lambda args: _git(work, *args))
+            self.assertEqual(ejected, [])
+            self.assertEqual(len(replayed), 2)
+            msg = _git_ok(work, "show", "-s", "--format=%B", "HEAD")
+            self.assertIn(f"<!-- aimba-retroactive-attestation: {ref_sha} -->", msg)
+            self.assertIn(f"Aimba-Supersedes-Commit: {ref_sha}", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

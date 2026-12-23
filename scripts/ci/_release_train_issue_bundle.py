@@ -454,6 +454,17 @@ def _strip_markdown_code(text: str) -> str:
     return _UNCLOSED_INLINE_CODE_RE.sub(" ", _INLINE_CODE_RE.sub(" ", "\n".join(kept)))
 
 
+def _append_body_markers(body: str, seen: set[str], markers: List[str], *, include_combine: bool = False) -> None:
+    code_stripped, prose = _strip_markdown_code(body), _strip_markdown_non_prose(body)
+    pats = ((_ATTESTATION_MARKER_RE, code_stripped), (_SUPERSEDES_HTML_RE, code_stripped), (_SUPERSEDES_TRAILER_RE, prose))
+    if include_combine:
+        pats += ((_COMBINE_HTML_RE, code_stripped), (_COMBINE_TRAILER_RE, prose))
+    for pat, source in pats:
+        for match in pat.findall(source):
+            if (text := match.strip()) and text not in seen:
+                seen.add(text)
+                markers.append(text)
+
 def collect_squash_preserved_markers(repo_dir: str, base_sha: str, head_sha: str) -> List[str]:
     """Collect attestation and supersedes governance markers across base_sha..head_sha (Fail-Closed)."""
     rev = subprocess.run(
@@ -461,18 +472,12 @@ def collect_squash_preserved_markers(repo_dir: str, base_sha: str, head_sha: str
         cwd=repo_dir, capture_output=True, text=True, check=False, timeout=60,
     )
     if rev.returncode != 0:
-        detail = (rev.stderr or rev.stdout or "").strip()
-        raise RuntimeError(f"Fail-Closed: git rev-list failed for {base_sha[:12]}..{head_sha[:12]}: {detail}")
-    markers: List[str] = []
-    seen: set[str] = set()
+        raise RuntimeError(f"Fail-Closed: git rev-list failed for {base_sha[:12]}..{head_sha[:12]}: {(rev.stderr or rev.stdout or '').strip()}")
+    markers, seen = [], set()
     for sha in (ln.strip() for ln in rev.stdout.splitlines() if ln.strip()):
-        show = subprocess.run(
-            ["git", "show", "-s", "--format=%B", sha],
-            cwd=repo_dir, capture_output=True, text=True, check=False, timeout=60,
-        )
+        show = subprocess.run(["git", "show", "-s", "--format=%B", sha], cwd=repo_dir, capture_output=True, text=True, check=False, timeout=60)
         if show.returncode != 0:
-            detail = (show.stderr or show.stdout or "").strip()
-            raise RuntimeError(f"Fail-Closed: git show failed for {sha[:12]}: {detail}")
+            raise RuntimeError(f"Fail-Closed: git show failed for {sha[:12]}: {(show.stderr or show.stdout or '').strip()}")
         body = show.stdout or ""
         code_stripped = _strip_markdown_code(body)
         if _ATTESTATION_OPEN_RE.search(_ATTESTATION_MARKER_RE.sub(" ", code_stripped)):
@@ -481,19 +486,17 @@ def collect_squash_preserved_markers(repo_dir: str, base_sha: str, head_sha: str
             raise RuntimeError(f"Fail-Closed: unclosed aimba-supersedes-commit marker in commit {sha[:12]}")
         if _COMBINE_HTML_OPEN_RE.search(_COMBINE_HTML_RE.sub(" ", code_stripped)):
             raise RuntimeError(f"Fail-Closed: unclosed aimba-combine-with-commit marker in commit {sha[:12]}")
-        prose = _strip_markdown_non_prose(body)
-        for pat, source in (
-            (_ATTESTATION_MARKER_RE, code_stripped),
-            (_SUPERSEDES_HTML_RE, code_stripped),
-            (_SUPERSEDES_TRAILER_RE, prose),
-            (_COMBINE_HTML_RE, code_stripped),
-            (_COMBINE_TRAILER_RE, prose),
-        ):
-            for match in pat.findall(source):
-                text = match.strip()
-                if text and text not in seen:
-                    seen.add(text)
-                    markers.append(text)
+        _append_body_markers(body, seen, markers, include_combine=True)
+    return markers
+
+
+def extract_preserved_markers_from_commits(commit_shas: Sequence[str], run_git: Callable[[Sequence[str]], Any]) -> List[str]:
+    """Extract attestation and supersedes markers from folded commit messages."""
+    markers, seen = [], set()
+    for sha in commit_shas:
+        if sha and getattr(show := run_git(["show", "-s", "--format=%B", sha]), "returncode", 1) == 0:
+            if body := str(getattr(show, "stdout", "") or ""):
+                _append_body_markers(body, seen, markers)
     return markers
 
 
@@ -502,49 +505,6 @@ def _extract_bundle_issue_set(item: Mapping[str, Any]) -> frozenset[int]:
     if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
         return frozenset()
     return frozenset(int(n) for n in raw if is_positive_int(n))
-
-
-def find_same_issue_bundle_reconciler(
-    current_item: Mapping[str, Any],
-    unmerged_files: Collection[str],
-    later_items: Sequence[Mapping[str, Any]],
-    run_git: Callable[[Sequence[str]], Any],
-    *,
-    has_verified_evidence_fn: Callable[[Mapping[str, Any], str], bool],
-    changed_files_fn: Callable[[str, Callable[[Sequence[str]], Any]], set[str]],
-) -> Optional[Mapping[str, Any]]:
-    """Return a later verified same-Issue-Bundle PR commit that covers all conflicting paths (Fail-Closed)."""
-    if not isinstance(current_item, Mapping) or not unmerged_files or not later_items:
-        return None
-    a_sha = _item_sha(current_item)
-    a_unit_id = str(current_item.get("atomic_unit_id") or "").strip()
-    a_bundle_id = str(current_item.get("issue_bundle_id") or "").strip()
-    a_issues = _extract_bundle_issue_set(current_item)
-    if not (a_sha and a_unit_id.startswith("unit:issue:") and a_bundle_id.startswith("issue:") and a_issues and _has_verified_pr_body_digest(current_item, a_sha)):
-        return None
-    conflict_paths = {str(p).strip() for p in unmerged_files if str(p or "").strip()}
-    if not conflict_paths:
-        return None
-    for later in later_items:
-        if not isinstance(later, Mapping):
-            continue
-        b_sha = _item_sha(later)
-        if not b_sha or b_sha == a_sha or not is_positive_int(later.get("pr_number")):
-            continue
-        if (
-            str(later.get("atomic_unit_id") or "").strip() != a_unit_id
-            or str(later.get("issue_bundle_id") or "").strip() != a_bundle_id
-            or not (a_issues & _extract_bundle_issue_set(later))
-        ):
-            continue
-        if not has_verified_evidence_fn(later, b_sha):
-            continue
-        if not _has_verified_pr_body_digest(later, b_sha):
-            continue
-        if conflict_paths.issubset(changed_files_fn(b_sha, run_git)):
-            return later
-    return None
-
 
 def _has_verified_pr_body_digest(item: Mapping[str, Any], item_sha: str) -> bool:
     """Verify pr_meta.body matches review_evidence.verified_pr_body_sha256 bound to item_sha."""
@@ -633,13 +593,13 @@ def _build_combined_bundle_tree(
     cur_tree = _first_tree_oid(cur_tree_proc)
     if not cur_tree:
         return None
-    prev_sha = first_sha
+    prev_sha: Optional[str] = first_sha
     for msha in member_shas:
         mparent_proc = run_git(["rev-parse", "--verify", f"{msha}^1"])
         mparent = _first_tree_oid(mparent_proc)
         if not mparent:
             return None
-        if mparent.lower() == prev_sha.lower():
+        if prev_sha is not None and mparent.lower() == prev_sha.lower():
             # Strictly consecutive commit: its tree already equals previous + msha.
             mtree = _first_tree_oid(run_git(["rev-parse", "--verify", f"{msha}^{{tree}}"]))
             if not mtree:
@@ -656,7 +616,7 @@ def _build_combined_bundle_tree(
         if not merged_tree:
             return None
         cur_tree = merged_tree
-        prev_sha = msha
+        prev_sha = None
     return cur_tree
 
 
@@ -700,9 +660,12 @@ def try_combine_same_issue_bundle_replay(
         return None
     unit_id = str(current_item.get("atomic_unit_id") or "")
     all_items = [current_item, *members]
+    all_shas = [_item_sha(it) for it in all_items]
+    preserved = extract_preserved_markers_from_commits(all_shas, run_git)
     pr_list = ", ".join(f"#{it.get('pr_number')}" for it in all_items if is_positive_int(it.get("pr_number")))
-    sha_lines = "\n".join(f"(cherry picked from commit {_item_sha(it)})" for it in all_items)
-    msg = f"feat(bundle): combine {unit_id} net diff ({pr_list})\n\n{sha_lines}\n"
+    sha_lines = "\n".join(f"(cherry picked from commit {sha})" for sha in all_shas)
+    marker_block = ("\n".join(preserved) + "\n") if preserved else ""
+    msg = f"feat(bundle): combine {unit_id} net diff ({pr_list})\n\n{marker_block}{sha_lines}\n"
     new_commit = _first_tree_oid(
         run_git([
             "-c", "user.name=aimba-release-train",

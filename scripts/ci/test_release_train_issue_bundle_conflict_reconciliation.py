@@ -14,9 +14,10 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 from _release_train_issue_bundle import (
+    _build_combined_bundle_tree,
+    _same_issue_bundle_members,
     build_unified_atomic_units,
     collect_expected_atomic_units,
-    find_same_issue_bundle_reconciler,
 )
 from release_train_convergence import enforce_replayed_pair_atomicity
 from release_train_git_utils import (
@@ -364,7 +365,7 @@ class TestIssueBundleConflictReconciliation(unittest.TestCase):
             self.assertFalse((work / "from_a.txt").exists())
 
     def test_self_match_and_malformed_bundle_ids_rejected(self) -> None:
-        """Negative: find_same_issue_bundle_reconciler rejects self-match and malformed bundle IDs."""
+        """Negative: _same_issue_bundle_members rejects self-match and malformed bundle IDs."""
         sha_a = "a" * 40
         sha_b = "b" * 40
         base_a: Dict[str, Any] = {
@@ -382,13 +383,8 @@ class TestIssueBundleConflictReconciliation(unittest.TestCase):
             "issue_bundle_issues": [900],
         }
         always_ok = lambda _item, _sha: True
-        all_files = lambda _sha, _run_git: {"shared.txt"}
-        noop_git = lambda _args: subprocess.CompletedProcess([], 0, "", "")
 
-        self.assertIsNone(find_same_issue_bundle_reconciler(
-            base_a, {"shared.txt"}, [base_a], noop_git,
-            has_verified_evidence_fn=always_ok, changed_files_fn=all_files,
-        ))
+        self.assertEqual(_same_issue_bundle_members(base_a, [base_a], always_ok), [])
         for bad_patch in (
             {"atomic_unit_id": "unit:solo:pr:601"},
             {"issue_bundle_id": "bad:900"},
@@ -397,10 +393,7 @@ class TestIssueBundleConflictReconciliation(unittest.TestCase):
             cur = {**base_a, **bad_patch}
             later = {**valid_b, **bad_patch}
             with self.subTest(bad_patch=bad_patch):
-                self.assertIsNone(find_same_issue_bundle_reconciler(
-                    cur, {"shared.txt"}, [later], noop_git,
-                    has_verified_evidence_fn=always_ok, changed_files_fn=all_files,
-                ))
+                self.assertEqual(_same_issue_bundle_members(cur, [later], always_ok), [])
 
     def test_missing_ancestor_never_reconciled_for_same_issue_bundle(self) -> None:
         """Negative: missing_ancestor=True short-circuits before same-issue reconciliation."""
@@ -511,12 +504,7 @@ class TestIssueBundleConflictReconciliation(unittest.TestCase):
         item_a["issue_bundle_id"] = item_b["issue_bundle_id"] = "issue:557"
         item_a["issue_bundle_issues"] = item_b["issue_bundle_issues"] = [557]
         item_b["review_evidence"]["verified_pr_body_sha256"] = "0" * 64
-        noop_git = lambda _args: subprocess.CompletedProcess([], 0, "", "")
-        self.assertIsNone(find_same_issue_bundle_reconciler(
-            item_a, {"shared.txt"}, [item_b], noop_git,
-            has_verified_evidence_fn=lambda _it, _s: True,
-            changed_files_fn=lambda _s, _rg: {"shared.txt"},
-        ))
+        self.assertEqual(_same_issue_bundle_members(item_a, [item_b], lambda _it, _s: True), [])
 
     def test_unclosed_supersedes_html_marker_fails_closed(self) -> None:
         """P2-2: collect_squash_preserved_markers fails closed on unclosed aimba-supersedes-commit."""
@@ -557,6 +545,88 @@ class TestIssueBundleConflictReconciliation(unittest.TestCase):
         self.assertIn(victim, err)
         ok2, _ = validate_supersedes_prompt_bindings(f"Review PR #123 supersedes {victim} for {REPO}", [victim], role="reviewer_1", sid="s1")
         self.assertTrue(ok2)
+
+    def test_p0_1_build_combined_bundle_tree_never_smuggles_interleaved_x_or_drops_a(self) -> None:
+        """#427 P0-1: base->A->X->B->C never smuggles X; forked base->A + base->Y->B->C never drops A."""
+        with tempfile.TemporaryDirectory(prefix="art-427-p01-") as td:
+            work, base = _init_repo(Path(td))
+            # Case 1: linear with interleaved X: base -> A -> X -> B -> C
+            _git_ok(work, "checkout", "-b", "linear", base)
+            (work / "a.txt").write_text("from-A\n", encoding="utf-8")
+            _git_ok(work, "add", "a.txt")
+            _git_ok(work, "commit", "-m", "feat: A")
+            sha_a = _git_ok(work, "rev-parse", "HEAD")
+            (work / "x_unverified.txt").write_text("SMUGGLED-X\n", encoding="utf-8")
+            _git_ok(work, "add", "x_unverified.txt")
+            _git_ok(work, "commit", "-m", "unverified: X")
+            (work / "b.txt").write_text("from-B\n", encoding="utf-8")
+            _git_ok(work, "add", "b.txt")
+            _git_ok(work, "commit", "-m", "feat: B")
+            sha_b = _git_ok(work, "rev-parse", "HEAD")
+            (work / "c.txt").write_text("from-C\n", encoding="utf-8")
+            _git_ok(work, "add", "c.txt")
+            _git_ok(work, "commit", "-m", "feat: C")
+            sha_c = _git_ok(work, "rev-parse", "HEAD")
+
+            tree_lin = _build_combined_bundle_tree(base, sha_a, [sha_b, sha_c], lambda args: _git(work, *args))
+            self.assertIsNotNone(tree_lin)
+            files_lin = set(_git_ok(work, "ls-tree", "--name-only", tree_lin).splitlines())
+            self.assertTrue({"a.txt", "b.txt", "c.txt"}.issubset(files_lin))
+            self.assertNotIn("x_unverified.txt", files_lin)
+
+            # Case 2: forked history: base -> A and base -> Y -> B -> C
+            _git_ok(work, "checkout", "-b", "fork-y", base)
+            (work / "y_unverified.txt").write_text("SMUGGLED-Y\n", encoding="utf-8")
+            _git_ok(work, "add", "y_unverified.txt")
+            _git_ok(work, "commit", "-m", "unverified: Y")
+            (work / "fb.txt").write_text("from-FB\n", encoding="utf-8")
+            _git_ok(work, "add", "fb.txt")
+            _git_ok(work, "commit", "-m", "feat: FB")
+            sha_fb = _git_ok(work, "rev-parse", "HEAD")
+            (work / "fc.txt").write_text("from-FC\n", encoding="utf-8")
+            _git_ok(work, "add", "fc.txt")
+            _git_ok(work, "commit", "-m", "feat: FC")
+            sha_fc = _git_ok(work, "rev-parse", "HEAD")
+
+            tree_fork = _build_combined_bundle_tree(base, sha_a, [sha_fb, sha_fc], lambda args: _git(work, *args))
+            self.assertIsNotNone(tree_fork)
+            files_fork = set(_git_ok(work, "ls-tree", "--name-only", tree_fork).splitlines())
+            self.assertTrue({"a.txt", "fb.txt", "fc.txt"}.issubset(files_fork))
+            self.assertNotIn("y_unverified.txt", files_fork)
+
+    def test_p1_combined_bundle_preserves_attestation_and_supersedes_markers_and_malformed_rejected(self) -> None:
+        """P1: bundle combine preserves attestation/supersedes markers; malformed supersedes regex fails closed."""
+        from scripts.ci._release_train_attestation_helpers import parse_supersedes_commit_refs
+        valid_sha = "d" * 40
+        self.assertEqual(parse_supersedes_commit_refs(f"Aimba-Supersedes-Commit: {valid_sha}"), frozenset({valid_sha}))
+        self.assertEqual(parse_supersedes_commit_refs(f"Aimba-Supersedes-Commit: {valid_sha}, not-a-sha"), frozenset())
+        self.assertEqual(parse_supersedes_commit_refs(f"<!-- aimba-supersedes-commit: {valid_sha}"), frozenset())
+        self.assertEqual(parse_supersedes_commit_refs("Aimba-Supersedes-Commit:   "), frozenset())
+
+        with tempfile.TemporaryDirectory(prefix="art-p1-markers-") as td:
+            work, base = _init_repo(Path(td))
+            _git_ok(work, "checkout", "-b", "release/2026-12-19")
+            (work / "shared.txt").write_text("v1-a\n", encoding="utf-8")
+            _git_ok(work, "add", "shared.txt")
+            _git_ok(work, "commit", "-m", f"feat: A\n\n<!-- aimba-retroactive-attestation: {valid_sha} -->\n")
+            sha_a = _git_ok(work, "rev-parse", "HEAD")
+            (work / "shared.txt").write_text("v2-b\n", encoding="utf-8")
+            _git_ok(work, "add", "shared.txt")
+            _git_ok(work, "commit", "-m", f"fix: B\n\nAimba-Supersedes-Commit: {valid_sha}\n")
+            sha_b = _git_ok(work, "rev-parse", "HEAD")
+            _git_ok(work, "checkout", "main")
+            from _release_train_issue_bundle import try_combine_same_issue_bundle_replay
+            item_a = _make_verified_pr_item(sha_a, 911, 999)
+            item_b = _make_verified_pr_item(sha_b, 912, 999)
+            bundled, _ = build_unified_atomic_units([item_a, item_b], [], REPO)
+            members = try_combine_same_issue_bundle_replay(
+                bundled[0], [bundled[1]], lambda args: _git(work, *args),
+                has_verified_evidence_fn=lambda _it, _s: True,
+            )
+            self.assertEqual(len(members or []), 1)
+            msg = _git_ok(work, "show", "-s", "--format=%B", "HEAD")
+            self.assertIn(f"<!-- aimba-retroactive-attestation: {valid_sha} -->", msg)
+            self.assertIn(f"Aimba-Supersedes-Commit: {valid_sha}", msg)
 
 if __name__ == "__main__":
     unittest.main()

@@ -445,8 +445,7 @@ def verify_somcp_turn_provenance(
     res_obj: Dict[str, Any],
     pr_number: Optional[int],
     repo: Optional[str],
-    supersedes_commits: Sequence[str],
-    combine_with_commits: Sequence[str],
+    supersedes_commits: Sequence[str], combine_with_commits: Sequence[str], pr_body_sha256: str = "",
     expected_prompt_sha256: str,
     expected_reply_sha256: str,
     inline_reply: str,
@@ -470,6 +469,9 @@ def verify_somcp_turn_provenance(
     )
     if not ok_c:
         return None, c_err
+    ok_b, b_err = ledger.validate_pr_body_prompt_binding(prompt_text, pr_body_sha256, role=role, sid=sid)
+    if not ok_b:
+        return None, b_err
     if allow_gemini_json_envelope:
         handled, rec_env, err_env = _try_verify_gemini_envelope_turn(
             ledger, db_path, role=role, sid=sid, storage_sid=storage_sid,
@@ -543,8 +545,7 @@ def extract_gemini_reviewer_receipt_from_somcp(
     head_sha: str,
     pr_number: Optional[int] = None,
     repo: Optional[str] = None,
-    supersedes_commits: Sequence[str] = (),
-    combine_with_commits: Sequence[str] = (),
+    supersedes_commits: Sequence[str] = (), combine_with_commits: Sequence[str] = (), pr_body_sha256: str = "",
     integration_commit_sha: Optional[str] = None,
     expected_prompt_sha256: str = "",
     expected_reply_sha256: str = "",
@@ -609,7 +610,7 @@ def extract_gemini_reviewer_receipt_from_somcp(
     rec, err = verify_somcp_turn_provenance(
         ledger, con, db_path, role=role, sid=sid, storage_sid=matched_cid,
         prompt_text=prompt_text, res_obj=res_obj, pr_number=pr_number, repo=repo,
-        supersedes_commits=supersedes_commits, combine_with_commits=combine_with_commits,
+        supersedes_commits=supersedes_commits, combine_with_commits=combine_with_commits, pr_body_sha256=pr_body_sha256,
         expected_prompt_sha256=expected_prompt_sha256,
         expected_reply_sha256=expected_reply_sha256,
         inline_reply=inline_reply, strict_verdict_fn=verdict_fn,

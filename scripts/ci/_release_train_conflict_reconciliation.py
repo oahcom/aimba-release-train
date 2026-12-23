@@ -9,11 +9,9 @@ from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Seq
 
 try:
     from scripts.ci._release_train_attestation_helpers import _is_retroactively_promoted
-    from scripts.ci._release_train_issue_bundle import find_same_issue_bundle_reconciler
     from scripts.ci.release_train_common import is_hex40, is_positive_int
 except ImportError:  # pragma: no cover
     from _release_train_attestation_helpers import _is_retroactively_promoted  # type: ignore[no-redef]
-    from _release_train_issue_bundle import find_same_issue_bundle_reconciler  # type: ignore[no-redef]
     from release_train_common import is_hex40, is_positive_int  # type: ignore[no-redef]
 
 

@@ -91,7 +91,7 @@ class TestReleaseTrainTurboSupervisor(unittest.TestCase):
 
     def test_04_partial_batch_with_remaining_eligible_prs_retries_immediately(self) -> None:
         payload = json.dumps({
-            "status": "blocked", "promoted": False, "partial_batch": True,
+            "status": "promoted", "promoted": True, "partial_batch": True,
             "accepted_prs": [101],
             "main_before": "a" * 40, "main_after": "a" * 40,
             "retry_class": "progress", "retry_after_seconds": 0, "blocker_kind": "none",
@@ -100,6 +100,16 @@ class TestReleaseTrainTurboSupervisor(unittest.TestCase):
         action, delay = sup.run_once()
         self.assertEqual(action, "partial_batch_immediate")
         self.assertEqual(delay, 0.0)
+        unpromoted = json.dumps({
+            "status": "blocked", "promoted": False, "partial_batch": True,
+            "accepted_prs": [101],
+            "main_before": "a" * 40, "main_after": "a" * 40,
+            "retry_class": "progress", "retry_after_seconds": 30, "blocker_kind": "none",
+        })
+        self.assertFalse(turbo.should_retry_immediately(
+            turbo.CycleOutcome(exit_code=2, summary=json.loads(unpromoted), retry_class="progress", retry_after_seconds=30, blocker_kind="none"),
+            has_tx_checkpoint=False, remaining_eligible_prs=(101, 102),
+        ))
 
     def test_04b_partial_batch_idle_zero_progress_backs_off(self) -> None:
         payload = json.dumps({
@@ -1228,8 +1238,8 @@ class TestReleaseTrainTurboSupervisor(unittest.TestCase):
             "blocking_reason": "same transient conflict",
         })
         partial_payload = json.dumps({
-            "status": "blocked",
-            "promoted": False,
+            "status": "promoted",
+            "promoted": True,
             "partial_batch": True,
             "accepted_prs": [101],
             "retry_class": "progress",

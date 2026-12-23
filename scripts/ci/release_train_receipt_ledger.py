@@ -125,6 +125,15 @@ def validate_combine_prompt_bindings(prompt_text: str, combine_with_commits: Seq
         if not re.search(rf"(?<![0-9a-f]){re.escape(comb)}(?![0-9a-f])", prompt_text.lower()):
             return False, f"{role} {sid} prompt is not cryptographically bound to combine_with_commit {comb}"
     return True, "ok"
+def validate_pr_body_prompt_binding(prompt_text: str, pr_body_sha256: str, *, role: str, sid: str) -> Tuple[bool, str]:
+    """Fail-Closed: declared pr_body_sha256 must appear as a standalone 64-hex token in the verified reviewer prompt."""
+    if not (digest := str(pr_body_sha256 or "").strip().lower()):
+        return True, "ok"
+    if not SHA256_HEX_RE.fullmatch(digest):
+        return False, f"{role} {sid} invalid 64-char hex pr_body_sha256 {digest!r}"
+    if not re.search(rf"(?<![0-9a-f]){re.escape(digest)}(?![0-9a-f])", prompt_text.lower()):
+        return False, f"{role} {sid} prompt is not cryptographically bound to pr_body_sha256 {digest}"
+    return True, "ok"
 def validate_reviewer_prompt_bindings(prompt_text: str, *, role: str, sid: str, pr_number: Optional[int] = None, repo: Optional[str] = None) -> Tuple[bool, str]:
     if not REVIEW_PROMPT_INTENT_RE.search(prompt_text):
         return False, f"{role} {sid} prompt lacks PR review/audit instructions (Fail-Closed)"
@@ -606,7 +615,7 @@ def find_verified_gemini_owner_session_in_receipts(
 def extract_reviewer_receipt_from_sqlite(
     con: sqlite3.Connection, db_path: Path, *, role: str, sid: str, head_sha: str,
     pr_number: Optional[int] = None, repo: Optional[str] = None, supersedes_commits: Sequence[str] = (),
-    combine_with_commits: Sequence[str] = (),
+    combine_with_commits: Sequence[str] = (), pr_body_sha256: str = "",
     integration_commit_sha: Optional[str] = None, expected_prompt_sha256: str = "", expected_reply_sha256: str = "",
     inline_reply: str = "", strict_verdict_fn: Optional[Callable[[str], Tuple[bool, str]]] = parse_strict_final_verdict,
 ) -> Tuple[Optional[Dict[str, str]], str]:
@@ -625,7 +634,7 @@ def extract_reviewer_receipt_from_sqlite(
         return None, f"{role} {sid} has no succeeded session.send prompt bound to head {head_sha[:12]}"
     return _gemini_somcp.verify_somcp_turn_provenance(
         sys.modules[__name__], con, db_path, role=role, sid=sid, storage_sid=sid, prompt_text=prompt_text, res_obj=res_obj,
-        pr_number=pr_number, repo=repo, supersedes_commits=supersedes_commits, combine_with_commits=combine_with_commits,
+        pr_number=pr_number, repo=repo, supersedes_commits=supersedes_commits, combine_with_commits=combine_with_commits, pr_body_sha256=pr_body_sha256,
         expected_prompt_sha256=expected_prompt_sha256, expected_reply_sha256=expected_reply_sha256,
         inline_reply=inline_reply, strict_verdict_fn=strict_verdict_fn,
     )
@@ -633,32 +642,35 @@ def extract_reviewer_receipt_from_sqlite(
 def extract_gemini_reviewer_receipt_from_somcp(
     con: sqlite3.Connection, db_path: Path, *, role: str, sid: str, head_sha: str,
     pr_number: Optional[int] = None, repo: Optional[str] = None, supersedes_commits: Sequence[str] = (),
-    combine_with_commits: Sequence[str] = (), integration_commit_sha: Optional[str] = None,
+    combine_with_commits: Sequence[str] = (), pr_body_sha256: str = "", integration_commit_sha: Optional[str] = None,
     expected_prompt_sha256: str = "", expected_reply_sha256: str = "", inline_reply: str = "",
     strict_verdict_fn: Optional[Callable[[str], Tuple[bool, str]]] = parse_strict_final_verdict,
 ) -> Tuple[bool, Optional[Dict[str, str]], str]:
     return _gemini_somcp.extract_gemini_reviewer_receipt_from_somcp(
         sys.modules[__name__], con, db_path, role=role, sid=sid, head_sha=head_sha,
         pr_number=pr_number, repo=repo, supersedes_commits=supersedes_commits, combine_with_commits=combine_with_commits,
-        integration_commit_sha=integration_commit_sha, expected_prompt_sha256=expected_prompt_sha256,
+        pr_body_sha256=pr_body_sha256, integration_commit_sha=integration_commit_sha, expected_prompt_sha256=expected_prompt_sha256,
         expected_reply_sha256=expected_reply_sha256, inline_reply=inline_reply, strict_verdict_fn=strict_verdict_fn,
     )
 
-def _make_gemini_prompt_binding_fn(combine_refs: Sequence[str]) -> Callable[..., Tuple[bool, str]]:
+def _evidence_pr_body_sha256(evidence: Mapping[str, Any]) -> str:
+    return str(evidence.get("pr_body_sha256") or evidence.get("verified_pr_body_sha256") or "").strip().lower()
+
+def _make_gemini_prompt_binding_fn(evidence: Mapping[str, Any]) -> Callable[..., Tuple[bool, str]]:
+    sup_refs, comb_refs, body_sha = evidence.get("supersedes_commits") or (), evidence.get("combine_with_commits") or (), _evidence_pr_body_sha256(evidence)
     def _bind(pt: str, **bkw: Any) -> Tuple[bool, str]:
-        ok_b, b_err = validate_reviewer_prompt_bindings(pt, **bkw)
-        if not ok_b:
-            return False, b_err
-        return validate_combine_prompt_bindings(pt, combine_refs, role=bkw["role"], sid=bkw["sid"])
+        for ok, err in (
+            validate_reviewer_prompt_bindings(pt, **bkw),
+            validate_supersedes_prompt_bindings(pt, sup_refs, role=bkw["role"], sid=bkw["sid"]),
+            validate_combine_prompt_bindings(pt, comb_refs, role=bkw["role"], sid=bkw["sid"]),
+            validate_pr_body_prompt_binding(pt, body_sha, role=bkw["role"], sid=bkw["sid"]),
+        ):
+            if not ok:
+                return False, err
+        return True, "ok"
     return _bind
 
-def _augment_sqlite_extract_kwargs(
-    extract_sqlite_fn: Any,
-    ext_kw: Dict[str, Any],
-    *,
-    strict_verdict_fn: Any,
-    combine_refs: Sequence[str],
-) -> None:
+def _augment_sqlite_extract_kwargs(extract_sqlite_fn: Any, ext_kw: Dict[str, Any], *, strict_verdict_fn: Any, combine_refs: Sequence[str], pr_body_sha256: str = "") -> None:
     try:
         params = inspect.signature(extract_sqlite_fn).parameters
         has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
@@ -666,6 +678,8 @@ def _augment_sqlite_extract_kwargs(
             ext_kw["strict_verdict_fn"] = strict_verdict_fn
         if "combine_with_commits" in params or has_varkw:
             ext_kw["combine_with_commits"] = combine_refs
+        if "pr_body_sha256" in params or has_varkw:
+            ext_kw["pr_body_sha256"] = pr_body_sha256
     except (TypeError, ValueError):
         pass
 
@@ -723,19 +737,19 @@ def verify_review_sessions_with_providers(
             if is_gem:
                 found_sm, receipt, reason = extract_gemini_reviewer_receipt_from_somcp(
                     con, db_path, supersedes_commits=evidence.get("supersedes_commits") or (),
-                    combine_with_commits=evidence.get("combine_with_commits") or (),
+                    combine_with_commits=evidence.get("combine_with_commits") or (), pr_body_sha256=_evidence_pr_body_sha256(evidence),
                     strict_verdict_fn=strict_verdict_fn, **kw,
                 )
                 if not found_sm:
                     receipt, reason = verify_gemini_pr_review_receipt(
                         db_path=db_path, strict_verdict_fn=strict_verdict_fn,
-                        prompt_binding_fn=_make_gemini_prompt_binding_fn(evidence.get("combine_with_commits") or ()), **kw,
+                        prompt_binding_fn=_make_gemini_prompt_binding_fn(evidence), **kw,
                     )
             else:
                 ext_kw = dict(kw)
                 _augment_sqlite_extract_kwargs(
                     extract_sqlite_fn, ext_kw, strict_verdict_fn=strict_verdict_fn,
-                    combine_refs=evidence.get("combine_with_commits") or (),
+                    combine_refs=evidence.get("combine_with_commits") or (), pr_body_sha256=_evidence_pr_body_sha256(evidence),
                 )
                 receipt, reason = extract_sqlite_fn(con, db_path, supersedes_commits=evidence.get("supersedes_commits") or (), **ext_kw)
             if receipt is None:

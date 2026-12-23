@@ -126,6 +126,9 @@ def validate_schema_version_and_v2_fields(obj: Dict[str, Any], head_sha: str, re
         if decl < required_ver:
             return False, f"evidence schema_version {decl} is below required v{required_ver} (cannot downgrade past cutoff)"
         eff_ver = max(required_ver, decl)
+    ok_body_sha, body_sha_err = _validate_pr_body_sha256_fields(obj)
+    if not ok_body_sha:
+        return False, body_sha_err
     if eff_ver < EVIDENCE_SCHEMA_V2:
         return True, "ok"
     ev_sha = str(obj.get("head_sha") or "")
@@ -170,17 +173,30 @@ def _ev_str(obj: Mapping[str, Any], key: str, *, strip: bool = True) -> str:
     val = str(obj.get(key) or "")
     return val.strip() if strip else val
 
-def _extract_combine_shas(obj: Mapping[str, Any]) -> List[str]:
-    raw_comb = obj.get("combine_with_commits")
-    if not isinstance(raw_comb, Sequence) or isinstance(raw_comb, (str, bytes, bytearray)):
-        return []
-    return [str(x).strip().lower() for x in raw_comb if str(x or "").strip()]
+_UNVERIFIED_SESSION_BOUND_FIELDS = ("supersedes_commits", "combine_with_commits", "verified_pr_body_sha256", "pr_body_sha256")
+
+def _validate_pr_body_sha256_fields(obj: Mapping[str, Any]) -> Tuple[bool, str]:
+    vals: Dict[str, str] = {}
+    for key in ("verified_pr_body_sha256", "pr_body_sha256"):
+        if (raw := obj.get(key)) is not None:
+            if not isinstance(raw, str) or not SHA256_HEX_RE.fullmatch(raw.strip().lower()):
+                return False, f"invalid 64-char hex digest for {key}"
+            vals[key] = raw.strip().lower()
+    if len(vals) == 2 and vals["verified_pr_body_sha256"] != vals["pr_body_sha256"]:
+        return False, "conflicting verified_pr_body_sha256 and pr_body_sha256"
+    return True, "ok"
+
+def _extract_sha_list(obj: Mapping[str, Any], key: str) -> List[str]:
+    raw = obj.get(key)
+    return [str(x).strip().lower() for x in raw if str(x or "").strip()] if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes, bytearray)) else []
+
+def _extract_pr_body_sha256(obj: Mapping[str, Any]) -> str:
+    return str(obj.get("verified_pr_body_sha256") or obj.get("pr_body_sha256") or "").strip().lower()
 
 def build_session_verifier_evidence(
     obj: Mapping[str, Any], *, worker: str, rev1: str, rev2: str,
     pr_number: Optional[int], repo: Optional[str], sup_shas: Sequence[str],
-    integration_commit_sha: Optional[str],
-    combine_shas: Sequence[str] = (),
+    integration_commit_sha: Optional[str], combine_shas: Sequence[str] = (), pr_body_sha256: str = "",
 ) -> Dict[str, Any]:
     ev: Dict[str, Any] = {
         "worker_session": worker, "reviewer_1": rev1, "reviewer_2": rev2,
@@ -193,6 +209,7 @@ def build_session_verifier_evidence(
         "pr_number": str(pr_number) if pr_number is not None else "",
         "repo": repo or "", "supersedes_commits": list(sup_shas or ()),
         "combine_with_commits": list(combine_shas or ()),
+        "pr_body_sha256": (pr_body_sha256 or "").strip().lower(),
         "integration_commit_sha": (integration_commit_sha or "").strip(),
     }
     for key in ("head_sha", "verdict", "review_provider", "reviewer_1_provider", "reviewer_2_provider"):
@@ -202,10 +219,10 @@ def build_session_verifier_evidence(
 
 def make_sqlite_session_verifier(db_path: Path, *, repo: Optional[str] = None) -> Callable[[Dict[str, str], str], Tuple[bool, str]]:
     return lambda evidence, head_sha: verify_review_sessions_with_providers(evidence, head_sha, db_path=db_path, repo=repo)
-def _set_marker(out: Optional[Dict[str, Any]], data: Mapping[str, Any]) -> None:
+def _set_marker(out: Optional[Dict[str, Any]], data: Mapping[str, Any], *, strip_session_bound: bool = False) -> None:
     if out is not None:
         out.clear()
-        out.update(data)
+        out.update({k: v for k, v in data.items() if k not in _UNVERIFIED_SESSION_BOUND_FIELDS} if strip_session_bound else data)
 
 def verify_review_evidence(
     comments: Sequence[str], head_sha: str, *, session_verifier: Optional[Callable[[Dict[str, str], str], Tuple[bool, str]]] = None,
@@ -261,8 +278,8 @@ def verify_review_evidence(
         if session_verifier is not None:
             ev_payload = build_session_verifier_evidence(
                 obj, worker=worker, rev1=rev1, rev2=rev2, pr_number=pr_number,
-                repo=repo, sup_shas=(), integration_commit_sha=integration_commit_sha,
-                combine_shas=_extract_combine_shas(obj),
+                repo=repo, sup_shas=_extract_sha_list(obj, "supersedes_commits"), integration_commit_sha=integration_commit_sha,
+                combine_shas=_extract_sha_list(obj, "combine_with_commits"), pr_body_sha256=_extract_pr_body_sha256(obj),
             )
             ok_s, s_reason = session_verifier(ev_payload, verify_sha)
             if not ok_s:
@@ -272,7 +289,7 @@ def verify_review_evidence(
         for _, obj in iter_review_evidence_markers(body or "", pattern=REVIEW_EVIDENCE_RE):
             kind, msg = _eval_marker(obj)
             if kind == "ok":
-                _set_marker(verified_marker_out, obj)
+                _set_marker(verified_marker_out, obj, strip_session_bound=session_verifier is None)
                 return True, "ok"
             if kind == "unknown" and unknown_failure is None:
                 unknown_failure = msg

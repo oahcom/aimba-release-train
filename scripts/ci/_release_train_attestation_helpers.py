@@ -209,8 +209,9 @@ def apply_retroactive_pr_attestations(verified: Sequence[Dict[str, Any]], unveri
     return combined, remaining
 
 
-_SUPERSEDES_HTML_COMMIT_RE = re.compile(r"<!--\s*aimba-supersedes-commit:\s*([0-9a-fA-F,\s]+?)\s*-->", re.IGNORECASE)
-_SUPERSEDES_TRAILER_COMMIT_RE = re.compile(r"(?im)^Aimba-Supersedes-Commit:\s*([0-9a-fA-F,\s]+?)\s*$")
+_SUPERSEDES_HTML_COMMIT_RE = re.compile(r"<!--\s*aimba-supersedes-commit:\s*(.*?)\s*-->", re.IGNORECASE | re.DOTALL)
+_SUPERSEDES_HTML_OPEN_RE = re.compile(r"<!--\s*aimba-supersedes-commit\b", re.IGNORECASE)
+_SUPERSEDES_TRAILER_COMMIT_RE = re.compile(r"(?im)^Aimba-Supersedes-Commit:\s*(.*?)\s*$")
 
 
 def parse_supersedes_commit_refs(carrier: Any) -> frozenset[str]:
@@ -218,8 +219,13 @@ def parse_supersedes_commit_refs(carrier: Any) -> frozenset[str]:
     if not isinstance(carrier, str) or "aimba-supersedes-commit" not in carrier.lower():
         return frozenset()
     cleaned = _INLINE_CODE_RE.sub("", _FENCED_CODE_RE.sub("", carrier))
-    tokens = [t for rx in (_SUPERSEDES_HTML_COMMIT_RE, _SUPERSEDES_TRAILER_COMMIT_RE) for g in rx.findall(cleaned) for t in re.split(r"[,\s]+", g.strip()) if t]
-    return frozenset(tokens) if all(is_hex40(t) for t in tokens) else frozenset()
+    if _SUPERSEDES_HTML_OPEN_RE.search(_SUPERSEDES_HTML_COMMIT_RE.sub(" ", cleaned)):
+        return frozenset()
+    groups = [g.strip() for rx in (_SUPERSEDES_HTML_COMMIT_RE, _SUPERSEDES_TRAILER_COMMIT_RE) for g in rx.findall(cleaned)]
+    if not groups or any(not g for g in groups):
+        return frozenset()
+    tokens = [t for g in groups for t in re.split(r"[,\s]+", g) if t]
+    return frozenset(tokens) if (tokens and all(is_hex40(t) for t in tokens)) else frozenset()
 
 
 def _extract_main_verified_commit_refs(message: Optional[str]) -> frozenset[str]:

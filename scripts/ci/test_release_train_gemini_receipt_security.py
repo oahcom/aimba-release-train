@@ -523,6 +523,148 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
             self.assertIsNone(key_stream)
             self.assertIn("exceeds maximum size", reason_stream)
 
+    def test_p0_2_pr_body_sha256_and_supersedes_prompt_binding_adversarial(self) -> None:
+        """#427 P0-2: real SQLite + Gemini adversarial checks for pr_body_sha256 and supersedes_commits."""
+        body_sha = "a" * 64
+        sup_sha = "b" * 40
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. ChatGPT SQLite: unbound verified_pr_body_sha256 rejected
+            db1 = root / "db1.sqlite3"
+            _init_so_mcp_db(db1)
+            _insert_so_mcp_reviewer(db1, REV1_UUID, PROMPT_1, REPLY_1)
+            _insert_so_mcp_reviewer(db1, REV2_UUID, PROMPT_2, REPLY_2)
+            c1 = _make_marker(
+                reviewer_1=REV1_UUID, reviewer_2=REV2_UUID, _prompt_1=PROMPT_1, _prompt_2=PROMPT_2,
+                review_provider="chatgpt", verified_pr_body_sha256=body_sha,
+            )
+            ok, reason = rte.verify_review_evidence(
+                [c1], HEAD_SHA, session_verifier=rte.make_sqlite_session_verifier(db1, repo=REPO),
+                pr_number=PR_NUM, repo=REPO,
+            )
+            self.assertFalse(ok)
+            self.assertIn("pr_body_sha256", reason)
+
+            # 2. Single-side reviewer binding rejected (only reviewer_1 bound)
+            p1_bound = f"{PROMPT_1}\nPR body sha256: {body_sha}"
+            p2_bound = f"{PROMPT_2}\nPR body sha256: {body_sha}"
+            db2 = root / "db2.sqlite3"
+            _init_so_mcp_db(db2)
+            _insert_so_mcp_reviewer(db2, REV1_UUID, p1_bound, REPLY_1)
+            _insert_so_mcp_reviewer(db2, REV2_UUID, PROMPT_2, REPLY_2)
+            c2 = _make_marker(
+                reviewer_1=REV1_UUID, reviewer_2=REV2_UUID, _prompt_1=p1_bound, _prompt_2=PROMPT_2,
+                review_provider="chatgpt", verified_pr_body_sha256=body_sha,
+            )
+            ok, reason = rte.verify_review_evidence(
+                [c2], HEAD_SHA, session_verifier=rte.make_sqlite_session_verifier(db2, repo=REPO),
+                pr_number=PR_NUM, repo=REPO,
+            )
+            self.assertFalse(ok)
+            self.assertIn("reviewer_2", reason)
+
+            # 3. Adjacent hex concatenation rejected
+            p1_adj = f"{PROMPT_1}\ndigest=0{body_sha}f"
+            p2_adj = f"{PROMPT_2}\ndigest=0{body_sha}f"
+            db3 = root / "db3.sqlite3"
+            _init_so_mcp_db(db3)
+            _insert_so_mcp_reviewer(db3, REV1_UUID, p1_adj, REPLY_1)
+            _insert_so_mcp_reviewer(db3, REV2_UUID, p2_adj, REPLY_2)
+            c3 = _make_marker(
+                reviewer_1=REV1_UUID, reviewer_2=REV2_UUID, _prompt_1=p1_adj, _prompt_2=p2_adj,
+                review_provider="chatgpt", verified_pr_body_sha256=body_sha,
+            )
+            ok, reason = rte.verify_review_evidence(
+                [c3], HEAD_SHA, session_verifier=rte.make_sqlite_session_verifier(db3, repo=REPO),
+                pr_number=PR_NUM, repo=REPO,
+            )
+            self.assertFalse(ok)
+            self.assertIn("pr_body_sha256", reason)
+
+            # 4. Unbound supersedes_commits rejected on SQLite and Gemini HMAC
+            db4 = root / "db4.sqlite3"
+            _init_so_mcp_db(db4)
+            _insert_so_mcp_reviewer(db4, REV1_UUID, p1_bound, REPLY_1)
+            _insert_so_mcp_reviewer(db4, REV2_UUID, p2_bound, REPLY_2)
+            c4 = _make_marker(
+                reviewer_1=REV1_UUID, reviewer_2=REV2_UUID, _prompt_1=p1_bound, _prompt_2=p2_bound,
+                review_provider="chatgpt", verified_pr_body_sha256=body_sha, supersedes_commits=[sup_sha],
+            )
+            ok, reason = rte.verify_review_evidence(
+                [c4], HEAD_SHA, session_verifier=rte.make_sqlite_session_verifier(db4, repo=REPO),
+                pr_number=PR_NUM, repo=REPO,
+            )
+            self.assertFalse(ok)
+            self.assertIn("supersedes_commit", reason)
+
+            # 5. Dual-side binding passes on both ChatGPT SQLite and Gemini HMAC
+            p1_full = f"{p1_bound}\nSupersedes: {sup_sha}"
+            p2_full = f"{p2_bound}\nSupersedes: {sup_sha}"
+            db5 = root / "db5.sqlite3"
+            _init_so_mcp_db(db5)
+            _insert_so_mcp_reviewer(db5, REV1_UUID, p1_full, REPLY_1)
+            _insert_so_mcp_reviewer(db5, REV2_UUID, p2_full, REPLY_2)
+            c5 = _make_marker(
+                reviewer_1=REV1_UUID, reviewer_2=REV2_UUID, _prompt_1=p1_full, _prompt_2=p2_full,
+                review_provider="chatgpt", verified_pr_body_sha256=body_sha, supersedes_commits=[sup_sha],
+            )
+            out_verified: dict = {}
+            ok, reason = rte.verify_review_evidence(
+                [c5], HEAD_SHA, session_verifier=rte.make_sqlite_session_verifier(db5, repo=REPO),
+                pr_number=PR_NUM, repo=REPO, verified_marker_out=out_verified,
+            )
+            self.assertTrue(ok, reason)
+            self.assertEqual(out_verified.get("verified_pr_body_sha256"), body_sha)
+
+            # When session_verifier is None, unverified session-bound fields are stripped from verified_marker_out
+            out_unverified: dict = {}
+            ok_nv, _ = rte.verify_review_evidence(
+                [c5], HEAD_SHA, session_verifier=None, pr_number=PR_NUM, repo=REPO,
+                verified_marker_out=out_unverified,
+            )
+            self.assertTrue(ok_nv)
+            for k in ("supersedes_commits", "combine_with_commits", "verified_pr_body_sha256", "pr_body_sha256"):
+                self.assertNotIn(k, out_unverified)
+
+            # Conflicting verified_pr_body_sha256 vs pr_body_sha256 fails closed
+            c_conflict = _make_marker(
+                reviewer_1=REV1_UUID, reviewer_2=REV2_UUID, _prompt_1=p1_full, _prompt_2=p2_full,
+                review_provider="chatgpt", verified_pr_body_sha256=body_sha, pr_body_sha256="c" * 64,
+            )
+            ok_cf, reason_cf = rte.verify_review_evidence([c_conflict], HEAD_SHA, session_verifier=None)
+            self.assertFalse(ok_cf)
+            self.assertIn("conflicting", reason_cf)
+
+            # Gemini HMAC channel: unbound fails, dual-bound passes
+            (root / "g_bad").mkdir()
+            db_g_bad = root / "g_bad" / "work-items.sqlite3"
+            _init_so_mcp_db(db_g_bad)
+            _seed_gemini_receipts(db_g_bad, p1=p1_bound, p2=PROMPT_2)
+            cg_bad = _make_marker(
+                reviewer_1=REV1_ID, reviewer_2=REV2_ID, _prompt_1=p1_bound, _prompt_2=PROMPT_2,
+                review_provider="gemini", verified_pr_body_sha256=body_sha,
+            )
+            ok_gb, reason_gb = rte.verify_review_evidence(
+                [cg_bad], HEAD_SHA, session_verifier=rte.make_sqlite_session_verifier(db_g_bad, repo=REPO),
+                pr_number=PR_NUM, repo=REPO,
+            )
+            self.assertFalse(ok_gb)
+            self.assertIn("pr_body_sha256", reason_gb)
+
+            (root / "g_ok").mkdir()
+            db_g_ok = root / "g_ok" / "work-items.sqlite3"
+            _init_so_mcp_db(db_g_ok)
+            _seed_gemini_receipts(db_g_ok, p1=p1_full, p2=p2_full)
+            cg_ok = _make_marker(
+                reviewer_1=REV1_ID, reviewer_2=REV2_ID, _prompt_1=p1_full, _prompt_2=p2_full,
+                review_provider="gemini", verified_pr_body_sha256=body_sha, supersedes_commits=[sup_sha],
+            )
+            ok_go, reason_go = rte.verify_review_evidence(
+                [cg_ok], HEAD_SHA, session_verifier=rte.make_sqlite_session_verifier(db_g_ok, repo=REPO),
+                pr_number=PR_NUM, repo=REPO,
+            )
+            self.assertTrue(ok_go, reason_go)
+
 
 if __name__ == "__main__":
     unittest.main()

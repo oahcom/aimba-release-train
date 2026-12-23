@@ -198,10 +198,6 @@ def _validate_evidence_sessions_and_digests(obj: dict[str, Any]) -> tuple[str, s
     return worker, reviewer1, reviewer2
 
 
-def _attach_supersedes_and_body_sha(obj: dict[str, Any], payload: dict[str, str | int | list[str]]) -> None:
-    _attach_supersedes_and_body_sha(obj, payload)
-
-
 def _attach_combine_commits(obj: dict[str, Any], payload: dict[str, str | int | list[str]]) -> None:
     raw_comb = obj.get("combine_with_commits")
     if isinstance(raw_comb, list) and raw_comb:

@@ -7,7 +7,7 @@ import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Sequence, Tuple
 
 _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
@@ -16,6 +16,7 @@ if _CI_DIR not in sys.path:
 sys.modules.setdefault("_release_train_combine_commit", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci._release_train_combine_commit", sys.modules[__name__])
 
+from _release_train_issue_bundle import extract_preserved_markers_from_commits
 from release_train_common import is_hex40, is_positive_int
 from release_train_issue_binding import (
     _extract_repo_full_name,
@@ -436,6 +437,16 @@ def _compute_combined_final_tree(
     return final_tree, head_sha, head_tree, None
 
 
+def _build_combined_commit_message(all_items: Sequence[Mapping[str, Any]], a_sha: str, declared_targets: Collection[str], run_git: Callable[[Sequence[str]], Any]) -> str:
+    all_shas = [_item_sha(it) for it in all_items]
+    preserved = extract_preserved_markers_from_commits(all_shas, run_git)
+    pr_list = ", ".join(f"#{it.get('pr_number')}" for it in all_items if is_positive_int(it.get("pr_number")))
+    sha_lines = "\n".join(f"(cherry picked from commit {sha})" for sha in all_shas)
+    combine_lines = "\n".join(f"Aimba-Combine-With-Commit: {ref}" for ref in sorted(declared_targets))
+    extra = ("\n" + "\n".join(preserved)) if preserved else ""
+    return f"feat(combine): combine net diff ({pr_list or a_sha[:12]})\n\n{combine_lines}{extra}\n{sha_lines}\n"
+
+
 def try_upfront_combine_with_commit_replay(
     item: Mapping[str, Any],
     items_to_replay: Sequence[Mapping[str, Any]],
@@ -513,10 +524,7 @@ def try_upfront_combine_with_commit_replay(
     if final_tree == head_tree:
         _record_combined_members(item, all_items, head_sha, replayed, landed_shas, folded_shas, empty_cancel=True)
         return True
-    pr_list = ", ".join(f"#{it.get('pr_number')}" for it in all_items if is_positive_int(it.get("pr_number")))
-    sha_lines = "\n".join(f"(cherry picked from commit {_item_sha(it)})" for it in all_items)
-    combine_lines = "\n".join(f"Aimba-Combine-With-Commit: {ref}" for ref in sorted(declared_targets))
-    msg = f"feat(combine): combine net diff ({pr_list or a_sha[:12]})\n\n{combine_lines}\n{sha_lines}\n"
+    msg = _build_combined_commit_message(all_items, a_sha, declared_targets, run_git)
     new_commit = _first_oid(
         run_git([
             "-c", "user.name=aimba-release-train",
