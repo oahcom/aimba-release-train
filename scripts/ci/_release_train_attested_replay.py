@@ -25,6 +25,7 @@ try:
         find_tail_same_issue_shas,
     )
     from scripts.ci.release_train_convergence import (
+        TailSupersedesProvider,
         bundle_attested_convergence_pairs,
         enforce_replayed_pair_atomicity,
     )
@@ -44,6 +45,7 @@ except ImportError:  # pragma: no cover
         find_tail_same_issue_shas,
     )
     from release_train_convergence import (  # type: ignore[no-redef]
+        TailSupersedesProvider,
         bundle_attested_convergence_pairs,
         enforce_replayed_pair_atomicity,
     )
@@ -577,47 +579,32 @@ def build_tail_supersedes_provider(
     blocked_attestor_ledger: Sequence[Any] = (),
     structural_skip_shas: Sequence[str] = (),
     full_convergence_ref: Optional[str] = None,
+    main_history_shas: Sequence[str] = (),
+    main_sha: Optional[str] = None,
+    run_git: Optional[Callable[[Sequence[str]], Any]] = None,
 ) -> Callable[[str], List[Dict[str, Any]]]:
-    """Return a lazy, cached provider of strictly-later verified tail commits for supersedes lookup.
-
-    Fail-Closed:
-    - Runs ``run_audit_fn`` at most once and only when a cherry-pick conflict actually needs a
-      cross-batch superseder (reusing ``tail_scan_state['extra_verified']`` when already scanned).
-    - Returns ONLY audited, verified items (including verified ``already_replayed_shas`` tagged as
-      already landed on main; never unverified commits).
-    - Filters strictly by ``raw_commit_shas`` order: only commits strictly after ``target_sha``
-      are returned; an unknown ``target_sha`` yields an empty list.
-    """
+    """Return a lazy, cached provider of verified tail & main-history supersedes candidates."""
     sha_order = _sha_order(raw_commit_shas)
     in_batch_shas = {_commit_sha_of(item) for item in in_batch_verified if _commit_sha_of(item)}
-    cache: Dict[str, Any] = {"loaded": False, "candidates": []}
-
-    def _load_candidates() -> List[Dict[str, Any]]:
-        if cache["loaded"]:
-            return cache["candidates"]
-        cache["loaded"] = True
-        cache["candidates"] = load_tail_supersedes_candidates(
+    return TailSupersedesProvider(
+        raw_commit_shas=raw_commit_shas,
+        sha_order=sha_order,
+        in_batch_shas=in_batch_shas,
+        load_tail_fn=lambda: load_tail_supersedes_candidates(
             raw_commit_shas, sha_order, in_batch_shas, cap_deferred_items,
             already_replayed_shas, run_audit_fn,
             tail_scan_state=tail_scan_state,
             isolated_unverified=isolated_unverified,
             blocked_attestor_ledger=blocked_attestor_ledger,
             structural_skip_shas=structural_skip_shas,
-        )
-        return cache["candidates"]
-
-    def _provider(target_sha: str) -> List[Dict[str, Any]]:
-        target_pos = sha_order.get(_normalize_sha(target_sha))
-        if target_pos is None:
-            return []
-        return [
-            item for item in _load_candidates()
-            if sha_order.get(_commit_sha_of(item), -1) > target_pos
-        ]
-
-    if full_convergence_ref:
-        setattr(_provider, "full_convergence_ref", full_convergence_ref)
-    return _provider
+            main_history_shas=main_history_shas,
+        ),
+        run_audit_fn=run_audit_fn,
+        has_preloaded_tail=bool(cap_deferred_items or (tail_scan_state and tail_scan_state.get("scanned"))),
+        full_convergence_ref=full_convergence_ref,
+        main_sha=main_sha,
+        run_git=run_git,
+    )
 
 
 def _reset_staging_to_main(
@@ -703,7 +690,7 @@ def rollback_unpaired_replayed_commits(
         while True:
             safe_replayed, step_ejections, step_needed = enforce_replayed_pair_atomicity(
                 safe_replayed, cur_new_ejections,
-                expected_units=expected_units, landed_shas=cur_landed,
+                expected_units=expected_units, landed_shas=cur_landed, original_verified=original_verified,
             )
             if not step_needed:
                 break
@@ -812,15 +799,7 @@ def _reachable_commits_accounted(
     target_sha: str,
     accounted: set[str],
 ) -> bool:
-    """Fail-Closed: every commit in ``main_sha..target_sha`` must be audited or structural.
-
-    A first-parent-only accounting check is not enough: a zero-diff bridge carries an earlier
-    release branch's history, and the DAG-safe cut expansion audits those carried commits on the
-    second parent. Walking the reachable set (all parents) is what proves the bridged tip adds no
-    unaudited content. Clean main convergence merges are already in ``already_replayed_shas``
-    (selection adds every ``_is_clean_main_convergence_merge`` commit there), so anything else that
-    is reachable and unaccounted is unaudited history and must refuse the bridge.
-    """
+    """Fail-Closed: every reachable commit in ``main_sha..target_sha`` must be audited or structural."""
     if not target_sha:
         return False
     try:
@@ -853,30 +832,11 @@ def resolve_staging_integration_ref(
     structural_skip_shas: Sequence[str] = (),
     full_branch_fast_forward: bool = False,
 ) -> Optional[str]:
-    """Return target_ref for fast-forward staging init only when prepared SHA sequence matches audited commit_shas.
+    """Fail-Closed: return immutable target SHA for fast-forward staging init only when audited.
 
-    Fail-Closed: without the audited ``commit_shas`` there is no bridge (never a fallback to
-    pre-promotion evidence), so an unaudited batch cannot fast-forward staging onto the release DAG.
-
-    The non-empty target ref, positive verified/pending counts and ``main_sha`` ancestry of
-    ``target_ref`` are unconditional bridge guards: they run even when there is no already-replayed
-    prefix, so an ancestor-less target can never be bridged.
-
-    Single filtering point: callers hand in ``isolated_unverified``/``unverified_integrated`` already
-    reduced by ``filter_remaining_isolated`` against ``prepared_verified``. This function deliberately
-    does not filter a second time, so the bridge decision and the caller's ``has_unverified`` staging
-    flag are derived from that one filtering step and cannot disagree.
-
-    The target ref is resolved once to an immutable commit SHA, which must equal the audited tip:
-    ``expected_target_sha`` when the caller knows it (the last commit of the audited first-parent
-    list), otherwise the last audited batch commit. A ref that moved after the audit therefore
-    cannot bridge, and the returned ref is always that immutable SHA.
-
-    Structural skips (zero-diff bridge parents) make the release tip carry merge commits. Bridging
-    onto it is only allowed when the whole auditable branch fits this batch (the DAG-safe
-    ``full_branch_fast_forward`` case, where the audited batch covers every carried commit); a
-    plain bridge-only branch replays linearly instead of copying the merges. Even in the allowed
-    case the reachable history is re-proved against the audited set.
+    Requires ``commit_shas`` matching ``prepared_verified``, resolved ``target_ref`` matching the
+    audited tip, ``main_sha`` ancestry, zero remaining unverified commits, and reachable-commit
+    accounting when structural skips are present under ``full_branch_fast_forward``.
     """
     if commit_shas is None:
         _record_bridge_decision(bridge_state, "missing_audited_commit_shas")

@@ -55,6 +55,7 @@ try:
         emit_conflict_reconciliation_audit,
         partition_convergence_conflicts,
         reconcile_post_replay_merge_back_conflict, select_conflict_reconciliation_strategy,
+        wrap_external_later_items_fn,
     )
 except ImportError:  # pragma: no cover
     from _release_train_issue_bundle import _build_combined_bundle_tree, try_fold_same_issue_bundle_after_conflict  # type: ignore[no-redef]
@@ -73,6 +74,7 @@ except ImportError:  # pragma: no cover
         emit_conflict_reconciliation_audit,
         partition_convergence_conflicts,
         reconcile_post_replay_merge_back_conflict, select_conflict_reconciliation_strategy,
+        wrap_external_later_items_fn,
     )
 try:
     from scripts.ci._release_train_git_probes import (
@@ -832,20 +834,7 @@ def replay_verified_commits(
         }
         required_superseder_shas: set[str] = set(); folded_bundle_shas: set[str] = set()
         attempt_cap_deferred: List[str] = []
-
-        def _filtered_external_later(target_sha: str) -> Sequence[Mapping[str, Any]]:
-            if external_later_items_fn is None:
-                return ()
-            return [
-                cand for cand in (external_later_items_fn(target_sha) or ())
-                if isinstance(cand, Mapping)
-                and (csha := _item_commit_sha(cand).lower())
-                and csha not in queued_shas
-                and csha not in excluded
-            ]
-        if external_later_items_fn is not None and getattr(external_later_items_fn, "full_convergence_ref", None):
-            setattr(_filtered_external_later, "full_convergence_ref", getattr(external_later_items_fn, "full_convergence_ref"))
-
+        _filtered_external_later = wrap_external_later_items_fn(external_later_items_fn, queued_shas, excluded)
         idx = 0
         while idx < len(items_to_replay):
             item = items_to_replay[idx]
@@ -878,7 +867,7 @@ def replay_verified_commits(
                 item, items_to_replay, idx, run_git, replayed, ejected,
                 convergence_ref=convergence_ref, supersedes_credit=supersedes_credit, landed_shas=landed_shas,
                 folded_bundle_shas=folded_bundle_shas,
-                external_later_items_fn=_filtered_external_later if external_later_items_fn is not None else None,
+                external_later_items_fn=_filtered_external_later,
                 pulled_superseders=pulled_superseders, base_conflict_set=base_conflict_set,
                 reconcile_merge_back=check_convergence,
             )

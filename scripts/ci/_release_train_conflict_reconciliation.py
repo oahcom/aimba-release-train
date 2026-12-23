@@ -11,10 +11,22 @@ try:
     from scripts.ci._release_train_attestation_helpers import _is_retroactively_promoted
     from scripts.ci._release_train_issue_bundle import find_same_issue_bundle_reconciler
     from scripts.ci.release_train_common import is_hex40, is_positive_int
+    from scripts.ci.release_train_convergence import (
+        discover_main_history_supersedes_shas,
+        has_resolving_tail_candidate,
+        load_main_history_supersedes_candidates,
+        wrap_external_later_items_fn,
+    )
 except ImportError:  # pragma: no cover
     from _release_train_attestation_helpers import _is_retroactively_promoted  # type: ignore[no-redef]
     from _release_train_issue_bundle import find_same_issue_bundle_reconciler  # type: ignore[no-redef]
     from release_train_common import is_hex40, is_positive_int  # type: ignore[no-redef]
+    from release_train_convergence import (  # type: ignore[no-redef]
+        discover_main_history_supersedes_shas,
+        has_resolving_tail_candidate,
+        load_main_history_supersedes_candidates,
+        wrap_external_later_items_fn,
+    )
 
 
 def emit_conflict_reconciliation_audit(event: str, **fields: Any) -> None:
@@ -183,6 +195,30 @@ def _collect_norm_shas(shas: Collection[str]) -> set[str]:
     return {n for s in shas if (n := str(s or "").strip().lower())}
 
 
+def _merge_supersedes_candidates(
+    items: Sequence[Any],
+    sha_order: Mapping[str, int],
+    main_history_order: Mapping[str, int],
+    in_batch_shas: set[str],
+    norm_replayed: set[str],
+) -> List[Dict[str, Any]]:
+    merged: Dict[str, Dict[str, Any]] = {}
+    for item in items:
+        csha = _item_commit_sha(item).lower() if isinstance(item, Mapping) else ""
+        in_range, in_main_hist = csha in sha_order, csha in main_history_order
+        if not csha or csha in in_batch_shas or (not in_range and not in_main_hist):
+            continue
+        entry = dict(item)
+        if csha in norm_replayed or (in_main_hist and not in_range):
+            entry["supersedes_already_landed_on_main"] = True
+        merged.setdefault(csha, entry)
+    candidates = list(merged.values())
+    candidates.sort(key=lambda it: (
+        (0, sha_order[s]) if (s := _item_commit_sha(it).lower()) in sha_order
+        else (1, main_history_order.get(s, len(main_history_order)))
+    ))
+    return candidates
+
 def load_tail_supersedes_candidates(
     raw_commit_shas: Sequence[str],
     sha_order: Mapping[str, int],
@@ -195,9 +231,12 @@ def load_tail_supersedes_candidates(
     isolated_unverified: Sequence[Any] = (),
     blocked_attestor_ledger: Sequence[Any] = (),
     structural_skip_shas: Sequence[str] = (),
+    main_history_shas: Sequence[str] = (),
 ) -> List[Dict[str, Any]]:
     """Audit and collect verified tail + already-replayed-on-main supersedes candidates."""
     norm_replayed = _collect_norm_shas(already_replayed_shas)
+    norm_main_history = list(dict.fromkeys(n for s in main_history_shas if is_hex40(n := str(s or "").strip().lower())))
+    main_history_order = {s: idx for idx, s in enumerate(norm_main_history)}
     excluded = (
         set(in_batch_shas)
         | _collect_item_shas(cap_deferred_items)
@@ -206,6 +245,7 @@ def load_tail_supersedes_candidates(
         | _collect_norm_shas(structural_skip_shas)
     )
     tail_verified: List[Dict[str, Any]] = []
+    scanned_shas: set[str] = set()
     if tail_scan_state and tail_scan_state.get("scanned"):
         tail_verified = list(tail_scan_state.get("extra_verified") or ())
         scanned_shas = _collect_item_shas(tail_verified)
@@ -217,21 +257,15 @@ def load_tail_supersedes_candidates(
         ]
     else:
         audit_shas = [s for s in raw_commit_shas if str(s or "").strip().lower() not in excluded]
+    queued_audit = _collect_norm_shas(audit_shas)
+    audit_shas.extend(
+        s for s in norm_main_history
+        if s not in excluded and s not in scanned_shas and s not in queued_audit
+    )
     if audit_shas:
         audited_verified, _ = run_audit_fn(audit_shas)
         tail_verified.extend(audited_verified)
-    merged: Dict[str, Dict[str, Any]] = {}
-    for item in (*cap_deferred_items, *tail_verified):
-        csha = _item_commit_sha(item).lower() if isinstance(item, Mapping) else ""
-        if not csha or csha in in_batch_shas or csha not in sha_order:
-            continue
-        entry = dict(item)
-        if csha in norm_replayed:
-            entry["supersedes_already_landed_on_main"] = True
-        merged.setdefault(csha, entry)
-    candidates = list(merged.values())
-    candidates.sort(key=lambda it: sha_order.get(_item_commit_sha(it).lower(), len(sha_order)))
-    return candidates
+    return _merge_supersedes_candidates((*cap_deferred_items, *tail_verified), sha_order, main_history_order, in_batch_shas, norm_replayed)
 
 
 def _item_commit_sha(item: Mapping[str, Any]) -> str:
@@ -266,6 +300,30 @@ def _restore_paths_from_ref(
     return True
 
 
+def _match_external_superseder(
+    sha: str, norm_sha: str, known_shas: Sequence[str], candidates_raw: Sequence[Any],
+    run_git: Callable[[Sequence[str]], Any],
+    extract_superseded_refs_fn: Callable[..., Tuple[str, ...]],
+    matches_commit_sha_fn: Callable[..., bool],
+) -> Optional[Mapping[str, Any]]:
+    candidates = [
+        cand for cand in (candidates_raw or ())
+        if isinstance(cand, Mapping)
+        and (csha := _item_commit_sha(cand).lower())
+        and is_hex40(csha)
+        and csha != norm_sha
+    ]
+    if not candidates:
+        return None
+    ext_known_shas = [*known_shas, *(_item_commit_sha(cand) for cand in candidates if _item_commit_sha(cand))]
+    return next((
+        cand for cand in candidates
+        if matches_commit_sha_fn(
+            sha, extract_superseded_refs_fn(cand, run_git=run_git), run_git=run_git, known_shas=ext_known_shas,
+        )
+    ), None)
+
+
 def select_conflict_reconciliation_strategy(
     sha: str,
     unmerged_files: set[str],
@@ -282,20 +340,10 @@ def select_conflict_reconciliation_strategy(
     head_ref: str = "HEAD",
     current_item: Optional[Mapping[str, Any]] = None,
 ) -> Optional[str]:
-    """Return ``"ours"`` only for a conflict covered by a verified supersedes claim.
+    """Return ``"ours"`` only for a conflict covered by a verified supersedes claim, else ``None``.
 
-    Every other conflict returns ``None`` so the caller ejects the commit. The blind whole-file
-    ``"theirs"`` overwrite (``git checkout <later-sha> -- <path>`` on a non-ancestor commit) and the
-    file-level ``later_changed`` heuristic are gone: neither proves that the dropped hunks survive
-    somewhere else, and both silently overwrote main-side content while recording the commit as
-    replayed. A verified supersedes claim is the only evidence that dropping the hunks is intended.
-
-    ``supersedes_credit_out`` receives ``{dropped_sha: superseding_sha}`` so the caller can verify
-    afterwards that the superseding commit was actually replayed.
-
-    When no in-batch commit in ``later_items`` supersedes ``sha`` and ``external_later_items_fn``
-    is provided, strictly-later verified commits from the full pending queue are searched; any
-    matched external superseder is appended to ``pulled_superseder_out`` for atomic replay.
+    Records ``{dropped_sha: superseding_sha}`` in ``supersedes_credit_out`` and appends any pending
+    external superseder to ``pulled_superseder_out`` for atomic replay.
     """
     if not unmerged_files:
         return None
@@ -307,56 +355,43 @@ def select_conflict_reconciliation_strategy(
     if mt_conflict is None:
         return None
     cut_still_conflicts = bool(unmerged_files & set(mt_files))
-    if cut_still_conflicts:
-        full_ref = getattr(external_later_items_fn, "full_convergence_ref", None)
-        if external_later_items_fn is None or not full_ref or full_ref == convergence_ref:
-            return None
-        full_mt_conflict, full_mt_files = merge_tree_conflicts_fn(full_ref, head_ref, run_git)
-        if full_mt_conflict is None or (unmerged_files & set(full_mt_files)):
-            return None
     norm_sha = str(sha or "").strip().lower()
     known_shas = [
         s for s in (sha, convergence_ref or "", *(_item_commit_sha(later) or "" for later in later_items)) if s
     ]
-    matching_later = None
-    if not cut_still_conflicts:
-        matching_later = next((
-            later for later in later_items
-            if matches_commit_sha_fn(
-                sha,
-                extract_superseded_refs_fn(later, run_git=run_git),
-                run_git=run_git,
-                known_shas=known_shas,
-            )
-        ), None)
-        # Issue #412 / #407: Case B same-Issue bundle conflicts are never dropped via "ours";
-        # they are combined as a net-diff unit (A + B) via try_combine_same_issue_bundle_replay.
-        _ = current_item
+    matching_later = next((
+        later for later in later_items
+        if matches_commit_sha_fn(
+            sha,
+            extract_superseded_refs_fn(later, run_git=run_git),
+            run_git=run_git,
+            known_shas=known_shas,
+        )
+    ), None)
+    # Issue #412 / #407: Case B same-Issue bundle conflicts are never dropped via "ours";
+    # they are combined as a net-diff unit (A + B) via try_combine_same_issue_bundle_replay.
+    _ = current_item
     matched_external = False
     if matching_later is None and external_later_items_fn is not None:
-        external_candidates = [
-            cand for cand in (external_later_items_fn(sha) or ())
-            if isinstance(cand, Mapping)
-            and (csha := _item_commit_sha(cand).lower())
-            and is_hex40(csha)
-            and csha != norm_sha
-        ]
-        if external_candidates:
-            ext_known_shas = [
-                *known_shas,
-                *(_item_commit_sha(cand) for cand in external_candidates if _item_commit_sha(cand)),
-            ]
-            matching_later = next((
-                cand for cand in external_candidates
-                if matches_commit_sha_fn(
-                    sha,
-                    extract_superseded_refs_fn(cand, run_git=run_git),
-                    run_git=run_git,
-                    known_shas=ext_known_shas,
+        scoped_fn = getattr(external_later_items_fn, "scoped_items_fn", None) if cut_still_conflicts else None
+        ext_raw = (
+            scoped_fn(sha, unmerged_files, head_ref, merge_tree_conflicts_fn)
+            if callable(scoped_fn)
+            else external_later_items_fn(sha)
+        ) or ()
+        matching_later = _match_external_superseder(
+            sha, norm_sha, known_shas, ext_raw,
+            run_git, extract_superseded_refs_fn, matches_commit_sha_fn,
+        )
+        if matching_later is None:
+            main_hist_fn = getattr(external_later_items_fn, "main_history_items_fn", None)
+            if callable(main_hist_fn):
+                matching_later = _match_external_superseder(
+                    sha, norm_sha, known_shas, main_hist_fn(sha) or (),
+                    run_git, extract_superseded_refs_fn, matches_commit_sha_fn,
                 )
-            ), None)
-            if matching_later is not None:
-                matched_external = True
+        if matching_later is not None:
+            matched_external = True
     if matching_later is None:
         return None
     from _release_train_combine_commit import is_item_supersedes_disallowed
@@ -417,11 +452,7 @@ def apply_conflict_reconciliation(
     *,
     supersedes_sha: str = "",
 ) -> Optional[str]:
-    """Apply an ``"ours"`` reconciliation: keep HEAD content, drop this commit's conflicting hunks.
-
-    Every automatic drop is audited. Any unreadable index read fails closed instead of silently
-    replaying a partially reported commit.
-    """
+    """Apply an audited ``"ours"`` reconciliation: keep HEAD content, drop conflicting hunks."""
     # "theirs" no longer exists: the incoming commit is never a trusted source for a whole file.
     if strategy != "ours" or not unmerged_files:
         return None
@@ -641,16 +672,9 @@ def eject_unbacked_supersedes_replays(
     *,
     items_by_sha: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> set[str]:
-    """Fail-Closed: a supersedes drop only stands when its superseding commit actually landed.
+    """Fail-Closed: eject any supersedes drop whose pending superseding commit did not land.
 
-    ``supersedes_credit`` maps a dropped commit to the later commit whose verified supersedes claim
-    justified dropping its conflicting hunks. A later commit that was ejected (or never replayed)
-    cannot back that drop, so the dropped commit is removed from ``replayed`` and ejected as
-    transient instead of being recorded as replayed with its hunks gone.
-
-    Returns the victim SHAs (replayed or ``skipped_empty``) whose hunks were dropped without a
-    landed superseder, so the caller can rebuild staging from ``base_head`` and keep issue-bundle
-    membership atomic.
+    Returns victim SHAs (replayed or ``skipped_empty``) dropped without a landed superseder.
     """
     if not supersedes_credit:
         return set()

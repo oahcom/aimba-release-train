@@ -941,7 +941,7 @@ def _initialize_and_top_up_staging_branch(
         cap_deferred_items=cap_deferred_items, tail_scan_state=tail_scan_state,
         isolated_unverified=remaining_isolated,
         blocked_attestor_ledger=(batch_state or {}).get("blocked_attestor_ledger") or (),
-        structural_skip_shas=structural_skip_shas, full_convergence_ref=integration_ref,
+        structural_skip_shas=structural_skip_shas, full_convergence_ref=integration_ref, main_sha=main_sha, run_git=run_git,
     )
     replay_cap_deferred: List[str] = []
     replay_max = resolve_replay_max(verified_integrated, effective_max)
