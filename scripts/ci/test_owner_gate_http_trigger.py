@@ -760,3 +760,59 @@ def test_healthz_degrades_end_to_end_on_real_evaluate_pr_owner_gate_name_error(t
         assert state.get("attempts", {}) == {}
     finally:
         srv.stop(timeout_seconds=3.0)
+
+
+def test_http_trigger_head_has_no_body_and_405_has_allow_and_malformed_returns_http11(tmp_path):
+    import socket
+
+    cfg = trig.OwnerGateHttpTriggerConfig(
+        host="127.0.0.1",
+        port=0,
+        audience="aimba-owner-gate-trigger",
+        allowed_repository="oahcom/AiMemoryBrainArchitecture",
+        attempt_state_path=tmp_path / "attempts.json",
+    )
+    srv = trig.OwnerGateHttpTriggerServer(cfg, dispatch_fn=lambda r, p, s: {"status": "evaluated"})
+    srv.start()
+    try:
+        host, port = srv.server_address
+
+        def raw_exchange(raw: bytes) -> bytes:
+            with socket.create_connection((host, port), timeout=3.0) as s:
+                s.sendall(raw)
+                s.shutdown(socket.SHUT_WR)
+                chunks = []
+                while True:
+                    c = s.recv(4096)
+                    if not c:
+                        break
+                    chunks.append(c)
+                return b"".join(chunks)
+
+        # 1. HEAD /healthz -> 405 with Allow: GET and ZERO body bytes (RFC 9110 §9.3.2 & §15.5.6)
+        resp_head = raw_exchange(f"HEAD /healthz HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n".encode())
+        head_hdrs, _, head_body = resp_head.partition(b"\r\n\r\n")
+        assert head_hdrs.startswith(b"HTTP/1.1 405 "), resp_head
+        assert b"\r\nAllow: GET" in head_hdrs, resp_head
+        assert head_body == b"", f"HEAD must not send body: {head_body!r}"
+
+        # 2. PUT /v1/owner-gate/trigger -> 405 with Allow: POST
+        resp_put = raw_exchange(f"PUT /v1/owner-gate/trigger HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n".encode())
+        put_hdrs, _, _ = resp_put.partition(b"\r\n\r\n")
+        assert put_hdrs.startswith(b"HTTP/1.1 405 "), resp_put
+        assert b"\r\nAllow: POST" in put_hdrs, resp_put
+
+        # 3. Malformed request line -> valid HTTP/1.1 400 status line + headers + JSON body
+        resp_bad = raw_exchange(b"NOT_HTTP_AT_ALL\r\n\r\n")
+        bad_hdrs, sep, bad_body = resp_bad.partition(b"\r\n\r\n")
+        assert sep == b"\r\n\r\n" and bad_hdrs.startswith(b"HTTP/1.1 400 "), resp_bad
+        assert b"Content-Type: application/json" in bad_hdrs, resp_bad
+        assert b'"error"' in bad_body, resp_bad
+
+        # 4. Invalid HTTP version -> valid HTTP/1.1 status line + headers + JSON body
+        resp_ver = raw_exchange(f"GET /healthz HTTP/9.9\r\nHost: {host}:{port}\r\n\r\n".encode())
+        ver_hdrs, sep2, ver_body = resp_ver.partition(b"\r\n\r\n")
+        assert sep2 == b"\r\n\r\n" and ver_hdrs.startswith(b"HTTP/1.1 "), resp_ver
+        assert b'"error"' in ver_body, resp_ver
+    finally:
+        srv.stop(timeout_seconds=3.0)
