@@ -518,12 +518,46 @@ def _extract_json_object(raw: str) -> dict[str, Any]:
     parsed = json.loads(candidate)
     if not isinstance(parsed, dict):
         raise ValueError("AI conflict resolver output must be a JSON object")
-    if "files" in parsed:
-        raise ValueError("Legacy 'files' full-file overwrite protocol is rejected (Fail-Closed); use status='resolved' with 'resolutions'")
+    has_files = "files" in parsed
+    has_hunks = ("hunks" in parsed) or ("resolutions" in parsed)
+    if has_files and has_hunks:
+        raise ValueError("AI conflict resolver output must not mix 'files' with 'hunks'/'resolutions'")
+    if has_files:
+        if not isinstance(parsed["files"], dict) or not parsed["files"]:
+            raise ValueError("Legacy 'files' payload must be a non-empty JSON object")
+        return parsed
     status = str(parsed.get("status") or "").strip().lower()
     if status in ("resolved", "escalate"):
         return parsed
     raise ValueError("AI conflict resolver output must contain valid 'status' ('resolved' or 'escalate')")
+
+
+def _resolve_legacy_files_payload(ctx: ConflictContext, raw_files: Any) -> dict[str, str]:
+    if not isinstance(raw_files, Mapping) or not raw_files:
+        raise ValueError("Legacy 'files' payload must be a non-empty mapping")
+    oversized = [p for p, orig in ctx.conflict_files.items() if len(orig) > MAX_CONFLICT_FILE_CHARS]
+    if oversized:
+        raise ValueError(
+            f"Legacy 'files' protocol rejected (Fail-Closed) for oversized file(s) > {MAX_CONFLICT_FILE_CHARS} chars: {', '.join(sorted(oversized))}"
+        )
+    resolved: dict[str, str] = {}
+    for raw_path, raw_content in raw_files.items():
+        if not isinstance(raw_path, str) or not isinstance(raw_content, str):
+            raise ValueError("Legacy 'files' entries must map string paths to string contents")
+        if raw_path not in ctx.conflict_files:
+            raise ValueError(f"AI conflict resolver returned non-conflicted path: {raw_path!r}")
+        if CONFLICT_MARKER_RE.search(raw_content):
+            raise ValueError(f"Unresolved conflict markers remain in {raw_path}")
+        if "\r" in raw_content.replace("\r\n", ""):
+            raise ValueError(f"Invalid bare CR newline in {raw_path}")
+        orig = ctx.conflict_files[raw_path]
+        if raw_content and not raw_content.endswith("\n") and orig.endswith("\n"):
+            raw_content += "\r\n" if orig.endswith("\r\n") else "\n"
+        resolved[raw_path] = raw_content
+    missing = [p for p in ctx.conflict_files if p not in resolved]
+    if missing:
+        raise ValueError(f"AI conflict resolver omitted conflicted file(s): {', '.join(sorted(missing))}")
+    return resolved
 
 
 def default_ai_conflict_resolver(
@@ -545,6 +579,10 @@ def default_ai_conflict_resolver(
     if status == "escalate":
         reason = str(parsed.get("reason") or "unspecified").strip()
         raise RuntimeError(f"AI conflict resolver escalated (Fail-Closed): {reason}")
+    if "files" in parsed:
+        if status and status != "resolved":
+            raise ValueError(f"AI conflict resolver returned unsupported status {status!r} with 'files'")
+        return _resolve_legacy_files_payload(ctx, parsed["files"])
     if status == "resolved":
         raw_res = parsed.get("resolutions")
         if not isinstance(raw_res, list) or not raw_res:

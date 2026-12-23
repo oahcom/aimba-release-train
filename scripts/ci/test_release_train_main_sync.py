@@ -268,9 +268,41 @@ class TestMainSyncLogic(unittest.TestCase):
             out = msync.default_ai_conflict_resolver(ctx, eval_cmd="fake-eval")
         self.assertEqual(out, {"a.txt": "clean\n"})
         self.assertEqual(captured_env.get("AIMBA_EXPECTED_MAIN_SHA"), "a" * 40)
-        with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["fake-eval"], 0, json.dumps({"files": {"a.txt": "clean\n"}}), "")):
-            with self.assertRaisesRegex(ValueError, "Legacy 'files'"):
-                msync.default_ai_conflict_resolver(ctx, eval_cmd="fake-eval")
+
+    def test_legacy_files_protocol_small_file_fallback_and_large_file_fail_closed(self) -> None:
+        small_ctx = msync.ConflictContext(
+            repo="oahcom/AiMemoryBrainArchitecture", active_release_branch="release/2026-12-13",
+            main_sha="a" * 40, release_sha="b" * 40,
+            conflict_files={"a.txt": "<<<<<<< HEAD\nold\n=======\nnew\n>>>>>>> main\n"},
+            main_hotfix_diff="diff",
+        )
+        with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["fake-eval"], 0, json.dumps({"files": {"a.txt": "clean"}}), "")):
+            out = msync.default_ai_conflict_resolver(small_ctx, eval_cmd="fake-eval")
+        self.assertEqual(out, {"a.txt": "clean\n"})
+
+        # Reject mixing 'files' with 'hunks' or 'resolutions', conflict markers, unknown paths, and bare CR
+        for bad_payload, err_pat in (
+            ({"files": {"a.txt": "clean\n"}, "hunks": []}, "must not mix"),
+            ({"files": {"a.txt": "clean\n"}, "resolutions": []}, "must not mix"),
+            ({"files": {"a.txt": "<<<<<<< HEAD\nstill\n"}}, "Unresolved conflict markers"),
+            ({"files": {"other.txt": "clean\n"}}, "non-conflicted path"),
+            ({"files": {"a.txt": "bad\rline\n"}}, "bare CR"),
+        ):
+            with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["fake-eval"], 0, json.dumps(bad_payload), "")):
+                with self.assertRaisesRegex(ValueError, err_pat):
+                    msync.default_ai_conflict_resolver(small_ctx, eval_cmd="fake-eval")
+
+        # Large file (> MAX_CONFLICT_FILE_CHARS) must fail-closed if AI responds with legacy 'files'
+        large_body = ("x" * (msync.MAX_CONFLICT_FILE_CHARS + 50)) + "\n<<<<<<< HEAD\nold\n=======\nnew\n>>>>>>> main\n"
+        large_ctx = msync.ConflictContext(
+            repo="oahcom/AiMemoryBrainArchitecture", active_release_branch="release/2026-12-13",
+            main_sha="a" * 40, release_sha="b" * 40,
+            conflict_files={"big.txt": large_body},
+            main_hotfix_diff="diff",
+        )
+        with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["fake-eval"], 0, json.dumps({"files": {"big.txt": "clean\n"}}), "")):
+            with self.assertRaisesRegex(ValueError, "oversized file"):
+                msync.default_ai_conflict_resolver(large_ctx, eval_cmd="fake-eval")
 
 
     def test_ensure_managed_target_repo_cold_clone_and_rev_parse_guard(self) -> None:
