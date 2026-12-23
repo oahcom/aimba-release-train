@@ -289,6 +289,11 @@ def _check_dispatch_session_uniqueness(
     seen_sessions[sid] = owner_label
     return None
 
+def _format_reject_summary(reject_summaries: Sequence[str], *, max_chars: int = 4000) -> str:
+    joined = "; ".join(reject_summaries)
+    return joined if len(joined) <= max_chars else f"{joined[: max_chars - 16]} ... [truncated]"
+
+
 def _evaluate_dispatch_results(
     pr_number: int, head_sha: str, results: Mapping[str, Mapping[str, Any]],
 ) -> OwnerReviewOutcome:
@@ -316,7 +321,7 @@ def _evaluate_dispatch_results(
         canon_verdict, _cls, verdict_is_bug = classify_verdict(raw_verdict)
         rc = res.get("returncode")
         if rc != 0 or not bool(res.get("validation_ok")):
-            stderr_excerpt = " ".join(str(res.get("stderr") or "").split())[:240]
+            stderr_excerpt = " ".join(str(res.get("stderr") or "").split())[-240:]
             detail = str(res.get("validation_reason") or rc)
             if stderr_excerpt:
                 detail = f"{detail} | stderr={stderr_excerpt}"
@@ -350,7 +355,7 @@ def _evaluate_dispatch_results(
     if pr_preflight_cli._dispatch_succeeded(results):
         return OwnerReviewOutcome(status="passed", summary="All impacted Owners approved.", verdict=VERDICT_APPROVE, verdict_classification=VERDICT_CLASSIFICATION_APPROVED)
     if reject_summaries:
-        return OwnerReviewOutcome(status="changes_requested", summary="; ".join(reject_summaries)[:600], verdict=VERDICT_REJECT, verdict_classification=VERDICT_CLASSIFICATION_BUSINESS_REJECT)
+        return OwnerReviewOutcome(status="changes_requested", summary=_format_reject_summary(reject_summaries), verdict=VERDICT_REJECT, verdict_classification=VERDICT_CLASSIFICATION_BUSINESS_REJECT)
     fallback_msg = f"PR #{pr_number}: owner review did not succeed without explicit REJECT (verdict=UNKNOWN)"
     fallback_diag = build_unknown_bug_diagnostic(owner="", pr_number=pr_number, release_sha=head_sha, phase="pr_owner_gate_dispatch", reason=fallback_msg, bug_code="unknown_protocol_bug")
     raise OwnerReviewProtocolBugError(fallback_msg, pr_number=pr_number, bug_diagnostics=(fallback_diag,), bug_code="unknown_protocol_bug")

@@ -527,7 +527,7 @@ _OWNER_TRANSIENT_ERROR_RE = re.compile(
     r"|resource_exhausted|too\s+many\s+tasks|gemini_task_limit"
     r"|timed?\s*out|timeout|deadline\s+exceeded|outcome_unknown"
     r"|connection\s+(?:reset|refused|aborted|closed)|broken\s+pipe|network\s+(?:is\s+)?unreachable"
-    r"|could\s+not\s+resolve\s+host|temporary\s+failure\s+in\s+name\s+resolution|remote\s+end\s+hung\s+up"
+    r"|could\s+not\s+resolve\s+host|temporary\s+failure\s+in\s+name\s+resolution|remote\s+end\s+(?:hung\s+up|closed\s+connection)"
     r"|gnutls|tls\s+(?:handshake|connection)|remote\s+error:\s*tls:|bad\s+record\s+mac|goaway|stream\s+error)\b"
     r"|(?:^|[\s:\"'`])(?:unexpected\s+)?eof(?:\s|$|[\"',.]))", re.IGNORECASE,
 )
@@ -716,7 +716,7 @@ _NON_TRANSIENT_DISPATCH_EXTRA_RE = re.compile(
 _TRANSIENT_DISPATCH_EXTRA_RE = re.compile(
     r"(?:\bhttp\s*(?:error\s*)?(?:429|503)\b|\bstatus(?:_code)?\s*[:=]?\s*(?:429|503)\b"
     r"|\b503\s*:?\s*service\s+unavailable\b|\b429\s*:?\s*too\s+many\s+requests\b"
-    r"|\bgemini_clients_busy\b|\bconnection(?:error|refusederror|reseterror|abortederror)\b)", re.IGNORECASE,
+    r"|\bgemini_clients_busy\b|\b(?:connection(?:error|refusederror|reseterror|abortederror)|remotedisconnected|incompleteread|badstatusline)\b)", re.IGNORECASE,
 )
 
 class TransientOwnerReviewError(RuntimeError):
