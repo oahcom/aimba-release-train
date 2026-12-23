@@ -735,6 +735,7 @@ def build_owner_gate_receipt_comment(
     *,
     diff_fingerprint: str | None = None,
     signature: str | None = None,
+    max_comment_chars: int = 65000,
 ) -> str:
     """Render full owner-gate PR comment body with structured receipt header."""
     receipt = format_owner_gate_receipt(
@@ -746,7 +747,12 @@ def build_owner_gate_receipt_comment(
         "auto_bypassed": f"### AIMBA Owner Gate — Auto-Bypassed (Cap {MAX_OWNER_GATE_RUNS}/{MAX_OWNER_GATE_RUNS} Reached)",
     }
     detail = f"\n\n{summary.strip()}" if summary and summary.strip() else ""
-    return f"{receipt}\n{titles[status]}\n- Head: `{head_sha[:12]}`{detail}\n"
+    full = f"{receipt}\n{titles[status]}\n- Head: `{head_sha[:12]}`{detail}\n"
+    if max_comment_chars > 0 and len(full) > max_comment_chars:
+        suffix = "\n... [truncated]\n"
+        budget = max(len(receipt), max_comment_chars - len(suffix))
+        return f"{full[:budget].rstrip()}{suffix}"
+    return full
 
 
 def parse_trusted_receipts(

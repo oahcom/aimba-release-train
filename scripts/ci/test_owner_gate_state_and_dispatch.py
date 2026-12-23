@@ -755,6 +755,26 @@ class TestOwnerGateRejectSummaryPreservation(unittest.TestCase):
         self.assertIn(f"owner_F: REJECT ({long_f})", comment_body)
         self.assertIn(f"owner_G: REJECT ({short_g})", comment_body)
 
+    def test_receipt_comment_enforces_github_65536_hard_limit_and_stays_parseable(self) -> None:
+        from scripts.ci._release_train_diff_fingerprint import (
+            build_owner_gate_receipt_comment,
+            parse_trusted_receipts,
+        )
+
+        head_sha = "f" * 40
+        huge_summary = "Z" * 70000
+        comment = build_owner_gate_receipt_comment(2, head_sha, "changes_requested", huge_summary)
+        self.assertLessEqual(len(comment), 65536)
+        self.assertTrue(comment.endswith("\n... [truncated]\n"))
+        receipts = parse_trusted_receipts(
+            [{"author": {"login": "oahcom"}, "body": comment, "createdAt": "2026-12-23T11:00:00Z"}],
+            trusted_logins=frozenset({"oahcom"}),
+        )
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(receipts[0].run, 2)
+        self.assertEqual(receipts[0].head, head_sha)
+        self.assertEqual(receipts[0].status, "changes_requested")
+
 
 if __name__ == "__main__":
     unittest.main()
