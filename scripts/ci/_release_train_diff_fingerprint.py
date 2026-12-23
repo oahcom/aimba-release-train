@@ -91,7 +91,7 @@ def _run_binary_cancellable_git(
         "env": None if env is None else dict(env),
     }
     if os.name == "posix":
-        popen_kwargs["process_group"] = 0
+        popen_kwargs["start_new_session"] = True
     proc = subprocess.Popen(list(argv), **popen_kwargs)
     pgid = proc.pid
     guard.registry.register(proc, pgid=pgid)

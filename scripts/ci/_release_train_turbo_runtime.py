@@ -147,6 +147,28 @@ def parse_bounded_int_env(
     return val
 
 
+def parse_clamped_env(
+    name: str, default: float, *, min_value: float, max_value: float,
+    as_int: bool = False, log_prefix: str = "[release-train]",
+) -> float | int:
+    """Resolve an env var with WARNING fallback on invalid values and WARNING clamp on out-of-range."""
+    cast = int if as_int else float
+    fallback, raw = cast(default), (os.environ.get(name) or "").strip()
+    if not raw:
+        return fallback
+    try:
+        val = cast(raw)
+        if not as_int and not math.isfinite(val):
+            raise ValueError("non-finite")
+    except ValueError:
+        print(f"{log_prefix} WARNING: invalid {name}={raw!r}; falling back to {fallback}", file=sys.stderr)
+        return fallback
+    clamped = min(cast(max_value), max(cast(min_value), val))
+    if clamped != val:
+        print(f"{log_prefix} WARNING: out-of-range {name}={raw!r}; clamping to {clamped}", file=sys.stderr)
+    return clamped
+
+
 def resolve_stop_grace_seconds(explicit: Optional[float] = None) -> float:
     """Resolve turbo stop grace seconds: env enforces [5.0, 120.0]; explicit allows >= 0.0 for unit tests."""
     if explicit is not None:

@@ -38,6 +38,8 @@ for _p in (_REPO_ROOT, _CI_DIR):
 sys.modules.setdefault("owner_gate_state", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.owner_gate_state", sys.modules[__name__])
 
+from scripts.ci._release_train_turbo_runtime import parse_bounded_float_env, parse_bounded_int_env
+
 from scripts.ci._release_train_auto_merge_helpers import _resolve_bounded_float, _resolve_bounded_int
 from scripts.ci.owner_scope_roster import collect_disjoint_pr_owner_scopes
 from scripts.ci.owner_verdict import (
@@ -51,13 +53,14 @@ from scripts.ci._owner_approval_stage import (
     normalize_approval_tag,
     resolve_expected_approval_tag,
 )
-from scripts.ci.release_train_common import (
-    make_outcome_unknown_retry_resolver as _make_outcome_unknown_retry_resolver,
-)
+from scripts.ci.release_train_common import make_outcome_unknown_retry_resolver as _make_outcome_unknown_retry_resolver
 from scripts.ci.release_train_drift_gate import normalize_repo_id
 from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
 from scripts.ci.release_train_status import _is_pid_alive
 from scripts.ci._release_train_http_deadline import _SAFE_FAILOVER_RUNTIME_RE
+from scripts.ci.release_train_signal_guard import get_active_signal_guard, run_cancellable_subprocess
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 # ---------------------------------------------------------------------------
 # 1. GitHub PR Normalization, Markdown Stripping & Trusted Actor Verification
@@ -290,10 +293,13 @@ def has_explicit_retry_trigger(
     return False
 
 def _default_fetch_issue_events_page(repo: str, pr_number: int, page: int) -> list[dict[str, Any]]:
-    proc = subprocess.run(
-        ["gh", "api", f"repos/{repo}/issues/{pr_number}/events?per_page=100&page={page}"],
-        capture_output=True, text=True, timeout=30, check=False,
-    )
+    events_timeout = parse_bounded_float_env("AIMBA_OWNER_GATE_EVENTS_TIMEOUT_SECONDS", 30.0, min_value=1.0, max_value=300.0, strict_min=False)
+    argv = ["gh", "api", f"repos/{repo}/issues/{pr_number}/events?per_page=100&page={page}"]
+    guard = get_active_signal_guard()
+    if guard is not None and subprocess.run is _ORIG_SUBPROCESS_RUN:
+        proc = run_cancellable_subprocess(argv, timeout=events_timeout, guard=guard)
+    else:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=events_timeout, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"gh api events failed rc={proc.returncode}")
     data = json.loads(proc.stdout or "[]")
@@ -301,11 +307,15 @@ def _default_fetch_issue_events_page(repo: str, pr_number: int, page: int) -> li
         raise ValueError("gh api events returned non-list JSON")
     return data
 
+def _resolve_owner_gate_events_max_pages(max_pages: Optional[int]) -> int:
+    return parse_bounded_int_env("AIMBA_OWNER_GATE_EVENTS_MAX_PAGES", 10, min_value=1, max_value=50) if max_pages is None else max_pages
+
 def verify_trusted_p0_hotfix_actor(
     repo: str, pr_number: int, *, label: str = P0_HOTFIX_LABEL, trusted_logins: frozenset[str],
-    fetch_events_fn: Optional[Callable[..., Any]] = None, max_pages: int = 10,
+    fetch_events_fn: Optional[Callable[..., Any]] = None, max_pages: Optional[int] = None,
 ) -> tuple[bool, str]:
     """Fail-closed check that the latest `labeled` event for `label` came from a trusted actor."""
+    max_pages = _resolve_owner_gate_events_max_pages(max_pages)
     if max_pages < 1:
         return False, "p0_hotfix_denied_pagination_limit"
     fetcher = fetch_events_fn if fetch_events_fn is not None else _default_fetch_issue_events_page
@@ -556,20 +566,10 @@ def _is_transient_outcome_unknown(stderr: str) -> bool:
     return re.search(r"\boutcome_unknown\b", text, re.IGNORECASE) is not None
 
 def _resolve_owner_eval_timeout(explicit_timeout: int | None) -> int:
-    if explicit_timeout is not None:
-        if isinstance(explicit_timeout, bool) or not isinstance(explicit_timeout, int) or explicit_timeout < 60:
-            raise ValueError("Owner evaluation timeout must be an integer of at least 60 seconds")
-        return explicit_timeout
-    raw_timeout = os.environ.get("AIMBA_OWNER_EVAL_TIMEOUT_SECONDS")
-    if raw_timeout is None:
-        return 2400
-    try:
-        timeout = int(raw_timeout.strip())
-    except (AttributeError, ValueError) as exc:
-        raise ValueError("AIMBA_OWNER_EVAL_TIMEOUT_SECONDS must be a positive integer of at least 60 seconds") from exc
-    if timeout < 60:
-        raise ValueError("AIMBA_OWNER_EVAL_TIMEOUT_SECONDS must be a positive integer of at least 60 seconds")
-    return timeout
+    return parse_bounded_int_env("AIMBA_OWNER_EVAL_TIMEOUT_SECONDS", 2400, min_value=60, max_value=7200, explicit=explicit_timeout)
+
+def _resolve_owner_gate_lock_timeout_seconds(env: Mapping[str, Any] | None = None) -> float:
+    return parse_bounded_float_env("AIMBA_OWNER_GATE_LOCK_TIMEOUT_SECONDS", 15.0, min_value=1.0, max_value=300.0, strict_min=False, env=env)
 
 def dispatch_chatgpt_owner_eval_with_session(
     eval_cmd: Sequence[str], prompt: str, *, timeout_seconds: int | None = None, require_session_id: bool = True,
@@ -892,7 +892,7 @@ def try_reserve_attempt_with_lock(
     stale_ttl = resolve_stale_attempt_ttl_seconds(env=env)
     max_stale_recoveries = resolve_max_stale_recoveries(env=env)
     try:
-        with lock_fn(path, timeout_seconds=15.0):
+        with lock_fn(path, timeout_seconds=_resolve_owner_gate_lock_timeout_seconds(env=env)):
             state: dict[str, Any] = {}
             if path.exists():
                 try:
@@ -993,8 +993,9 @@ def mark_attempt_outcome_with_lock(
         return
     rb_key = f"{repo.lower()}#{pr_number}:{run_number}:{head_lc}"
     pr_key = f"{repo.lower()}#{pr_number}"
+    lock_timeout = _resolve_owner_gate_lock_timeout_seconds()
     try:
-        with lock_fn(path, timeout_seconds=15.0):
+        with lock_fn(path, timeout_seconds=lock_timeout):
             if not path.exists():
                 if raise_on_error:
                     raise FileNotFoundError(f"attempt state file missing: {path}")
@@ -1061,7 +1062,7 @@ def release_reserved_attempt_with_lock(
         return False
     rb_key = f"{key}:{run_number}:{head_lc}"
     try:
-        with lock_fn(path, timeout_seconds=15.0):
+        with lock_fn(path, timeout_seconds=_resolve_owner_gate_lock_timeout_seconds()):
             if not path.exists():
                 return False
             raw = json.loads(path.read_text(encoding="utf-8"))
@@ -1086,7 +1087,7 @@ def release_reserved_attempt_on_transient_error_with_lock(
     key = f"{repo.lower()}#{pr_number}"
     rb_key = f"{key}:{run_number}:{head_lc}"
     try:
-        with lock_fn(path, timeout_seconds=15.0):
+        with lock_fn(path, timeout_seconds=_resolve_owner_gate_lock_timeout_seconds()):
             if not path.exists():
                 return False
             raw = json.loads(path.read_text(encoding="utf-8"))

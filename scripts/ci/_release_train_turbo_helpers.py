@@ -448,6 +448,7 @@ try:
         drain_wakeup_pipe,
         parse_bounded_float_env,
         parse_bounded_int_env,
+        parse_clamped_env,
         resolve_baseline_digest_max_age_seconds,
         resolve_bg_join_timeout_seconds,
         resolve_cycle_timeout_seconds,
@@ -504,6 +505,7 @@ except ImportError:  # pragma: no cover
         drain_wakeup_pipe,
         parse_bounded_float_env,
         parse_bounded_int_env,
+        parse_clamped_env,
         resolve_baseline_digest_max_age_seconds,
         resolve_bg_join_timeout_seconds,
         resolve_cycle_timeout_seconds,
@@ -631,9 +633,6 @@ def resolve_active_release_branch_for_cst_date(
 
 
 _RELEASE_PROTECTION_TTL_ENV = "AIMBA_RELEASE_PROTECTION_TTL_SECONDS"
-_DEFAULT_RELEASE_PROTECTION_TTL_SECONDS = 300.0
-_MAX_RELEASE_PROTECTION_TTL_SECONDS = 3600.0
-_MAX_RELEASE_PROTECTION_CACHE_ENTRIES = 64
 _RELEASE_PROTECTION_CACHE_LOCK = threading.Lock()
 _RELEASE_PROTECTION_CACHE: dict[tuple[str, str], tuple[float, tuple[str, ...], dict[str, Any]]] = {}
 
@@ -645,15 +644,7 @@ def _clear_release_protection_cache() -> None:
 
 
 def _resolve_release_protection_ttl_seconds() -> float:
-    raw = (os.environ.get(_RELEASE_PROTECTION_TTL_ENV) or "").strip()
-    if not raw:
-        return _DEFAULT_RELEASE_PROTECTION_TTL_SECONDS
-    try:
-        val = float(raw)
-    except ValueError:
-        return _DEFAULT_RELEASE_PROTECTION_TTL_SECONDS
-    return min(_MAX_RELEASE_PROTECTION_TTL_SECONDS, max(0.0, val)) if math.isfinite(val) else _DEFAULT_RELEASE_PROTECTION_TTL_SECONDS
-
+    return float(parse_clamped_env(_RELEASE_PROTECTION_TTL_ENV, 300.0, min_value=0.0, max_value=3600.0, log_prefix="[turbo]"))
 
 def _handle_release_protection_error(active_release_branch: str, exc: BaseException) -> dict[str, Any]:
     safe_err = _sanitize_error(exc)
@@ -680,6 +671,7 @@ def _reconcile_active_release_protection(
         req_checks = load_required_checks(repo_dir)
         checks_key = tuple(req_checks)
         ttl = _resolve_release_protection_ttl_seconds()
+        max_entries = parse_bounded_int_env("AIMBA_RELEASE_PROTECTION_CACHE_MAX_ENTRIES", 64, min_value=1, max_value=1024)
         cache_key = (repo.lower(), active_release_branch)
         if ttl > 0.0:
             now = time.monotonic()
@@ -697,10 +689,10 @@ def _reconcile_active_release_protection(
         if ttl > 0.0:
             now = time.monotonic()
             with _RELEASE_PROTECTION_CACHE_LOCK:
-                if cache_key not in _RELEASE_PROTECTION_CACHE and len(_RELEASE_PROTECTION_CACHE) >= _MAX_RELEASE_PROTECTION_CACHE_ENTRIES:
+                if cache_key not in _RELEASE_PROTECTION_CACHE and len(_RELEASE_PROTECTION_CACHE) >= max_entries:
                     for k in [k for k, v in _RELEASE_PROTECTION_CACHE.items() if (now - v[0]) >= ttl]:
                         del _RELEASE_PROTECTION_CACHE[k]
-                    if len(_RELEASE_PROTECTION_CACHE) >= _MAX_RELEASE_PROTECTION_CACHE_ENTRIES:
+                    while len(_RELEASE_PROTECTION_CACHE) >= max_entries:
                         oldest = min(_RELEASE_PROTECTION_CACHE.items(), key=lambda kv: kv[1][0])[0]
                         del _RELEASE_PROTECTION_CACHE[oldest]
                 _RELEASE_PROTECTION_CACHE[cache_key] = (now, checks_key, dict(result))

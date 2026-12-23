@@ -348,7 +348,7 @@ def start_embedded_http_trigger(sup: Any, args: argparse.Namespace, *, stop_grac
         conv_dir = (os.environ.get("AIMBA_CONVERGENCE_REPO_DIR") or "").strip()
         if conv_dir:
             return Path(conv_dir)
-        return _turbo_helpers.ensure_managed_target_repo(target_repo)
+        return _turbo_helpers.ensure_managed_target_repo(target_repo, stop_requested_fn=lambda: sup._stop_requested)
 
     def _shutdown_deadline_fn() -> float | None:
         stop_at = getattr(sup, "_stop_requested_at", None)
@@ -454,6 +454,8 @@ def run_turbo_cli(
             allow_rollover_retarget=False,
             active_release_branch=active_branch,
             stop_requested_fn=lambda: sup._stop_requested,
+            gh_cli_factory=lambda repo, dry_run=False: sup._build_interruptible_gh_cli(dry_run=dry_run),
+            gh_run_fn=lambda argv_gh, timeout=30: sup._run_interruptible_gh(argv_gh, timeout_seconds=timeout),
         ),
     )
 

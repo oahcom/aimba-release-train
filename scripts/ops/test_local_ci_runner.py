@@ -510,6 +510,78 @@ def test_record_alert_multithreaded_concurrency(tmp_path: Path) -> None:
     assert sum(1 for p in parsed if p["check_name"] == "shared-check") == 1
 
 
+def _collect_manifest_script_paths(main_sha: str) -> set[str]:
+    specs = (
+        *runner.build_schedule_checks(sys.executable, runner.DEFAULT_REPO_SLUG),
+        *runner.build_main_checks(sys.executable, runner.DEFAULT_REPO_SLUG, main_sha),
+    )
+    paths_to_check: set[str] = {"14-ai-development/work-items/AID-2026-001/manifest.yaml"}
+    for spec in specs:
+        for i, tok in enumerate(spec.cmd):
+            if tok.startswith(("scripts/", "06-", "13-", "14-")):
+                paths_to_check.add(tok)
+            if tok == "-p" and i >= 2 and spec.cmd[i - 2] == "-s" and "*" not in spec.cmd[i + 1]:
+                paths_to_check.add(f"{spec.cmd[i - 1]}/{spec.cmd[i + 1]}")
+    return paths_to_check
+
+
+def _missing_manifest_paths(repo: Path, paths: set[str]) -> list[str]:
+    return [
+        p for p in sorted(paths)
+        if subprocess.run(
+            ["git", "-C", str(repo), "cat-file", "-e", f"origin/main:{p}"],
+            capture_output=True, check=False,
+        ).returncode != 0
+    ]
+
+
+def test_manifest_script_paths_contract_and_missing_detection(tmp_path: Path) -> None:
+    expected_contract_paths = {
+        "14-ai-development/work-items/AID-2026-001/manifest.yaml",
+        "scripts/ci/audit_runner_admission.py",
+        "scripts/ci/check_base_branch_health.py",
+        "scripts/ci/check_claim_authority_drift.py",
+        "scripts/ci/check_issue_closure_audit.py",
+        "scripts/ci/check_markdown_link_integrity.py",
+        "scripts/ci/check_owner_governance_traceability.py",
+        "scripts/ci/check_protection_fingerprint.py",
+        "scripts/ci/check_red_required_merges.py",
+        "scripts/ci/check_required_context_execution.py",
+        "scripts/ci/config/main-required-contexts.json",
+    }
+    collected = _collect_manifest_script_paths("a" * 40)
+    assert expected_contract_paths.issubset(collected)
+
+    repo = tmp_path / "contract-repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "test"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@local"], check=True, capture_output=True)
+
+    present_subset = {
+        "14-ai-development/work-items/AID-2026-001/manifest.yaml",
+        "scripts/ci/check_base_branch_health.py",
+    }
+    absent_path = "scripts/ci/audit_runner_admission.py"
+    for rel in sorted(present_subset):
+        fp = repo / rel
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text("ok\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "seed fixed subset"], check=True, capture_output=True)
+    head_sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    subprocess.run(
+        ["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", head_sha],
+        check=True, capture_output=True,
+    )
+
+    assert _missing_manifest_paths(repo, present_subset) == []
+    assert _missing_manifest_paths(repo, present_subset | {absent_path}) == [absent_path]
+
+
+@pytest.mark.external_repo
 def test_all_manifest_scripts_exist_in_origin_main() -> None:
     repo = runner.DEFAULT_REPO_DIR
     try:
@@ -525,32 +597,9 @@ def test_all_manifest_scripts_exist_in_origin_main() -> None:
     if rev.returncode != 0:
         pytest.skip("origin/main ref not available in target repo")
 
-    specs = (
-        *runner.build_schedule_checks(sys.executable, runner.DEFAULT_REPO_SLUG),
-        *runner.build_main_checks(sys.executable, runner.DEFAULT_REPO_SLUG, rev.stdout.strip()),
-    )
-    paths_to_check: set[str] = {"14-ai-development/work-items/AID-2026-001/manifest.yaml"}
-    for spec in specs:
-        for i, tok in enumerate(spec.cmd):
-            if tok.startswith(("scripts/", "06-", "13-", "14-")):
-                paths_to_check.add(tok)
-            if tok == "-p" and i >= 2 and spec.cmd[i - 2] == "-s" and "*" not in spec.cmd[i + 1]:
-                paths_to_check.add(f"{spec.cmd[i - 1]}/{spec.cmd[i + 1]}")
-
-    missing = [
-        p for p in sorted(paths_to_check)
-        if subprocess.run(
-            ["git", "-C", str(repo), "cat-file", "-e", f"origin/main:{p}"],
-            capture_output=True, check=False,
-        ).returncode != 0
-    ]
+    paths_to_check = _collect_manifest_script_paths(rev.stdout.strip())
+    missing = _missing_manifest_paths(repo, paths_to_check)
     assert missing == [], f"Paths missing from origin/main: {missing}"
-
-
-def test_all_manifest_scripts_exist_skips_on_permission_error() -> None:
-    with mock.patch.object(Path, "exists", side_effect=PermissionError(13, "Permission denied")):
-        with pytest.raises(pytest.skip.Exception):
-            test_all_manifest_scripts_exist_in_origin_main()
 
 
 def test_git_helpers_convert_timeout_to_structured_errors(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

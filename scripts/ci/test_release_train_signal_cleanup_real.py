@@ -444,6 +444,33 @@ time.sleep(30)
         self.assertNotEqual(outcome.blocker_kind, "invalid_cycle_output")
         self.assertEqual(outcome.retry_after_seconds, 0)
 
+    def test_terminate_all_warns_and_retains_d_state_process(self) -> None:
+        import contextlib as _contextlib
+        import io as _io
+        from unittest import mock as _mock
+
+        from scripts.ci.release_train_signal_guard import ChildProcessRegistry
+
+        registry = ChildProcessRegistry()
+        stubborn = _mock.MagicMock()
+        stubborn.pid = 999999
+        stubborn.poll.return_value = None
+        stubborn.wait.return_value = None
+        registry.register(stubborn, pgid=999999)
+
+        stderr_buf = _io.StringIO()
+        with _mock.patch("scripts.ci.release_train_signal_guard._kill_pgid_best_effort"), \
+             _mock.patch("scripts.ci.release_train_signal_guard._pgid_is_alive", return_value=False), \
+             _contextlib.redirect_stderr(stderr_buf):
+            count = registry.terminate_all(grace_seconds=0.05)
+
+        self.assertEqual(count, 1)
+        self.assertIn(
+            "[release-train] WARNING: process pid=999999 remained alive after SIGKILL (possible D-state)",
+            stderr_buf.getvalue(),
+        )
+        self.assertIn(999999, registry.active_pids())
+
 
 if __name__ == "__main__":
     unittest.main()
