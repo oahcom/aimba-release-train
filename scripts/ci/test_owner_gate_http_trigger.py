@@ -630,3 +630,133 @@ def test_dispatch_single_pr_rejects_future_and_non_active_release_branches_and_f
     assert res_ok["status"] == "evaluated"
     assert seen_kw.get("shutdown_deadline_fn") is dl_fn
     assert seen_kw.get("abort_grace_seconds") == 12.5
+
+
+def test_healthz_reports_degraded_after_background_dispatch_failure(tmp_path: Path) -> None:
+    """/healthz starts as {"status": "ok"} and surfaces background worker exceptions & unexpected_error actions."""
+    done = threading.Event()
+    calls = {"n": 0}
+
+    from dataclasses import asdict
+    from scripts.ci.owner_gate_state import _make_transient_rollback_action, _make_unexpected_error_action
+
+    def _failing_dispatch(repo: str, pr_number: int, head_sha: str) -> dict[str, Any]:
+        calls["n"] += 1
+        try:
+            if calls["n"] == 1:
+                raise NameError("name 'strip_markdown_non_prose' is not defined")
+            if calls["n"] == 2:
+                act = _make_unexpected_error_action(pr_number, head_sha, RuntimeError("boom"))
+                return {"status": "evaluated", "action": asdict(act)}
+            if calls["n"] == 3:
+                act = _make_transient_rollback_action(pr_number, head_sha, TimeoutError("transient"))
+                return {"status": "evaluated", "action": asdict(act)}
+            return {"status": "evaluated", "action": {"action": "approve"}}
+        finally:
+            if calls["n"] >= 2:
+                done.set()
+
+    cfg = trig.OwnerGateHttpTriggerConfig(
+        host="127.0.0.1",
+        port=0,
+        audience="aimba-owner-gate-trigger",
+        allowed_repository="oahcom/AiMemoryBrainArchitecture",
+        attempt_state_path=tmp_path / "attempts.json",
+    )
+    srv = trig.OwnerGateHttpTriggerServer(cfg, dispatch_fn=_failing_dispatch)
+    srv.start()
+    try:
+        host, port = srv.server_address
+        import urllib.request
+        with urllib.request.urlopen(f"http://{host}:{port}/healthz", timeout=3.0) as resp0:
+            assert resp0.status == 200
+            assert json.loads(resp0.read().decode("utf-8")) == {"status": "ok"}
+
+        code1, _ = srv.enqueue("oahcom/AiMemoryBrainArchitecture", 4536, "a" * 40)
+        assert code1 == 202
+        srv._queue.join()
+        code2, _ = srv.enqueue("oahcom/AiMemoryBrainArchitecture", 4537, "b" * 40)
+        assert code2 == 202
+        assert done.wait(timeout=5.0), "worker did not finish dispatches"
+        srv._queue.join()
+
+        with urllib.request.urlopen(f"http://{host}:{port}/healthz", timeout=3.0) as resp1:
+            assert resp1.status == 200
+            snap = json.loads(resp1.read().decode("utf-8"))
+        assert snap["status"] == "degraded"
+        assert snap["dispatch_failures"] == 2
+        assert snap["consecutive_dispatch_failures"] == 2
+        assert snap["last_dispatch_error"]["pr_number"] == 4537
+        assert snap["last_dispatch_error"]["error_type"] != ""
+
+        # Transient rollback must NOT prematurely clear degraded status
+        code3, _ = srv.enqueue("oahcom/AiMemoryBrainArchitecture", 4538, "c" * 40)
+        assert code3 == 202
+        srv._queue.join()
+        with urllib.request.urlopen(f"http://{host}:{port}/healthz", timeout=3.0) as resp_t:
+            assert resp_t.status == 200
+            assert json.loads(resp_t.read().decode("utf-8"))["status"] == "degraded"
+
+        # A subsequent healthy dispatch recovers /healthz back to ok
+        code4, _ = srv.enqueue("oahcom/AiMemoryBrainArchitecture", 4539, "d" * 40)
+        assert code4 == 202
+        srv._queue.join()
+        with urllib.request.urlopen(f"http://{host}:{port}/healthz", timeout=3.0) as resp2:
+            assert resp2.status == 200
+            assert json.loads(resp2.read().decode("utf-8")) == {"status": "ok"}
+    finally:
+        srv.stop(timeout_seconds=3.0)
+
+
+def test_healthz_degrades_end_to_end_on_real_evaluate_pr_owner_gate_name_error(tmp_path: Path) -> None:
+    """Real evaluate_pr_owner_gate raising NameError rolls back attempt AND immediately degrades /healthz."""
+    from dataclasses import asdict
+    from scripts.ci.pr_owner_gate import evaluate_pr_owner_gate
+
+    attempt_path = tmp_path / "attempts.json"
+    done = threading.Event()
+
+    def _real_dispatch(repo: str, pr_number: int, head_sha: str) -> dict[str, Any]:
+        try:
+            pr = {"number": pr_number, "headRefOid": head_sha, "baseRefName": "main", "state": "OPEN"}
+            act = evaluate_pr_owner_gate(
+                repo,
+                pr,
+                comments=[],
+                eval_cmd="true",
+                repo_root=tmp_path,
+                attempt_state_path=attempt_path,
+                trusted_logins=frozenset({"oahcom0831"}),
+                run_owner_review_fn=lambda *a, **kw: (_ for _ in ()).throw(NameError("name 'missing_sym' is not defined")),
+                post_comment_fn=lambda *a, **kw: None,
+                rerun_pr_gate_fn=lambda *a, **kw: 0,
+            )
+            return {"status": "evaluated", "action": asdict(act)}
+        finally:
+            done.set()
+
+    cfg = trig.OwnerGateHttpTriggerConfig(
+        host="127.0.0.1",
+        port=0,
+        audience="aimba-owner-gate-trigger",
+        allowed_repository="oahcom/AiMemoryBrainArchitecture",
+        attempt_state_path=attempt_path,
+    )
+    srv = trig.OwnerGateHttpTriggerServer(cfg, dispatch_fn=_real_dispatch)
+    srv.start()
+    try:
+        host, port = srv.server_address
+        import urllib.request
+        code, _ = srv.enqueue("oahcom/AiMemoryBrainArchitecture", 4540, "e" * 40)
+        assert code == 202
+        assert done.wait(timeout=5.0)
+        srv._queue.join()
+        with urllib.request.urlopen(f"http://{host}:{port}/healthz", timeout=3.0) as resp:
+            snap = json.loads(resp.read().decode("utf-8"))
+        assert snap["status"] == "degraded"
+        assert snap["dispatch_failures"] == 1
+        assert snap["last_dispatch_error"]["pr_number"] == 4540
+        state = json.loads(attempt_path.read_text(encoding="utf-8"))
+        assert state.get("attempts", {}) == {}
+    finally:
+        srv.stop(timeout_seconds=3.0)

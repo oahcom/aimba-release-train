@@ -751,3 +751,56 @@ def run_interruptible_subprocess(
         if reap_error is not None:
             raise reap_error
         raise
+
+
+def make_interruptible_sleep(stop_requested_fn: Optional[Callable[[], bool]]) -> Callable[[float], None]:
+    """Return a sleep callable that wakes within 0.2s and raises InterruptedError on stop request."""
+    if stop_requested_fn is None:
+        return time.sleep
+
+    def _sleep(seconds: float) -> None:
+        deadline = time.monotonic() + max(0.0, float(seconds))
+        while True:
+            if stop_requested_fn():
+                raise InterruptedError("sleep aborted by stop request")
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return
+            time.sleep(min(rem, 0.2))
+
+    return _sleep
+
+
+def run_managed_repo_git(
+    cmd: Sequence[str],
+    *,
+    run_fn: Callable[..., Any],
+    git_env: Mapping[str, str],
+    timeout: float,
+    cwd: Optional[str] = None,
+    stop_requested_fn: Optional[Callable[[], bool]] = None,
+) -> Any:
+    """Run a managed-repo git command, using interruptible subprocess when stop_requested_fn is active."""
+    if stop_requested_fn is not None and stop_requested_fn():
+        raise InterruptedError("managed repo git aborted by stop request")
+    if stop_requested_fn is not None and run_fn is subprocess.run:
+        proc = run_interruptible_subprocess(
+            cmd,
+            cwd=cwd,
+            env=git_env,
+            timeout_seconds=timeout,
+            stop_requested_fn=stop_requested_fn,
+        )
+        if stop_requested_fn():
+            raise InterruptedError("managed repo git interrupted by stop request")
+        return proc
+    kw: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "timeout": timeout,
+        "check": False,
+        "env": git_env,
+    }
+    if cwd is not None:
+        kw["cwd"] = cwd
+    return run_fn(list(cmd), **kw)

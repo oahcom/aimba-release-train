@@ -462,7 +462,9 @@ try:
         resolve_stop_grace_seconds,
         resolve_subprocess_grace_seconds,
         run_cycle_streaming,
+        make_interruptible_sleep as _make_interruptible_sleep,
         run_interruptible_subprocess,
+        run_managed_repo_git as _run_managed_repo_git,
         signal_process_graceful,
         signal_process_group,
     )
@@ -516,7 +518,9 @@ except ImportError:  # pragma: no cover
         resolve_stop_grace_seconds,
         resolve_subprocess_grace_seconds,
         run_cycle_streaming,
+        make_interruptible_sleep as _make_interruptible_sleep,
         run_interruptible_subprocess,
+        run_managed_repo_git as _run_managed_repo_git,
         signal_process_graceful,
         signal_process_group,
     )
@@ -530,6 +534,7 @@ def ensure_managed_target_repo(
     remote_url: str | None = None,
     env: Mapping[str, str] | None = None,
     run_fn: Callable[..., Any] = subprocess.run,
+    stop_requested_fn: Optional[Callable[[], bool]] = None,
 ) -> Path:
     """Ensure a writable non-bare clone of `repo_slug` exists with authenticated HTTPS origin."""
     from scripts.ci.gh_transient_retry import run_git_clone_with_retry
@@ -540,6 +545,10 @@ def ensure_managed_target_repo(
     git_cmd_timeout = resolve_git_cmd_timeout_seconds(env=em)
     git_clone_timeout = resolve_git_clone_timeout_seconds(env=em)
     git_env = build_github_git_env(dict(em))
+
+    def _run_git(cmd: Sequence[str], *, cwd: Optional[str] = None, timeout: float = git_cmd_timeout) -> Any:
+        return _run_managed_repo_git(cmd, run_fn=run_fn, git_env=git_env, timeout=timeout, cwd=cwd, stop_requested_fn=stop_requested_fn)
+
     if target_dir is not None and str(target_dir).strip():
         dest = Path(target_dir)
     elif (em.get("AIMBA_SYNC_REPO_DIR") or "").strip():
@@ -556,7 +565,7 @@ def ensure_managed_target_repo(
             shutil.rmtree(dest)
             need_clone = True
         else:
-            chk = run_fn(["git", "rev-parse", "--is-bare-repository"], cwd=str(dest), capture_output=True, text=True, timeout=git_cmd_timeout, check=False, env=git_env)
+            chk = _run_git(["git", "rev-parse", "--is-bare-repository"], cwd=str(dest), timeout=git_cmd_timeout)
             bare_out = (chk.stdout or "").strip().lower()
             if chk.returncode == 0 and bare_out == "false":
                 need_clone = False
@@ -576,15 +585,15 @@ def ensure_managed_target_repo(
             subargs.extend([url, str(dest)])
 
             def _do_clone(args: Sequence[str] = subargs) -> str:
-                p = run_fn(["git", *args], capture_output=True, text=True, timeout=git_clone_timeout, check=False, env=git_env)
+                p = _run_git(["git", *args], timeout=git_clone_timeout)
                 if p.returncode != 0:
                     raise RuntimeError(f"git clone {repo_slug} failed (rc={p.returncode}): {(p.stderr or '').strip()[:300]}")
                 return p.stdout or ""
 
-            run_git_clone_with_retry(subargs, _do_clone)
-        cur = run_fn(["git", "remote", "get-url", "origin"], cwd=str(dest), capture_output=True, text=True, timeout=git_cmd_timeout, check=False, env=git_env)
+            run_git_clone_with_retry(subargs, _do_clone, sleep_fn=_make_interruptible_sleep(stop_requested_fn))
+        cur = _run_git(["git", "remote", "get-url", "origin"], cwd=str(dest), timeout=git_cmd_timeout)
         if cur.returncode != 0 or (cur.stdout or "").strip() != url:
-            p = run_fn(["git", "remote", "set-url", "origin", url], cwd=str(dest), capture_output=True, text=True, timeout=git_cmd_timeout, check=False, env=git_env)
+            p = _run_git(["git", "remote", "set-url", "origin", url], cwd=str(dest), timeout=git_cmd_timeout)
             if p.returncode != 0:
                 raise RuntimeError(f"git remote set-url origin failed: {(p.stderr or '').strip()[:200]}")
     return dest
@@ -600,7 +609,12 @@ def _sanitize_error(exc: BaseException) -> str:
     return _safe_error(str(exc))
 
 
-def resolve_active_release_branch_for_cst_date(repo: str, cst_date: str) -> str:
+def resolve_active_release_branch_for_cst_date(
+    repo: str,
+    cst_date: str,
+    *,
+    gh_cli_factory: Optional[Callable[..., Any]] = None,
+) -> str:
     """Resolve active release branch for cst_date using carryover selection."""
     from scripts.ci.release_train_github import GitHubCLI
     from scripts.ci.release_train_phase2 import resolve_target_release_branch
@@ -609,7 +623,7 @@ def resolve_active_release_branch_for_cst_date(repo: str, cst_date: str) -> str:
         dt.date.fromisoformat(cst_date), dt.time(12, 0), tzinfo=ZoneInfo("Asia/Shanghai"),
     )
     sel = resolve_target_release_branch(
-        GitHubCLI(repo, dry_run=True),
+        (gh_cli_factory or GitHubCLI)(repo, dry_run=True),
         release_date=None,
         now=target_dt,
     )
@@ -723,6 +737,24 @@ def _retarget_rollover_prs_if_needed(
         return {"new_base": active_release_branch, "status": "error", "error": safe_err, "retargeted": [], "failed": []}
 
 
+def _ensure_repo_for_pre_cycle(
+    repo: str, branch: str, summary: dict[str, Any], *,
+    ensure_repo_fn: Optional[Callable[..., Path]], stop_requested_fn: Optional[Callable[[], bool]],
+) -> Optional[Path]:
+    try:
+        return ensure_managed_target_repo(repo, stop_requested_fn=stop_requested_fn) if ensure_repo_fn is None else ensure_repo_fn(repo)
+    except InterruptedError:
+        raise
+    except Exception as exc:
+        safe_err = _sanitize_error(exc)
+        summary["main_sync"] = {"action": "repo_init_failed", "error": safe_err}
+        summary["main_sync_blocked"] = True
+        summary["main_sync_wait_mode"] = "permanent"
+        log_turbo_event("main_sync_error", branch=branch, error=type(exc).__name__)
+        print(f"[turbo] WARNING: managed target repo setup failed: {safe_err}", file=sys.stderr)
+        return None
+
+
 def run_pre_cycle_governance_hooks(
     *, repo: str, cst_date: str, eval_cmd: str | None = None, repo_dir: Path | str | None = None,
     max_prs_per_cycle: int | None = None, time_budget_seconds: float | int | None = None,
@@ -756,7 +788,7 @@ def run_pre_cycle_governance_hooks(
             if not resolved_branch:
                 raise ValueError("resolve_branch_fn returned empty active_release_branch")
         elif ensure_repo_fn is None and main_sync_fn is None and owner_gate_fn is None:
-            resolved_branch = str(resolve_active_release_branch_for_cst_date(repo, cst_date) or "").strip()
+            resolved_branch = str(resolve_active_release_branch_for_cst_date(repo, cst_date, gh_cli_factory=gh_cli_factory) or "").strip()
             if not resolved_branch:
                 raise ValueError("carryover branch resolution returned empty active_release_branch")
         else:
@@ -785,17 +817,7 @@ def run_pre_cycle_governance_hooks(
         return summary
 
     if sync_repo_dir is None and (ensure_repo_fn is not None or (run_main_sync and main_sync_fn is None) or (run_owner_gate and owner_gate_fn is None)):
-        try:
-            if ensure_repo_fn is None:
-                ensure_repo_fn = ensure_managed_target_repo
-            sync_repo_dir = ensure_repo_fn(repo)
-        except Exception as exc:
-            safe_err = _sanitize_error(exc)
-            summary["main_sync"] = {"action": "repo_init_failed", "error": safe_err}
-            summary["main_sync_blocked"] = True
-            summary["main_sync_wait_mode"] = "permanent"
-            log_turbo_event("main_sync_error", branch=active_release_branch, error=type(exc).__name__)
-            print(f"[turbo] WARNING: managed target repo setup failed: {safe_err}", file=sys.stderr)
+        sync_repo_dir = _ensure_repo_for_pre_cycle(repo, active_release_branch, summary, ensure_repo_fn=ensure_repo_fn, stop_requested_fn=stop_requested_fn)
 
     if _stopped():
         log_turbo_event("pre_cycle_stopped", branch=active_release_branch, stage="before_main_sync")

@@ -180,6 +180,21 @@ def test_release_train_turbo_sigterm_wakes_long_sleep_within_3s(tmp_path: Path) 
     """Real-subprocess SIGTERM wakes release_train_turbo.py out of a 240s sleep in <3s."""
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
+    fake_git = fake_bin / "git"
+    _write_executable(
+        fake_git,
+        f"""#!{sys.executable}
+import sys
+args = sys.argv[1:]
+if "rev-parse" in args and "--is-bare-repository" in args:
+    print("false")
+    sys.exit(0)
+if args[:2] == ["remote", "get-url"]:
+    print("https://github.com/oahcom/AiMemoryBrainArchitecture.git")
+    sys.exit(0)
+sys.exit(1)
+""",
+    )
     fake_gh = fake_bin / "gh"
     _write_executable(
         fake_gh,
@@ -200,6 +215,10 @@ print("{{}}")
     env = os.environ.copy()
     env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
     env["PYTHONUNBUFFERED"] = "1"
+    env["AIMBA_OWNER_GATE_HTTP_TRIGGER_ENABLED"] = "0"
+    env["AIMBA_OWNER_GATE_POLLING_ENABLED"] = "0"
+    env["AIMBA_STATE_DIR"] = str(tmp_path / "state")
+    env["AIMBA_SYNC_REPO_DIR"] = str(tmp_path / "sync-repo")
     state_file = tmp_path / "turbo_state.json"
     lock_file = tmp_path / "turbo_rt.lock"
 
@@ -222,9 +241,10 @@ print("{{}}")
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        text=True,
+        bufsize=0,
     )
-    captured: list[str] = []
+    captured_chunks: list[bytes] = []
+    line_buf = b""
     try:
         assert proc.stdout is not None
         fd = proc.stdout.fileno()
@@ -235,26 +255,35 @@ print("{{}}")
                 break
             ready, _, _ = select.select([fd], [], [], 0.2)
             if ready:
-                line = proc.stdout.readline()
-                if line:
-                    captured.append(line)
-                    low = line.lower()
-                    if "sleep" in low or "idle" in low or "poll" in low or "240" in low:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                captured_chunks.append(chunk)
+                line_buf += chunk
+                while b"\n" in line_buf:
+                    raw_line, line_buf = line_buf.split(b"\n", 1)
+                    low = raw_line.decode("utf-8", errors="replace").lower()
+                    if "event=cycle_end" in low and "sleep_seconds=240" in low:
                         entered_sleep = True
                         break
-        assert entered_sleep or proc.poll() is None, f"turbo exited early: rc={proc.poll()} out={''.join(captured)}"
+                if entered_sleep:
+                    break
+        assert entered_sleep, (
+            f"turbo exited early: rc={proc.poll()} out={b''.join(captured_chunks).decode('utf-8', errors='replace')}"
+        )
 
         t0 = time.monotonic()
         proc.send_signal(signal.SIGTERM)
         rest, _ = proc.communicate(timeout=5.0)
         elapsed = time.monotonic() - t0
-        captured.append(rest or "")
+        if rest:
+            captured_chunks.append(rest)
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5.0)
 
-    full_out = "".join(captured)
+    full_out = b"".join(captured_chunks).decode("utf-8", errors="replace")
     assert proc.returncode == 0, f"expected clean exit 0, got {proc.returncode}; out={full_out}"
     assert elapsed < 3.0, f"SIGTERM wake took {elapsed:.2f}s (expected <3s); out={full_out}"
 

@@ -409,17 +409,19 @@ class TestSplitModulesNoUndefinedNames(unittest.TestCase):
     """Regression tests ensuring all scripts/ci production modules have zero undefined names and dispatch helpers execute cleanly."""
 
     def test_all_ci_production_modules_have_zero_undefined_names(self) -> None:
+        ops_dir = _CI_DIR.parent / "ops"
+        scan_roots = [_CI_DIR] + ([ops_dir] if ops_dir.is_dir() else [])
         prod_files = sorted(
-            p for p in _CI_DIR.rglob("*.py")
-            if "__pycache__" not in p.relative_to(_CI_DIR).parts
+            p for root in scan_roots for p in root.rglob("*.py")
+            if "__pycache__" not in p.relative_to(root).parts
             and not p.name.startswith("test_")
             and not p.name.startswith("_test_")
             and not p.name.endswith(("_test_helpers.py", "_test_support.py"))
         )
-        self.assertGreaterEqual(len(prod_files), 70, f"Expected full scripts/ci production set, got {len(prod_files)}")
+        self.assertGreaterEqual(len(prod_files), 70, f"Expected full scripts/ci+ops production set, got {len(prod_files)}")
         violations: List[Tuple[str, str, List[int]]] = []
         for path in prod_files:
-            rel_path = path.relative_to(_CI_DIR).as_posix()
+            rel_path = path.relative_to(_CI_DIR.parent).as_posix()
             source = path.read_text(encoding="utf-8")
             for name, lines in _find_undefined_names(source, str(path)):
                 violations.append((rel_path, name, lines))

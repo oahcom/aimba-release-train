@@ -16,6 +16,7 @@ try:
     import fcntl
 except ImportError:  # pragma: no cover
     fcntl = None  # type: ignore[assignment]
+import dataclasses
 import inspect
 import json
 import os
@@ -161,6 +162,33 @@ from scripts.ci._pr_owner_gate_release_approval import (
 )
 
 
+_INTERNAL_CODE_ERROR_TYPES = (NameError, ImportError, AttributeError, SyntaxError)
+
+
+def _rollback_or_mark_attempt_on_error(
+    attempt_state_path: Path,
+    repo: str,
+    pr_number: int,
+    run_no: int,
+    head_sha: str,
+    exc: Exception,
+    *,
+    stage: str = "review",
+) -> tuple[bool, str]:
+    if isinstance(exc, PreDispatchBudgetExhaustedError) or getattr(exc, "consume_transient_quota", True) is False:
+        released = _release_reserved_attempt(attempt_state_path, repo, pr_number, run_no, head_sha)
+        return released, ("pre-dispatch budget exhausted; attempt released without consuming transient quota" if released else "pre-dispatch budget release failed; attempt kept fail-closed")
+    if isinstance(exc, _INTERNAL_CODE_ERROR_TYPES):
+        released = _release_reserved_attempt_on_transient_error(attempt_state_path, repo, pr_number, run_no, head_sha)
+        print(f"[owner-gate] ERROR [INTERNAL_CODE_ERROR]: PR #{pr_number} run {run_no} {stage} {type(exc).__name__}: {exc}", file=sys.stderr)
+        return released, ("internal code error rolled back (bounded)" if released else "internal code error rollback cap reached; attempt kept fail-closed")
+    if _is_transient_owner_review_error(exc):
+        released = _release_reserved_attempt_on_transient_error(attempt_state_path, repo, pr_number, run_no, head_sha)
+        return released, ("transient attempt rolled back" if released else "transient rollback cap reached or release failed; attempt kept fail-closed")
+    _mark_attempt_outcome(attempt_state_path, repo, pr_number, run_no, head_sha, outcome_status="failed_terminal")
+    return False, "non-transient error; attempt kept fail-closed"
+
+
 def evaluate_pr_owner_gate(
     repo: str, pr: Mapping[str, Any], *, comments: Sequence[Mapping[str, Any]], trusted_logins: frozenset[str],
     eval_cmd: str = "", repo_root: Path = Path(_REPO_ROOT), attempt_state_path: Path | None = None,
@@ -228,17 +256,12 @@ def _evaluate_pr_owner_gate_locked(
         return run_owner_review_fn(repo, pr, eval_cmd=eval_cmd, repo_root=repo_root, **extra)
 
     def _handle_review_exc(run_no: int, exc: Exception) -> tuple[bool, PRGateAction]:
-        if isinstance(exc, PreDispatchBudgetExhaustedError) or getattr(exc, "consume_transient_quota", True) is False:
-            released = _release_reserved_attempt(attempt_state_path, repo, pr_number, run_no, head_sha)
-            suffix = "pre-dispatch budget exhausted; attempt released without consuming transient quota" if released else "pre-dispatch budget release failed; attempt kept fail-closed"
-        elif _is_transient_owner_review_error(exc):
-            released = _release_reserved_attempt_on_transient_error(attempt_state_path, repo, pr_number, run_no, head_sha)
-            suffix = "transient attempt rolled back" if released else "transient rollback cap reached or release failed; attempt kept fail-closed"
-        else:
-            released, suffix = False, "non-transient error; attempt kept fail-closed"
-            _mark_attempt_outcome(attempt_state_path, repo, pr_number, run_no, head_sha, outcome_status="failed_terminal")
+        released, suffix = _rollback_or_mark_attempt_on_error(attempt_state_path, repo, pr_number, run_no, head_sha, exc, stage="review")
         print(f"[owner-gate] WARNING: PR #{pr_number} run {run_no} failed safely ({suffix}): {exc}", file=sys.stderr)
         prev_run = 0 if run_no == 1 else 1
+        if released and isinstance(exc, _INTERNAL_CODE_ERROR_TYPES):
+            act = _make_unexpected_error_action(pr_number, head_sha, exc, run_number=prev_run)
+            return released, dataclasses.replace(act, status="internal_code_error_rolled_back")
         builder = _make_transient_rollback_action if released else _make_unexpected_error_action
         return released, builder(pr_number, head_sha, exc, run_number=prev_run)
 
@@ -284,7 +307,7 @@ def _evaluate_pr_owner_gate_locked(
         except Exception as exc:
             if _is_transient_owner_review_error(exc):
                 return _handle_review_exc(run_no, exc)
-            _mark_attempt_outcome(attempt_state_path, repo, pr_number, run_no, head_sha, outcome_status="failed_terminal")
+            _rollback_or_mark_attempt_on_error(attempt_state_path, repo, pr_number, run_no, head_sha, exc, stage="post_comment")
             raise
         _mark_attempt_outcome(
             attempt_state_path, repo, pr_number, run_no, head_sha,
