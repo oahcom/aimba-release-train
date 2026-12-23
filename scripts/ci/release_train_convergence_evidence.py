@@ -12,18 +12,28 @@ sys.modules.setdefault("scripts.ci.release_train_convergence_evidence", sys.modu
 
 try:
     from scripts.ci.release_train_common import (
+        IntegrationLookupCache,
+        PR_SUBJECT_SUFFIX_RE,
         extract_pr_label_names,
         is_hex40,
         is_positive_int,
         owner_reject_isolation_comment_state,
     )
+    from scripts.ci._release_train_tree_prefix_skip import _find_tree_equivalent_squash_prefix_shas
+    from scripts.ci.release_train_signal_guard import get_active_signal_guard, run_cancellable_subprocess
 except ImportError:  # pragma: no cover
     from release_train_common import (  # type: ignore[no-redef]
+        IntegrationLookupCache,
+        PR_SUBJECT_SUFFIX_RE,
         extract_pr_label_names,
         is_hex40,
         is_positive_int,
         owner_reject_isolation_comment_state,
     )
+    from _release_train_tree_prefix_skip import _find_tree_equivalent_squash_prefix_shas  # type: ignore[no-redef]
+    from release_train_signal_guard import get_active_signal_guard, run_cancellable_subprocess  # type: ignore[no-redef]
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 _ISSUE_REF_RE = re.compile(r"(?i)(?:issues?/|#)(\d+)")
 _EJECTED_LABELS = frozenset({"release-ejected", "release-train-ejected"})
@@ -357,19 +367,27 @@ def _fetch_pr_labels_fail_closed(
     sha: str,
     labels_by_pr: Dict[int, Tuple[str, ...]],
     reasons_by_sha: Dict[str, str],
+    *,
+    lookup_cache: Optional[IntegrationLookupCache] = None,
 ) -> None:
     if pr_num in labels_by_pr:
         return
-    get_meta = getattr(gh, "get_pr_metadata_for_integration_audit", None)
-    if not callable(get_meta):
-        return
-    try:
-        meta = get_meta(pr_num)
-    except Exception as exc:
-        detail = f"{type(exc).__name__}: {exc}"[:400]
-        print(f"WARNING: failed to fetch PR #{pr_num} metadata: {detail}", file=sys.stderr)
-        reasons_by_sha[f"scan_incomplete:pr_metadata:{sha}"] = detail
-        return
+    hit, meta = lookup_cache.peek_pr_metadata(pr_num) if lookup_cache is not None else (False, None)
+    if not hit:
+        get_meta = getattr(gh, "get_pr_metadata_for_integration_audit", None)
+        if not callable(get_meta):
+            return
+        try:
+            meta = (
+                lookup_cache.get_pr_metadata(pr_num, get_meta)
+                if lookup_cache is not None
+                else get_meta(pr_num)
+            )
+        except Exception as exc:
+            detail = f"{type(exc).__name__}: {exc}"[:400]
+            print(f"WARNING: failed to fetch PR #{pr_num} metadata: {detail}", file=sys.stderr)
+            reasons_by_sha[f"scan_incomplete:pr_metadata:{sha}"] = detail
+            return
     lbls = extract_pr_label_names(meta, missing_ok=True)
     comment_state = owner_reject_isolation_comment_state(meta)
     if lbls is None or comment_state is None:
@@ -383,49 +401,155 @@ def _fetch_pr_labels_fail_closed(
     labels_by_pr[pr_num] = tuple(lbls)
 
 
-def _inspect_release_commit(
-    gh: Any,
-    tmpdir: str,
-    line: str,
+def _resolve_commit_pr_cached(
+    sha: str,
+    subject: str,
     *,
     resolve_pr_number_fn: Optional[Callable[[str], Optional[int]]],
     pr_cache: Dict[str, Optional[int]],
-    labels_by_pr: Dict[int, Tuple[str, ...]],
+    lookup_cache: Optional[IntegrationLookupCache],
     reasons_by_sha: Dict[str, str],
-) -> Optional[Dict[str, Any]]:
-    """Inspect a single release commit line and return its structured record or None on error."""
-    if "\t" not in line:
-        return None
-    raw_sha, subject = line.split("\t", 1)
-    sha = raw_sha.strip().lower()
-    if not is_hex40(sha):
-        return None
-    files_proc = subprocess.run(
-        ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", sha],
-        cwd=tmpdir, capture_output=True, text=True, check=False, timeout=30,
-    )
-    if files_proc.returncode != 0:
-        detail = (files_proc.stderr or "git diff-tree failed").strip()[:500]
-        print(f"WARNING: git diff-tree failed for {sha} (rc={files_proc.returncode}): {detail}", file=sys.stderr)
-        reasons_by_sha[f"__git_diff_tree_error__:{sha}"] = f"rc={files_proc.returncode}: {detail}"
-        return None
-    files = [ln.strip() for ln in files_proc.stdout.splitlines() if ln.strip()]
-    pr_num: Optional[int] = None
-    if resolve_pr_number_fn is not None:
-        if sha in pr_cache:
-            pr_num = pr_cache[sha]
+) -> Tuple[bool, Optional[int]]:
+    """Resolve commit PR number reusing IntegrationLookupCache before calling external resolver."""
+    if resolve_pr_number_fn is None:
+        return True, None
+    if sha in pr_cache:
+        return True, pr_cache[sha]
+    if lookup_cache is not None:
+        match = PR_SUBJECT_SUFFIX_RE.search(subject)
+        if match is not None:
+            cand_pr = int(match.group(1))
+            hit, meta = lookup_cache.peek_pr_metadata(cand_pr)
+            if hit and isinstance(meta, Mapping):
+                mc = meta.get("mergeCommit")
+                mc_oid = str(mc.get("oid") or "").strip().lower() if isinstance(mc, Mapping) else ""
+                head_oid = str(meta.get("headRefOid") or "").strip().lower()
+                if sha in (mc_oid, head_oid):
+                    pr_cache[sha] = cand_pr
+                    return True, cand_pr
+    try:
+        pr_num = (
+            lookup_cache.resolve_pr_number(sha, resolve_pr_number_fn)
+            if lookup_cache is not None
+            else resolve_pr_number_fn(sha)
+        )
+    except Exception as exc:
+        detail = f"{type(exc).__name__}: {exc}"[:400]
+        print(f"WARNING: failed to resolve PR for {sha}: {detail}", file=sys.stderr)
+        reasons_by_sha[f"scan_incomplete:resolve_pr:{sha}"] = detail
+        return False, None
+    pr_cache[sha] = pr_num
+    return True, pr_num
+
+
+def _run_guard_safe_subprocess(
+    argv: Sequence[str], *, cwd: Optional[str] = None, timeout: float = 30.0
+) -> subprocess.CompletedProcess[str]:
+    guard = get_active_signal_guard()
+    if guard is not None and subprocess.run is _ORIG_SUBPROCESS_RUN:
+        return run_cancellable_subprocess(argv, cwd=cwd, timeout=timeout, guard=guard)
+    return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, check=False, timeout=timeout)
+
+
+def _collect_local_release_commits(
+    tmpdir: str,
+    main_sha: str,
+    raw_lines: Sequence[str],
+    reasons_by_sha: Dict[str, str],
+    *,
+    lookup_cache: Optional[IntegrationLookupCache] = None,
+) -> List[Dict[str, Any]]:
+    """Parse log lines, apply tree-equivalent prefix cutoff, and collect local git diff-tree files."""
+    parsed: List[Tuple[str, str]] = []
+    for line in raw_lines:
+        if "\t" not in line:
+            continue
+        raw_sha, subject = line.split("\t", 1)
+        sha = raw_sha.strip().lower()
+        if is_hex40(sha):
+            parsed.append((sha, subject.strip()))
+    if parsed:
+        cached_replayed = lookup_cache.get_already_replayed_shas() if lookup_cache is not None else None
+        if cached_replayed is not None:
+            tree_prefix: set[str] | frozenset[str] = cached_replayed
         else:
-            try:
-                pr_num = resolve_pr_number_fn(sha)
-                pr_cache[sha] = pr_num
-            except Exception as exc:
-                detail = f"{type(exc).__name__}: {exc}"[:400]
-                print(f"WARNING: failed to resolve PR for {sha}: {detail}", file=sys.stderr)
-                reasons_by_sha[f"scan_incomplete:resolve_pr:{sha}"] = detail
-                return None
-    if is_positive_int(pr_num):
-        _fetch_pr_labels_fail_closed(gh, pr_num, sha, labels_by_pr, reasons_by_sha)
-    return {"sha": sha, "subject": subject.strip(), "pr_number": pr_num, "files": files}
+            tree_prefix = _find_tree_equivalent_squash_prefix_shas(
+                tmpdir, main_sha, [sha for sha, _ in parsed],
+            )
+        if tree_prefix:
+            parsed = [(sha, subj) for sha, subj in parsed if sha not in tree_prefix]
+    local_commits: List[Dict[str, Any]] = []
+    for sha, subject in parsed:
+        files_proc = _run_guard_safe_subprocess(
+            ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", sha],
+            cwd=tmpdir, timeout=30,
+        )
+        if files_proc.returncode != 0:
+            detail = (files_proc.stderr or "git diff-tree failed").strip()[:500]
+            print(f"WARNING: git diff-tree failed for {sha} (rc={files_proc.returncode}): {detail}", file=sys.stderr)
+            reasons_by_sha[f"__git_diff_tree_error__:{sha}"] = f"rc={files_proc.returncode}: {detail}"
+            continue
+        files = [ln.strip() for ln in files_proc.stdout.splitlines() if ln.strip()]
+        local_commits.append({"sha": sha, "subject": subject, "files": files})
+    return local_commits
+
+
+def _select_overlapping_commit_indices(
+    local_commits: Sequence[Mapping[str, Any]],
+    ejected: Sequence[Mapping[str, Any]],
+    downstream_prs: Sequence[int],
+) -> Tuple[Optional[set[int]], Dict[int, int]]:
+    """Pre-filter ancestor indices to commits whose local diff-tree overlaps a later downstream PR.
+
+    Returns ``(None, {})`` when downstream commits cannot be unambiguously located in
+    ``local_commits`` by exact commit SHA so the caller falls back to full inspection (Fail-Closed).
+    """
+    downstream_set = set(downstream_prs)
+    downstream_sha_to_pr: Dict[str, int] = {}
+    for item in ejected:
+        num = item.get("number")
+        if not (is_positive_int(num) and bool(item.get("transient"))):
+            continue
+        csha = str(item.get("commit") or "").strip().lower()
+        if is_hex40(csha):
+            downstream_sha_to_pr[csha] = int(num)
+    downstream_indices: Dict[int, int] = {}
+    matched_prs: set[int] = set()
+    matched_shas: set[str] = set()
+    for idx, rec in enumerate(local_commits):
+        csha = rec["sha"]
+        pr_num = downstream_sha_to_pr.get(csha)
+        if pr_num is not None:
+            downstream_indices[idx] = pr_num
+            matched_prs.add(pr_num)
+            matched_shas.add(csha)
+    if (
+        not downstream_set
+        or not downstream_indices
+        or matched_prs != downstream_set
+        or any(csha not in matched_shas for csha in downstream_sha_to_pr)
+    ):
+        return None, {}
+    selected: set[int] = set()
+    later_downstream_files: set[str] = set()
+    for idx in range(len(local_commits) - 1, -1, -1):
+        rec_files = local_commits[idx]["files"]
+        if idx in downstream_indices:
+            selected.add(idx)
+            later_downstream_files.update(rec_files)
+        elif later_downstream_files and any(f in later_downstream_files for f in rec_files):
+            selected.add(idx)
+    return selected, downstream_indices
+
+
+def _invalidate_ejected_pr_metadata(
+    lookup_cache: Optional[IntegrationLookupCache],
+    ejected: Sequence[Mapping[str, Any]],
+) -> None:
+    if lookup_cache is not None:
+        lookup_cache.invalidate_pr_metadata(
+            int(it["number"]) for it in ejected if is_positive_int(it.get("number"))
+        )
 
 
 def collect_blocking_ancestors_for_summary(
@@ -437,6 +561,7 @@ def collect_blocking_ancestors_for_summary(
     ejected: Sequence[Mapping[str, Any]],
     *,
     resolve_pr_number_fn: Optional[Callable[[str], Optional[int]]] = None,
+    lookup_cache: Optional[IntegrationLookupCache] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
     """Collect blocking ancestors from intact release history before diverged branch cleanup."""
     try:
@@ -466,21 +591,33 @@ def collect_blocking_ancestors_for_summary(
         print(f"WARNING: git log failed while collecting blocking ancestors (rc={log_proc.returncode}): {detail}", file=sys.stderr)
         reasons_by_sha["__git_log_error__"] = f"rc={log_proc.returncode}: {detail}"
         return [], reasons_by_sha
+    local_commits = _collect_local_release_commits(
+        tmpdir, main_sha, log_proc.stdout.splitlines(), reasons_by_sha, lookup_cache=lookup_cache,
+    )
+    selected_indices, downstream_indices = _select_overlapping_commit_indices(local_commits, ejected, downstream_prs)
+    downstream_set = set(downstream_prs)
     commits: List[Dict[str, Any]] = []
     labels_by_pr: Dict[int, Tuple[str, ...]] = {}
     pr_cache: Dict[str, Optional[int]] = {}
-    for line in log_proc.stdout.splitlines():
-        rec = _inspect_release_commit(
-            gh,
-            tmpdir,
-            line,
-            resolve_pr_number_fn=resolve_pr_number_fn,
-            pr_cache=pr_cache,
-            labels_by_pr=labels_by_pr,
-            reasons_by_sha=reasons_by_sha,
-        )
-        if rec is not None:
-            commits.append(rec)
+    _invalidate_ejected_pr_metadata(lookup_cache, ejected)
+    for idx, rec in enumerate(local_commits):
+        if selected_indices is not None and idx not in selected_indices:
+            continue
+        sha = rec["sha"]
+        if idx in downstream_indices and resolve_pr_number_fn is not None:
+            pr_num: Optional[int] = downstream_indices[idx]
+        else:
+            ok, pr_num = _resolve_commit_pr_cached(
+                sha, rec["subject"], resolve_pr_number_fn=resolve_pr_number_fn,
+                pr_cache=pr_cache, lookup_cache=lookup_cache, reasons_by_sha=reasons_by_sha,
+            )
+            if not ok:
+                continue
+            if is_positive_int(pr_num) and pr_num not in downstream_set:
+                _fetch_pr_labels_fail_closed(
+                    gh, pr_num, sha, labels_by_pr, reasons_by_sha, lookup_cache=lookup_cache,
+                )
+        commits.append({"sha": sha, "subject": rec["subject"], "pr_number": pr_num, "files": rec["files"]})
     ancestors = find_blocking_ancestors(commits, downstream_prs, labels_by_pr=labels_by_pr)
     payload = [
         {
@@ -499,10 +636,13 @@ def collect_blocking_ancestors_for_summary(
 def safe_collect_blocking_ancestors_for_summary(
     gh: Any, repo: str, tmpdir: str, main_sha: str, today_branch: str, ejected: Sequence[Mapping[str, Any]],
     resolve_pr_number_fn: Optional[Callable[[str], Optional[int]]] = None,
+    *,
+    lookup_cache: Optional[IntegrationLookupCache] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
     try:
         return collect_blocking_ancestors_for_summary(
-            gh, repo, tmpdir, main_sha, today_branch, ejected, resolve_pr_number_fn=resolve_pr_number_fn,
+            gh, repo, tmpdir, main_sha, today_branch, ejected,
+            resolve_pr_number_fn=resolve_pr_number_fn, lookup_cache=lookup_cache,
         )
     except Exception as exc:
         print(f"WARNING: failed to collect blocking_ancestors: {type(exc).__name__}: {exc}", file=sys.stderr)

@@ -31,10 +31,8 @@ _DEFAULT_RUN_WITH_TRANSIENT_RETRY = run_with_transient_retry
 from release_train_check_runs import fetch_check_runs, wait_for_required_checks_loop
 from release_train_integration import build_integration_protection_payload
 from _release_train_github_helpers import (
-    build_candidate_prs,
-    build_enrichment_plan,
-    collect_ready_pr_metadata,
-    relock_after_brief_unlock,
+    batch_fetch_tail_pr_comments, batch_fetch_tail_pr_light_meta,
+    build_candidate_prs, build_enrichment_plan, collect_ready_pr_metadata, relock_after_brief_unlock,
 )
 from release_train_issue_close import _extract_enrichment_issue_fields
 from release_train_selection import (
@@ -551,6 +549,18 @@ class GitHubCLI:
         # Bare on purpose: retrying an already-created release yields 422; tag-exists check handles recovery.
         self._run(["gh", "release", "create", final_tag, "-R", self.repo, "--target", target_sha, "--title", f"Daily Release {final_tag}", "--notes", notes])
         return final_tag
+
+    def _run_raw_proc(self, args: Sequence[str], timeout: int = 30) -> Any:
+        guard = get_active_signal_guard()
+        if guard is not None and subprocess.run is _ORIG_SUBPROCESS_RUN:
+            return run_cancellable_subprocess(list(args), timeout=timeout, guard=guard)
+        return subprocess.run(list(args), capture_output=True, text=True, check=False, timeout=timeout)
+
+    def batch_fetch_tail_pr_light_meta(self, pr_numbers: Sequence[int], *, batch_size: int = 50, max_workers: int = 4) -> Dict[int, Optional[Dict[str, Any]]]:
+        return batch_fetch_tail_pr_light_meta(self.repo, pr_numbers, batch_size=batch_size, max_workers=max_workers, run_proc=self._run_raw_proc)
+
+    def batch_fetch_tail_pr_comments(self, pr_numbers: Sequence[int], *, batch_size: int = 30, max_workers: int = 4) -> Dict[int, Tuple[Tuple[str, ...], bool]]:
+        return batch_fetch_tail_pr_comments(self.repo, pr_numbers, batch_size=batch_size, max_workers=max_workers, run_proc=self._run_raw_proc)
 
 
 def wait_for_required_checks(

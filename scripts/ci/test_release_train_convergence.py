@@ -285,7 +285,8 @@ class ReleaseTrainConvergenceTests(unittest.TestCase):
         log_ok = SimpleNamespace(returncode=0, stderr="", stdout=f'{"a" * 40}\tfeat: ancestor (#8201)\n')
         diff_fail = SimpleNamespace(returncode=128, stderr="bad object", stdout="")
         stderr_buf = io.StringIO()
-        with mock.patch("release_train_convergence_evidence.subprocess.run", side_effect=[log_ok, diff_fail]):
+        with mock.patch("release_train_convergence_evidence._find_tree_equivalent_squash_prefix_shas", return_value=set()), \
+                mock.patch("release_train_convergence_evidence.subprocess.run", side_effect=[log_ok, diff_fail]):
             with contextlib.redirect_stderr(stderr_buf):
                 payload, reasons = collect_blocking_ancestors_for_summary(
                     None, "oahcom/aimba-release-train", ".", "0" * 40, "release/2026-12-15",
@@ -303,7 +304,8 @@ class ReleaseTrainConvergenceTests(unittest.TestCase):
         log_ok = SimpleNamespace(returncode=0, stderr="", stdout=f"{sha}\tfeat: ancestor (#8301)\n")
         files_ok = SimpleNamespace(returncode=0, stderr="", stdout="file.py\n")
         ejected = [{"number": 8302, "commit": "b" * 40, "reason": "replay conflict", "transient": True}]
-        with mock.patch("release_train_convergence_evidence.subprocess.run", side_effect=[log_ok, files_ok]):
+        with mock.patch("release_train_convergence_evidence._find_tree_equivalent_squash_prefix_shas", return_value=set()), \
+                mock.patch("release_train_convergence_evidence.subprocess.run", side_effect=[log_ok, files_ok]):
             _payload, reasons = collect_blocking_ancestors_for_summary(
                 None, "oahcom/aimba-release-train", ".", "0" * 40, "release/2026-12-15", ejected,
                 resolve_pr_number_fn=lambda _sha: (_ for _ in ()).throw(RuntimeError("resolver offline")),
@@ -314,7 +316,8 @@ class ReleaseTrainConvergenceTests(unittest.TestCase):
             def get_pr_metadata_for_integration_audit(self, _number):
                 raise RuntimeError("metadata API unavailable")
 
-        with mock.patch("release_train_convergence_evidence.subprocess.run", side_effect=[log_ok, files_ok]):
+        with mock.patch("release_train_convergence_evidence._find_tree_equivalent_squash_prefix_shas", return_value=set()), \
+                mock.patch("release_train_convergence_evidence.subprocess.run", side_effect=[log_ok, files_ok]):
             _payload, reasons = collect_blocking_ancestors_for_summary(
                 BrokenGH(), "oahcom/aimba-release-train", ".", "0" * 40, "release/2026-12-15", ejected,
                 resolve_pr_number_fn=lambda _sha: 8301,
@@ -336,7 +339,8 @@ class ReleaseTrainConvergenceTests(unittest.TestCase):
                     return {"labels": {"nodes": [{"name": "release-ejected"}]}, "comments": {"nodes": [{"body": "<!-- aimba-owner-reject-isolation -->"}]}}
                 return {"labels": {"nodes": []}, "comments": {"nodes": []}}
 
-        with mock.patch("release_train_convergence_evidence.subprocess.run", side_effect=[log_ok, files_ok, files_ok]):
+        with mock.patch("release_train_convergence_evidence._find_tree_equivalent_squash_prefix_shas", return_value=set()), \
+                mock.patch("release_train_convergence_evidence.subprocess.run", side_effect=[log_ok, files_ok, files_ok]):
             payload, _reasons = collect_blocking_ancestors_for_summary(
                 CommentRejectGH(), "oahcom/aimba-release-train", ".", "0" * 40, "release/2026-12-15", ejected,
                 resolve_pr_number_fn=lambda s: 8401 if s == sha_a else 8402,
@@ -360,7 +364,8 @@ class ReleaseTrainConvergenceTests(unittest.TestCase):
                     return {"labels": {"edges": []}, "comments": {"nodes": []}}
                 return {"labels": [], "comments": []}
 
-        with mock.patch("release_train_convergence_evidence.subprocess.run", side_effect=[log_ok, files_ok, files_ok]):
+        with mock.patch("release_train_convergence_evidence._find_tree_equivalent_squash_prefix_shas", return_value=set()), \
+                mock.patch("release_train_convergence_evidence.subprocess.run", side_effect=[log_ok, files_ok, files_ok]):
             payload, reasons = collect_blocking_ancestors_for_summary(
                 MalformedGH(), "oahcom/aimba-release-train", ".", "0" * 40, "release/2026-12-15",
                 ejected, resolve_pr_number_fn=lambda s: 8411 if s == sha_a else 8412,

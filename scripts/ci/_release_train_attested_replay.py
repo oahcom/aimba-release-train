@@ -15,6 +15,7 @@ try:
         _collect_verified_attestors,
         _match_verified_attestor,
         _promote_attested_blocked_records,
+        parse_retroactive_attestation_commits,
     )
     from scripts.ci._release_train_batch_floor import (
         bill_unit_issue_quota,
@@ -24,11 +25,12 @@ try:
     from scripts.ci._release_train_conflict_reconciliation import (
         load_tail_supersedes_candidates,
     )
-    from scripts.ci.release_train_common import is_hex40, is_positive_int
+    from scripts.ci.release_train_common import is_hex40, is_positive_int, read_local_commit_messages
     from scripts.ci._release_train_issue_bundle import (
         build_unified_atomic_units,
         extract_pr_issue_bundle_keys,
         find_tail_same_issue_shas,
+        resolve_missing_tail_attestors,
     )
     from scripts.ci.release_train_convergence import (
         bundle_attested_convergence_pairs,
@@ -39,6 +41,7 @@ except ImportError:  # pragma: no cover
         _collect_verified_attestors,
         _match_verified_attestor,
         _promote_attested_blocked_records,
+        parse_retroactive_attestation_commits,
     )
     from _release_train_batch_floor import (  # type: ignore[no-redef]
         bill_unit_issue_quota,
@@ -48,11 +51,12 @@ except ImportError:  # pragma: no cover
     from _release_train_conflict_reconciliation import (  # type: ignore[no-redef]
         load_tail_supersedes_candidates,
     )
-    from release_train_common import is_hex40, is_positive_int  # type: ignore[no-redef]
+    from release_train_common import is_hex40, is_positive_int, read_local_commit_messages  # type: ignore[no-redef]
     from _release_train_issue_bundle import (  # type: ignore[no-redef]
         build_unified_atomic_units,
         extract_pr_issue_bundle_keys,
         find_tail_same_issue_shas,
+        resolve_missing_tail_attestors,
     )
     from release_train_convergence import (  # type: ignore[no-redef]
         bundle_attested_convergence_pairs,
@@ -184,6 +188,44 @@ def _invoke_run_audit_with_tail(
     return run_audit_fn(commit_shas)
 
 
+def _extract_tail_pr_body(entry: Any) -> Optional[str]:
+    """Extract remote PR body string from either a PR meta dict or ``(pr_num, meta)`` tuple."""
+    meta = entry[1] if isinstance(entry, tuple) and len(entry) >= 2 else entry
+    if isinstance(meta, Mapping) and "body" in meta and meta.get("body") is not None:
+        return str(meta.get("body"))
+    return None
+
+
+def _filter_tail_attestor_candidates(
+    tail_shas: Sequence[str],
+    isolated_unverified: Sequence[Dict[str, Any]],
+    repo_dir: Optional[str],
+    tail_pr_meta_by_sha: Optional[Mapping[str, Any]] = None,
+) -> Tuple[List[str], bool]:
+    """Filter tail_shas to commits whose local message or remote PR body attests an isolated SHA (Fail-Closed)."""
+    if not (repo_dir and tail_shas) or tail_pr_meta_by_sha is None:
+        return list(tail_shas), False
+    meta_by_sha = {_normalize_sha(k): v for k, v in tail_pr_meta_by_sha.items() if _normalize_sha(k)}
+    if not meta_by_sha:
+        return list(tail_shas), False
+    isolated_shas = {_commit_sha_of(item) for item in isolated_unverified if _commit_sha_of(item)}
+    if not isolated_shas:
+        return list(tail_shas), False
+    msgs = read_local_commit_messages(repo_dir, tail_shas, subjects_only=False)
+    if not msgs:
+        return list(tail_shas), False
+    candidates: List[str] = []
+    for sha in tail_shas:
+        norm = _normalize_sha(sha)
+        if norm not in msgs or bool(parse_retroactive_attestation_commits(msgs[norm]) & isolated_shas):
+            candidates.append(sha)
+            continue
+        pr_body = _extract_tail_pr_body(meta_by_sha.get(norm))
+        if pr_body is None or bool(parse_retroactive_attestation_commits(pr_body) & isolated_shas):
+            candidates.append(sha)
+    return candidates, len(candidates) < len(tail_shas)
+
+
 def _scan_tail_verified(
     verified_integrated: Sequence[Dict[str, Any]],
     isolated_unverified: Sequence[Dict[str, Any]],
@@ -193,17 +235,11 @@ def _scan_tail_verified(
     blocked_attestor_ledger: Sequence[Any] = (),
     structural_skip_shas: Sequence[str] = (),
     tail_scan_state: Optional[Dict[str, Any]] = None,
+    repo_dir: Optional[str] = None,
+    tail_pr_meta_by_sha: Optional[Mapping[str, Any]] = None,
+    tail_meta_prefetcher: Optional[Callable[[Sequence[str]], Mapping[str, Any]]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    in_batch_prs = {
-        int(item["pr_number"])
-        for item in verified_integrated
-        if is_positive_int(item.get("pr_number"))
-    }
-    needed_tail = any(
-        is_positive_int(item.get("attested_by_pr")) and item["attested_by_pr"] not in in_batch_prs
-        for item in verified_integrated
-    )
-    if not (needed_tail or isolated_unverified):
+    if not isolated_unverified:
         return [], []
     seen_shas = (
         {_commit_sha_of(item) for item in verified_integrated}
@@ -222,10 +258,26 @@ def _scan_tail_verified(
             tail_scan_state["scanned"] = True
             tail_scan_state["extra_verified"] = []
         return [], []
-    extra_verified, extra_unverified = run_audit_fn(tail_shas)
+    if tail_pr_meta_by_sha is None and callable(tail_meta_prefetcher):
+        try:
+            tail_pr_meta_by_sha = tail_meta_prefetcher(tail_shas)
+        except Exception:
+            tail_pr_meta_by_sha = None
+    audit_shas, was_filtered = _filter_tail_attestor_candidates(
+        tail_shas, isolated_unverified, repo_dir, tail_pr_meta_by_sha=tail_pr_meta_by_sha,
+    )
+    if not audit_shas:
+        if tail_scan_state is not None and not was_filtered:
+            tail_scan_state["scanned"] = True
+            tail_scan_state["extra_verified"] = []
+        return [], []
+    extra_verified, extra_unverified = run_audit_fn(audit_shas)
     if tail_scan_state is not None:
-        tail_scan_state["scanned"] = True
-        tail_scan_state["extra_verified"] = list(extra_verified)
+        if was_filtered:
+            tail_scan_state["partial_extra_verified"] = list(extra_verified)
+        else:
+            tail_scan_state["scanned"] = True
+            tail_scan_state["extra_verified"] = list(extra_verified)
     return extra_verified, extra_unverified
 
 
@@ -332,6 +384,8 @@ def prepare_staging_attested_batch(
         blocked_attestor_ledger=blocked_attestor_ledger,
         structural_skip_shas=structural_skip_shas,
         tail_scan_state=tail_scan_state,
+        repo_dir=repo_dir,
+        tail_meta_prefetcher=getattr(resolve_pr_num, "prefetch_tail_light_meta", None),
     )
     extra_unverified, _ = split_structural_skips(extra_unverified)
     promoted_verified = _promote_isolated_attested_ancestors(
@@ -400,27 +454,18 @@ def prepare_staging_attested_batch(
                                 bundled.append(dict(tv))
                                 bundled_shas.add(tsha)
                                 changed = True
-        in_bundle_prs = {
-            int(it["pr_number"]) for it in bundled if is_positive_int(it.get("pr_number"))
-        }
-        extra_prs = {
-            int(it["pr_number"]) for it in extra_verified if is_positive_int(it.get("pr_number"))
-        }
-        if any(
-            is_positive_int(it.get("attested_by_pr"))
-            and int(it["attested_by_pr"]) not in in_bundle_prs
-            and int(it["attested_by_pr"]) not in extra_prs
-            for it in bundled
-        ):
-            unseen_tail = _compute_unseen_tail(bundled_shas)
-            if unseen_tail:
-                audited_tail_shas.update(_normalize_sha(s) for s in unseen_tail)
-                att_v, att_u = _invoke_run_audit_with_tail(run_audit_fn, unseen_tail, ())
-                att_u, _ = split_structural_skips(att_u)
-                extra_unverified = [*extra_unverified, *att_u]
-                if att_v:
-                    extra_verified = [*extra_verified, *att_v]
-                    changed = True
+        audit_targets, rem_tail = resolve_missing_tail_attestors(
+            bundled, extra_verified, _compute_unseen_tail(bundled_shas),
+            repo_dir=repo_dir, resolve_pr_num=resolve_pr_num, get_pr_meta=get_pr_meta,
+        )
+        if audit_targets:
+            audited_tail_shas.update(_normalize_sha(s) for s in audit_targets)
+            att_v, att_u = _invoke_run_audit_with_tail(run_audit_fn, audit_targets, rem_tail)
+            att_u, _ = split_structural_skips(att_u)
+            extra_unverified = [*extra_unverified, *att_u]
+            if att_v:
+                extra_verified = [*extra_verified, *att_v]
+                changed = True
         prev_shas = set(bundled_shas)
         prev_len = len(bundled)
         bundled, step_deferred = bundle_attested_convergence_pairs(
@@ -581,6 +626,143 @@ def log_staging_batch_summary(
     print(f"[release-train] event=staging_batch_summary prepared={len(prepared)} verified={len(verified)} configured_max={configured_max} replay_max={replay_max} selected_issue_units={issue_units} selected_commits={len(verified)} cap_deferred={len(cap_deferred)} cap_starved={bool(batch_state.get('cap_starved')) if batch_state is not None else False} replayed={len(replayed)} rollback_unpaired={max(0, replayed_before_rb - len(replayed))} replay_ejections={len(replay_ejections)} landed_shas={len(landed_shas)}", file=sys.stderr, flush=True)
 
 
+def _merge_supersedes_items(
+    dest: Dict[str, Dict[str, Any]],
+    items: Sequence[Mapping[str, Any]],
+    *,
+    in_batch_shas: set[str],
+    sha_order: Mapping[str, int],
+    norm_replayed: set[str],
+) -> None:
+    for item in items:
+        csha = _commit_sha_of(item)
+        if not csha or csha in in_batch_shas or csha not in sha_order:
+            continue
+        entry = dict(item)
+        if csha in norm_replayed:
+            entry["supersedes_already_landed_on_main"] = True
+        dest.setdefault(csha, entry)
+
+
+def _collect_prefilter_excluded_shas(
+    in_batch_shas: set[str],
+    cap_deferred_items: Sequence[Dict[str, Any]],
+    isolated_unverified: Sequence[Any],
+    blocked_attestor_ledger: Sequence[Any],
+    structural_skip_shas: Sequence[str],
+) -> set[str]:
+    excluded = set(in_batch_shas)
+    for group in (cap_deferred_items, isolated_unverified, blocked_attestor_ledger):
+        excluded.update(_commit_sha_of(it) for it in group if _commit_sha_of(it))
+    excluded.update(_normalize_sha(s) for s in structural_skip_shas if _normalize_sha(s))
+    return excluded
+
+
+def _select_later_audit_targets(
+    raw_commit_shas: Sequence[str],
+    sha_order: Mapping[str, int],
+    *,
+    norm_target: str,
+    target_pos: int,
+    excluded: set[str],
+    audited_shas: set[str],
+    norm_replayed: set[str],
+    full_scanned: bool,
+    supersedes_prefilter_fn: Callable[[Sequence[str], str], Sequence[str]],
+) -> List[str]:
+    later_pool = [
+        s for s in raw_commit_shas
+        if (n := _normalize_sha(s)) not in excluded
+        and n not in audited_shas
+        and sha_order.get(n, -1) > target_pos
+        and (not full_scanned or n in norm_replayed)
+    ]
+    if not later_pool:
+        return []
+    try:
+        filtered = list(supersedes_prefilter_fn(later_pool, norm_target))
+    except Exception:
+        filtered = list(later_pool)
+    pool_norms = {_normalize_sha(s) for s in later_pool}
+    return [s for s in filtered if (n := _normalize_sha(s)) in pool_norms and n not in audited_shas]
+
+
+def _query_prefiltered_supersedes(
+    target_sha: str,
+    state: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    sha_order: Mapping[str, int] = state["sha_order"]
+    norm_target = _normalize_sha(target_sha)
+    target_pos = sha_order.get(norm_target)
+    if target_pos is None:
+        return []
+    audited_by_sha: Dict[str, Dict[str, Any]] = state["audited_by_sha"]
+    audited_shas: set[str] = state["audited_shas"]
+    tail_scan_state = state["tail_scan_state"]
+    if not state["seeded"]:
+        state["seeded"] = True
+        extra = (tail_scan_state or {}).get("extra_verified") or ()
+        partial = (tail_scan_state or {}).get("partial_extra_verified") or ()
+        _merge_supersedes_items(
+            audited_by_sha, (*state["cap_deferred_items"], *extra, *partial),
+            in_batch_shas=state["in_batch_shas"], sha_order=sha_order, norm_replayed=state["norm_replayed"],
+        )
+        audited_shas.update(audited_by_sha.keys())
+    to_audit = _select_later_audit_targets(
+        state["raw_commit_shas"], sha_order,
+        norm_target=norm_target, target_pos=target_pos,
+        excluded=state["excluded"], audited_shas=audited_shas,
+        norm_replayed=state["norm_replayed"],
+        full_scanned=bool(tail_scan_state and tail_scan_state.get("scanned")),
+        supersedes_prefilter_fn=state["supersedes_prefilter_fn"],
+    )
+    if to_audit:
+        new_verified, _ = state["run_audit_fn"](to_audit)
+        audited_shas.update(_normalize_sha(s) for s in to_audit)
+        _merge_supersedes_items(
+            audited_by_sha, new_verified,
+            in_batch_shas=state["in_batch_shas"], sha_order=sha_order, norm_replayed=state["norm_replayed"],
+        )
+    return [
+        audited_by_sha[csha]
+        for csha in sorted(audited_by_sha, key=lambda k: sha_order[k])
+        if sha_order[csha] > target_pos
+    ]
+
+
+def _build_prefiltered_supersedes_provider(
+    raw_commit_shas: Sequence[str],
+    sha_order: Mapping[str, int],
+    in_batch_shas: set[str],
+    already_replayed_shas: set[str],
+    run_audit_fn: Callable[[Sequence[str]], Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
+    supersedes_prefilter_fn: Callable[[Sequence[str], str], Sequence[str]],
+    *,
+    cap_deferred_items: Sequence[Dict[str, Any]],
+    tail_scan_state: Optional[Mapping[str, Any]],
+    isolated_unverified: Sequence[Any],
+    blocked_attestor_ledger: Sequence[Any],
+    structural_skip_shas: Sequence[str],
+) -> Callable[[str], List[Dict[str, Any]]]:
+    state: Dict[str, Any] = {
+        "raw_commit_shas": raw_commit_shas,
+        "sha_order": sha_order,
+        "in_batch_shas": in_batch_shas,
+        "norm_replayed": {_normalize_sha(s) for s in already_replayed_shas if _normalize_sha(s)},
+        "excluded": _collect_prefilter_excluded_shas(
+            in_batch_shas, cap_deferred_items, isolated_unverified, blocked_attestor_ledger, structural_skip_shas,
+        ),
+        "run_audit_fn": run_audit_fn,
+        "supersedes_prefilter_fn": supersedes_prefilter_fn,
+        "cap_deferred_items": cap_deferred_items,
+        "tail_scan_state": tail_scan_state,
+        "audited_by_sha": {},
+        "audited_shas": set(),
+        "seeded": False,
+    }
+    return lambda target_sha: _query_prefiltered_supersedes(target_sha, state)
+
+
 def build_tail_supersedes_provider(
     raw_commit_shas: Sequence[str],
     already_replayed_shas: set[str],
@@ -593,6 +775,7 @@ def build_tail_supersedes_provider(
     blocked_attestor_ledger: Sequence[Any] = (),
     structural_skip_shas: Sequence[str] = (),
     full_convergence_ref: Optional[str] = None,
+    supersedes_prefilter_fn: Optional[Callable[[Sequence[str], str], Sequence[str]]] = None,
 ) -> Callable[[str], List[Dict[str, Any]]]:
     """Return a lazy, cached provider of strictly-later verified tail commits for supersedes lookup.
 
@@ -606,6 +789,19 @@ def build_tail_supersedes_provider(
     """
     sha_order = _sha_order(raw_commit_shas)
     in_batch_shas = {_commit_sha_of(item) for item in in_batch_verified if _commit_sha_of(item)}
+    if supersedes_prefilter_fn is not None:
+        _provider = _build_prefiltered_supersedes_provider(
+            raw_commit_shas, sha_order, in_batch_shas, already_replayed_shas,
+            run_audit_fn, supersedes_prefilter_fn,
+            cap_deferred_items=cap_deferred_items,
+            tail_scan_state=tail_scan_state,
+            isolated_unverified=isolated_unverified,
+            blocked_attestor_ledger=blocked_attestor_ledger,
+            structural_skip_shas=structural_skip_shas,
+        )
+        if full_convergence_ref:
+            setattr(_provider, "full_convergence_ref", full_convergence_ref)
+        return _provider
     cache: Dict[str, Any] = {"loaded": False, "candidates": []}
 
     def _load_candidates() -> List[Dict[str, Any]]:

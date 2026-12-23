@@ -9,15 +9,23 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 sys.modules.setdefault("release_train_common", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_common", sys.modules[__name__])
+
+try:
+    from scripts.ci.release_train_signal_guard import get_active_signal_guard, run_cancellable_subprocess
+except ImportError:  # pragma: no cover
+    from release_train_signal_guard import get_active_signal_guard, run_cancellable_subprocess  # type: ignore[no-redef]
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 VALID_EVAL_PROVIDERS = ("gemini_with_chatgpt_fallback", "gemini", "chatgpt")
 _LOWER_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _OWNER_REJECT_ISOLATION_MARKER = "aimba-owner-reject-isolation"
+PR_SUBJECT_SUFFIX_RE = re.compile(r"\(#([1-9][0-9]*)\)[ \t.,;:!?]*\Z")
 
 
 def is_positive_int(value: Any) -> bool:
@@ -198,6 +206,9 @@ class IntegrationLookupCache:
         self._subjects: Dict[str, str] = {}
         self._zero_diff_bridge: Dict[str, bool] = {}
         self._pr_evidence: Dict[Tuple[int, str], Tuple[bool, str]] = {}
+        self._already_replayed_shas: Optional[frozenset[str]] = None
+        self._tail_light_meta: Dict[int, Optional[Dict[str, Any]]] = {}
+        self._tail_sup_comments: Dict[int, Tuple[Tuple[str, ...], bool]] = {}
 
     def get_pr_metadata(self, pr_number: int, fetcher: Callable[[int], Any]) -> Any:
         if not is_positive_int(pr_number):
@@ -207,6 +218,25 @@ class IntegrationLookupCache:
         result = fetcher(pr_number)
         self._pr_meta[pr_number] = copy.deepcopy(result)
         return copy.deepcopy(result)
+
+    def peek_pr_metadata(self, pr_number: int) -> Tuple[bool, Any]:
+        if is_positive_int(pr_number) and pr_number in self._pr_meta:
+            return True, copy.deepcopy(self._pr_meta[pr_number])
+        return False, None
+
+    def invalidate_pr_metadata(self, pr_numbers: Iterable[int]) -> None:
+        for pr_number in pr_numbers:
+            if is_positive_int(pr_number):
+                self._pr_meta.pop(pr_number, None)
+                self._tail_light_meta.pop(pr_number, None)
+
+    def record_already_replayed_shas(self, shas: Sequence[str] | set[str] | frozenset[str]) -> None:
+        self._already_replayed_shas = frozenset(
+            str(s or "").strip().lower() for s in shas if str(s or "").strip()
+        )
+
+    def get_already_replayed_shas(self) -> Optional[frozenset[str]]:
+        return self._already_replayed_shas
 
     def resolve_pr_number(
         self, commit_sha: str, resolver: Callable[[str], Optional[int]]
@@ -250,6 +280,87 @@ class IntegrationLookupCache:
         if key not in self._pr_evidence:
             self._pr_evidence[key] = verifier(meta)
         return self._pr_evidence[key]
+
+    def prefetch_tail_light_meta(
+        self,
+        pr_numbers: Sequence[int],
+        fetcher: Callable[[Sequence[int]], Mapping[int, Optional[Dict[str, Any]]]],
+    ) -> Dict[int, Optional[Dict[str, Any]]]:
+        wanted = list(dict.fromkeys(int(n) for n in pr_numbers if is_positive_int(n)))
+        missing = [n for n in wanted if n not in self._tail_light_meta]
+        if missing:
+            fetched = fetcher(missing)
+            if isinstance(fetched, Mapping):
+                for pr_num, payload in fetched.items():
+                    if is_positive_int(pr_num):
+                        self._tail_light_meta[int(pr_num)] = copy.deepcopy(payload)
+        return {n: copy.deepcopy(self._tail_light_meta[n]) for n in wanted if n in self._tail_light_meta}
+
+    def prefetch_tail_sup_comments(
+        self,
+        pr_numbers: Sequence[int],
+        fetcher: Callable[[Sequence[int]], Mapping[int, Tuple[Tuple[str, ...], bool]]],
+    ) -> Dict[int, Tuple[Tuple[str, ...], bool]]:
+        wanted = list(dict.fromkeys(int(n) for n in pr_numbers if is_positive_int(n)))
+        missing = [n for n in wanted if n not in self._tail_sup_comments]
+        if missing:
+            fetched = fetcher(missing)
+            if isinstance(fetched, Mapping):
+                for pr_num, entry in fetched.items():
+                    if is_positive_int(pr_num) and isinstance(entry, tuple) and len(entry) == 2:
+                        self._tail_sup_comments[int(pr_num)] = (tuple(entry[0]), bool(entry[1]))
+        return {n: self._tail_sup_comments[n] for n in wanted if n in self._tail_sup_comments}
+
+
+def _parse_commit_message_output(stdout: str, *, subjects_only: bool) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    records = stdout.splitlines() if subjects_only else stdout.split("\x1e")
+    sep = "\t" if subjects_only else "\x1f"
+    for rec in records:
+        if sep not in rec:
+            continue
+        raw_sha, msg = rec.split(sep, 1)
+        norm = raw_sha.strip().lower()
+        if norm:
+            out[norm] = msg.strip()
+    return out
+
+
+def _run_guard_safe_subprocess(
+    argv: Sequence[str], *, cwd: Optional[str] = None, timeout: float = 30.0
+) -> subprocess.CompletedProcess[str]:
+    guard = get_active_signal_guard()
+    if guard is not None and subprocess.run is _ORIG_SUBPROCESS_RUN:
+        return run_cancellable_subprocess(argv, cwd=cwd, timeout=timeout, guard=guard)
+    return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, check=False, timeout=timeout)
+
+
+def read_local_commit_messages(
+    repo_dir: Optional[str],
+    shas: Sequence[str],
+    *,
+    subjects_only: bool = False,
+) -> Dict[str, str]:
+    """Batch-read commit subjects or full messages from local git; returns {} on error."""
+    if not (repo_dir and shas):
+        return {}
+    fmt = "%H%x09%s" if subjects_only else "%H%x1f%B%x1e"
+    out: Dict[str, str] = {}
+    for start in range(0, len(shas), 200):
+        chunk = [str(s).strip() for s in shas[start:start + 200] if str(s).strip()]
+        if not chunk:
+            continue
+        try:
+            proc = _run_guard_safe_subprocess(
+                ["git", "show", "-s", f"--format={fmt}", *chunk],
+                cwd=repo_dir, timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return {}
+        if proc.returncode != 0:
+            return {}
+        out.update(_parse_commit_message_output(proc.stdout, subjects_only=subjects_only))
+    return out
 
 
 def enrich_prs_parallel(

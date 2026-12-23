@@ -68,6 +68,7 @@ from release_train_evidence import (
     parse_strict_final_verdict, verify_owner_session_in_sqlite, verify_review_evidence,
 )
 from release_train_check_runs import fetch_check_runs
+from release_train_common import IntegrationLookupCache
 from release_train_github import GitHubCLI, wait_for_required_checks
 from release_train_integration import (
     IntegrationAuditBlockedError,
@@ -263,6 +264,7 @@ def run_release_train(
                 and (os.environ.get("AIMBA_DEFER_PHASE0_CI") or "").strip().lower() in ("1", "true", "yes")
             )
             partial_convergence_refs: List[str] = []
+            integration_lookup_cache = IntegrationLookupCache()
             if today_branch_exists:
                 integration_base_sha, integrated_prs = audit_and_replay_integration_branch(
                     gh, repo, tmpdir, main_sha, today_branch, staging_branch, active_required,
@@ -286,6 +288,7 @@ def run_release_train(
                     integrated_commit_shas_out=integrated_commit_shas, isolate_unverified=isolate_unverified,
                     defer_ci_to_promotion=defer_ci_to_promotion, has_candidate_prs=bool(eligible),
                     lock_file=lock_path, convergence_ref_out=partial_convergence_refs,
+                    lookup_cache=integration_lookup_cache,
                 )
             partial_batch = bool(batch_state.get("partial_batch"))
             prefix_truncated = bool(
@@ -372,6 +375,7 @@ def run_release_train(
                     from release_train_convergence import safe_collect_blocking_ancestors_for_summary
                     blocking_ancestors_payload, ejection_reasons_by_sha = safe_collect_blocking_ancestors_for_summary(
                         gh, repo, tmpdir, main_sha, today_branch, ejected, lambda sha: resolve_pr_number_by_commit_sha(repo, sha, gh._run, rate_limit_query_fn=lambda: json.loads(gh._run(["gh", "api", "rate_limit"]))),
+                        lookup_cache=integration_lookup_cache,
                     )
                 converge_diverged_today_branch(gh, tmpdir, today_branch, main_sha)
                 # Normal unpromoted exit: propagate unlock failure loudly; exception unwind uses release_guard.
