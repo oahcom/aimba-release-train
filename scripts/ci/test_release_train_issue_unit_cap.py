@@ -75,5 +75,39 @@ class IssueUnitCapTests(unittest.TestCase):
             self.assertIn(token, line)
         self.assertEqual(bs, {})
 
+    def test_attested_pair_with_issue_bills_one_quota_and_expands_replay_max(self) -> None:
+        items = [_item(i, 1000 + i, f"unit:issue:{i}") for i in range(1, 30)]
+        items.append({"commit": {"sha": f"{30:040x}"}, "pr_number": None, "attested_by_pr": 2030})
+        items.append({"commit": {"sha": f"{31:040x}"}, "pr_number": 2030, "closing_issues": [30]})
+        kept, deferred = truncate_prepared_batch(items, 30)
+        self.assertEqual(len(kept), 31)
+        self.assertEqual(deferred, [])
+        self.assertEqual(resolve_replay_max(kept, 30), 31)
+
+        attested_only = [
+            {"commit": {"sha": f"{1:040x}"}, "pr_number": None, "attested_by_pr": 3001},
+            {"commit": {"sha": f"{2:040x}"}, "pr_number": 3001},
+        ]
+        self.assertEqual(resolve_replay_max(attested_only, 1), 2)
+
+    def test_30_issues_55_commits_packed_and_replayed_without_truncation(self) -> None:
+        items = []
+        idx = 1
+        for issue_id in range(1, 31):
+            commits_for_issue = 2 if issue_id <= 25 else 1
+            for _ in range(commits_for_issue):
+                items.append(_item(idx, 5000 + idx, f"unit:issue:{issue_id}"))
+                idx += 1
+        self.assertEqual(len(items), 55)
+        kept, deferred = truncate_prepared_batch(items, 30)
+        self.assertEqual(len(kept), 55)
+        self.assertEqual(deferred, [])
+        self.assertGreaterEqual(resolve_replay_max(kept, 30), 55)
+
+        items.append(_item(56, 5056, "unit:issue:31"))
+        kept2, deferred2 = truncate_prepared_batch(items, 30)
+        self.assertEqual(len(kept2), 55)
+        self.assertEqual(deferred2, [f"{56:040x}"])
+
 if __name__ == "__main__":
     unittest.main()

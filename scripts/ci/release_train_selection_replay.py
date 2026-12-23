@@ -507,7 +507,7 @@ def _build_replayed_candidate_prs(
         commit_sha = str(item.get("replayed_sha") or (item.get("commit") or {}).get("sha") or "").strip()
         if commit_sha and integrated_commit_shas_out is not None:
             integrated_commit_shas_out[pr_num] = commit_sha
-        integrated_prs.append(candidate_cls(
+        cand = candidate_cls(
             number=pr_num,
             title=str(meta.get("title") or ""),
             head_sha=str(meta.get("headRefOid") or ""),
@@ -519,7 +519,12 @@ def _build_replayed_candidate_prs(
             base_branch=today_branch,
             body=str(meta.get("body") or ""),
             closing_issues=_parse_closing_issue_refs(meta.get("closingIssuesReferences"), repo_name),
-        ))
+        )
+        if is_positive_int(item.get("attested_by_pr")):
+            cand.attested_by_pr = int(item["attested_by_pr"])
+        if (uid := str(item.get("atomic_unit_id") or "").strip()):
+            cand.atomic_unit_id = uid
+        integrated_prs.append(cand)
     return integrated_prs
 
 

@@ -15,6 +15,7 @@ try:
         _match_verified_attestor,
         _promote_attested_blocked_records,
     )
+    from scripts.ci._release_train_batch_floor import extract_item_issue_keys
     from scripts.ci._release_train_conflict_reconciliation import (
         load_tail_supersedes_candidates,
     )
@@ -34,6 +35,7 @@ except ImportError:  # pragma: no cover
         _match_verified_attestor,
         _promote_attested_blocked_records,
     )
+    from _release_train_batch_floor import extract_item_issue_keys  # type: ignore[no-redef]
     from _release_train_conflict_reconciliation import (  # type: ignore[no-redef]
         load_tail_supersedes_candidates,
     )
@@ -503,12 +505,11 @@ def _atomic_batch_units(items: Sequence[Dict[str, Any]]) -> List[List[int]]:
 
 
 def _issue_unit_ids_for(items: Sequence[Dict[str, Any]], indices: Sequence[int] | set[int]) -> set[str]:
-    """Return distinct Tier-1 ``unit:issue:*`` identifiers present in ``indices``."""
-    return {
-        uid
-        for idx in indices
-        if (uid := str(items[idx].get("atomic_unit_id") or "").strip()).startswith("unit:issue:")
-    }
+    """Return distinct normalized ``issue:<N>`` keys present in ``indices``."""
+    keys: set[str] = set()
+    for idx in indices:
+        keys.update(extract_item_issue_keys(items[idx]))
+    return keys
 
 
 def truncate_prepared_batch(
@@ -516,10 +517,10 @@ def truncate_prepared_batch(
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Cap a prepared batch at ``effective_max`` without splitting an atomic unit.
 
-    Contract: pack by union-find membership without transitive interval closure. Pure Tier-1
-    ``unit:issue:*`` bundles bill by distinct issue ID; solo commits and retroactive attested
-    pairs (``attested_by_pr > 0``) bill by commit count. Detection boundary: cherry-pick rollback
-    catches text conflicts only; non-textual semantic dependencies rely on post-replay CI gates.
+    Contract (#471): pack by union-find membership without transitive interval closure. Every
+    atomic unit (including retroactive attested pairs) bills by distinct ``issue:<N>`` keys;
+    units with no issue metadata fall back to ``len(unit)``. Detection boundary: cherry-pick
+    rollback catches text conflicts only; non-textual semantic dependencies rely on post-replay CI.
     """
     items = list(prepared)
     if effective_max <= 0 or len(items) <= effective_max:
@@ -529,8 +530,7 @@ def truncate_prepared_batch(
     kept_issue_ids: set[str] = set()
     used_quota = 0
     for unit in units:
-        is_attested = any(is_positive_int(items[idx].get("attested_by_pr")) for idx in unit)
-        unit_issue_ids = set() if is_attested else _issue_unit_ids_for(items, unit)
+        unit_issue_ids = _issue_unit_ids_for(items, unit)
         new_issue_ids = unit_issue_ids - kept_issue_ids
         unit_cost = len(new_issue_ids) if unit_issue_ids else len(unit)
         if used_quota + unit_cost > effective_max:
@@ -549,8 +549,11 @@ def truncate_prepared_batch(
 
 
 def resolve_replay_max(verified_integrated: Sequence[Dict[str, Any]], effective_max: int) -> int:
-    """Expand replay cap to admitted batch size when Tier-1 issue-unit packing is active."""
-    if effective_max > 0 and _issue_unit_ids_for(verified_integrated, range(len(verified_integrated))):
+    """Expand replay cap to admitted batch size when issue-unit or attested packing is active."""
+    if effective_max > 0 and (
+        _issue_unit_ids_for(verified_integrated, range(len(verified_integrated)))
+        or any(is_positive_int(item.get("attested_by_pr")) for item in verified_integrated)
+    ):
         return max(effective_max, len(verified_integrated))
     return effective_max
 

@@ -58,22 +58,20 @@ BLOCKING_LABELS = (EJECTED_LABEL, "release-train-ejected", "do-not-merge", "need
 REQUIRED_CHECKS_APP_ID = 15368
 
 CST = timezone(timedelta(hours=8))
-MAX_COMMITS_ENV_VAR = "AIMBA_MAX_COMMITS_PER_BATCH"
-from _release_train_batch_floor import MIN_COMMITS_ENV_VAR, TAIL_DRAIN_SECONDS_ENV_VAR, resolve_min_commits, resolve_tail_drain_seconds
-
+MAX_COMMITS_ENV_VAR, MAX_ISSUES_ENV_VAR = "AIMBA_MAX_COMMITS_PER_BATCH", "AIMBA_MAX_ISSUES_PER_BATCH"
+from _release_train_batch_floor import MIN_COMMITS_ENV_VAR, MIN_ISSUES_ENV_VAR, TAIL_DRAIN_SECONDS_ENV_VAR, resolve_min_commits, resolve_tail_drain_seconds
 
 def resolve_max_commits(max_commits: Optional[int] = None, *, env_value: Optional[str] = None) -> int:
-    """Resolve non-negative batch commit limit from CLI override or environment (0 = unlimited)."""
+    """Resolve non-negative batch limit from CLI override or env (0 = unlimited; ISSUES > COMMITS)."""
     if max_commits is not None:
         if isinstance(max_commits, bool) or not isinstance(max_commits, int) or max_commits < 0:
             raise ValueError(f"max_commits must be a non-negative integer, got {max_commits!r}")
         return max_commits
-    raw = os.environ.get(MAX_COMMITS_ENV_VAR, "") if env_value is None else env_value
+    env_name, raw = (MAX_COMMITS_ENV_VAR, env_value) if env_value is not None else ((MAX_ISSUES_ENV_VAR, v) if (v := os.environ.get(MAX_ISSUES_ENV_VAR, "")).strip() else (MAX_COMMITS_ENV_VAR, os.environ.get(MAX_COMMITS_ENV_VAR, "")))
     text = str(raw).strip()
     if not text: return 0
-    if not re.fullmatch(r"\d+", text): raise ValueError(f"{MAX_COMMITS_ENV_VAR} must be a non-negative integer, got {raw!r}")
+    if not re.fullmatch(r"\d+", text): raise ValueError(f"{env_name} must be a non-negative integer, got {raw!r}")
     return int(text)
-
 
 def may_unlock_release_date(target_date: date, now: Optional[datetime] = None) -> bool:
     """Return True only while current CST date has not passed target_date."""
@@ -120,6 +118,8 @@ class CandidatePR:
     base_branch: str = "main"
     body: str = ""
     closing_issues: List[int] = field(default_factory=list)
+    attested_by_pr: Optional[int] = None
+    atomic_unit_id: str = ""
 
 
 def evaluate_checks(check_runs: Sequence[Dict[str, Any]], required: Sequence[str] = REQUIRED_CHECKS) -> Tuple[str, List[str]]:

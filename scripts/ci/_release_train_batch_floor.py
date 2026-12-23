@@ -4,11 +4,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import math
 import os
+import re
 import sys
 import time
 from typing import Any, Mapping, Sequence
 
 MIN_COMMITS_ENV_VAR = "AIMBA_MIN_COMMITS_PER_BATCH"
+MIN_ISSUES_ENV_VAR = "AIMBA_MIN_ISSUES_PER_BATCH"
 TAIL_DRAIN_SECONDS_ENV_VAR = "AIMBA_BATCH_TAIL_DRAIN_SECONDS"
 DEFAULT_TAIL_DRAIN_SECONDS, DEFAULT_WAIT_POLL_SECONDS = 300, 60
 DEFAULT_HOTFIX_LABEL, READY_FOR_RELEASE_LABEL = "priority:p0-hotfix", "ready-for-release"
@@ -54,9 +56,15 @@ def resolve_min_commits(max_commits: int, min_commits: int | None = None, *, env
     cap = _parse_non_negative_int(max_commits, "max_commits")
     if min_commits is not None:
         resolved = _parse_non_negative_int(min_commits, "min_commits")
+    elif env_value is not None:
+        resolved = (cap if cap > 1 else 0) if not str(env_value).strip() else _parse_non_negative_int(env_value, MIN_COMMITS_ENV_VAR)
     else:
-        raw = env_value if env_value is not None else os.environ.get(MIN_COMMITS_ENV_VAR)
-        resolved = (cap if cap > 1 else 0) if (raw is None or not str(raw).strip()) else _parse_non_negative_int(raw, MIN_COMMITS_ENV_VAR)
+        raw_issues = os.environ.get(MIN_ISSUES_ENV_VAR)
+        if raw_issues is not None and str(raw_issues).strip():
+            resolved = _parse_non_negative_int(raw_issues, MIN_ISSUES_ENV_VAR)
+        else:
+            raw = os.environ.get(MIN_COMMITS_ENV_VAR)
+            resolved = (cap if cap > 1 else 0) if (raw is None or not str(raw).strip()) else _parse_non_negative_int(raw, MIN_COMMITS_ENV_VAR)
     return cap if (cap > 0 and resolved > cap) else resolved
 
 
@@ -88,9 +96,101 @@ def _item_identifier(item: Any) -> str:
     return f"id:{s}" if (s := str(_get(item, "id", "") or "").strip()) else repr(item)
 
 
+def _parse_positive_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if val > 0 else None
+    if isinstance(val, str):
+        text = val.strip()
+        if text.lower().startswith("issue:"):
+            text = text[6:].strip()
+        if text.isascii() and text.isdigit() and int(text) > 0:
+            return int(text)
+    return None
+
+
+def _collect_issue_keys_from_seq(raw: Any, out: set[str]) -> None:
+    if isinstance(raw, Mapping):
+        raw = raw.get("nodes") if "nodes" in raw else [raw]
+    elif isinstance(raw, (int, str)) and not isinstance(raw, bool):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple, set, frozenset)):
+        return
+    for entry in raw:
+        val = entry.get("number") if isinstance(entry, Mapping) else entry
+        if isinstance(entry, Mapping) and val is None:
+            val = entry.get("id")
+        if (num := _parse_positive_int(val)) is not None:
+            out.add(f"issue:{num}")
+
+
+def extract_item_issue_keys(item: Any) -> frozenset[str]:
+    """Extract deduplicated ``issue:<N>`` keys from atomic_unit_id, issue fields, or pr_meta."""
+    if item is None or isinstance(item, (str, bytes, int, float, bool)):
+        return frozenset()
+    keys: set[str] = set()
+    uid = str(_get(item, "atomic_unit_id", "") or "").strip()
+    if uid.startswith("unit:issue:"):
+        for token in re.findall(r"\d+", uid[len("unit:issue:"):]):
+            if int(token) > 0:
+                keys.add(f"issue:{int(token)}")
+    for attr in ("issue_bundle_keys", "closing_issues", "issue_ids"):
+        _collect_issue_keys_from_seq(_get(item, attr), keys)
+    meta = _get(item, "pr_meta")
+    if isinstance(meta, Mapping):
+        _collect_issue_keys_from_seq(meta.get("closingIssuesReferences"), keys)
+    return frozenset(keys)
+
+
 def count_net_effective_commits(integrated_prs: Sequence[Any] = (), surviving_prs: Sequence[Any] = (), *, deduplicate: bool = True) -> int:
     items = [x for x in (*integrated_prs, *surviving_prs) if not any(bool(_get(x, f, False)) for f in _NON_EFFECTIVE_FLAGS)]
     return len({_item_identifier(x) for x in items}) if deduplicate else len(items)
+
+
+def count_net_effective_issues(integrated_prs: Sequence[Any] = (), surviving_prs: Sequence[Any] = ()) -> int:
+    """Count distinct effective Issues across integrated + surviving items via union-find."""
+    items = [x for x in (*integrated_prs, *surviving_prs) if not any(bool(_get(x, f, False)) for f in _NON_EFFECTIVE_FLAGS)]
+    if not items:
+        return 0
+    parent = list(range(len(items)))
+
+    def find(idx: int) -> int:
+        while parent[idx] != idx:
+            parent[idx] = parent[parent[idx]]
+            idx = parent[idx]
+        return idx
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+
+    by_ident: dict[str, int] = {}
+    by_pr: dict[int, int] = {}
+    by_issue: dict[str, int] = {}
+    for idx, item in enumerate(items):
+        ident = _item_identifier(item)
+        if ident in by_ident:
+            union(idx, by_ident[ident])
+        else:
+            by_ident[ident] = idx
+        pr_num = _parse_positive_int(_get(item, "number")) or _parse_positive_int(_get(item, "pr_number"))
+        if pr_num is not None:
+            if pr_num in by_pr:
+                union(idx, by_pr[pr_num])
+            else:
+                by_pr[pr_num] = idx
+        for key in extract_item_issue_keys(item):
+            if key in by_issue:
+                union(idx, by_issue[key])
+            else:
+                by_issue[key] = idx
+    for idx, item in enumerate(items):
+        att = _parse_positive_int(_get(item, "attested_by_pr"))
+        if att is not None and att in by_pr:
+            union(idx, by_pr[att])
+    return len({find(i) for i in range(len(items))})
 
 
 def _parse_epoch_seconds(value: float | int | str | None) -> float | None:
@@ -120,6 +220,7 @@ class BatchFloorDecision:
     quiet_elapsed_seconds: float | None = None
     tail_drain_seconds: int = DEFAULT_TAIL_DRAIN_SECONDS
     blocker_summary: dict[str, Any] = field(default_factory=dict)
+    net_effective_issues: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         extras = {
@@ -211,11 +312,12 @@ def evaluate_batch_floor(
     hotfix_label: str = DEFAULT_HOTFIX_LABEL, default_wait_poll_seconds: int = DEFAULT_WAIT_POLL_SECONDS,
 ) -> BatchFloorDecision:
     net, hotfix = count_net_effective_commits(integrated_prs, surviving_prs), hotfix_label.strip().lower()
-    base_kw = dict(net_effective_commits=net, effective_min_commits=effective_min_commits, effective_max_commits=effective_max_commits, tail_drain_seconds=tail_drain_seconds)
+    net_issues = count_net_effective_issues(integrated_prs, surviving_prs)
+    base_kw = dict(net_effective_commits=net, net_effective_issues=net_issues, effective_min_commits=effective_min_commits, effective_max_commits=effective_max_commits, tail_drain_seconds=tail_drain_seconds)
     for cond, reason in (
         (effective_min_commits <= 1, REASON_FLOOR_DISABLED),
         (net == 0, REASON_EMPTY_BATCH),
-        (net >= effective_min_commits, REASON_BATCH_FULL_30 if effective_min_commits == 30 else f"batch_full_{effective_min_commits}"),
+        (net_issues >= effective_min_commits, REASON_BATCH_FULL_30 if effective_min_commits == 30 else f"batch_full_{effective_min_commits}"),
         (any(hotfix in _extract_labels(x) for x in (*integrated_prs, *surviving_prs)), REASON_PRIORITY_HOTFIX),
     ):
         if cond:
@@ -250,8 +352,8 @@ def evaluate_run_batch_floor(
     integrated_prs: Sequence[Any], surviving_prs: Sequence[Any], eligible: Sequence[Any],
     skipped: Sequence[Any], prefix_truncated: bool, batch_state: Mapping[str, Any], ejected: Sequence[Any],
 ) -> BatchFloorDecision:
-    net = count_net_effective_commits(integrated_prs, surviving_prs)
-    need_ts = today_branch_exists and effective_min_commits > 1 and 0 < net < effective_min_commits
+    net_issues = count_net_effective_issues(integrated_prs, surviving_prs)
+    need_ts = today_branch_exists and effective_min_commits > 1 and 0 < net_issues < effective_min_commits
     latest_ts = _git_commit_epoch(gh, tmpdir, f"refs/remotes/origin/{today_branch}", event_name="batch_floor_git_log", label=f"branch={today_branch}") if need_ts else None
     seen = {_item_identifier(p) for p in (*integrated_prs, *surviving_prs, *ejected)}
     rem_elig = [p for p in eligible if _item_identifier(p) not in seen]
@@ -264,7 +366,7 @@ def evaluate_run_batch_floor(
         blocked_commits=(*(batch_state.get("deferred_issue_bundle_commits") or ()), *(batch_state.get("deferred_attested_commits") or ())),
         isolated_commits=batch_state.get("deferred_unverified_commits") or (), ejected_commits=ejected,
     )
-    print(f"[release-train] event=batch_floor_decision reason={dec.reason} allow={dec.allow_promotion} net={dec.net_effective_commits} min={dec.effective_min_commits} max={dec.effective_max_commits}", file=sys.stderr, flush=True)
+    print(f"[release-train] event=batch_floor_decision reason={dec.reason} allow={dec.allow_promotion} net_issues={dec.net_effective_issues} net={dec.net_effective_commits} min={dec.effective_min_commits} max={dec.effective_max_commits}", file=sys.stderr, flush=True)
     return dec
 
 
@@ -273,7 +375,7 @@ def deferred_promotion_stub() -> Any:
 
 
 def batch_floor_result_fields(dec: BatchFloorDecision) -> dict[str, Any]:
-    out: dict[str, Any] = {"min_commits": dec.effective_min_commits, "batch_admission_reason": dec.reason, "net_effective_commits": dec.net_effective_commits}
+    out: dict[str, Any] = {"min_commits": dec.effective_min_commits, "batch_admission_reason": dec.reason, "net_effective_commits": dec.net_effective_commits, "net_effective_issues": dec.net_effective_issues}
     return {**out, "batch_floor_diagnostics": dec.blocker_summary} if dec.blocker_summary else out
 
 
