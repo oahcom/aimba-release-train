@@ -153,11 +153,17 @@ def _commit_supersedes_selection(
     matched_external: bool,
     supersedes_credit_out: Optional[Dict[str, Any]],
     pulled_superseder_out: Optional[List[Mapping[str, Any]]],
+    landed_verified: Optional[bool] = None,
 ) -> Optional[str]:
     """Validate main-landed provenance, record supersedes credit, and enqueue pending external superseders."""
     landed_on_main = False
     if item.get("supersedes_already_landed_on_main"):
-        if not _is_commit_already_landed_on_head(supersedes_sha, head_ref, run_git):
+        verified = (
+            landed_verified
+            if landed_verified is not None
+            else _is_commit_already_landed_on_head(supersedes_sha, head_ref, run_git)
+        )
+        if not verified:
             return None
         landed_on_main = True
     elif matched_external and _is_ancestor_of_ref(supersedes_sha, head_ref, run_git):
@@ -305,7 +311,7 @@ def _pick_valid_superseder_candidate(
         selected = _commit_supersedes_selection(
             sha, cand, supersedes_sha, head_ref, run_git,
             matched_external=matched_external, supersedes_credit_out=supersedes_credit_out,
-            pulled_superseder_out=pulled_superseder_out,
+            pulled_superseder_out=pulled_superseder_out, landed_verified=already_landed,
         )
         if selected is not None:
             return selected
