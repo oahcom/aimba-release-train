@@ -1127,7 +1127,7 @@ class ConvergenceRunnerTests(unittest.TestCase):
         ctx = ConflictContext(
             repo="oahcom/aimba-release-train", active_release_branch="release/2026-12-15",
             main_sha="a" * 40, release_sha="b" * 40,
-            conflict_files={"app.py": "downstream_change = True\n"},
+            conflict_files={"app.py": "<<<<<<< HEAD\ndownstream_change = True\n=======\nancestor_change = True\n>>>>>>> target\n"},
             main_hotfix_diff="+ancestor_change = True\n",
         )
         prompt = build_revert_conflict_resolution_prompt(ctx)
