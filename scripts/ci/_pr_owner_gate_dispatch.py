@@ -289,7 +289,7 @@ def _check_dispatch_session_uniqueness(
     seen_sessions[sid] = owner_label
     return None
 
-def _format_reject_summary(reject_summaries: Sequence[str], *, max_chars: int = 4000) -> str:
+def _format_reject_summary(reject_summaries: Sequence[str], *, max_chars: int = 48000) -> str:
     if not reject_summaries:
         return ""
     sep, suffix = "; ", " ... [truncated]"
@@ -302,7 +302,7 @@ def _format_reject_summary(reject_summaries: Sequence[str], *, max_chars: int = 
         if len(item) <= share:
             out[orig_idx] = item
         else:
-            out[orig_idx] = f"{item[: share - len(suffix)]}{suffix}" if share > len(suffix) else suffix[:share]
+            out[orig_idx] = f"{item[: share - len(suffix)]}{suffix}" if share > len(suffix) else item[:share]
         rem -= len(out[orig_idx])
     return sep.join(out)
 

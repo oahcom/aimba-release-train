@@ -673,26 +673,26 @@ class TestOwnerGateStateAndDispatchContract(unittest.TestCase):
 
 
 class TestOwnerGateRejectSummaryPreservation(unittest.TestCase):
-    def test_multi_owner_reject_summary_preserved_beyond_600_chars_and_marks_over_4000(self) -> None:
+    def test_multi_owner_reject_summary_preserved_verbatim_under_48000_and_marks_over_limit(self) -> None:
         from scripts.ci import _pr_owner_gate_dispatch as disp
-        long_a = "A" * 550
-        long_b = "B" * 550
+        long_a = "A" * 4200
+        short_b = "B" * 300
         results = {
             "owner_F": {"owner": "F", "returncode": 0, "validation_ok": True, "verdict": "REJECT", "verified_conversation_id": "conv-f", "summary": long_a},
-            "owner_G": {"owner": "G", "returncode": 0, "validation_ok": True, "verdict": "REJECT", "verified_conversation_id": "conv-g", "summary": long_b},
+            "owner_G": {"owner": "G", "returncode": 0, "validation_ok": True, "verdict": "REJECT", "verified_conversation_id": "conv-g", "summary": short_b},
         }
         outcome = disp._evaluate_dispatch_results(4530, "a" * 40, results)
         self.assertEqual(outcome.status, "changes_requested")
-        self.assertIn(long_a, outcome.summary)
-        self.assertIn(long_b, outcome.summary)
-        self.assertGreater(len(outcome.summary), 1100)
+        self.assertIn(f"owner_F: REJECT ({long_a})", outcome.summary)
+        self.assertIn(f"owner_G: REJECT ({short_b})", outcome.summary)
+        self.assertGreater(len(outcome.summary), 4500)
         self.assertNotIn("[truncated]", outcome.summary)
 
         huge_results = {
-            "owner_F": {"owner": "F", "returncode": 0, "validation_ok": True, "verdict": "REJECT", "verified_conversation_id": "conv-f2", "summary": "X" * 4500},
+            "owner_F": {"owner": "F", "returncode": 0, "validation_ok": True, "verdict": "REJECT", "verified_conversation_id": "conv-f2", "summary": "X" * 50000},
         }
         huge_outcome = disp._evaluate_dispatch_results(4531, "b" * 40, huge_results)
-        self.assertLessEqual(len(huge_outcome.summary), 4000)
+        self.assertLessEqual(len(huge_outcome.summary), 48000)
         self.assertTrue(huge_outcome.summary.endswith(" ... [truncated]"))
 
     def test_per_owner_budget_preserves_second_owner_and_ten_owners_within_limit(self) -> None:
@@ -700,38 +700,29 @@ class TestOwnerGateRejectSummaryPreservation(unittest.TestCase):
 
         long_f = "A" * 4200
         short_g = "B" * 300
-        dual_results = {
-            "owner_F": {"owner": "F", "returncode": 0, "validation_ok": True, "verdict": "REJECT", "verified_conversation_id": "conv-wf-f", "summary": long_f},
-            "owner_G": {"owner": "G", "returncode": 0, "validation_ok": True, "verdict": "REJECT", "verified_conversation_id": "conv-wf-g", "summary": short_g},
-        }
-        dual_outcome = disp._evaluate_dispatch_results(4532, "c" * 40, dual_results)
-        self.assertEqual(dual_outcome.status, "changes_requested")
-        self.assertLessEqual(len(dual_outcome.summary), 4000)
-        self.assertIn(f"owner_G: REJECT ({short_g})", dual_outcome.summary)
-        self.assertIn(" ... [truncated]", dual_outcome.summary)
-        first_part = dual_outcome.summary.split("; owner_G: ")[0]
+        dual_summary = disp._format_reject_summary(
+            [f"owner_F: REJECT ({long_f})", f"owner_G: REJECT ({short_g})"],
+            max_chars=4000,
+        )
+        self.assertLessEqual(len(dual_summary), 4000)
+        self.assertIn(f"owner_G: REJECT ({short_g})", dual_summary)
+        self.assertIn(" ... [truncated]", dual_summary)
+        first_part = dual_summary.split("; owner_G: ")[0]
         self.assertGreater(len(first_part), 3500)
 
-        ten_results = {
-            f"owner_{i}": {
-                "owner": f"O{i}",
-                "returncode": 0,
-                "validation_ok": True,
-                "verdict": "REJECT",
-                "verified_conversation_id": f"conv-ten-{i}",
-                "summary": chr(ord("A") + i) * 600,
-            }
-            for i in range(10)
-        }
-        ten_outcome = disp._evaluate_dispatch_results(4533, "d" * 40, ten_results)
-        self.assertEqual(ten_outcome.status, "changes_requested")
-        self.assertLessEqual(len(ten_outcome.summary), 4000)
+        ten_entries = [f"owner_{i}: REJECT ({chr(ord('A') + i) * 600})" for i in range(10)]
+        ten_summary = disp._format_reject_summary(ten_entries, max_chars=4000)
+        self.assertLessEqual(len(ten_summary), 4000)
         for i in range(10):
-            self.assertIn(f"owner_{i}: REJECT (", ten_outcome.summary)
-        self.assertEqual(ten_outcome.summary.count(" ... [truncated]"), 10)
+            self.assertIn(f"owner_{i}: REJECT (", ten_summary)
+        self.assertEqual(ten_summary.count(" ... [truncated]"), 10)
 
-        degraded = disp._format_reject_summary(["x" * 50] * 5, max_chars=40)
+        degraded = disp._format_reject_summary(
+            [f"owner_{i}: REJECT ({'x' * 50})" for i in range(4)],
+            max_chars=40,
+        )
         self.assertLessEqual(len(degraded), 40)
+        self.assertIn("owner_0", degraded)
         self.assertNotIn("x", degraded)
         self.assertEqual(disp._format_reject_summary([]), "")
 
@@ -743,12 +734,14 @@ class TestOwnerGateRejectSummaryPreservation(unittest.TestCase):
         )
 
         head_sha = "e" * 40
+        long_f = "A" * 4200
         short_g = "B" * 300
         dual_results = {
-            "owner_F": {"owner": "F", "returncode": 0, "validation_ok": True, "verdict": "REJECT", "verified_conversation_id": "conv-rt-f", "summary": "A" * 4200},
+            "owner_F": {"owner": "F", "returncode": 0, "validation_ok": True, "verdict": "REJECT", "verified_conversation_id": "conv-rt-f", "summary": long_f},
             "owner_G": {"owner": "G", "returncode": 0, "validation_ok": True, "verdict": "REJECT", "verified_conversation_id": "conv-rt-g", "summary": short_g},
         }
         outcome = disp._evaluate_dispatch_results(4534, head_sha, dual_results)
+        self.assertNotIn("[truncated]", outcome.summary)
         comment_body = build_owner_gate_receipt_comment(1, head_sha, outcome.status, outcome.summary)
         receipts = parse_trusted_receipts(
             [{"author": {"login": "oahcom"}, "body": comment_body, "createdAt": "2026-12-23T10:00:00Z"}],
@@ -759,6 +752,7 @@ class TestOwnerGateRejectSummaryPreservation(unittest.TestCase):
         self.assertEqual(receipts[0].head, head_sha)
         self.assertEqual(receipts[0].status, "changes_requested")
         self.assertEqual(receipts[0].author, "oahcom")
+        self.assertIn(f"owner_F: REJECT ({long_f})", comment_body)
         self.assertIn(f"owner_G: REJECT ({short_g})", comment_body)
 
 
