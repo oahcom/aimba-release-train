@@ -232,5 +232,27 @@ class IssueUnitCapTests(unittest.TestCase):
             buf.getvalue(),
         )
 
+    def test_extract_item_issue_keys_supports_legacy_issue_prefix(self) -> None:
+        from scripts.ci._release_train_batch_floor import bill_unit_issue_quota, extract_item_issue_keys
+
+        item = _item(1, 9501, "issue:4200")
+        self.assertEqual(extract_item_issue_keys(item), frozenset({"issue:4200"}))
+        self.assertEqual(extract_item_issue_keys({"atomic_unit_id": "issue:v2.1"}), frozenset())
+        seen: set[str] = set()
+        self.assertEqual(bill_unit_issue_quota([item], seen), 1)
+        self.assertEqual(seen, {"issue:4200"})
+
+    def test_truncate_prepared_batch_validates_hard_max_env_when_effective_max_zero(self) -> None:
+        import os
+        from unittest import mock
+        from scripts.ci._release_train_attested_replay import HARD_MAX_COMMITS_ENV_VAR
+
+        items = [_item(1, 9601, "unit:issue:4201")]
+        for bad_val in ("abc", "-5", "0"):
+            with self.subTest(val=bad_val):
+                with mock.patch.dict(os.environ, {HARD_MAX_COMMITS_ENV_VAR: bad_val}, clear=False):
+                    with self.assertRaises(ValueError):
+                        truncate_prepared_batch(items, 0)
+
 if __name__ == "__main__":
     unittest.main()

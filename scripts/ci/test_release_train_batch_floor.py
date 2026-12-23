@@ -235,7 +235,7 @@ class TestBatchFloorByIssueContract(unittest.TestCase):
         self.assertEqual(extract_item_issue_keys({"atomic_unit_id": "unit:issue:v2.1"}), frozenset())
         self.assertEqual(extract_item_issue_keys({"atomic_unit_id": "unit:issue:sha123"}), frozenset())
         self.assertEqual(extract_item_issue_keys({"atomic_unit_id": "unit:issue:101,v2.1,sha123,202"}), frozenset({"issue:101", "issue:202"}))
-        self.assertEqual(extract_item_issue_keys({"atomic_unit_id": "issue:4200"}), frozenset())
+        self.assertEqual(extract_item_issue_keys({"atomic_unit_id": "issue:4200"}), frozenset({"issue:4200"}))
         self.assertEqual(extract_item_issue_keys({"issue_bundle_keys": ["issue:7", 8], "closing_issues": [8, 9], "issue_ids": ["10"]}), frozenset({"issue:7", "issue:8", "issue:9", "issue:10"}))
         self.assertEqual(extract_item_issue_keys({"pr_meta": {"closingIssuesReferences": [{"number": 55}, {"number": 56}]}}), frozenset({"issue:55", "issue:56"}))
         self.assertEqual(extract_item_issue_keys({"pr_meta": {"closingIssuesReferences": {"nodes": [{"number": 77}]}}}), frozenset({"issue:77"}))

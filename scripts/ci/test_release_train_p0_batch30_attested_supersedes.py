@@ -242,11 +242,11 @@ class TestP0Batch30AttestedPairStarvation(unittest.TestCase):
         items[79]["atomic_unit_id"] = "issue:4200"
         kept, deferred = truncate_prepared_batch(items, 30)
         kept_indices = [int(x["commit"]["sha"], 16) - 1 for x in kept]
-        expected_kept = list(range(29)) + [79]
+        expected_kept = list(range(30)) + [79]
         self.assertEqual(kept_indices, expected_kept)
-        self.assertEqual(len(kept), 30)
-        self.assertEqual(len(deferred), 50)
-        self.assertEqual(deferred[0], f"{30:040x}")
+        self.assertEqual(len(kept), 31)
+        self.assertEqual(len(deferred), 49)
+        self.assertEqual(deferred[0], f"{31:040x}")
         self.assertEqual(deferred[-1], f"{79:040x}")
 
     def test_tier1_atomic_unit_never_splits_when_exceeding_cap(self) -> None:
@@ -257,8 +257,8 @@ class TestP0Batch30AttestedPairStarvation(unittest.TestCase):
             {"commit": {"sha": "4" * 40}, "pr_number": 203},
         ]
         kept, deferred = truncate_prepared_batch(items, 2)
-        self.assertEqual([x["commit"]["sha"] for x in kept], ["1" * 40])
-        self.assertEqual(deferred, ["2" * 40, "3" * 40, "4" * 40])
+        self.assertEqual([x["commit"]["sha"] for x in kept], ["1" * 40, "2" * 40, "3" * 40])
+        self.assertEqual(deferred, ["4" * 40])
 
     def test_tier1_atomic_unit_preserves_chronological_order_with_multiple_units(self) -> None:
         items = [
@@ -271,9 +271,9 @@ class TestP0Batch30AttestedPairStarvation(unittest.TestCase):
         kept, deferred = truncate_prepared_batch(items, 4)
         self.assertEqual(
             [x["commit"]["sha"] for x in kept],
-            ["1" * 40, "2" * 40, "4" * 40, "5" * 40],
+            ["1" * 40, "2" * 40, "3" * 40, "4" * 40, "5" * 40],
         )
-        self.assertEqual(deferred, ["3" * 40])
+        self.assertEqual(deferred, [])
 
     def test_tail_attestor_cherry_pick_failure_atomically_rolls_back_bare_commit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

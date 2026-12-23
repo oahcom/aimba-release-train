@@ -504,9 +504,10 @@ def _resolve_hard_max_commits(effective_max: int) -> int:
         if not (raw.isascii() and raw.isdigit()):
             raise ValueError(f"{HARD_MAX_COMMITS_ENV_VAR} must be a decimal integer, got {raw!r}")
         parsed = int(raw)
-        if parsed < effective_max or parsed > MAX_HARD_MAX_COMMITS:
+        min_allowed = effective_max if effective_max > 0 else 1
+        if parsed < min_allowed or parsed > MAX_HARD_MAX_COMMITS:
             raise ValueError(
-                f"{HARD_MAX_COMMITS_ENV_VAR} must be in [{effective_max}, {MAX_HARD_MAX_COMMITS}], got {parsed}"
+                f"{HARD_MAX_COMMITS_ENV_VAR} must be in [{min_allowed}, {MAX_HARD_MAX_COMMITS}], got {parsed}"
             )
         return parsed
     return default_cap
@@ -523,6 +524,8 @@ def truncate_prepared_batch(
     rollback catches text conflicts only; non-textual semantic dependencies rely on post-replay CI.
     """
     items = list(prepared)
+    if effective_max <= 0 and (os.environ.get(HARD_MAX_COMMITS_ENV_VAR) or "").strip():
+        _resolve_hard_max_commits(effective_max)
     if effective_max <= 0 or not items:
         return items, []
     units = _atomic_batch_units(items)
