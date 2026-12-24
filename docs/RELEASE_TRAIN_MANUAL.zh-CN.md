@@ -1,45 +1,147 @@
-# 发布列车使用与排障踩坑手册（Release Train Operations & Pitfalls Manual）
+# 发布列车使用、运维与排障手册（Release Train Manual）
 
-本文档专门用于沉淀 `oahcom/aimba-release-train` 发布列车的日常使用规范、排障思路与实战踩坑护栏（与仓库概览 `README.md` 分离维护）。
+本文档是 `oahcom/aimba-release-train` 的实战使用与运维手册，覆盖：**怎么上车、线上怎么跑、参数怎么配、卡住怎么查日志排障、以及不能碰的踩坑红线**。
 
-## 相关文档索引
-- 仓库结构与接口/环境变量契约：`README.md`
-- 仓内开发与审查基线规范：`.ai/BASELINE_PROMPT.md`
+- 仓库结构与 `chatgpt_eval_dispatch.py` 接口契约：`README.md`
+- 本仓开发与审查基线规范：`.ai/BASELINE_PROMPT.md`
 - A–I Owner 职责分离与合并就绪审计：`docs/T8_release_train_owner_audit.zh-CN.md`
-- 宿主机生产服务发布、配置与免 sudo 日志排障：`oahcom/vm43-ops` 仓内 `docs/OPS_GUIDE.md`
+- 宿主机权限、部署与 systemd 变更：`oahcom/vm43-ops` 仓内 `docs/OPS_GUIDE.md`
 
 ---
 
-## 运维与排障踩坑记录（Operational Pitfalls & Guardrails）
+## 一、发布列车的两种模式与纳管仓库
 
-### 2026-12-24 发布列车批次计费、重放补窗与冲突排障实证
+所有纳管仓库的配置集中在 `scripts/ci/config/repo-profiles/*.json`，目前分为两种运行模式：
 
-1. **合入 `release/*` 分支的 PR 经常缺少 GitHub 自动填充的 `closingIssuesReferences`**
-   - **现象**：按 30 个 Issue 配置批次上限时，批次被明显误截断（实测 `prepared=64 -> verified=31 + cap_deferred=33`）。
-   - **根因**：GitHub 仅对合入默认分支（`main`）的 PR 自动稳定填充 `closingIssuesReferences`；合入 `release/*` 分支的 PR 经常该字段为空，只依赖该字段会导致大量 PR 退回按提交条数死算。
-   - **护栏**：批次名额提取 Issue 号时，必须同时解析 PR 标题与正文中的 Issue 引用，并显式排除 PR 自引用（如 `#<PR号>`）。
+| 仓库 | 运行模式 | 当前状态 | 调度方式 | 核心门禁与合入方式 |
+| :--- | :--- | :--- | :--- | :--- |
+| `oahcom/AiMemoryBrainArchitecture` | `daily_batch_ff`（按日批量快进） | 已启用 (`enabled: true`) | 常驻守护服务 `aimba-release-train-turbo.service` | PR 先过 `owner_gate` 进当日 `release/YYYY-MM-DD`，再按批次验签重放 + Owner A–K 审批，整批快进推进 `main` |
+| `oahcom/chatgpt-session-ops` | `single_pr_squash`（单 PR 压缩合入） | 已启用 (`enabled: true`) | 定时任务 `aimba-release-train-cso.timer`（每 30 分钟整点/半点 CST） | 要求 2 轮 × 2 份有效 Gemini HMAC 审查回执 + 9 项必过 CI → 原子解锁 Squash 合入 → 重锁 `main` → 自动部署 `so-mcp`（失败触发熔断） |
+| `oahcom/aimba-release-train` | `single_pr_squash` | 未自动启用 (`enabled: false`) | 人工/授权脚本触发 | 要求 `pytest` 全绿 + 审核通过，调用 `release_train_single_pr._unlock_merge_and_relock` 原子解锁合入并重锁 `main` |
 
-2. **老提交 + 补验签文档/补丁的原子组不可重复计费**
-   - **现象**：包含历史提交与补验签纯证明文档或归并补丁的原子组被重复扣减名额，挤压正常 Issue 晋升窗口。
-   - **根因**：对无 Issue 元数据的原子/补验签组合按提交条数逐条计费，导致辅助补丁或证明文档多占名额。
-   - **护栏**：无 Issue 元数据的原子/补验签组合只能按 1 个名额计费，补丁与纯证明文档不得额外占用批次名额；防止单 Issue 提交数爆炸由硬提交上限 `AIMBA_HARD_MAX_COMMITS_PER_BATCH`（默认 `120`）兜底。
+---
 
-3. **批次名额计数口径必须全链路统一**
-   - **现象**：仅在单个截断函数里改成按 Issue 计数后，首尾阶段仍出现提前截断、漏补位或窗口算错。
-   - **根因**：初筛隔离补位、批次截断、截留重放补窗、重放失败后补位四处逻辑若混用“按 Issue 计数”与“按原始提交数计数”，会导致上下游配额口径失配。
-   - **护栏**：上述四处必须全链路统一按“不同有效 Issue / 原子组”计数，禁止局部改口径。
+## 二、开发者 / Agent 上车操作流程
 
-4. **存在 `cap_deferred` 截留候选时不能锁死重放失败补位**
-   - **现象**：首轮选中的提交全部冲突或已在 `main` 落地导致 `replayed=0` 时，列车直接以 `empty_batch` 退出，后续已过审的 `cap_deferred` 候选无法推进。
-   - **根因**：重放失败补位分支未优先消费已截留候选，遇到首轮全军覆没便直接终止本轮批次。
-   - **护栏**：当首轮重放结果 `replayed=0` 且存在已审核的 `cap_deferred` 候选时，必须按顺序先重放 `cap_deferred` 候选补窗，同时严格保留祖先/文件重叠阻断与原子回滚不变量，不得直接退出 `empty_batch`。
+### 1. 向 `AiMemoryBrainArchitecture` 提 PR（批量发布列车）
+1. **切分支基线**：必须从当日 CST 的 `release/YYYY-MM-DD` 切出分支，PR 的 `base` 也必须指向当日 `release/YYYY-MM-DD`（禁止直接指向 `main`，仅带授权热修标签的紧急修复例外）。
+2. **关联 Issue**：PR 标题或正文必须写明关联 Issue（如 `Fixes #1234`），不要在引用里把 PR 自己的编号当 Issue 写进去。
+3. **补齐双审证据**：完成独立盲审后，用本仓自带的统一发布脚本写入 `AIMBA_REVIEW_EVIDENCE`（禁止手拼伪造）：
+   ```bash
+   python3 scripts/ci/publish_review_evidence.py --help
+   ```
+4. **上车前可选本地预检**：使用与线上列车同源的预检工具提前跑提示词与回执自查：
+   ```bash
+   python3 scripts/ci/pr_preflight_cli.py --help
+   ```
+5. **进入自动化流水线**：CI 跑绿并贴上 `ready-for-release` 后，`owner_gate` 会自动验收并 Squash 合入当日 `release/YYYY-MM-DD`；随后 `turbo` 列车会把已验签的提交打包重放、送 Owner 终审并快进推到 `main`。
 
-5. **反向合并预检在非连续截断时退回整条发布分支是故意的安全底线**
-   - **现象**：批次前面有提交被提前拦截导致候选区间不连续时，反向合并预检会退回检查整条 `release/*` 分支。
-   - **根因**：非连续抽取后续提交会破坏连续前缀假设，只看局部切片无法保证未抽中的中间依赖不与 `main` 发生隐藏冲突。
-   - **护栏**：该退回逻辑是有意设计的 fail-closed 安全底线，严禁为了绕过单个提前被拦的提交而拆除，否则非连续拉取后续提交时会漏检真实反向冲突。
+### 2. 向 `chatgpt-session-ops` 提 PR（单 PR 列车）
+1. PR 直接指向 `main`，确保 `max_diff_bytes <= 28672`（28 KiB）且 9 项必需 CI 全部通过。
+2. 完成 2 轮 × 每轮 2 份带有效 HMAC 签名的 Gemini 审查回执（校验密钥位于 `/etc/aimba/gemini-receipt-hmac.key`）。
+3. 等待每 30 分钟一次的 `aimba-release-train-cso.timer` 自动合入并触发 `so-mcp` 部署；若部署失败会写入熔断文件 `/var/lib/aimba-release-train/circuit-open-oahcom_2fchatgpt-session-ops.json`，排障恢复前不会继续合入后续 PR。
 
-6. **排障先查实证、区分列车卡死与业务真冲突**
-   - **现象**：发布列车停滞时，容易把业务代码真冲突误判为调度器卡死，或反过来在列车逻辑卡死时反复重跑无果。
-   - **根因**：未核验实时日志与真实提交拓扑，仅凭表象下结论。
-   - **护栏**：遇到阻塞先核对实时运行日志与 `git log --first-parent`，确认老冲突提交是否已在 `main` 落地或已有 `release/*` 归并补丁；排障与修复时必须严格区分“列车自身调度卡死”与“业务代码真冲突 / `main_sync` 门禁失败”，分类处置。
+---
+
+## 三、线上日常运维与常用排查命令（`vm-43-ubuntu`）
+
+### 1. 关键目录与状态文件
+- **拉取入口**：`/opt/aimba-release-train/run_from_main.sh`（启动时从 `oahcom/aimba-release-train` 的 `main` 拉取 `scripts/ci` 与提示词到 `/var/lib/aimba-release-train/main-scripts`）。
+- **状态目录 `/var/lib/aimba-release-train/`**：
+  - `status.json`：最近一次周期摘要状态。
+  - `release-train.lock` / `release-train-oahcom__chatgpt-session-ops.lock`：仓库级防并发锁文件。
+  - `integrated_conflict_replay_state.json`：已合入提交的冲突重放与升级状态。
+  - `pr_owner_gate_attempts.json`：`owner_gate` 对各 PR 的尝试与去重记录。
+  - `circuit-open-oahcom_2fchatgpt-session-ops.json`：`cso` 部署失败后的熔断锁文件。
+  - `mirror.git`：本地裸镜像，加速批次重放与拓扑检查。
+
+### 2. 日常必用命令（免 sudo）
+```bash
+# 1. 看两大列车服务运行状态
+systemctl is-active aimba-release-train-turbo.service aimba-release-train-cso.timer
+
+# 2. 看 turbo 列车最近 50 行实时日志（确认 scripts_sha 是否已是最新 main）
+journalctl -u aimba-release-train-turbo.service -n 50 --no-pager
+
+# 3. 过滤近 2 小时关键事件（批次摘要、卡死原因、owner_gate、熔断告警）
+journalctl -u aimba-release-train-turbo.service --since "2 hours ago" --no-pager \
+  | grep -E "cycle_start|cycle_end|staging_batch_summary|owner_gate|main_sync|STALL_CIRCUIT_OPEN"
+
+# 4. 看 chatgpt-session-ops 单 PR 列车最近一次执行日志
+journalctl -u aimba-release-train-cso.service -n 50 --no-pager
+```
+
+> **版本生效提醒**：`aimba-release-train-turbo.service` 是 `Type=simple` 常驻进程，内部跑 `run_forever()` 循环。往 `oahcom/aimba-release-train` 的 `main` 合入新修复后，如果日志里的 `scripts_sha=` 仍停在旧 SHA，需要按 `vm43-ops` 运维规范重启服务让 `run_from_main.sh` 拉取新版本。**严禁直接手改 `/etc/systemd/system/`**，所有服务配置变更必须先改 `oahcom/vm43-ops` 仓库再执行 `apply.sh`。
+
+---
+
+## 四、核心环境变量与实际影响
+
+以下为线上 `aimba-release-train-turbo.service` 和核心模块最常调的参数：
+
+| 环境变量 | 当前线上/默认值 | 实际作用与调整影响 |
+| :--- | :--- | :--- |
+| `AIMBA_MAX_COMMITS_PER_BATCH` | 线上 `30` | 单批最多装入多少个**不同有效 Issue / 原子组**（名字历史沿用 `COMMITS`，实际已按 Issue/原子组口径计费，兼容 `AIMBA_MAX_ISSUES_PER_BATCH`）。调大吞吐更高，但单批冲突面和审批成本变大。 |
+| `AIMBA_HARD_MAX_COMMITS_PER_BATCH` | 默认 `120` | 物理提交条数的绝对硬上限，防止某几个大 Issue 包含过多提交把单批撑爆。 |
+| `AIMBA_MIN_ISSUES_PER_BATCH` | 按需配置 | 批次最小发车门槛；未凑够时列车进入 `batch_underfilled_waiting` 等待新 PR，避免频繁小批空耗审批。 |
+| `AIMBA_MAX_CAP_DEFERRED_REFILL_ROUNDS` | 默认有界上限 | 首轮重放剔除冲突或空提交后，从 `cap_deferred` 截留池向后补窗的最大轮数，防止无限循环。 |
+| `AIMBA_ISOLATE_UNVERIFIED_INTEGRATED` | 线上 `1` | 开启后遇到未通过验签的已合入提交会将其隔离跳过，不让单颗坏提交卡死整条发布分支。 |
+| `AIMBA_DEFER_PHASE0_CI` | 线上 `1` | 延迟部分 Phase0 校验以加快批次筛选与重放反馈。 |
+| `AIMBA_OWNER_GATE_MAX_PRS_PER_CYCLE` | 线上 `10` | 每轮 `owner_gate` 最多扫描处理的候选 PR 数量，控制 GitHub API 速率和单轮耗时。 |
+| `AIMBA_EVAL_PROVIDER` | 线上 `gemini_with_chatgpt_fallback` | Owner 评审执行引擎；优先走本地 Gemini Bridge（`127.0.0.1:3394,3393`），不可用时降级回退 ChatGPT。 |
+
+---
+
+## 五、常见阻塞日志对照与排障步骤
+
+看到 `cycle_end` 停滞时，按日志关键字直接对症排查：
+
+| 日志关键字 / 现象 | 含义 | 标准排查与处置步骤 |
+| :--- | :--- | :--- |
+| `action=wait_blocked:empty_batch` 且 `cap_deferred > 0, replayed = 0` | 首轮抽中的提交全部冲突或已在 `main` 落地，本轮没有有效重放产出 | 1. 先核对日志里的 `scripts_sha` 是否已包含 PR `#473`（`7fbf582` 及之后）；旧版本不会自动消费 `cap_deferred` 补窗。<br>2. 若已是新版本仍 `empty_batch`，说明后续 `cap_deferred` 也全部被祖先依赖或文件重叠阻断，需先修头部真实冲突。 |
+| `action=wait_blocked:ejected_prs` / `atomic_unit_sibling_failed_rollback` | 某个原子组里有一条提交重放失败，同组其他兄弟提交被安全整体回滚 | 查日志里被点名的 `unit:issue:...` 和提交 SHA，先看 `git log --first-parent origin/main` 确认是否已在 `main` 落地；未落地则在当日 `release/*` 上提冲突归并补丁。 |
+| `action=wait_blocked:owner_rejected` | Owner 终审明确打回当前批次 | 在日志中查对应的 Owner 拒绝原因（如缺证据、架构红线、测试未覆盖），针对性补 PR 或证据后等下一轮重审，不要硬重启绕过。 |
+| `blocker_kind=main_sync_blocked` | `main` 同步回当日 `release/*` 存在真实合并冲突或门禁失败 | 拉取最新 `main` 与当日 `release/YYYY-MM-DD`，人工/子代理完成语义解冲突并提 PR 合入发布分支。 |
+| `ALERT [STALL_CIRCUIT_OPEN]` | 相同拓扑指纹连续多轮阻塞，触发停滞熔断告警 | 列车已确认单纯重试无法自愈；必须先按上述 4 类日志定位根因，解决并推进分支 SHA 后熔断自动解除。 |
+| `circuit-open-*.json` 存在（`cso` 仓） | 合入后自动部署 `so-mcp` 失败，单 PR 列车已熔断停发 | 检查 `so-mcp` 服务日志与健康检查，修复线上故障确认恢复正常后，按 `vm43-ops` 流程清理熔断状态。 |
+
+### 历史老 PR 阻断处置铁律
+遇到历史老提交验签失败或重放冲突时，**先查当前 `release/YYYY-MM-DD` 和 `main` 的最新头部**，确认该问题是否已经在后续提交里修复或归并；如果已经落地，直接在当前分支头部做归并补丁或补验签，不要回头折腾早已过时的老 SHA。
+
+---
+
+## 六、实战踩坑与不可拆除的安全护栏（附源码定位）
+
+以下 6 条均来自 2026-12-24 线上真实故障复盘，改动对应模块时必须守住：
+
+1. **合入 `release/*` 的 PR 常缺 `closingIssuesReferences`，不能只靠该字段算 Issue 名额**
+   - **对应模块**：`scripts/ci/release_train_selection.py`、`scripts/ci/_release_train_issue_bundle.py`
+   - **实证现象**：按 30 个 Issue 配置批次上限时，批次被误截断为 `prepared=64 -> verified=31 + cap_deferred=33`。
+   - **原因与护栏**：GitHub 只对合入默认分支（`main`）的 PR 稳定自动填充 `closingIssuesReferences`，合入 `release/*` 时经常为空。提取 Issue 号必须同时解析 PR 标题和正文中的 Issue 引用，并显式排除 PR 自引用（`#<PR号>`）。
+
+2. **老提交 + 补验签文档/补丁的原子组只能按 1 个名额计费**
+   - **对应模块**：`scripts/ci/_release_train_attested_replay.py`、`scripts/ci/_release_train_issue_bundle.py`
+   - **原因与护栏**：无 Issue 元数据的原子/补验签组合若按提交条数逐条扣名额，会严重挤压正常 Issue 窗口。这类组合必须整体只占 1 个名额，单批物理提交数膨胀由 `AIMBA_HARD_MAX_COMMITS_PER_BATCH`（默认 120）兜底。
+
+3. **批次名额口径必须在 4 处逻辑全链路统一**
+   - **对应模块**：`release_train_promotion_isolation.py`（初筛隔离补位）、`release_train_selection.py`（批次截断）、`_release_train_integration_sync.py`（截留重放补窗）、`release_train_selection_replay.py`（重放失败补位）。
+   - **护栏**：四处必须统一按“不同有效 Issue / 原子组”计数，严禁只在其中一处改口径导致上下游配额错位。
+
+4. **存在 `cap_deferred` 截留池时，首轮 `replayed=0` 不得直接 `empty_batch` 退出**
+   - **对应模块**：`scripts/ci/_release_train_integration_sync.py`（`refill_cap_deferred_window`）
+   - **护栏**：首轮选中的提交全部冲突或被跳过时，必须按序从 `cap_deferred` 补窗重放，同时严格维持 5 路划分守恒（不丢任何候选）及祖先/文件重叠阻断与原子回滚不变量。
+
+5. **反向合并预检在非连续截断时退回检查整条 `release/*` 分支是故意的安全底线**
+   - **对应模块**：`scripts/ci/release_train_selection_replay.py`
+   - **护栏**：批次前缀有提交被提前拦截导致区间不连续时，退回整条分支检查是 fail-closed 防漏检机制，严禁为了绕过单个被拦提交而拆除。
+
+6. **排障先拿日志与 `git log --first-parent` 实证，严格区分“列车调度卡死”与“业务真冲突”**
+   - **护栏**：不要凭印象反复重跑，也不要把业务代码真冲突误改到调度器里绕过。
+
+---
+
+## 七、操作红线（严禁事项）
+
+1. **严禁绕过保护机制**：不得手动强推 `refs/heads/main`，不得在无授权流程下永久关闭 `lock_branch` 或跳过 CI / Owner 门禁。
+2. **严禁直接手改线上 systemd 单元**：必须走 `oahcom/vm43-ops` 版本库变更并由管理员执行 `apply.sh`。
+3. **严禁在 `vm-43-ubuntu` 上全局执行 `gh auth switch`**：机器上多服务共用默认 `gh` 环境，需要高权限 Token 时只在单条命令子 shell 内临时注入 `GH_TOKEN`。
