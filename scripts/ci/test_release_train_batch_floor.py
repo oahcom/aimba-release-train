@@ -240,6 +240,51 @@ class TestBatchFloorByIssueContract(unittest.TestCase):
         self.assertEqual(extract_item_issue_keys({"pr_meta": {"closingIssuesReferences": [{"number": 55}, {"number": 56}]}}), frozenset({"issue:55", "issue:56"}))
         self.assertEqual(extract_item_issue_keys({"pr_meta": {"closingIssuesReferences": {"nodes": [{"number": 77}]}}}), frozenset({"issue:77"}))
         self.assertEqual(extract_item_issue_keys({"number": 1}), frozenset())
+        # Issue #474: extract linked Issue numbers from top-level and pr_meta title/body, excluding self-PR refs.
+        self.assertEqual(
+            extract_item_issue_keys({"pr_number": 500, "title": "fix: handle refs #1234", "body": "Fixes #500 and Closes #5678"}),
+            frozenset({"issue:1234", "issue:5678"}),
+        )
+        self.assertEqual(
+            extract_item_issue_keys({
+                "pr_number": 501,
+                "pr_meta": {"number": 501, "title": "feat: (Issue #888)", "body": "Refs #501, #999", "closingIssuesReferences": []},
+            }),
+            frozenset({"issue:888", "issue:999"}),
+        )
+        # Non-string or missing title/body handled safely without raising.
+        self.assertEqual(
+            extract_item_issue_keys({"pr_number": 502, "title": 123, "body": None, "pr_meta": {"title": ["bad"], "body": {"k": "v"}}}),
+            frozenset(),
+        )
+
+    def test_extract_item_issue_keys_infers_repo_from_pr_url_and_accepts_repo_param(self) -> None:
+        item_from_url = {
+            "pr_number": 510,
+            "pr_meta": {
+                "number": 510,
+                "url": "https://github.com/oahcom/AiMemoryBrainArchitecture/pull/510",
+                "title": "fix: resolve oahcom/AiMemoryBrainArchitecture#4202",
+                "body": (
+                    "Closes https://github.com/oahcom/AiMemoryBrainArchitecture/issues/4201\n"
+                    "Refs https://github.com/other/repo/issues/999 and Fixes other/repo#998"
+                ),
+                "closingIssuesReferences": [],
+            },
+        }
+        self.assertEqual(
+            extract_item_issue_keys(item_from_url),
+            frozenset({"issue:4201", "issue:4202"}),
+        )
+        item_with_param = {
+            "pr_number": 511,
+            "title": "feat: part of oahcom/aimba-release-train#474",
+            "body": "Tracks https://github.com/oahcom/aimba-release-train/issues/475 and other/repo#123",
+        }
+        self.assertEqual(
+            extract_item_issue_keys(item_with_param, repo_name="oahcom/aimba-release-train"),
+            frozenset({"issue:474", "issue:475"}),
+        )
 
     def test_15_issues_times_2_commits_waits_and_logs_net_issues(self) -> None:
         items = [
@@ -339,7 +384,7 @@ class TestBatchFloorByIssueContract(unittest.TestCase):
             ("attested_no_issue_pair", [
                 {"commit": {"sha": "a" * 40}, "pr_number": None, "attested_by_pr": 804},
                 {"commit": {"sha": "b" * 40}, "pr_number": 804},
-            ], 2),
+            ], 1),
             ("attested_same_issue_pair", [
                 {"commit": {"sha": "a" * 40}, "pr_number": None, "attested_by_pr": 805, "closing_issues": [101]},
                 {"commit": {"sha": "b" * 40}, "pr_number": 805},

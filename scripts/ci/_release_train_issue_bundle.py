@@ -685,8 +685,12 @@ def partition_top_up_atomic_units(
     repo_name: str,
     resolve_pr_num: Optional[Callable[[str], Optional[int]]],
     get_pr_meta: Optional[Callable[[int], Any]],
+    max_commits: Optional[int] = None,
+    seen_issue_ids: Optional[Collection[str]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Partition top-up candidates into intact, non-poisoned atomic units within `need` and deferred units."""
+    """Partition top-up candidates into intact, non-poisoned atomic units within Issue-quota `need`."""
+    from _release_train_batch_floor import bill_unit_issue_quota
+
     target_repo = str(repo_name or "").strip()
     if not (more_verified and target_repo):
         return [dict(it) for it in more_verified], []
@@ -706,16 +710,26 @@ def partition_top_up_atomic_units(
         units_map[uid].append(item)
     kept: List[Dict[str, Any]] = []
     rem = max(0, int(need))
+    rem_commits = max(0, int(max_commits)) if max_commits is not None else None
+    seen_issues: set[str] = set(seen_issue_ids or ())
     for uid in units_order:
         u_items = units_map[uid]
         tail_hits, blocked_tail = find_tail_same_issue_shas(
             u_items, tail_shas, resolve_pr_num, get_pr_meta, target_repo,
         )
-        if tail_hits or blocked_tail or len(u_items) > rem:
+        if tail_hits or blocked_tail or (rem_commits is not None and len(u_items) > rem_commits):
+            deferred.extend(u_items)
+            continue
+        probe_issues = set(seen_issues)
+        unit_cost = bill_unit_issue_quota(u_items, probe_issues)
+        if unit_cost > rem:
             deferred.extend(u_items)
             continue
         kept.extend(u_items)
-        rem -= len(u_items)
+        seen_issues = probe_issues
+        rem -= unit_cost
+        if rem_commits is not None:
+            rem_commits -= len(u_items)
     return kept, deferred
 
 

@@ -4,10 +4,20 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import math
 import os
+from pathlib import Path
 import re
 import sys
 import time
 from typing import Any, Mapping, Sequence
+
+_CI_DIR = str(Path(__file__).resolve().parent)
+if _CI_DIR not in sys.path:
+    sys.path.insert(0, _CI_DIR)
+
+try:
+    from scripts.ci.release_train_issue_binding import extract_linked_issue_numbers
+except ImportError:  # pragma: no cover
+    from release_train_issue_binding import extract_linked_issue_numbers  # type: ignore[no-redef]
 
 MIN_COMMITS_ENV_VAR = "AIMBA_MIN_COMMITS_PER_BATCH"
 MIN_ISSUES_ENV_VAR = "AIMBA_MIN_ISSUES_PER_BATCH"
@@ -34,6 +44,7 @@ _BLOCKED_SKIP_PREFIXES = (
     "rebase tree verification failed", "rebase tree mismatch",
     "conflict", "merge_conflict", "ejected", "blocking_label:", "invalid_head_sha", "already_promoted_patch_id",
 )
+_GITHUB_PR_URL_REPO_RE = re.compile(r"^https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/\d+(?:[/?#].*)?$", re.IGNORECASE)
 
 
 def _get(item: Any, key: str, default: Any = None) -> Any:
@@ -125,8 +136,31 @@ def _collect_issue_keys_from_seq(raw: Any, out: set[str]) -> None:
             out.add(f"issue:{num}")
 
 
-def extract_item_issue_keys(item: Any) -> frozenset[str]:
-    """Extract deduplicated ``issue:<N>`` keys from atomic_unit_id, issue fields, or pr_meta."""
+def _collect_issue_keys_from_text(
+    title: Any,
+    body: Any,
+    *,
+    pr_num: int | None,
+    repo_name: str,
+    out: set[str],
+) -> None:
+    t = title if isinstance(title, str) else ""
+    b = body if isinstance(body, str) else ""
+    if not (t or b):
+        return
+    for num in extract_linked_issue_numbers(title=t, body=b, repo_name=repo_name, pr_number=pr_num):
+        out.add(f"issue:{num}")
+
+
+def _infer_repo_from_pr_url(raw_url: Any) -> str:
+    if not isinstance(raw_url, str):
+        return ""
+    match = _GITHUB_PR_URL_REPO_RE.match(raw_url.strip())
+    return match.group(1) if match else ""
+
+
+def extract_item_issue_keys(item: Any, repo_name: str = "") -> frozenset[str]:
+    """Extract deduplicated ``issue:<N>`` keys from atomic_unit_id, issue fields, pr_meta, and PR title/body."""
     if item is None or isinstance(item, (str, bytes, int, float, bool)):
         return frozenset()
     keys: set[str] = set()
@@ -138,9 +172,20 @@ def extract_item_issue_keys(item: Any) -> frozenset[str]:
                 keys.add(f"issue:{num}")
     for attr in ("issue_bundle_keys", "closing_issues", "issue_ids"):
         _collect_issue_keys_from_seq(_get(item, attr), keys)
+    pr_num = _parse_positive_int(_get(item, "number")) or _parse_positive_int(_get(item, "pr_number"))
     meta = _get(item, "pr_meta")
+    if pr_num is None and isinstance(meta, Mapping):
+        pr_num = _parse_positive_int(meta.get("number"))
+    raw_repo = _get(item, "repo_name", "")
+    resolved_repo = raw_repo.strip() if isinstance(raw_repo, str) else ""
+    if not resolved_repo and isinstance(repo_name, str):
+        resolved_repo = repo_name.strip()
+    if not resolved_repo:
+        resolved_repo = _infer_repo_from_pr_url(meta.get("url") if isinstance(meta, Mapping) else None) or _infer_repo_from_pr_url(_get(item, "url"))
+    _collect_issue_keys_from_text(_get(item, "title"), _get(item, "body"), pr_num=pr_num, repo_name=resolved_repo, out=keys)
     if isinstance(meta, Mapping):
         _collect_issue_keys_from_seq(meta.get("closingIssuesReferences"), keys)
+        _collect_issue_keys_from_text(meta.get("title"), meta.get("body"), pr_num=pr_num, repo_name=resolved_repo, out=keys)
     return frozenset(keys)
 
 
@@ -150,7 +195,13 @@ def count_net_effective_commits(integrated_prs: Sequence[Any] = (), surviving_pr
 
 
 def bill_unit_issue_quota(unit_items: Sequence[Any], seen_issue_ids: set[str]) -> int:
-    """Single source of truth (SSOT) for Issue-unit quota billing across cap and floor."""
+    """Single source of truth (SSOT) for Issue-unit quota billing across cap and floor.
+
+    Units with extracted ``issue:<N>`` keys bill only newly-seen distinct Issues.
+    Atomic units without issue metadata (solo commits or retroactive attested pairs
+    grouped by PR/``atomic_unit_id``/``attested_by_pr``) bill as 1 slot total rather
+    than ``len(unit_items)``; ``hard_max_commits`` enforces the hard commit ceiling.
+    """
     unit_issues: set[str] = set()
     for item in unit_items:
         unit_issues.update(extract_item_issue_keys(item))
@@ -158,7 +209,7 @@ def bill_unit_issue_quota(unit_items: Sequence[Any], seen_issue_ids: set[str]) -
         new_issues = unit_issues - seen_issue_ids
         seen_issue_ids.update(new_issues)
         return len(new_issues)
-    return len(unit_items)
+    return 1 if unit_items else 0
 
 
 def group_atomic_issue_unit_indices(items: Sequence[Any]) -> list[list[int]]:
@@ -417,3 +468,54 @@ def classify_run_with_batch_floor(dec: BatchFloorDecision, rts: Any, *, promoted
     if not dec.allow_promotion:
         return "waiting_for_batch_fill", True, dec.reason, dec.retry_after_seconds
     return (*rts.classify_execute_outcome(promoted=promoted, main_sha=main_sha, last_good_sha=last_good_sha, approval_decision=approval_decision, ejected=ejected), None)
+
+
+def resolve_quota_hard_cap(effective_max: int) -> int:
+    from _release_train_attested_replay import _resolve_hard_max_commits
+
+    return _resolve_hard_max_commits(effective_max) if effective_max > 0 else 0
+
+
+def eval_isolation_scan_start(
+    verified: Sequence[Mapping[str, Any]], unverified: Sequence[Any], commit_shas: Sequence[str], *,
+    partial_batch: bool, effective_max: int, isolate_unverified: bool,
+) -> tuple[int, int, bool]:
+    verified_quota, hard_cap = count_net_effective_issues(verified), resolve_quota_hard_cap(effective_max)
+    skipped_in_audit = len(verified) + len(unverified) < len(commit_shas)
+    only_excluded = bool(unverified) and all(isinstance(u, dict) and (u.get("structural_skip") or u.get("blocked_attestor")) for u in unverified)
+    do_scan = (
+        partial_batch and effective_max > 0 and verified_quota < effective_max and len(verified) < hard_cap
+        and (not unverified or isolate_unverified or only_excluded or skipped_in_audit)
+    )
+    return verified_quota, hard_cap, do_scan
+
+
+def compute_top_up_slot_budget(replayed: Sequence[Mapping[str, Any]], *, effective_max: int, hard_cap: int) -> tuple[int, int, set[str]]:
+    need = max(0, effective_max - count_net_effective_issues(replayed))
+    rem_commits = max(0, hard_cap - len(replayed))
+    return need, rem_commits, {k for it in replayed for k in extract_item_issue_keys(it)}
+
+
+def build_top_up_rollback_kwargs(
+    init_kwargs: Mapping[str, Any] | None, *, effective_max: int, batch_verified: Sequence[Any] | None, replayed: Sequence[Any], hard_cap: int,
+) -> dict[str, Any]:
+    rb_kwargs = dict(init_kwargs or {})
+    if "max_replayed" in rb_kwargs:
+        rb_kwargs["max_replayed"] = min(max(effective_max, len(batch_verified) if batch_verified is not None else len(replayed)), hard_cap)
+    return rb_kwargs
+
+
+def should_run_post_replay_top_up(
+    replayed_integrated: Sequence[Mapping[str, Any]], verified_integrated: Sequence[Mapping[str, Any]], *,
+    effective_max: int, replay_ejections: Sequence[Any], has_deferred_units: bool,
+    commit_shas_count: int, pending_cnt: int, isolate_unverified: bool, cap_deferred: Sequence[Any],
+) -> bool:
+    if effective_max <= 0 or cap_deferred:
+        return False
+    replayed_quota, hard_cap = count_net_effective_issues(replayed_integrated), resolve_quota_hard_cap(effective_max)
+    if replayed_quota >= effective_max or len(replayed_integrated) >= hard_cap:
+        return False
+    has_slot_shortfall = commit_shas_count < pending_cnt and (
+        len(replayed_integrated) < len(verified_integrated) or (isolate_unverified and replayed_quota < effective_max)
+    )
+    return bool(replay_ejections or has_deferred_units or has_slot_shortfall)

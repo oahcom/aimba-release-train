@@ -154,20 +154,19 @@ class TestP0Batch30AttestedPairStarvation(unittest.TestCase):
             )
 
             self.assertFalse(batch_state.get("cap_starved"))
-            self.assertEqual(len(replayed), 30)
+            # Issue #474: (bare0, attest_sha) bills as 1 slot + 29 solo commits = 30 slots (31 commits).
+            self.assertEqual(len(replayed), 31)
             self.assertEqual(replay_ej, [])
             self.assertEqual(remaining_iso, [])
             replayed_shas = [item["commit"]["sha"] for item in replayed]
             self.assertEqual(replayed_shas[0], bare0)
             self.assertEqual(replayed_shas[-1], attest_sha)
-            self.assertEqual(batch_state.get("cap_deferred_commits"), [mid_shas[28]])
-            self.assertTrue(batch_state.get("partial_batch"))
-            self.assertTrue(batch_state.get("prefix_truncated"))
+            self.assertFalse(batch_state.get("cap_deferred_commits"))
             files = _tree_files(repo, base_sha)
             self.assertIn("bare0.txt", files)
             self.assertIn("attest4187.txt", files)
             self.assertIn("f28.txt", files)
-            self.assertNotIn("f29.txt", files)
+            self.assertIn("f29.txt", files)
 
     def test_unattested_bare_commit_0_remains_strictly_blocked(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -214,20 +213,23 @@ class TestP0Batch30AttestedPairStarvation(unittest.TestCase):
             self.assertNotIn("bare0.txt", _tree_files(repo, base_sha))
 
     def test_head_atomic_unit_exceeding_max_commits_still_triggers_cap_starved(self) -> None:
-        # 31 bare commits all attested by one PR #4187 -> atomic unit size = 32 > 30 -> fail-closed
+        # 31 bare commits all attested by one PR #4187 -> atomic unit size = 32 > hard_cap=30 -> fail-closed
+        from unittest import mock
+
         items = [
             {"commit": {"sha": f"{i:040x}"}, "pr_number": None, "attested_by_pr": 4187}
             for i in range(1, 32)
         ]
         items.append({"commit": {"sha": "f" * 40}, "pr_number": 4187})
-        kept, deferred = truncate_prepared_batch(items, 30)
+        with mock.patch.dict("os.environ", {"AIMBA_HARD_MAX_COMMITS_PER_BATCH": "30"}, clear=False):
+            kept, deferred = truncate_prepared_batch(items, 30)
         self.assertEqual(kept, [])
         self.assertEqual(len(deferred), 32)
 
     def test_truncate_never_skips_earlier_deferred_unit_to_grab_later_unit(self) -> None:
         c0 = {"commit": {"sha": "1" * 40}, "pr_number": 100}
-        ca = {"commit": {"sha": "2" * 40}, "pr_number": None, "attested_by_pr": 101}
-        cb = {"commit": {"sha": "3" * 40}, "pr_number": 101}
+        ca = {"commit": {"sha": "2" * 40}, "pr_number": None, "attested_by_pr": 101, "atomic_unit_id": "unit:issue:101,102"}
+        cb = {"commit": {"sha": "3" * 40}, "pr_number": 101, "atomic_unit_id": "unit:issue:101,102"}
         c3 = {"commit": {"sha": "4" * 40}, "pr_number": 102}
         kept, deferred = truncate_prepared_batch([c0, ca, cb, c3], 2)
         self.assertEqual([x["commit"]["sha"] for x in kept], ["1" * 40])
@@ -323,9 +325,10 @@ class TestP0Batch30AttestedPairStarvation(unittest.TestCase):
                 eject_replay_failures_fn=lambda *_a, **_kw: None,
             )
 
-            self.assertEqual(replayed, [])
-            self.assertEqual(base_sha, main_sha)
+            # (bare0, attest_sha) rolls back atomically; independent cap-deferred c1 (#4001) refills cleanly.
+            self.assertEqual([it["commit"]["sha"] for it in replayed], [c1])
             self.assertNotIn("bare0.txt", _tree_files(repo, base_sha))
+            self.assertIn("c1.txt", _tree_files(repo, base_sha))
             ej_shas = {e.get("commit") for e in replay_ej}
             self.assertIn(attest_sha, ej_shas)
             self.assertIn(bare0, ej_shas)
@@ -621,12 +624,13 @@ class TestP0CrossBatchSupersedes(unittest.TestCase):
             self.assertEqual(len(all_audited), len(set(all_audited)))
             self.assertEqual(set(all_audited), {attest_sha, sup_sha})
             replayed_shas = [item["commit"]["sha"] for item in replayed]
-            self.assertEqual(replayed_shas, [bare0, c1, attest_sha, sup_sha])
-            self.assertEqual(set(batch_state.get("cap_deferred_commits") or []), {c2, c3})
+            # Issue #474: (bare0, attest_sha) bills as 1 slot -> c2 also fits in max=4; c3 deferred on replay_max=5.
+            self.assertEqual(replayed_shas, [bare0, c1, c2, attest_sha, sup_sha])
+            self.assertEqual(set(batch_state.get("cap_deferred_commits") or []), {c3})
             files = _tree_files(repo, base_sha)
-            for kept_file in ("bare0.txt", "c1_keep.txt", "attest4187.txt", "sup4200.txt"):
+            for kept_file in ("bare0.txt", "c1_keep.txt", "c2.txt", "attest4187.txt", "sup4200.txt"):
                 self.assertIn(kept_file, files)
-            for deferred_file in ("c2.txt", "c3.txt"):
+            for deferred_file in ("c3.txt",):
                 self.assertNotIn(deferred_file, files)
 
     def test_interleaved_external_superseders_preserve_raw_commit_topological_order(self) -> None:

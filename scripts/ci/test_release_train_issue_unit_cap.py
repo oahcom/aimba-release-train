@@ -52,14 +52,24 @@ class IssueUnitCapTests(unittest.TestCase):
         self.assertEqual(deferred, [f"{31:040x}"])
 
     def test_non_issue_attested_unit_retains_cap_starved_behavior(self) -> None:
+        import os
+        from unittest import mock
+        from scripts.ci._release_train_attested_replay import HARD_MAX_COMMITS_ENV_VAR
+
         items = [
             {"commit": {"sha": f"{i:040x}"}, "pr_number": None, "attested_by_pr": 4187}
             for i in range(1, 32)
         ]
         items.append({"commit": {"sha": "f" * 40}, "pr_number": 4187})
+        # Issue #474: single no-issue attested unit bills as 1 slot (within hard_cap=120).
         kept, deferred = truncate_prepared_batch(items, 30)
-        self.assertEqual(kept, [])
-        self.assertEqual(len(deferred), 32)
+        self.assertEqual(len(kept), 32)
+        self.assertEqual(deferred, [])
+        # Exceeding hard_max_commits still triggers fail-closed cap_starved.
+        with mock.patch.dict(os.environ, {HARD_MAX_COMMITS_ENV_VAR: "30"}, clear=False):
+            kept_starved, deferred_starved = truncate_prepared_batch(items, 30)
+        self.assertEqual(kept_starved, [])
+        self.assertEqual(len(deferred_starved), 32)
 
 
     def test_resolve_replay_max_and_summary_log_distinguish_quota_fields(self) -> None:
@@ -135,7 +145,7 @@ class IssueUnitCapTests(unittest.TestCase):
         for name, items, expected in (
             ("mega_15_single", mega_1, 15),
             ("mega_15_double", mega_2, 30),
-            ("no_issue_attested_pair", no_issue_pair, 2),
+            ("no_issue_attested_pair", no_issue_pair, 1),
             ("same_issue_attested_pair", same_issue_pair, 1),
             ("15_issues_x_2_commits", fifteen_x2, 15),
             ("30_issues_55_commits", thirty_55, 30),
@@ -253,6 +263,48 @@ class IssueUnitCapTests(unittest.TestCase):
                 with mock.patch.dict(os.environ, {HARD_MAX_COMMITS_ENV_VAR: bad_val}, clear=False):
                     with self.assertRaises(ValueError):
                         truncate_prepared_batch(items, 0)
+
+    def test_title_body_issue_refs_grouped_and_billed_as_one_slot_with_empty_closing_refs(self) -> None:
+        # Issue #474(a): PRs merged into release/* often have empty closingIssuesReferences
+        # while referencing the same Issue in title/body.
+        items = [
+            {
+                "commit": {"sha": f"{1:040x}"},
+                "pr_number": 7101,
+                "pr_meta": {"number": 7101, "title": "feat: part 1 (Refs #1234)", "body": "", "closingIssuesReferences": []},
+            },
+            {
+                "commit": {"sha": f"{2:040x}"},
+                "pr_number": 7102,
+                "pr_meta": {"number": 7102, "title": "feat: part 2", "body": "Fixes #1234", "closingIssuesReferences": []},
+            },
+            {
+                "commit": {"sha": f"{3:040x}"},
+                "pr_number": 7103,
+                "pr_meta": {"number": 7103, "title": "feat: unrelated", "body": "Refs #5678", "closingIssuesReferences": []},
+            },
+        ]
+        kept, deferred = truncate_prepared_batch(items, 1)
+        self.assertEqual([x["pr_number"] for x in kept], [7101, 7102])
+        self.assertEqual(deferred, [f"{3:040x}"])
+
+    def test_30_attested_pairs_60_commits_fit_in_effective_max_30_without_cap_deferred(self) -> None:
+        # Issue #474(b): 30 no-issue attested pairs (60 commits) bill as 30 slots, not 60.
+        items = []
+        for i in range(1, 31):
+            items.append({"commit": {"sha": f"{i * 2 - 1:040x}"}, "pr_number": None, "attested_by_pr": 8000 + i})
+            items.append({"commit": {"sha": f"{i * 2:040x}"}, "pr_number": 8000 + i})
+        kept, deferred = truncate_prepared_batch(items, 30)
+        self.assertEqual(len(kept), 60)
+        self.assertEqual(deferred, [])
+        self.assertEqual(resolve_replay_max(kept, 30), 60)
+
+        # Adding a 31st attested pair defers only that 31st pair.
+        items.append({"commit": {"sha": f"{61:040x}"}, "pr_number": None, "attested_by_pr": 8031})
+        items.append({"commit": {"sha": f"{62:040x}"}, "pr_number": 8031})
+        kept2, deferred2 = truncate_prepared_batch(items, 30)
+        self.assertEqual(len(kept2), 60)
+        self.assertEqual(deferred2, [f"{61:040x}", f"{62:040x}"])
 
 if __name__ == "__main__":
     unittest.main()

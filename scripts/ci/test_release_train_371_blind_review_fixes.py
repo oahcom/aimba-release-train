@@ -118,7 +118,7 @@ class TestPR371BlindReviewFixes(unittest.TestCase):
                 verified_integrated=[item_c0, item_b_att],
                 unverified_integrated=[item_a_iso],
                 isolated_unverified=[item_a_iso],
-                effective_max=2, isolate_unverified=True,
+                effective_max=1, isolate_unverified=True,
                 ejected=ejected, batch_state=batch_state,
                 run_audit_fn=lambda shas: ([], []),
                 initialize_staging_branch_fn=_init_staging,
@@ -145,21 +145,22 @@ class TestPR371BlindReviewFixes(unittest.TestCase):
             v1 = {"commit": {"sha": c1}, "pr_number": None, "attested_by_pr": 202}
             v2 = {"commit": {"sha": c2}, "pr_number": 202}
             batch_state: dict = {}
-            _initialize_and_top_up_staging_branch(
-                object(), str(repo), base, "release/2026-12-18", "staging/starved",
-                "refs/heads/release/2026-12-18",
-                cut_sha=c2, partial_batch=False,
-                raw_commit_shas=[base, c1, c2],
-                already_replayed_shas={base},
-                commit_shas=[c1, c2], commit_shas_count=2,
-                verified_integrated=[v1, v2],
-                unverified_integrated=[], isolated_unverified=[],
-                effective_max=1, isolate_unverified=False,
-                ejected=[], batch_state=batch_state,
-                run_audit_fn=lambda shas: ([], []),
-                initialize_staging_branch_fn=lambda sb, ms, v, rg, **kw: (ms, list(v), []),
-                eject_replay_failures_fn=lambda *_a, **_kw: None,
-            )
+            with mock.patch.dict("os.environ", {"AIMBA_HARD_MAX_COMMITS_PER_BATCH": "1"}, clear=False):
+                _initialize_and_top_up_staging_branch(
+                    object(), str(repo), base, "release/2026-12-18", "staging/starved",
+                    "refs/heads/release/2026-12-18",
+                    cut_sha=c2, partial_batch=False,
+                    raw_commit_shas=[base, c1, c2],
+                    already_replayed_shas={base},
+                    commit_shas=[c1, c2], commit_shas_count=2,
+                    verified_integrated=[v1, v2],
+                    unverified_integrated=[], isolated_unverified=[],
+                    effective_max=1, isolate_unverified=False,
+                    ejected=[], batch_state=batch_state,
+                    run_audit_fn=lambda shas: ([], []),
+                    initialize_staging_branch_fn=lambda sb, ms, v, rg, **kw: (ms, list(v), []),
+                    eject_replay_failures_fn=lambda *_a, **_kw: None,
+                )
             self.assertTrue(batch_state.get("cap_starved"))
             self.assertEqual(batch_state.get("selected_commits"), 0)
             self.assertEqual(batch_state.get("cap_deferred_commits"), [c1, c2])
@@ -208,9 +209,11 @@ class TestPR371BlindReviewFixes(unittest.TestCase):
                 eject_replay_failures_fn=lambda *_a, **_kw: None,
             )
             # c2 was cap_deferred, c0 conflicted -> top-up must NOT jump over c2 to audit c3
-            self.assertEqual(batch_state.get("cap_deferred_commits"), [c2])
+            # With in-order cap_deferred window refill, c2 refills the freed slot cleanly
+            # while unaudited tail commit c3 is still never audited out of order.
+            self.assertEqual(batch_state.get("cap_deferred_commits"), [])
             self.assertEqual(audit_calls, [])
-            self.assertEqual([x["pr_number"] for x in replayed], [402])
+            self.assertEqual([x["pr_number"] for x in replayed], [402, 403])
             self.assertTrue(any(e.get("number") == 401 for e in replay_ej))
 
 

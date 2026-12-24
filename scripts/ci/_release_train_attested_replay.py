@@ -563,10 +563,11 @@ def truncate_prepared_batch(
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Cap a prepared batch at ``effective_max`` without splitting an atomic unit.
 
-    Contract (#471): pack by union-find membership without transitive interval closure. Every
+    Contract (#471/#474): pack by union-find membership without transitive interval closure. Every
     atomic unit (including retroactive attested pairs) bills by distinct ``issue:<N>`` keys;
-    units with no issue metadata fall back to ``len(unit)``. Detection boundary: cherry-pick
-    rollback catches text conflicts only; non-textual semantic dependencies rely on post-replay CI.
+    atomic units with no issue metadata bill as 1 slot total (bounded by ``hard_max_commits``).
+    Detection boundary: cherry-pick rollback catches text conflicts only; non-textual semantic
+    dependencies rely on post-replay CI.
     """
     items = list(prepared)
     if effective_max <= 0 and (os.environ.get(HARD_MAX_COMMITS_ENV_VAR) or "").strip():
@@ -611,6 +612,7 @@ def resolve_replay_max(verified_integrated: Sequence[Dict[str, Any]], effective_
     if effective_max > 0 and (
         _issue_unit_ids_for(verified_integrated, range(len(verified_integrated)))
         or any(is_positive_int(item.get("attested_by_pr")) for item in verified_integrated)
+        or len(group_atomic_issue_unit_indices(verified_integrated)) < len(verified_integrated)
     ):
         return min(max(effective_max, len(verified_integrated)), _resolve_hard_max_commits(effective_max))
     return effective_max
