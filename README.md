@@ -13,6 +13,7 @@ Standalone release train orchestration, integration evidence audit, and Owner ap
 - `scripts/ci/release_train_status.py` — status file schema & atomic updates
 - `scripts/ci/test_release_*.py` — unit & integration test suites
 - `docs/T8_release_train_owner_audit.*.md` — Owner audit contract docs
+- `docs/RELEASE_TRAIN_MANUAL.{zh-CN,en}.md` — Release train usage, ops, parameter, and troubleshooting manual
 
 ## `vm43-ops` Integration
 - `vm43-ops` executes release-train runs via `run_from_main.sh`, fetching `scripts/ci` and `14-ai-development/prompts` directly from `oahcom/aimba-release-train` (`main`).
