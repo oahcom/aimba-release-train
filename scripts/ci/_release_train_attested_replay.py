@@ -25,6 +25,7 @@ try:
         _issue_unit_ids_for,
         _resolve_hard_max_commits,
         bill_unit_issue_quota,
+        extend_unique_ejections,
         extract_item_issue_keys,
         group_atomic_issue_unit_indices,
         log_staging_batch_summary,
@@ -67,6 +68,7 @@ except ImportError:  # pragma: no cover
         _issue_unit_ids_for,
         _resolve_hard_max_commits,
         bill_unit_issue_quota,
+        extend_unique_ejections,
         extract_item_issue_keys,
         group_atomic_issue_unit_indices,
         log_staging_batch_summary,
@@ -510,21 +512,14 @@ def prepare_staging_attested_batch(
         sha_order = _sha_order(raw_commit_shas)
         fallback_idx = len(sha_order)
         bundled.sort(key=lambda item: sha_order.get(_commit_sha_of(item).strip().lower(), fallback_idx))
-    for item in deferred:
-        ejected.append({
-            "number": item.get("pr_number"),
-            "commit": _commit_sha_of(item),
-            "reason": "deferred_orphan_attested_commit",
-            "transient": True,
-        })
-    for item in unit_deferred:
-        ejected.append({
-            "number": item.get("pr_number"),
-            "commit": _commit_sha_of(item),
-            "reason": item.get("reason") or "atomic_unit_blocked_by_unverified_sibling",
-            "deferred": True,
-            "transient": True,
-        })
+    extend_unique_ejections(ejected, [
+        {"number": item.get("pr_number"), "commit": _commit_sha_of(item), "reason": "deferred_orphan_attested_commit", "transient": True}
+        for item in deferred
+    ])
+    extend_unique_ejections(ejected, [
+        {"number": item.get("pr_number"), "commit": _commit_sha_of(item), "reason": item.get("reason") or "atomic_unit_blocked_by_unverified_sibling", "deferred": True, "transient": True}
+        for item in unit_deferred
+    ])
     if batch_state is not None:
         if deferred:
             batch_state["partial_batch"] = bool(bundled)

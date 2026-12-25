@@ -625,7 +625,7 @@ class LocalGitReplayTests(unittest.TestCase):
             mt = self._git(repo, "merge-tree", "--write-tree", release_sha, staging_head)
             self.assertEqual(mt.returncode, 0)
 
-    def test_top_up_replayed_slots_counts_only_successful_cherry_picks(self) -> None:
+    def test_stream_top_up_waves_counts_only_successful_cherry_picks(self) -> None:
         from scripts.ci.release_train_selection_replay import _stream_top_up_waves
 
         with tempfile.TemporaryDirectory(prefix="release-top-up-") as tmp:
@@ -820,7 +820,7 @@ class LocalGitReplayTests(unittest.TestCase):
             eject_replay_failures(_StubGH(), ejected, "release/2026-12-11")
             self.assertEqual(called, [])
 
-    def test_top_up_replayed_slots_fails_closed_on_unverified_when_isolation_disabled(self) -> None:
+    def test_stream_top_up_waves_fails_closed_on_unverified_when_isolation_disabled(self) -> None:
         from scripts.ci.release_train_selection_replay import _stream_top_up_waves
         from scripts.ci import release_train_selection_replay as rtsr
 

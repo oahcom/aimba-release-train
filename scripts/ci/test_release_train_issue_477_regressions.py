@@ -16,9 +16,15 @@ if _CI_DIR not in sys.path:
 import scripts.ci.release_train_integration as rti
 import scripts.ci._release_train_integration_sync as rtis
 from scripts.ci._release_train_batch_floor import (
+    DEFAULT_MAX_STREAM_WAVES,
+    MAX_MAX_STREAM_WAVES,
+    MAX_STREAM_WAVES_ENV_VAR,
     REASON_EXHAUSTED_WITH_BLOCKERS,
     count_net_effective_issues,
     evaluate_batch_floor,
+    extend_unique_blocking_pool,
+    extend_unique_ejections,
+    resolve_max_stream_waves,
 )
 from scripts.ci._release_train_conflict_reconciliation import partition_convergence_conflicts
 from scripts.ci._release_train_issue_bundle import build_unified_atomic_units
@@ -777,6 +783,171 @@ class TestIssue477PlanZRegressions(unittest.TestCase):
             [it3], ["ccc"], ["aaa", "bbb", "ccc"],
             {"skip_reason": "batch_rewritten"}, cap_deferred=(), cut_sha="ccc",
         ), "ccc")
+
+    def test_wave0_tail_ejected_sha_not_reaudited_or_duplicated_in_real_git(self) -> None:
+        """P0: Wave 0 tail-pull ejection into ctx.ejected must be skipped by later stream waves."""
+        with tempfile.TemporaryDirectory(prefix="art-477-p0-dedup-") as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base = _commit(repo, {"base.txt": "0\n"}, "base")
+            _ok(repo, "checkout", "-b", "release/2026-12-25", base)
+            c1 = _commit(repo, {"a.txt": "1\n"}, "feat: issue 900 (#4740)\n\nCloses #900")
+            c2 = _commit(repo, {"b1.txt": "2\n"}, "feat: issue 901 part1 (#4741)\n\nCloses #901")
+            c3_unv = _commit(repo, {"b2.txt": "3\n"}, "feat: issue 901 unverified (#4742)\n\nCloses #901")
+            c4_tail = _commit(repo, {"b3.txt": "4\n"}, "feat: issue 901 tail (#4743)\n\nCloses #901")
+            c5_good = _commit(repo, {"c.txt": "5\n"}, "feat: issue 902 (#4745)\n\nCloses #902")
+            _ok(repo, "checkout", "main")
+
+            item_c1 = _verified_item(c1, 4740, issues=[900])
+            item_c2 = _verified_item(c2, 4741, issues=[901])
+            item_c4 = _verified_item(c4_tail, 4743, issues=[901])
+            item_c5 = _verified_item(c5_good, 4745, issues=[902])
+            unv_c3 = {
+                "commit": {"sha": c3_unv},
+                "pr_number": 4742,
+                "pr_meta": {
+                    "number": 4742, "state": "MERGED",
+                    "body": "Closes #901",
+                    "closingIssuesReferences": [{"number": 901, "repository": {"nameWithOwner": REPO}}],
+                },
+                "reason": "missing_review_evidence",
+            }
+            by_sha = {c1: item_c1, c2: item_c2, c4_tail: item_c4, c5_good: item_c5}
+            audit_counts: Dict[str, int] = {}
+
+            def _run_audit(shas: Sequence[str]):
+                ver: List[Dict[str, Any]] = []
+                for s in shas:
+                    audit_counts[s] = audit_counts.get(s, 0) + 1
+                    if s in by_sha:
+                        ver.append(dict(by_sha[s]))
+                return ver, []
+
+            ejected: List[Dict[str, Any]] = [
+                {"number": 4742, "commit": c3_unv, "reason": "evidence: missing_review_evidence"},
+            ]
+            pr_metas = {
+                4740: item_c1["pr_meta"],
+                4741: item_c2["pr_meta"],
+                4742: unv_c3["pr_meta"],
+                4743: item_c4["pr_meta"],
+                4745: item_c5["pr_meta"],
+            }
+            batch_state: Dict[str, Any] = {}
+            _base_sha, replayed, _replay_ej = _initialize_and_top_up_staging_branch(
+                object(), str(repo), base, "release/2026-12-25", "staging/p0-dedup",
+                "refs/heads/release/2026-12-25",
+                cut_sha=c3_unv, partial_batch=True,
+                raw_commit_shas=[c1, c2, c3_unv, c4_tail, c5_good],
+                already_replayed_shas=set(),
+                commit_shas=[c1, c2, c3_unv],
+                commit_shas_count=3,
+                verified_integrated=[dict(item_c1), dict(item_c2)],
+                unverified_integrated=[unv_c3],
+                isolated_unverified=[unv_c3],
+                effective_max=2,
+                isolate_unverified=True,
+                ejected=ejected,
+                batch_state=batch_state,
+                run_audit_fn=_run_audit,
+                initialize_staging_branch_fn=rti.initialize_staging_branch,
+                eject_replay_failures_fn=lambda *_a, **_kw: None,
+                repo_name=REPO,
+                get_pr_meta=lambda pr_num: pr_metas.get(pr_num),
+                resolve_pr_num=lambda sha: {c1: 4740, c2: 4741, c3_unv: 4742, c4_tail: 4743, c5_good: 4745}.get(sha),
+            )
+            # c4_tail was tail-pulled and deferred in Wave 0 -> MUST NOT be re-audited in Wave 1.
+            self.assertEqual(audit_counts.get(c4_tail), 1)
+            self.assertEqual([it["commit"]["sha"] for it in replayed], [c1, c5_good])
+            pairs = [(e.get("number"), str(e.get("commit") or "").strip().lower()) for e in ejected]
+            self.assertEqual(len(pairs), len(set(pairs)), f"Duplicate (number, commit) in ejected: {pairs}")
+            reasons_by_sha = {
+                str(e["commit"]).strip(): str(e["reason"]).strip()
+                for e in ejected
+                if str(e.get("commit") or "").strip() and str(e.get("reason") or "").strip()
+            }
+            self.assertEqual(len(ejected), len(reasons_by_sha))
+            self.assertIn(c4_tail, reasons_by_sha)
+            self.assertIn(c2, reasons_by_sha)
+            self.assertIn(c3_unv, reasons_by_sha)
+
+    def test_extend_unique_ejections_and_blocking_pool_deduplicate_idempotently(self) -> None:
+        """Shared helpers enforce idempotent SHA/(number, commit) dedup across calls and lists."""
+        dst: List[Dict[str, Any]] = [{"number": 4741, "commit": "A" * 40, "reason": "r1"}]
+        extra: List[Dict[str, Any]] = [{"number": 4781, "commit": "b" * 40, "reason": "r2"}]
+        extend_unique_ejections(
+            dst,
+            [
+                {"number": 4741, "commit": "a" * 40, "reason": "dup-case"},
+                {"number": 4781, "commit": "B" * 40, "reason": "dup-extra"},
+                {"number": 4836, "commit": "c" * 40, "reason": "r3"},
+                {"number": 4836, "commit": "c" * 40, "reason": "dup-in-batch"},
+                {"number": 9001, "reason": "commitless"},
+                {"number": 9001, "reason": "commitless-dup"},
+            ],
+            extra_seen=extra,
+        )
+        self.assertEqual(len(dst), 3)
+        self.assertEqual([e["number"] for e in dst], [4741, 4836, 9001])
+
+        pool: List[Any] = [{"commit": {"sha": "a" * 40}, "reason": "x"}]
+        extend_unique_blocking_pool(
+            pool,
+            [
+                {"commit": {"sha": "A" * 40}, "reason": "dup"},
+                {"commit_sha": "d" * 40, "reason": "new"},
+                {"sha": "D" * 40, "reason": "dup2"},
+            ],
+        )
+        self.assertEqual(len(pool), 2)
+
+    def test_resolve_max_stream_waves_env_bounds_and_safe_cap_exit(self) -> None:
+        """P1: AIMBA_MAX_STREAM_WAVES validates bounds and safely caps _stream_top_up_waves."""
+        import io
+        import os
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(MAX_STREAM_WAVES_ENV_VAR, None)
+            self.assertEqual(resolve_max_stream_waves(), DEFAULT_MAX_STREAM_WAVES)
+        self.assertEqual(resolve_max_stream_waves(env_value=""), DEFAULT_MAX_STREAM_WAVES)
+        self.assertEqual(resolve_max_stream_waves(env_value="  "), DEFAULT_MAX_STREAM_WAVES)
+        self.assertEqual(resolve_max_stream_waves(env_value="1"), 1)
+        self.assertEqual(resolve_max_stream_waves(env_value=str(MAX_MAX_STREAM_WAVES)), MAX_MAX_STREAM_WAVES)
+        for bad in ("0", "-1", str(MAX_MAX_STREAM_WAVES + 1), "abc", "1.5"):
+            with self.assertRaises(ValueError):
+                resolve_max_stream_waves(env_value=bad)
+        with self.assertRaises(ValueError):
+            resolve_max_stream_waves(True)  # type: ignore[arg-type]
+
+        shas = [f"{i:040x}" for i in range(1, 6)]
+        audit_calls: List[List[str]] = []
+
+        def _always_unverified(chunk: Sequence[str]):
+            audit_calls.append(list(chunk))
+            return [], [{"commit_sha": s, "pr_number": 5000 + idx, "reason": "missing_ev"} for idx, s in enumerate(chunk)]
+
+        ejected: List[Dict[str, Any]] = []
+        replay_ej: List[Dict[str, Any]] = []
+        batch_state: Dict[str, Any] = {}
+        stderr_buf = io.StringIO()
+        with mock.patch.dict(os.environ, {MAX_STREAM_WAVES_ENV_VAR: "2"}), mock.patch("sys.stderr", stderr_buf):
+            _head, _ver, streamed = _stream_top_up_waves(
+                "staging/cap-waves", "0" * 40, "0" * 40, shas, set(), 0,
+                [], [], [], [], replay_ej, [], set(), {},
+                effective_max=1, convergence_ref="HEAD",
+                isolate_unverified=True, ejected=ejected, prior_blocking_pool=(),
+                run_audit_fn=_always_unverified,
+                initialize_staging_branch_fn=lambda *a, **k: ("0" * 40, [], []),
+                run_git=lambda _a: None, init_kwargs={}, batch_state=batch_state,
+                is_bridge=None, tmpdir="/tmp", repo_name=REPO, get_pr_meta=None, resolve_pr_num=None,
+            )
+        self.assertFalse(streamed)
+        self.assertEqual(len(audit_calls), 2)
+        self.assertIn("event=stream_wave_cap_reached", stderr_buf.getvalue())
+        self.assertIn("waves=2 max_waves=2", stderr_buf.getvalue())
+        self.assertTrue(batch_state.get("prefix_truncated"))
+        self.assertTrue(batch_state.get("partial_batch"))
 
 
 if __name__ == "__main__":

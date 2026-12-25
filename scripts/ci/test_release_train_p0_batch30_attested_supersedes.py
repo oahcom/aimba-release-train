@@ -723,7 +723,7 @@ class TestP0CrossBatchSupersedes(unittest.TestCase):
             self.assertNotIn("c3.txt", _tree_files(repo, base_sha))
 
     def test_rollback_with_surviving_commits_preserves_cap_deferred_and_blocks_top_up(self) -> None:
-        """P1-2(a): Partial rollback replay must not wipe replay_cap_deferred or trigger _top_up_replayed_slots."""
+        """P1-2(a): Partial rollback replay must not wipe replay_cap_deferred or trigger _stream_top_up_waves."""
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             _init_repo(repo)
@@ -795,7 +795,7 @@ class TestP0CrossBatchSupersedes(unittest.TestCase):
             )
 
             # bare0 + attest_bad rolled back atomically; c1 + sup_c4 survive; c2 remains cap-deferred;
-            # c5_later MUST NOT be pulled in by _top_up_replayed_slots() past deferred c2.
+            # c5_later MUST NOT be pulled in by _stream_top_up_waves() past deferred c2.
             self.assertEqual([item["commit"]["sha"] for item in replayed], [c1, sup_c4])
             ej_shas = {e.get("commit") for e in replay_ej}
             self.assertIn(attest_bad, ej_shas)

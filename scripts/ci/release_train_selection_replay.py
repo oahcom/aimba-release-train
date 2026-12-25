@@ -33,7 +33,9 @@ except ImportError:  # pragma: no cover
 
 try:
     from scripts.ci._release_train_integrated_conflict_guard import invoke_eject_replay_failures
-    from scripts.ci._release_train_batch_floor import count_net_effective_issues, eval_isolation_scan_start
+    from scripts.ci._release_train_batch_floor import (
+        count_net_effective_issues, eval_isolation_scan_start, extend_unique_ejections,
+    )
     from scripts.ci._release_train_integration_sync import (
         _build_replayed_candidate_prs, _extract_rollup_checks, _pull_next_stream_wave,
         _record_stream_unverified, _replay_stream_wave, _resolve_partial_batch_convergence_ref,
@@ -47,7 +49,9 @@ try:
     )
 except ImportError:  # pragma: no cover
     from _release_train_integrated_conflict_guard import invoke_eject_replay_failures  # type: ignore[no-redef]
-    from _release_train_batch_floor import count_net_effective_issues, eval_isolation_scan_start  # type: ignore[no-redef]
+    from _release_train_batch_floor import (  # type: ignore[no-redef]
+        count_net_effective_issues, eval_isolation_scan_start, extend_unique_ejections,
+    )
     from _release_train_integration_sync import (  # type: ignore[no-redef]
         _build_replayed_candidate_prs, _extract_rollup_checks, _pull_next_stream_wave,
         _record_stream_unverified, _replay_stream_wave, _resolve_partial_batch_convergence_ref,
@@ -767,5 +771,5 @@ def _initialize_and_top_up_staging_branch(
         eject_replay_failures_fn, gh, replay_ejections, today_branch,
         main_sha=main_sha, lock_file=lock_file,
     )
-    ejected.extend(replay_ejections)
+    extend_unique_ejections(ejected, replay_ejections)
     return integration_base_sha, replayed_integrated, replay_ejections

@@ -472,10 +472,10 @@ def classify_run_with_batch_floor(dec: BatchFloorDecision, rts: Any, *, promoted
     return (*rts.classify_execute_outcome(promoted=promoted, main_sha=main_sha, last_good_sha=last_good_sha, approval_decision=approval_decision, ejected=ejected), None)
 
 
-HARD_MAX_COMMITS_ENV_VAR = "AIMBA_HARD_MAX_COMMITS_PER_BATCH"
-DEFAULT_HARD_MAX_COMMITS_MULTIPLIER = 4
-MIN_HARD_MAX_COMMITS = 120
-MAX_HARD_MAX_COMMITS = 1000
+HARD_MAX_COMMITS_ENV_VAR, DEFAULT_HARD_MAX_COMMITS_MULTIPLIER = "AIMBA_HARD_MAX_COMMITS_PER_BATCH", 4
+MIN_HARD_MAX_COMMITS, MAX_HARD_MAX_COMMITS = 120, 1000
+MAX_STREAM_WAVES_ENV_VAR, DEFAULT_MAX_STREAM_WAVES = "AIMBA_MAX_STREAM_WAVES", 64
+MIN_MAX_STREAM_WAVES, MAX_MAX_STREAM_WAVES = 1, 1000
 
 
 def _issue_unit_ids_for(items: Sequence[dict[str, Any]], indices: Sequence[int] | set[int]) -> set[str]:
@@ -554,6 +554,70 @@ def log_staging_batch_summary(
 
 def resolve_quota_hard_cap(effective_max: int) -> int:
     return _resolve_hard_max_commits(effective_max) if effective_max > 0 else 0
+
+
+def resolve_max_stream_waves(max_waves: int | None = None, *, env_value: str | None = None) -> int:
+    """Resolve bounded streaming wave limit from explicit arg or AIMBA_MAX_STREAM_WAVES."""
+    if max_waves is not None:
+        if isinstance(max_waves, bool) or not isinstance(max_waves, int):
+            raise ValueError(f"{MAX_STREAM_WAVES_ENV_VAR} must be an integer, got {max_waves!r}")
+        parsed = max_waves
+    else:
+        text = (env_value if env_value is not None else os.environ.get(MAX_STREAM_WAVES_ENV_VAR) or "").strip()
+        if not text:
+            return DEFAULT_MAX_STREAM_WAVES
+        if not (text.isascii() and text.isdigit()):
+            raise ValueError(f"{MAX_STREAM_WAVES_ENV_VAR} must be a positive decimal integer, got {text!r}")
+        parsed = int(text)
+    if parsed < MIN_MAX_STREAM_WAVES or parsed > MAX_MAX_STREAM_WAVES:
+        raise ValueError(f"{MAX_STREAM_WAVES_ENV_VAR} must be in [{MIN_MAX_STREAM_WAVES}, {MAX_MAX_STREAM_WAVES}], got {parsed}")
+    return parsed
+
+
+def stream_item_sha(item: Any) -> str:
+    if not isinstance(item, Mapping):
+        return ""
+    commit = item.get("commit")
+    raw = (commit.get("sha") or item.get("commit_sha") or item.get("sha")) if isinstance(commit, Mapping) else (item.get("commit_sha") or item.get("sha") or commit)
+    return str(raw or "").strip()
+
+
+def _ejection_dedup_key(entry: Any) -> tuple[str, int | None]:
+    if not isinstance(entry, Mapping):
+        return "", None
+    raw_num = entry.get("number")
+    return stream_item_sha(entry).lower(), (int(raw_num) if is_positive_int(raw_num) else None)
+
+
+def extend_unique_ejections(
+    dst: list[dict[str, Any]], new_items: Sequence[dict[str, Any]], *, extra_seen: Sequence[Mapping[str, Any]] = (),
+) -> None:
+    """Append ejection entries idempotently by commit SHA (or PR number when commitless)."""
+    seen_shas: set[str] = set()
+    seen_nums: set[int] = set()
+    for existing in (*dst, *extra_seen):
+        sha, num = _ejection_dedup_key(existing)
+        (seen_shas.add(sha) if sha else seen_nums.add(num)) if (sha or num is not None) else None
+    for entry in new_items:
+        sha, num = _ejection_dedup_key(entry)
+        if (sha and sha in seen_shas) or (not sha and num is not None and num in seen_nums):
+            continue
+        if sha:
+            seen_shas.add(sha)
+        elif num is not None:
+            seen_nums.add(num)
+        dst.append(entry)
+
+
+def extend_unique_blocking_pool(blocking_pool: list[Any], items: Sequence[Any]) -> None:
+    """Append unverified/blocked items to blocking_pool idempotently by commit SHA."""
+    seen = {sha for it in blocking_pool if (sha := stream_item_sha(it).lower())}
+    for item in items:
+        sha = stream_item_sha(item).lower()
+        if not sha or sha not in seen:
+            if sha:
+                seen.add(sha)
+            blocking_pool.append(item)
 
 
 def eval_isolation_scan_start(
