@@ -676,101 +676,6 @@ def normalize_prior_ejection_nodes(
     return nodes
 
 
-def partition_top_up_atomic_units(
-    more_verified: Sequence[Mapping[str, Any]],
-    more_unverified: Sequence[Any],
-    tail_shas: Sequence[str],
-    *,
-    need: int,
-    repo_name: str,
-    resolve_pr_num: Optional[Callable[[str], Optional[int]]],
-    get_pr_meta: Optional[Callable[[int], Any]],
-    max_commits: Optional[int] = None,
-    seen_issue_ids: Optional[Collection[str]] = None,
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Partition top-up candidates into intact, non-poisoned atomic units within Issue-quota `need`."""
-    from _release_train_batch_floor import bill_unit_issue_quota
-
-    target_repo = str(repo_name or "").strip()
-    if not (more_verified and target_repo):
-        return [dict(it) for it in more_verified], []
-    surviving, poisoned = build_unified_atomic_units(
-        more_verified, more_unverified, target_repo, get_pr_meta=get_pr_meta,
-    )
-    deferred: List[Dict[str, Any]] = [dict(it) for it in poisoned]
-    if not surviving:
-        return [], deferred
-    units_order: List[str] = []
-    units_map: Dict[str, List[Dict[str, Any]]] = {}
-    for item in surviving:
-        uid = str(item.get("atomic_unit_id") or "")
-        if uid not in units_map:
-            units_order.append(uid)
-            units_map[uid] = []
-        units_map[uid].append(item)
-    kept: List[Dict[str, Any]] = []
-    rem = max(0, int(need))
-    rem_commits = max(0, int(max_commits)) if max_commits is not None else None
-    seen_issues: set[str] = set(seen_issue_ids or ())
-    for uid in units_order:
-        u_items = units_map[uid]
-        tail_hits, blocked_tail = find_tail_same_issue_shas(
-            u_items, tail_shas, resolve_pr_num, get_pr_meta, target_repo,
-        )
-        if tail_hits or blocked_tail or (rem_commits is not None and len(u_items) > rem_commits):
-            deferred.extend(u_items)
-            continue
-        probe_issues = set(seen_issues)
-        unit_cost = bill_unit_issue_quota(u_items, probe_issues)
-        if unit_cost > rem:
-            deferred.extend(u_items)
-            continue
-        kept.extend(u_items)
-        seen_issues = probe_issues
-        rem -= unit_cost
-        if rem_commits is not None:
-            rem_commits -= len(u_items)
-    return kept, deferred
-
-
-def check_top_up_atomic_units(
-    more_verified: Sequence[Mapping[str, Any]],
-    more_unverified: Sequence[Any],
-    tail_shas: Sequence[str],
-    *,
-    need: int,
-    repo_name: str,
-    resolve_pr_num: Optional[Callable[[str], Optional[int]]],
-    get_pr_meta: Optional[Callable[[int], Any]],
-) -> Tuple[bool, List[Dict[str, Any]]]:
-    """Validate top-up chunk does not split an Issue Bundle or exceed slot budget."""
-    target_repo = str(repo_name or "").strip()
-    if not (more_verified and target_repo):
-        return True, [dict(it) for it in more_verified]
-    tail_hits, blocked_tail = find_tail_same_issue_shas(
-        more_verified, tail_shas, resolve_pr_num, get_pr_meta, target_repo,
-    )
-    if tail_hits or blocked_tail:
-        return False, []
-    surviving, deferred = build_unified_atomic_units(
-        more_verified, more_unverified, target_repo, get_pr_meta=get_pr_meta,
-    )
-    if deferred or len(surviving) != len(more_verified):
-        return False, []
-    unit_counts: Dict[str, int] = {}
-    for item in surviving:
-        uid = str(item.get("atomic_unit_id") or "")
-        unit_counts[uid] = unit_counts.get(uid, 0) + 1
-    if any(cnt > need for cnt in unit_counts.values()):
-        return False, []
-    if len(surviving) > need:
-        kept_units = {str(it.get("atomic_unit_id") or "") for it in surviving[:need]}
-        dropped_units = {str(it.get("atomic_unit_id") or "") for it in surviving[need:]}
-        if kept_units & dropped_units:
-            return False, []
-    return True, surviving
-
-
 def _strip_markdown_code(text: str) -> str:
     """Strip fenced/indented code blocks and inline code while preserving HTML comments."""
     kept: List[str] = []
@@ -838,48 +743,6 @@ def _extract_bundle_issue_set(item: Mapping[str, Any]) -> frozenset[int]:
     if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
         return frozenset()
     return frozenset(int(n) for n in raw if is_positive_int(n))
-
-
-def find_same_issue_bundle_reconciler(
-    current_item: Mapping[str, Any],
-    unmerged_files: Collection[str],
-    later_items: Sequence[Mapping[str, Any]],
-    run_git: Callable[[Sequence[str]], Any],
-    *,
-    has_verified_evidence_fn: Callable[[Mapping[str, Any], str], bool],
-    changed_files_fn: Callable[[str, Callable[[Sequence[str]], Any]], set[str]],
-) -> Optional[Mapping[str, Any]]:
-    """Return a later verified same-Issue-Bundle PR commit that covers all conflicting paths (Fail-Closed)."""
-    if not isinstance(current_item, Mapping) or not unmerged_files or not later_items:
-        return None
-    a_sha = _item_sha(current_item)
-    a_unit_id = str(current_item.get("atomic_unit_id") or "").strip()
-    a_bundle_id = str(current_item.get("issue_bundle_id") or "").strip()
-    a_issues = _extract_bundle_issue_set(current_item)
-    if not (a_sha and a_unit_id.startswith("unit:issue:") and a_bundle_id.startswith("issue:") and a_issues and _has_verified_pr_body_digest(current_item, a_sha)):
-        return None
-    conflict_paths = {str(p).strip() for p in unmerged_files if str(p or "").strip()}
-    if not conflict_paths:
-        return None
-    for later in later_items:
-        if not isinstance(later, Mapping):
-            continue
-        b_sha = _item_sha(later)
-        if not b_sha or b_sha == a_sha or not is_positive_int(later.get("pr_number")):
-            continue
-        if (
-            str(later.get("atomic_unit_id") or "").strip() != a_unit_id
-            or str(later.get("issue_bundle_id") or "").strip() != a_bundle_id
-            or not (a_issues & _extract_bundle_issue_set(later))
-        ):
-            continue
-        if not has_verified_evidence_fn(later, b_sha):
-            continue
-        if not _has_verified_pr_body_digest(later, b_sha):
-            continue
-        if conflict_paths.issubset(changed_files_fn(b_sha, run_git)):
-            return later
-    return None
 
 
 def _has_verified_pr_body_digest(item: Mapping[str, Any], item_sha: str) -> bool:
@@ -1084,6 +947,7 @@ def try_fold_same_issue_bundle_after_conflict(
         if cur_sha:
             rec["replayed_sha"] = cur_sha
         rec["combined_bundle_replay"] = True
+        rec["combined_bundle_anchor_sha"] = a_sha
         replayed.append(rec)
         msha = _item_sha(member).lower()
         if msha:

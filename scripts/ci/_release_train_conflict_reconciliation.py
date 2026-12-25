@@ -9,11 +9,9 @@ from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Seq
 
 try:
     from scripts.ci._release_train_attestation_helpers import _is_retroactively_promoted
-    from scripts.ci._release_train_issue_bundle import find_same_issue_bundle_reconciler
     from scripts.ci.release_train_common import is_hex40, is_positive_int
 except ImportError:  # pragma: no cover
     from _release_train_attestation_helpers import _is_retroactively_promoted  # type: ignore[no-redef]
-    from _release_train_issue_bundle import find_same_issue_bundle_reconciler  # type: ignore[no-redef]
     from release_train_common import is_hex40, is_positive_int  # type: ignore[no-redef]
 
 
@@ -734,18 +732,40 @@ def clear_replay_transient_state(
         supersedes_credit.clear()
 
 
+def _combined_bundle_closure_key(item: Mapping[str, Any]) -> Optional[Tuple[Any, ...]]:
+    """Return a bundle-scoped key linking members of the same combined replay commit."""
+    if not item.get("combined_bundle_replay"):
+        return None
+    anchor = str(item.get("combined_bundle_anchor_sha") or "").strip().lower()
+    if anchor:
+        return ("anchor", anchor)
+    replayed_sha = str(item.get("replayed_sha") or "").strip().lower()
+    if replayed_sha:
+        return ("replayed", replayed_sha, bool(item.get("combined_empty_cancel")))
+    return None
+
+
 def partition_convergence_conflicts(
     replayed: Sequence[Dict[str, Any]],
     conflict_set: set[str],
     run_git: Callable[[Sequence[str]], Any],
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Partition replayed commits against incremental conflict paths (Fail-Closed)."""
-    conflicting_items: List[Dict[str, Any]] = []
-    keep_items: List[Dict[str, Any]] = []
-    for item in replayed:
+    """Partition replayed commits against incremental conflict paths with combined-bundle closure (Fail-Closed)."""
+    direct_conflict_indices: set[int] = set()
+    conflicting_bundle_keys: set[Tuple[Any, ...]] = set()
+    for idx, item in enumerate(replayed):
         sha = _item_commit_sha(item)
         item_conflicts = _changed_files_for_commit(sha, run_git) & conflict_set if conflict_set else set()
         if not conflict_set or item_conflicts:
+            direct_conflict_indices.add(idx)
+            bkey = _combined_bundle_closure_key(item)
+            if bkey is not None:
+                conflicting_bundle_keys.add(bkey)
+    conflicting_items: List[Dict[str, Any]] = []
+    keep_items: List[Dict[str, Any]] = []
+    for idx, item in enumerate(replayed):
+        bkey = _combined_bundle_closure_key(item)
+        if idx in direct_conflict_indices or (bkey is not None and bkey in conflicting_bundle_keys):
             conflicting_items.append(item)
         else:
             keep_items.append(item)

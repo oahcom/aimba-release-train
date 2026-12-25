@@ -26,9 +26,9 @@ from scripts.ci.release_train_common import IntegrationLookupCache
 from scripts.ci.release_train_selection_replay import (
     IntegrationAuditBlockedError,
     _collect_raw_integration_commits,
-    _record_top_up_unverified,
+    _record_stream_unverified,
     _slice_and_verify_batch_prefix,
-    _top_up_replayed_slots,
+    _stream_top_up_waves,
 )
 from scripts.ci.test_git_gh_helpers_support import commit_files, init_git_repo, make_attestation_block, run_git
 
@@ -655,12 +655,12 @@ class TopUpStructuralSkipTests(unittest.TestCase):
     def test_record_top_up_unverified_ignores_structural_skip_rows(self) -> None:
         ejections: List[Dict[str, Any]] = []
         ejected: List[Dict[str, Any]] = []
-        handled = _record_top_up_unverified(
+        handled = _record_stream_unverified(
             [{
                 "commit": {"sha": "b" * 40}, "pr_number": None,
                 "reason": "zero_diff_bridge_parent:structural_skip", "structural_skip": True,
             }],
-            isolate_unverified=False, replay_ejections=ejections, ejected=ejected,
+            isolate_unverified=False, replay_ejections=ejections, ejected=ejected, blocking_pool=[],
         )
         self.assertFalse(handled)
         self.assertEqual(ejections, [])
@@ -675,18 +675,18 @@ class TopUpStructuralSkipTests(unittest.TestCase):
         for isolate in (False, True):
             ejections: List[Dict[str, Any]] = []
             ejected: List[Dict[str, Any]] = []
-            handled = _record_top_up_unverified(
+            handled = _record_stream_unverified(
                 [blocked],
-                isolate_unverified=isolate, replay_ejections=ejections, ejected=ejected,
+                isolate_unverified=isolate, replay_ejections=ejections, ejected=ejected, blocking_pool=[],
             )
             self.assertFalse(handled)
             self.assertEqual(ejections, [])
             self.assertEqual(ejected, [])
         # A real evidence failure next to a blocked row still fails closed when isolation is off.
         with self.assertRaises(IntegrationAuditBlockedError):
-            _record_top_up_unverified(
+            _record_stream_unverified(
                 [blocked, {"commit": {"sha": "d" * 40}, "pr_number": 7300, "reason": "evidence rejected"}],
-                isolate_unverified=False, replay_ejections=[], ejected=[],
+                isolate_unverified=False, replay_ejections=[], ejected=[], blocking_pool=[],
             )
 
     def test_top_up_slots_walk_auditable_sequence_only(self) -> None:
@@ -699,14 +699,16 @@ class TopUpStructuralSkipTests(unittest.TestCase):
         bridge = "b" * 40
         p1, p2 = "1" * 40, "2" * 40
         state: Dict[str, Any] = {}
-        result = _top_up_replayed_slots(
-            None, "/tmp/unused", [p1, bridge, p2], set(), 1, [], [],
+        _base, _ver, streamed = _stream_top_up_waves(
+            "staging", "0" * 40, "0" * 40, [p1, bridge, p2], set(), 1, [], [], [], [], [], [], set(), {},
             effective_max=2, convergence_ref="refs/remotes/origin/release/2026-12-16",
-            run_audit_fn=run_audit,
+            isolate_unverified=False, ejected=[], prior_blocking_pool=(),
+            run_audit_fn=run_audit, initialize_staging_branch_fn=lambda *a, **k: ("0" * 40, [], []),
             run_git=lambda args: subprocess.CompletedProcess(args, 0, "", ""),
-            batch_state=state, isolate_unverified=False, ejected=[], is_bridge=lambda sha: sha == bridge,
+            init_kwargs={}, batch_state=state, is_bridge=lambda sha: sha == bridge,
+            tmpdir="/tmp/unused", repo_name="", get_pr_meta=None, resolve_pr_num=None,
         )
-        self.assertIsNone(result)
+        self.assertFalse(streamed)
         self.assertEqual(audited_chunks, [[p2]])
 
 

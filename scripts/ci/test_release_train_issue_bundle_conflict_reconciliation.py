@@ -16,7 +16,6 @@ if _CI_DIR not in sys.path:
 from _release_train_issue_bundle import (
     build_unified_atomic_units,
     collect_expected_atomic_units,
-    find_same_issue_bundle_reconciler,
 )
 from release_train_convergence import enforce_replayed_pair_atomicity
 from release_train_git_utils import (
@@ -363,45 +362,6 @@ class TestIssueBundleConflictReconciliation(unittest.TestCase):
             )
             self.assertFalse((work / "from_a.txt").exists())
 
-    def test_self_match_and_malformed_bundle_ids_rejected(self) -> None:
-        """Negative: find_same_issue_bundle_reconciler rejects self-match and malformed bundle IDs."""
-        sha_a = "a" * 40
-        sha_b = "b" * 40
-        base_a: Dict[str, Any] = {
-            "commit": {"sha": sha_a},
-            "pr_number": 601,
-            "atomic_unit_id": "unit:issue:900",
-            "issue_bundle_id": "issue:900",
-            "issue_bundle_issues": [900],
-        }
-        valid_b: Dict[str, Any] = {
-            "commit": {"sha": sha_b},
-            "pr_number": 602,
-            "atomic_unit_id": "unit:issue:900",
-            "issue_bundle_id": "issue:900",
-            "issue_bundle_issues": [900],
-        }
-        always_ok = lambda _item, _sha: True
-        all_files = lambda _sha, _run_git: {"shared.txt"}
-        noop_git = lambda _args: subprocess.CompletedProcess([], 0, "", "")
-
-        self.assertIsNone(find_same_issue_bundle_reconciler(
-            base_a, {"shared.txt"}, [base_a], noop_git,
-            has_verified_evidence_fn=always_ok, changed_files_fn=all_files,
-        ))
-        for bad_patch in (
-            {"atomic_unit_id": "unit:solo:pr:601"},
-            {"issue_bundle_id": "bad:900"},
-            {"issue_bundle_issues": []},
-        ):
-            cur = {**base_a, **bad_patch}
-            later = {**valid_b, **bad_patch}
-            with self.subTest(bad_patch=bad_patch):
-                self.assertIsNone(find_same_issue_bundle_reconciler(
-                    cur, {"shared.txt"}, [later], noop_git,
-                    has_verified_evidence_fn=always_ok, changed_files_fn=all_files,
-                ))
-
     def test_missing_ancestor_never_reconciled_for_same_issue_bundle(self) -> None:
         """Negative: missing_ancestor=True short-circuits before same-issue reconciliation."""
         sha_a = "a" * 40
@@ -500,23 +460,6 @@ class TestIssueBundleConflictReconciliation(unittest.TestCase):
             self.assertNotIn(811, [r["pr_number"] for r in replayed])
             self.assertEqual({e["number"]: e["reason"] for e in ejected}.get(811), "cherry_pick_conflict_after_main_hotfix")
             self.assertFalse((work / "from_a.txt").exists())
-
-    def test_undigested_bundle_metadata_rejected_by_reconciler(self) -> None:
-        """P1-2: Missing or mismatched verified_pr_body_sha256 rejects bundle reconciliation."""
-        sha_a = "a" * 40
-        sha_b = "b" * 40
-        item_a = _make_verified_pr_item(sha_a, 821, 557)
-        item_b = _make_verified_pr_item(sha_b, 822, 557)
-        item_a["atomic_unit_id"] = item_b["atomic_unit_id"] = "unit:issue:557"
-        item_a["issue_bundle_id"] = item_b["issue_bundle_id"] = "issue:557"
-        item_a["issue_bundle_issues"] = item_b["issue_bundle_issues"] = [557]
-        item_b["review_evidence"]["verified_pr_body_sha256"] = "0" * 64
-        noop_git = lambda _args: subprocess.CompletedProcess([], 0, "", "")
-        self.assertIsNone(find_same_issue_bundle_reconciler(
-            item_a, {"shared.txt"}, [item_b], noop_git,
-            has_verified_evidence_fn=lambda _it, _s: True,
-            changed_files_fn=lambda _s, _rg: {"shared.txt"},
-        ))
 
     def test_unclosed_supersedes_html_marker_fails_closed(self) -> None:
         """P2-2: collect_squash_preserved_markers fails closed on unclosed aimba-supersedes-commit."""

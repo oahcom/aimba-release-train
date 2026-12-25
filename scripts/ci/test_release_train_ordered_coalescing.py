@@ -29,7 +29,7 @@ from scripts.ci.release_train_convergence import enforce_replayed_pair_atomicity
 from scripts.ci.release_train_selection import _resolve_tail_pr_num
 from scripts.ci.release_train_selection_replay import (
     _initialize_and_top_up_staging_branch,
-    _top_up_replayed_slots,
+    _stream_top_up_waves,
 )
 from scripts.ci.test_git_gh_helpers_support import commit_files, init_git_repo, run_git
 
@@ -467,16 +467,19 @@ class OrderedCoalescingTests(unittest.TestCase):
             replayed: List[Dict[str, Any]] = []
             replay_ej: List[Dict[str, Any]] = [{"number": 600, "commit": c0, "reason": "conflict"}]
             batch_state: Dict[str, Any] = {}
-            # effective_max=1 -> need=1 -> raw_chunk=[c1], pending[cursor:]=[c2] shares Issue #650 -> MUST NOT split!
-            head = _top_up_replayed_slots(
-                None, str(repo), [c0, c1, c2], set(), 1, replayed, replay_ej,
+            # effective_max=1 -> c1 & c2 share Issue #650; c2 is unverified -> MUST NOT split!
+            _head, _ver, streamed = _stream_top_up_waves(
+                "release-staging/topup", main_sha, main_sha, [c0, c1, c2], set(), 1,
+                [], [], [], replayed, replay_ej, [], set(), {},
                 effective_max=1, convergence_ref="release/2026-12-18",
-                run_audit_fn=lambda shas: ([v1] if c1 in shas else [], []),
-                run_git=lambda args: _run_git(repo, args),
-                batch_state=batch_state, isolate_unverified=True,
-                repo_name=REPO, get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
+                isolate_unverified=True, ejected=[], prior_blocking_pool=(),
+                run_audit_fn=lambda shas: ([v1] if c1 in shas else [], [v2] if c2 in shas else []),
+                initialize_staging_branch_fn=initialize_staging_branch,
+                run_git=lambda args: _run_git(repo, args), init_kwargs={}, batch_state=batch_state,
+                is_bridge=None, tmpdir=str(repo), repo_name=REPO,
+                get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
             )
-            self.assertIsNone(head)
+            self.assertFalse(streamed)
             self.assertEqual(replayed, [])
             self.assertTrue(batch_state.get("partial_batch"))
 
@@ -883,15 +886,18 @@ class OrderedCoalescingTests(unittest.TestCase):
             replayed: List[Dict[str, Any]] = []
             replay_ej: List[Dict[str, Any]] = [{"number": None, "commit": c_bare, "reason": "conflict"}]
             batch_state: Dict[str, Any] = {}
-            head = _top_up_replayed_slots(
-                None, str(repo), [c_bare, c_ok], set(), 1, replayed, replay_ej,
+            _head, _ver, streamed = _stream_top_up_waves(
+                "release-staging/p1d", main_sha, main_sha, [c_bare, c_ok], set(), 1,
+                [], [], [], replayed, replay_ej, [], set(), {},
                 effective_max=1, convergence_ref="release/2026-12-18",
+                isolate_unverified=True, ejected=[], prior_blocking_pool=(),
                 run_audit_fn=lambda shas: ([v_ok] if c_ok in shas else [], []),
-                run_git=lambda args: _run_git(repo, args),
-                batch_state=batch_state, isolate_unverified=True,
-                repo_name=REPO, get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
+                initialize_staging_branch_fn=initialize_staging_branch,
+                run_git=lambda args: _run_git(repo, args), init_kwargs={}, batch_state=batch_state,
+                is_bridge=None, tmpdir=str(repo), repo_name=REPO,
+                get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
             )
-            self.assertIsNotNone(head)
+            self.assertTrue(streamed)
             self.assertEqual([it["pr_number"] for it in replayed], [301])
 
             # Unit check on normalize_prior_ejection_nodes: preserves attested_by_pr and fails closed on lookup error
@@ -1017,15 +1023,17 @@ class OrderedCoalescingTests(unittest.TestCase):
             replayed: List[Dict[str, Any]] = []
             replay_ej: List[Dict[str, Any]] = [{"number": 201, "commit": c_bad, "reason": "conflict"}]
             batch_state: Dict[str, Any] = {}
-            head = _top_up_replayed_slots(
-                None, str(repo), [c_bad, c_blk, c_sib], set(), 1, replayed, replay_ej,
+            _head, _ver, streamed = _stream_top_up_waves(
+                "release-staging/p02", main_sha, main_sha, [c_bad, c_blk, c_sib], set(), 1,
+                [], [], [], replayed, replay_ej, [], set(), {},
                 effective_max=1, convergence_ref="release/2026-12-18",
-                run_audit_fn=_audit,
-                run_git=lambda args: _run_git(repo, args),
-                batch_state=batch_state, isolate_unverified=True,
-                repo_name=REPO, get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
+                isolate_unverified=True, ejected=[], prior_blocking_pool=(),
+                run_audit_fn=_audit, initialize_staging_branch_fn=initialize_staging_branch,
+                run_git=lambda args: _run_git(repo, args), init_kwargs={}, batch_state=batch_state,
+                is_bridge=None, tmpdir=str(repo), repo_name=REPO,
+                get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
             )
-            self.assertIsNone(head)
+            self.assertFalse(streamed)
             self.assertEqual(replayed, [])
             staged_files = set(_ok(repo, "ls-tree", "-r", "--name-only", "HEAD").splitlines())
             self.assertNotIn("sib.txt", staged_files)
@@ -1166,20 +1174,23 @@ class OrderedCoalescingTests(unittest.TestCase):
             replayed: List[Dict[str, Any]] = []
             replay_ej: List[Dict[str, Any]] = [{"number": 950, "commit": c0, "reason": "conflict"}]
             batch_state: Dict[str, Any] = {}
-            head = _top_up_replayed_slots(
-                None, str(repo), [c0, c1, c_clean, c2], set(), 1, replayed, replay_ej,
+            _head, _ver, streamed = _stream_top_up_waves(
+                "release-staging/hol25", main_sha, main_sha, [c0, c1, c_clean, c2], set(), 1,
+                [], [], [], replayed, replay_ej, [], set(), {},
                 effective_max=2, convergence_ref="release/2026-12-19",
-                run_audit_fn=_audit, run_git=lambda args: _run_git(repo, args),
-                batch_state=batch_state, isolate_unverified=True,
-                repo_name=REPO, get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
+                isolate_unverified=True, ejected=[], prior_blocking_pool=(),
+                run_audit_fn=_audit, initialize_staging_branch_fn=initialize_staging_branch,
+                run_git=lambda args: _run_git(repo, args), init_kwargs={}, batch_state=batch_state,
+                is_bridge=None, tmpdir=str(repo), repo_name=REPO,
+                get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
             )
-            self.assertIsNotNone(head)
-            self.assertEqual([it["pr_number"] for it in replayed], [952])
-            self.assertTrue(batch_state.get("partial_batch"))
+            self.assertTrue(streamed)
+            # Unified streaming pulls tail sibling c2 for Issue 960 and packs both Issue 960 (c1+c2) and Issue 961 (c_clean) atomically!
+            self.assertEqual([it["pr_number"] for it in replayed], [951, 952, 953])
             staged_files = set(_ok(repo, "ls-tree", "-r", "--name-only", "HEAD").splitlines())
             self.assertIn("clean.txt", staged_files)
-            self.assertNotIn("i1.txt", staged_files)
-            self.assertNotIn("i2.txt", staged_files)
+            self.assertIn("i1.txt", staged_files)
+            self.assertIn("i2.txt", staged_files)
 
 if __name__ == "__main__":
     unittest.main()

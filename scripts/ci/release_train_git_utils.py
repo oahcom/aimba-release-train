@@ -686,33 +686,28 @@ def _isolate_convergence_conflicts(
     conflicting_lower = {_item_commit_sha(item).lower() for item in conflicting_items}
     clear_replay_transient_state(landed_shas, supersedes_credit)
     surviving: List[Dict[str, Any]] = []
-    later_by_sha: Dict[str, Sequence[Mapping[str, Any]]] = {
-        _item_commit_sha(v): verified[i + 1 :] for i, v in enumerate(verified) if _item_commit_sha(v)
-    }
-    # Pass 2 runs keep_items and retry_items in the original verified order. Ancestors only contain
-    # commits that actually survived (or were skipped_empty) in this pass, so a retry whose parent
-    # was isolated as conflicting/failed cannot borrow a stale Pass 1 SHA and bypass the guard.
+    # Pass 2 runs surviving items in original verified order through the shared replay kernel.
+    # Ancestors only contain commits that actually survived (or were skipped_empty) in this pass,
+    # so a retry whose parent was isolated cannot borrow a stale Pass 1 SHA.
     replay_ancestors: set[str] = set()
     skipped_empty_keep = {
         sha for v in verified
         if (sha := _item_commit_sha(v)) and sha.lower() in prev_landed and sha.lower() not in conflicting_lower
     }
     pass2_shas = {_item_commit_sha(item) for item in keep_items} | skipped_empty_keep
+    pass2_items = [item for item in verified if _item_commit_sha(item) in pass2_shas]
     try:
-        for item in verified:
-            if max_replayed > 0 and len(surviving) >= max_replayed:
-                break
-            sha = _item_commit_sha(item)
-            if sha not in pass2_shas:
-                continue
-            _replay_commit_into(
-                item, run_git, surviving, ejected_entries,
-                later_items=later_by_sha.get(sha, ()),
-                convergence_ref=convergence_ref,
-                replayed_ancestors=replay_ancestors,
-                supersedes_credit=supersedes_credit,
-                landed_shas=landed_shas, base_conflict_set=base_conflict_set, reconcile_merge_back=True,
-            )
+        _run_replay_pass(
+            pass2_items, run_git, surviving, ejected_entries,
+            convergence_ref=convergence_ref,
+            supersedes_credit=supersedes_credit if supersedes_credit is not None else {},
+            landed_shas=landed_shas if landed_shas is not None else set(),
+            base_conflict_set=base_conflict_set,
+            reconcile_merge_back=True,
+            max_replayed=max_replayed,
+            enforce_required_slots=False,
+            replayed_ancestors=replay_ancestors,
+        )
         if surviving:
             still_conflict, still_files = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
             if still_conflict is None:
@@ -753,23 +748,76 @@ def _replay_step_with_combine(
     *, convergence_ref: Optional[str], supersedes_credit: Dict[str, Any], landed_shas: set[str],
     folded_bundle_shas: set[str], external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]],
     pulled_superseders: List[Mapping[str, Any]], base_conflict_set: set[str], reconcile_merge_back: bool,
+    replayed_ancestors: Optional[set[str]] = None,
 ) -> None:
+    before_landed = set(landed_shas) if replayed_ancestors is not None else None
     if try_upfront_combine_with_commit_replay(
         item, items_to_replay, idx, run_git, replayed, ejected, landed_shas, folded_bundle_shas,
         has_verified_evidence_fn=_has_verifiable_non_retroactive_evidence,
         evidence_matches_fn=_evidence_matches_item, build_combined_tree_fn=_build_combined_bundle_tree,
     ):
+        if replayed_ancestors is not None and before_landed is not None:
+            replayed_ancestors.update(landed_shas - before_landed)
         return
     _replay_commit_into(
         item, run_git, replayed, ejected, later_items=items_to_replay[idx + 1 :],
-        convergence_ref=convergence_ref, supersedes_credit=supersedes_credit, landed_shas=landed_shas,
+        convergence_ref=convergence_ref, replayed_ancestors=replayed_ancestors,
+        supersedes_credit=supersedes_credit, landed_shas=landed_shas,
         external_later_items_fn=external_later_items_fn, pulled_superseder_out=pulled_superseders,
         base_conflict_set=base_conflict_set, reconcile_merge_back=reconcile_merge_back,
     )
-    try_fold_same_issue_bundle_after_conflict(
+    if try_fold_same_issue_bundle_after_conflict(
         item, items_to_replay, idx, run_git, replayed, ejected, landed_shas, folded_bundle_shas,
         has_verified_evidence_fn=_has_verifiable_non_retroactive_evidence,
-    )
+    ) and replayed_ancestors is not None and before_landed is not None:
+        replayed_ancestors.update(landed_shas - before_landed)
+
+
+def _should_cap_defer_item(
+    item: Mapping[str, Any], later_items: Sequence[Mapping[str, Any]],
+    replayed: Sequence[Mapping[str, Any]], required_superseder_shas: set[str], max_replayed: int,
+) -> bool:
+    req_prs = {int(it["attested_by_pr"]) for it in replayed if is_positive_int(it.get("attested_by_pr"))}
+    def _is_req(c: Mapping[str, Any]) -> bool:
+        s = _item_commit_sha(c).lower()
+        return (bool(s) and s in required_superseder_shas) or (is_positive_int(c.get("pr_number")) and int(c["pr_number"]) in req_prs)
+    return not _is_req(item) and len(replayed) + sum(1 for later in later_items if _is_req(later)) >= max_replayed
+
+
+def _run_replay_pass(
+    items_to_replay: List[Mapping[str, Any]], run_git: Callable[[Sequence[str]], Any],
+    replayed: List[Dict[str, Any]], ejected: List[Dict[str, Any]], *,
+    convergence_ref: Optional[str], supersedes_credit: Dict[str, Any], landed_shas: set[str],
+    base_conflict_set: set[str], reconcile_merge_back: bool, max_replayed: int = 0,
+    enforce_required_slots: bool = True, external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
+    queued_shas: Optional[set[str]] = None, order_map: Optional[Mapping[str, int]] = None,
+    cap_deferred_out: Optional[List[str]] = None, replayed_ancestors: Optional[set[str]] = None,
+) -> None:
+    """Shared replay loop for Pass 1 and convergence-isolation Pass 2 (with combine/fold parity)."""
+    required_superseder_shas: set[str] = set(); folded_bundle_shas: set[str] = set(); idx = 0
+    while idx < len(items_to_replay):
+        item = items_to_replay[idx]; raw_sha = _item_commit_sha(item)
+        if raw_sha.lower() in folded_bundle_shas:
+            idx += 1; continue
+        if max_replayed > 0:
+            if len(replayed) >= max_replayed:
+                break
+            if enforce_required_slots and _should_cap_defer_item(item, items_to_replay[idx + 1 :], replayed, required_superseder_shas, max_replayed):
+                if cap_deferred_out is not None and raw_sha:
+                    cap_deferred_out.append(raw_sha)
+                idx += 1; continue
+        pulled_superseders: List[Mapping[str, Any]] = []
+        _replay_step_with_combine(
+            item, items_to_replay, idx, run_git, replayed, ejected, convergence_ref=convergence_ref,
+            supersedes_credit=supersedes_credit, landed_shas=landed_shas, folded_bundle_shas=folded_bundle_shas,
+            external_later_items_fn=external_later_items_fn, pulled_superseders=pulled_superseders,
+            base_conflict_set=base_conflict_set, reconcile_merge_back=reconcile_merge_back, replayed_ancestors=replayed_ancestors,
+        )
+        if enforce_required_slots:
+            required_superseder_shas.update(s.lower() for s in _credit_shas_for(supersedes_credit, raw_sha))
+            if queued_shas is not None:
+                append_pulled_superseders_ordered(items_to_replay, idx, raw_sha, pulled_superseders, queued_shas, order_map)
+        idx += 1
 
 def replay_verified_commits(
     verified: Sequence[Mapping[str, Any]],
@@ -838,7 +886,6 @@ def replay_verified_commits(
         queued_shas: set[str] = {
             _item_commit_sha(it).lower() for it in items_to_replay if _item_commit_sha(it)
         }
-        required_superseder_shas: set[str] = set(); folded_bundle_shas: set[str] = set()
         attempt_cap_deferred: List[str] = []
 
         def _filtered_external_later(target_sha: str) -> Sequence[Mapping[str, Any]]:
@@ -854,47 +901,14 @@ def replay_verified_commits(
         if external_later_items_fn is not None and getattr(external_later_items_fn, "full_convergence_ref", None):
             setattr(_filtered_external_later, "full_convergence_ref", getattr(external_later_items_fn, "full_convergence_ref"))
 
-        idx = 0
-        while idx < len(items_to_replay):
-            item = items_to_replay[idx]
-            raw_sha = _item_commit_sha(item)
-            norm_sha = raw_sha.lower()
-            if norm_sha in folded_bundle_shas: idx += 1; continue
-            if max_replayed > 0:
-                if len(replayed) >= max_replayed:
-                    break
-                required_attestor_prs = {
-                    int(it["attested_by_pr"])
-                    for it in replayed
-                    if is_positive_int(it.get("attested_by_pr"))
-                }
-                def _is_required(cand: Mapping[str, Any]) -> bool:
-                    csha = _item_commit_sha(cand).lower()
-                    if csha and csha in required_superseder_shas:
-                        return True
-                    cpr = cand.get("pr_number")
-                    return is_positive_int(cpr) and int(cpr) in required_attestor_prs
-                if not _is_required(item):
-                    remaining_required = sum(1 for later in items_to_replay[idx + 1 :] if _is_required(later))
-                    if len(replayed) + remaining_required >= max_replayed:
-                        if raw_sha:
-                            attempt_cap_deferred.append(raw_sha)
-                        idx += 1
-                        continue
-            pulled_superseders: List[Mapping[str, Any]] = []
-            _replay_step_with_combine(
-                item, items_to_replay, idx, run_git, replayed, ejected,
-                convergence_ref=convergence_ref, supersedes_credit=supersedes_credit, landed_shas=landed_shas,
-                folded_bundle_shas=folded_bundle_shas,
-                external_later_items_fn=_filtered_external_later if external_later_items_fn is not None else None,
-                pulled_superseders=pulled_superseders, base_conflict_set=base_conflict_set,
-                reconcile_merge_back=check_convergence,
-            )
-            required_superseder_shas.update(s.lower() for s in _credit_shas_for(supersedes_credit, raw_sha))
-            append_pulled_superseders_ordered(
-                items_to_replay, idx, raw_sha, pulled_superseders, queued_shas, order_map,
-            )
-            idx += 1
+        _run_replay_pass(
+            items_to_replay, run_git, replayed, ejected,
+            convergence_ref=convergence_ref, supersedes_credit=supersedes_credit, landed_shas=landed_shas,
+            base_conflict_set=base_conflict_set, reconcile_merge_back=check_convergence,
+            max_replayed=max_replayed, enforce_required_slots=True,
+            external_later_items_fn=_filtered_external_later if external_later_items_fn is not None else None,
+            queued_shas=queued_shas, order_map=order_map, cap_deferred_out=attempt_cap_deferred,
+        )
         if check_convergence and convergence_ref and replayed:
             isolated = _isolate_convergence_conflicts(
                 convergence_ref, base_head, base_had_conflict, base_conflict_set, replayed, ejected, run_git,

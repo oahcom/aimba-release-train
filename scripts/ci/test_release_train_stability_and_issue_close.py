@@ -44,7 +44,7 @@ from release_train_promotion_entry import run_decoupled_promotion_with_owner_gat
 from release_train_promotion_isolation import CIQueueTimeoutError
 from release_train_promotion_split import PromotionSplitResult
 from release_train_selection import CST
-from release_train_selection_replay import _top_up_replayed_slots
+from release_train_selection_replay import _stream_top_up_waves
 from test_git_gh_helpers_support import run_git
 
 
@@ -440,14 +440,16 @@ class TestSelectionReplayAndGitUtilsFixes(unittest.TestCase):
                 {"pr_number": None, "commit_sha": "b" * 40, "reason": "unattributable commit"},
             ]
 
-        res = _top_up_replayed_slots(
-            None, "/tmp", ["0" * 40, "a" * 40, "b" * 40], set(), 1,
-            replayed, replay_ejections,
+        _base, _ver, streamed = _stream_top_up_waves(
+            "staging", "0" * 40, "0" * 40, ["0" * 40, "a" * 40, "b" * 40], set(), 1,
+            [], [], [], replayed, replay_ejections, [], set(), {},
             effective_max=2, convergence_ref="HEAD",
-            run_audit_fn=fake_audit, run_git=lambda _a: None,
-            batch_state=batch_state, isolate_unverified=True, ejected=ejected,
+            isolate_unverified=True, ejected=ejected, prior_blocking_pool=(),
+            run_audit_fn=fake_audit, initialize_staging_branch_fn=lambda *a, **k: ("0" * 40, [], []),
+            run_git=lambda _a: None, init_kwargs={}, batch_state=batch_state,
+            is_bridge=None, tmpdir="/tmp", repo_name="", get_pr_meta=None, resolve_pr_num=None,
         )
-        self.assertIsNone(res)
+        self.assertFalse(streamed)
         # Before caller's `ejected.extend(replay_ejections)`:
         # PR #888 is ONLY in replay_ejections; unattributable (number=0) is ONLY in ejected
         self.assertEqual([e["number"] for e in replay_ejections], [888])
@@ -625,12 +627,14 @@ class TestSelectionReplayAndGitUtilsFixes(unittest.TestCase):
                 {"pr_number": 777, "commit_sha": "5" * 40, "reason": "valid pr"},
             ]
 
-        _top_up_replayed_slots(
-            None, "/tmp", ["0" * 40, "1" * 40], set(), 1,
-            replayed, replay_ejections,
+        _stream_top_up_waves(
+            "staging", "0" * 40, "0" * 40, ["0" * 40, "1" * 40], set(), 1,
+            [], [], [], replayed, replay_ejections, [], set(), {},
             effective_max=2, convergence_ref="HEAD",
-            run_audit_fn=fake_audit, run_git=lambda _a: None,
-            batch_state=batch_state, isolate_unverified=True, ejected=ejected,
+            isolate_unverified=True, ejected=ejected, prior_blocking_pool=(),
+            run_audit_fn=fake_audit, initialize_staging_branch_fn=lambda *a, **k: ("0" * 40, [], []),
+            run_git=lambda _a: None, init_kwargs={}, batch_state=batch_state,
+            is_bridge=None, tmpdir="/tmp", repo_name="", get_pr_meta=None, resolve_pr_num=None,
         )
         self.assertEqual([e["number"] for e in replay_ejections], [777])
         self.assertEqual([e["number"] for e in ejected], [0, 0, 0, 0])

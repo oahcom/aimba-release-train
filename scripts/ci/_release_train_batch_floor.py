@@ -488,34 +488,3 @@ def eval_isolation_scan_start(
         and (not unverified or isolate_unverified or only_excluded or skipped_in_audit)
     )
     return verified_quota, hard_cap, do_scan
-
-
-def compute_top_up_slot_budget(replayed: Sequence[Mapping[str, Any]], *, effective_max: int, hard_cap: int) -> tuple[int, int, set[str]]:
-    need = max(0, effective_max - count_net_effective_issues(replayed))
-    rem_commits = max(0, hard_cap - len(replayed))
-    return need, rem_commits, {k for it in replayed for k in extract_item_issue_keys(it)}
-
-
-def build_top_up_rollback_kwargs(
-    init_kwargs: Mapping[str, Any] | None, *, effective_max: int, batch_verified: Sequence[Any] | None, replayed: Sequence[Any], hard_cap: int,
-) -> dict[str, Any]:
-    rb_kwargs = dict(init_kwargs or {})
-    if "max_replayed" in rb_kwargs:
-        rb_kwargs["max_replayed"] = min(max(effective_max, len(batch_verified) if batch_verified is not None else len(replayed)), hard_cap)
-    return rb_kwargs
-
-
-def should_run_post_replay_top_up(
-    replayed_integrated: Sequence[Mapping[str, Any]], verified_integrated: Sequence[Mapping[str, Any]], *,
-    effective_max: int, replay_ejections: Sequence[Any], has_deferred_units: bool,
-    commit_shas_count: int, pending_cnt: int, isolate_unverified: bool, cap_deferred: Sequence[Any],
-) -> bool:
-    if effective_max <= 0 or cap_deferred:
-        return False
-    replayed_quota, hard_cap = count_net_effective_issues(replayed_integrated), resolve_quota_hard_cap(effective_max)
-    if replayed_quota >= effective_max or len(replayed_integrated) >= hard_cap:
-        return False
-    has_slot_shortfall = commit_shas_count < pending_cnt and (
-        len(replayed_integrated) < len(verified_integrated) or (isolate_unverified and replayed_quota < effective_max)
-    )
-    return bool(replay_ejections or has_deferred_units or has_slot_shortfall)

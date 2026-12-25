@@ -373,11 +373,14 @@ def _record_combined_members(
     *,
     empty_cancel: bool = False,
 ) -> None:
+    anchor_sha = _item_sha(item)
     for member in all_items:
         rec = dict(member)
         rec["replayed_sha"] = replayed_sha
         rec["combined_bundle_replay"] = True
         rec["combine_with_commit_replay"] = True
+        if anchor_sha:
+            rec["combined_bundle_anchor_sha"] = anchor_sha
         if empty_cancel:
             rec["combined_empty_cancel"] = True
         replayed.append(rec)
