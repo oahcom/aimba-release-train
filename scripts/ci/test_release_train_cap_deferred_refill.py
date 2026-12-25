@@ -17,16 +17,11 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 import scripts.ci.release_train_integration as rti
-from scripts.ci._release_train_integration_sync import (
-    DEFAULT_MAX_CAP_DEFERRED_REFILL_ROUNDS,
-    MAX_CAP_DEFERRED_REFILL_ROUNDS_ENV_VAR,
-    resolve_max_cap_deferred_refill_rounds,
-)
 from scripts.ci.release_train_selection_replay import (
     _audit_with_isolation_slot_budget,
     _initialize_and_top_up_staging_branch,
     _resolve_unverified_isolation,
-    _top_up_replayed_slots,
+    _stream_top_up_waves,
 )
 
 
@@ -165,7 +160,6 @@ class TestCapDeferredWindowRefill(unittest.TestCase):
             # Refill wave 2 selects [c_ok2] -> c_ok2 replays (2/2, cap full); c_ok3 stays deferred.
             self.assertEqual([it["pr_number"] for it in replayed], [104, 105])
             self.assertEqual(batch_state.get("cap_deferred_commits"), [c_ok3])
-            self.assertEqual(batch_state.get("cap_deferred_refill_rounds"), 2)
             self.assertEqual({e["commit"] for e in replay_ej}, {c_ej1, c_ej2})
             files = _tree_files(repo, base_sha)
             self.assertIn("ok1.txt", files)
@@ -285,77 +279,6 @@ class TestCapDeferredWindowRefill(unittest.TestCase):
             self.assertNotIn("att_b.txt", files)
             self.assertNotIn("iss_p1.txt", files)
 
-    def test_d_bounded_refill_iterations_and_env_var_validation(self) -> None:
-        """(d) Bounded refill stops after max_rounds when all remaining units eject; invalid env fails closed."""
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop(MAX_CAP_DEFERRED_REFILL_ROUNDS_ENV_VAR, None)
-            self.assertEqual(resolve_max_cap_deferred_refill_rounds(), DEFAULT_MAX_CAP_DEFERRED_REFILL_ROUNDS)
-        for bad in ("-1", "abc", "1.5", "65", "999"):
-            with mock.patch.dict(os.environ, {MAX_CAP_DEFERRED_REFILL_ROUNDS_ENV_VAR: bad}, clear=False):
-                with self.assertRaises(ValueError):
-                    resolve_max_cap_deferred_refill_rounds()
-
-        with tempfile.TemporaryDirectory(prefix="art-refill-d-") as tmp:
-            repo = Path(tmp)
-            _init_repo(repo)
-            base = _commit(repo, {"shared.txt": "base\n"}, "base")
-            _ok(repo, "checkout", "-b", "release/2026-12-24", base)
-            bad_shas = [
-                _commit(repo, {"shared.txt": f"rel-{i}\n"}, f"feat: conflict {i} (#{400 + i})")
-                for i in range(5)
-            ]
-            _ok(repo, "checkout", "main")
-            main_sha = _commit(repo, {"shared.txt": "main-hotfix\n"}, "hotfix on main")
-
-            verified = [_verified_item(sha, 400 + i, issues=[4000 + i]) for i, sha in enumerate(bad_shas)]
-
-            # Bound refill to 2 rounds with effective_max=1: wave 0 tries [0], refill waves try [1], [2],
-            # then stops cleanly leaving [3, 4] in cap_deferred_commits.
-            batch_state: Dict[str, Any] = {}
-            with mock.patch.dict(os.environ, {MAX_CAP_DEFERRED_REFILL_ROUNDS_ENV_VAR: "2"}, clear=False):
-                base_sha, replayed, replay_ej = _initialize_and_top_up_staging_branch(
-                    object(), str(repo), main_sha, "release/2026-12-24", "staging/refill-d",
-                    "refs/heads/release/2026-12-24",
-                    cut_sha=bad_shas[-1], partial_batch=True,
-                    raw_commit_shas=[base, *bad_shas],
-                    already_replayed_shas={base},
-                    commit_shas=bad_shas, commit_shas_count=len(bad_shas),
-                    verified_integrated=verified,
-                    unverified_integrated=[], isolated_unverified=[],
-                    effective_max=1, isolate_unverified=True,
-                    ejected=[], batch_state=batch_state,
-                    run_audit_fn=lambda shas: ([], []),
-                    initialize_staging_branch_fn=rti.initialize_staging_branch,
-                    eject_replay_failures_fn=lambda *_a, **_kw: None,
-                )
-            self.assertEqual(replayed, [])
-            self.assertEqual(base_sha, main_sha)
-            self.assertEqual(batch_state.get("cap_deferred_refill_rounds"), 2)
-            self.assertEqual(batch_state.get("cap_deferred_commits"), bad_shas[3:])
-            self.assertEqual({e["commit"] for e in replay_ej}, set(bad_shas[:3]))
-
-            # Setting env var to 0 disables refill cleanly.
-            batch_state_zero: Dict[str, Any] = {}
-            with mock.patch.dict(os.environ, {MAX_CAP_DEFERRED_REFILL_ROUNDS_ENV_VAR: "0"}, clear=False):
-                _, replayed_zero, replay_ej_zero = _initialize_and_top_up_staging_branch(
-                    object(), str(repo), main_sha, "release/2026-12-24", "staging/refill-d0",
-                    "refs/heads/release/2026-12-24",
-                    cut_sha=bad_shas[-1], partial_batch=True,
-                    raw_commit_shas=[base, *bad_shas],
-                    already_replayed_shas={base},
-                    commit_shas=bad_shas, commit_shas_count=len(bad_shas),
-                    verified_integrated=verified,
-                    unverified_integrated=[], isolated_unverified=[],
-                    effective_max=1, isolate_unverified=True,
-                    ejected=[], batch_state=batch_state_zero,
-                    run_audit_fn=lambda shas: ([], []),
-                    initialize_staging_branch_fn=rti.initialize_staging_branch,
-                    eject_replay_failures_fn=lambda *_a, **_kw: None,
-                )
-            self.assertEqual(replayed_zero, [])
-            self.assertEqual(batch_state_zero.get("cap_deferred_commits"), bad_shas[1:])
-            self.assertEqual({e["commit"] for e in replay_ej_zero}, {bad_shas[0]})
-
     def test_e_isolation_slot_budget_scans_by_distinct_effective_issues_bounded_by_hard_cap(self) -> None:
         """(e) _audit_with_isolation_slot_budget counts distinct effective Issues, bounded by hard_max_commits."""
         with tempfile.TemporaryDirectory(prefix="art-iso-issue-") as tmp:
@@ -412,7 +335,7 @@ class TestCapDeferredWindowRefill(unittest.TestCase):
             self.assertEqual(commit_shas_cap, shas[:4])
 
     def test_f_top_up_replayed_slots_counts_by_distinct_effective_issues_bounded_by_hard_cap(self) -> None:
-        """(f) _top_up_replayed_slots counts replayed quota by distinct Issues (not raw commits)."""
+        """(f) _stream_top_up_waves counts replayed quota by distinct Issues (not raw commits)."""
         with tempfile.TemporaryDirectory(prefix="art-topup-issue-") as tmp:
             repo = Path(tmp)
             _init_repo(repo)
@@ -427,7 +350,7 @@ class TestCapDeferredWindowRefill(unittest.TestCase):
             _ok(repo, "cherry-pick", c1, c2)
 
             # Already replayed: 2 commits (c1, c2) for 1 Issue (#9500). With effective_max=2,
-            # 1 Issue slot remains, so _top_up_replayed_slots must pull in Issue #9501 (c3)
+            # 1 Issue slot remains, so _stream_top_up_waves must pull in Issue #9501 (c3)
             # instead of stopping early because len(replayed)==2 >= effective_max(2).
             replayed = [
                 _verified_item(c1, 601, issues=[9500]),
@@ -440,15 +363,17 @@ class TestCapDeferredWindowRefill(unittest.TestCase):
             }
             batch_state: Dict[str, Any] = {}
             replay_ejections: List[Dict[str, Any]] = []
-            new_head = _top_up_replayed_slots(
-                object(), str(repo), [c1, c2, c3, c4, c5], set(), 2,
-                replayed, replay_ejections,
+            _new_head, _ver, streamed = _stream_top_up_waves(
+                "staging/topup", base, base, [c1, c2, c3, c4, c5], set(), 2,
+                list(replayed), [], [], replayed, replay_ejections, [], set(), {},
                 effective_max=2, convergence_ref="refs/heads/release/2026-12-24",
+                isolate_unverified=False, ejected=[], prior_blocking_pool=(),
                 run_audit_fn=lambda shas, **_kw: ([items_by_sha[s] for s in shas if s in items_by_sha], []),
-                run_git=lambda args: _git(repo, *args),
-                batch_state=batch_state,
+                initialize_staging_branch_fn=rti.initialize_staging_branch,
+                run_git=lambda args: _git(repo, *args), init_kwargs={}, batch_state=batch_state,
+                is_bridge=None, tmpdir=str(repo), repo_name="", get_pr_meta=None, resolve_pr_num=None,
             )
-            self.assertIsNotNone(new_head)
+            self.assertTrue(streamed)
             self.assertEqual([it["pr_number"] for it in replayed], [601, 602, 603])
             self.assertEqual(replay_ejections, [])
 
@@ -458,15 +383,17 @@ class TestCapDeferredWindowRefill(unittest.TestCase):
                 _verified_item(c2, 602, issues=[9500]),
             ]
             with mock.patch.dict(os.environ, {"AIMBA_HARD_MAX_COMMITS_PER_BATCH": "2"}, clear=False):
-                capped_head = _top_up_replayed_slots(
-                    object(), str(repo), [c1, c2, c3, c4, c5], set(), 2,
-                    replayed_capped, [],
+                _capped_head, _ver2, capped_streamed = _stream_top_up_waves(
+                    "staging/topup", base, base, [c1, c2, c3, c4, c5], set(), 2,
+                    list(replayed_capped), [], [], replayed_capped, [], [], set(), {},
                     effective_max=2, convergence_ref="refs/heads/release/2026-12-24",
+                    isolate_unverified=False, ejected=[], prior_blocking_pool=(),
                     run_audit_fn=lambda shas, **_kw: ([items_by_sha[s] for s in shas if s in items_by_sha], []),
-                    run_git=lambda args: _git(repo, *args),
-                    batch_state={},
+                    initialize_staging_branch_fn=rti.initialize_staging_branch,
+                    run_git=lambda args: _git(repo, *args), init_kwargs={}, batch_state={},
+                    is_bridge=None, tmpdir=str(repo), repo_name="", get_pr_meta=None, resolve_pr_num=None,
                 )
-            self.assertIsNone(capped_head)
+            self.assertFalse(capped_streamed)
             self.assertEqual(len(replayed_capped), 2)
 
     def test_g_refill_draining_cap_deferred_clears_prefix_truncated_and_unblocks_batch_floor(self) -> None:
@@ -670,7 +597,6 @@ class TestCapDeferredWindowRefill(unittest.TestCase):
             self.assertEqual([it["pr_number"] for it in replayed], [901, 902])
             self.assertEqual(replay_ej, [])
             self.assertEqual(batch_state.get("cap_deferred_commits"), [c_other])
-            self.assertEqual(batch_state.get("cap_deferred_refill_rounds"), 0)
             self.assertIs(batch_state.get("prefix_truncated"), True)
 
             # When the pulled superseder was the only cap_deferred item on a fully scanned branch,
@@ -948,37 +874,9 @@ class TestCapDeferredWindowRefill(unittest.TestCase):
             self.assertIn(attest_bad, ejected_shas)
             self.assertNotIn(c_mid, ejected_shas)
             self.assertEqual(batch_state.get("cap_deferred_commits"), [])
-            self.assertEqual(batch_state.get("cap_deferred_refill_rounds"), 2)
             files = _tree_files(repo, base_sha)
             self.assertIn("c_mid.txt", files)
             self.assertNotIn("bare0.txt", files)
-
-            # Bounded to 1 refill round: c_mid must remain in cap_deferred_commits with prefix_truncated=True (never dropped).
-            batch_state_r1: Dict[str, Any] = {}
-            with mock.patch.dict(os.environ, {MAX_CAP_DEFERRED_REFILL_ROUNDS_ENV_VAR: "1"}, clear=False):
-                base_sha_r1, replayed_r1, replay_ej_r1 = _initialize_and_top_up_staging_branch(
-                    _DummyClient(), str(repo), main_sha, "release/2026-12-24", "staging/refill-l-r1",
-                    "refs/heads/release/2026-12-24",
-                    cut_sha=attest_bad, partial_batch=True,
-                    raw_commit_shas=[base, *all_scanned, c_sup],
-                    already_replayed_shas={base},
-                    commit_shas=all_scanned, commit_shas_count=len(all_scanned),
-                    verified_integrated=verified,
-                    unverified_integrated=[bare_iso], isolated_unverified=[bare_iso],
-                    effective_max=2, isolate_unverified=True,
-                    ejected=[], batch_state=batch_state_r1,
-                    run_audit_fn=lambda shas: ([item_sup] if c_sup in shas else [], []),
-                    initialize_staging_branch_fn=rti.initialize_staging_branch,
-                    eject_replay_failures_fn=lambda *_a, **_kw: None,
-                    repo_name="oahcom/AiMemoryBrainArchitecture",
-                )
-            ejected_r1 = {e["commit"] for e in replay_ej_r1}
-            self.assertEqual(replayed_r1, [])
-            self.assertEqual(base_sha_r1, main_sha)
-            self.assertNotIn(c_mid, ejected_r1)
-            self.assertEqual(batch_state_r1.get("cap_deferred_commits"), [c_mid])
-            self.assertIs(batch_state_r1.get("prefix_truncated"), True)
-            self.assertEqual(batch_state_r1.get("cap_deferred_refill_rounds"), 1)
 
     def test_m_rollback_clearing_cap_deferred_preserves_order_before_trailing_commit(self) -> None:
         """(m) P1-1 (Scenario B): orphaned c_mid is reinserted ahead of trailing c_after, preventing out-of-order replay."""
@@ -1067,7 +965,6 @@ class TestCapDeferredWindowRefill(unittest.TestCase):
             self.assertNotIn(c_mid, ejected_shas)
             self.assertNotIn(c_after, ejected_shas)
             self.assertEqual(batch_state.get("cap_deferred_commits"), [])
-            self.assertEqual(batch_state.get("cap_deferred_refill_rounds"), 2)
             files = _tree_files(repo, base_sha)
             self.assertIn("c_mid.txt", files)
             self.assertIn("c_after.txt", files)

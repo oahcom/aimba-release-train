@@ -373,11 +373,14 @@ def _record_combined_members(
     *,
     empty_cancel: bool = False,
 ) -> None:
+    anchor_sha = _item_sha(item)
     for member in all_items:
         rec = dict(member)
         rec["replayed_sha"] = replayed_sha
         rec["combined_bundle_replay"] = True
         rec["combine_with_commit_replay"] = True
+        if anchor_sha:
+            rec["combined_bundle_anchor_sha"] = anchor_sha
         if empty_cancel:
             rec["combined_empty_cancel"] = True
         replayed.append(rec)
@@ -553,3 +556,331 @@ def normalize_and_check_sup_comb(
         if len(comb_list) > MAX_COMBINE_UNIT_COMMITS - 1:
             return (), (), f"combine_with_commits count {len(comb_list)} exceeds bounded limit {MAX_COMBINE_UNIT_COMMITS - 1}"
     return sup_list, comb_list, None
+
+
+def _replay_step_with_combine(
+    item: Mapping[str, Any], items_to_replay: Sequence[Mapping[str, Any]], idx: int,
+    run_git: Callable[[Sequence[str]], Any], replayed: List[Dict[str, Any]], ejected: List[Dict[str, Any]], *,
+    replay_commit_into_fn: Callable[..., None], has_verified_evidence_fn: Callable[[Mapping[str, Any]], bool],
+    evidence_matches_fn: Callable[[Mapping[str, Any]], bool], build_combined_tree_fn: Callable[..., Any],
+    try_fold_bundle_fn: Callable[..., bool], convergence_ref: Optional[str], supersedes_credit: Dict[str, Any],
+    landed_shas: set[str], folded_bundle_shas: set[str],
+    external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]],
+    pulled_superseders: List[Mapping[str, Any]], base_conflict_set: set[str], reconcile_merge_back: bool,
+    replayed_ancestors: Optional[set[str]] = None,
+) -> None:
+    before_landed = set(landed_shas) if replayed_ancestors is not None else None
+    if try_upfront_combine_with_commit_replay(
+        item, items_to_replay, idx, run_git, replayed, ejected, landed_shas, folded_bundle_shas,
+        has_verified_evidence_fn=has_verified_evidence_fn,
+        evidence_matches_fn=evidence_matches_fn,
+        build_combined_tree_fn=build_combined_tree_fn,
+    ):
+        if replayed_ancestors is not None and before_landed is not None:
+            replayed_ancestors.update(landed_shas - before_landed)
+        return
+    replay_commit_into_fn(
+        item, run_git, replayed, ejected, later_items=items_to_replay[idx + 1 :],
+        convergence_ref=convergence_ref, replayed_ancestors=replayed_ancestors,
+        supersedes_credit=supersedes_credit, landed_shas=landed_shas,
+        external_later_items_fn=external_later_items_fn, pulled_superseder_out=pulled_superseders,
+        base_conflict_set=base_conflict_set, reconcile_merge_back=reconcile_merge_back,
+    )
+    folded = try_fold_bundle_fn(
+        item, items_to_replay, idx, run_git, replayed, ejected, landed_shas, folded_bundle_shas,
+        has_verified_evidence_fn=has_verified_evidence_fn,
+    )
+    if folded and replayed_ancestors is not None and before_landed is not None:
+        replayed_ancestors.update(landed_shas - before_landed)
+
+
+def _should_cap_defer_item(
+    item: Mapping[str, Any], later_items: Sequence[Mapping[str, Any]], replayed: Sequence[Mapping[str, Any]],
+    required_superseder_shas: set[str], max_replayed: int,
+) -> bool:
+    req_prs = {int(it["attested_by_pr"]) for it in replayed if is_positive_int(it.get("attested_by_pr"))}
+
+    def _is_req(cand: Mapping[str, Any]) -> bool:
+        sha = _item_sha(cand)
+        return (bool(sha) and sha in required_superseder_shas) or (
+            is_positive_int(cand.get("pr_number")) and int(cand["pr_number"]) in req_prs
+        )
+
+    return not _is_req(item) and len(replayed) + sum(1 for later in later_items if _is_req(later)) >= max_replayed
+
+
+def _run_replay_pass(
+    items_to_replay: List[Mapping[str, Any]], run_git: Callable[[Sequence[str]], Any],
+    replayed: List[Dict[str, Any]], ejected: List[Dict[str, Any]], *,
+    replay_step_fn: Callable[..., None], credit_shas_fn: Callable[[Mapping[str, Any], str], Sequence[str]],
+    append_superseders_fn: Callable[..., None], convergence_ref: Optional[str], supersedes_credit: Dict[str, Any],
+    landed_shas: set[str], base_conflict_set: set[str], reconcile_merge_back: bool,
+    max_replayed: int = 0, enforce_required_slots: bool = True,
+    external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
+    queued_shas: Optional[set[str]] = None, order_map: Optional[Mapping[str, int]] = None,
+    cap_deferred_out: Optional[List[str]] = None, replayed_ancestors: Optional[set[str]] = None,
+) -> None:
+    """Shared replay loop for Pass 1 and convergence-isolation Pass 2 (with combine/fold parity)."""
+    required_superseder_shas: set[str] = set()
+    folded_bundle_shas: set[str] = set()
+    idx = 0
+    while idx < len(items_to_replay):
+        item = items_to_replay[idx]
+        raw_sha = _item_sha(item)
+        if raw_sha in folded_bundle_shas:
+            idx += 1
+            continue
+        if max_replayed > 0:
+            if len(replayed) >= max_replayed:
+                break
+            if enforce_required_slots and _should_cap_defer_item(
+                item, items_to_replay[idx + 1 :], replayed, required_superseder_shas, max_replayed,
+            ):
+                if cap_deferred_out is not None and raw_sha:
+                    cap_deferred_out.append(raw_sha)
+                idx += 1
+                continue
+        pulled_superseders: List[Mapping[str, Any]] = []
+        replay_step_fn(
+            item, items_to_replay, idx, run_git, replayed, ejected,
+            convergence_ref=convergence_ref, supersedes_credit=supersedes_credit, landed_shas=landed_shas,
+            folded_bundle_shas=folded_bundle_shas, external_later_items_fn=external_later_items_fn,
+            pulled_superseders=pulled_superseders, base_conflict_set=base_conflict_set,
+            reconcile_merge_back=reconcile_merge_back,
+            replayed_ancestors=replayed_ancestors,
+        )
+        if enforce_required_slots:
+            required_superseder_shas.update(s.lower() for s in credit_shas_fn(supersedes_credit, raw_sha))
+            if queued_shas is not None:
+                append_superseders_fn(items_to_replay, idx, raw_sha, pulled_superseders, queued_shas, order_map)
+        idx += 1
+
+
+def _normalize_sha(value: Any) -> str:
+    """Canonical SHA form for every identity/ordering comparison: trimmed and lower-case."""
+    return str(value or "").strip().lower()
+
+
+def _commit_sha_of(item: Any) -> str:
+    if not isinstance(item, Mapping):
+        return ""
+    commit = item.get("commit")
+    if isinstance(commit, Mapping):
+        return _normalize_sha(commit.get("sha"))
+    return ""
+
+
+def _sha_order(raw_commit_shas: Sequence[str]) -> Dict[str, int]:
+    """Map normalized SHA to its first batch position (case duplicates never overwrite silently)."""
+    order: Dict[str, int] = {}
+    for idx, sha in enumerate(raw_commit_shas):
+        order.setdefault(_normalize_sha(sha), idx)
+    return order
+
+
+def _merge_supersedes_items(
+    dest: Dict[str, Dict[str, Any]],
+    items: Sequence[Mapping[str, Any]],
+    *,
+    in_batch_shas: set[str],
+    sha_order: Mapping[str, int],
+    norm_replayed: set[str],
+) -> None:
+    for item in items:
+        csha = _commit_sha_of(item)
+        if not csha or csha in in_batch_shas or csha not in sha_order:
+            continue
+        entry = dict(item)
+        if csha in norm_replayed:
+            entry["supersedes_already_landed_on_main"] = True
+        dest.setdefault(csha, entry)
+
+
+def _collect_prefilter_excluded_shas(
+    in_batch_shas: set[str],
+    cap_deferred_items: Sequence[Dict[str, Any]],
+    isolated_unverified: Sequence[Any],
+    blocked_attestor_ledger: Sequence[Any],
+    structural_skip_shas: Sequence[str],
+) -> set[str]:
+    excluded = set(in_batch_shas)
+    for group in (cap_deferred_items, isolated_unverified, blocked_attestor_ledger):
+        excluded.update(_commit_sha_of(it) for it in group if _commit_sha_of(it))
+    excluded.update(_normalize_sha(s) for s in structural_skip_shas if _normalize_sha(s))
+    return excluded
+
+
+def _select_later_audit_targets(
+    raw_commit_shas: Sequence[str],
+    sha_order: Mapping[str, int],
+    *,
+    norm_target: str,
+    target_pos: int,
+    excluded: set[str],
+    audited_shas: set[str],
+    norm_replayed: set[str],
+    full_scanned: bool,
+    supersedes_prefilter_fn: Callable[[Sequence[str], str], Sequence[str]],
+) -> List[str]:
+    later_pool = [
+        s for s in raw_commit_shas
+        if (n := _normalize_sha(s)) not in excluded
+        and n not in audited_shas
+        and sha_order.get(n, -1) > target_pos
+        and (not full_scanned or n in norm_replayed)
+    ]
+    if not later_pool:
+        return []
+    try:
+        filtered = list(supersedes_prefilter_fn(later_pool, norm_target))
+    except Exception:
+        filtered = list(later_pool)
+    pool_norms = {_normalize_sha(s) for s in later_pool}
+    return [s for s in filtered if (n := _normalize_sha(s)) in pool_norms and n not in audited_shas]
+
+
+def _query_prefiltered_supersedes(
+    target_sha: str,
+    state: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    sha_order: Mapping[str, int] = state["sha_order"]
+    norm_target = _normalize_sha(target_sha)
+    target_pos = sha_order.get(norm_target)
+    if target_pos is None:
+        return []
+    audited_by_sha: Dict[str, Dict[str, Any]] = state["audited_by_sha"]
+    audited_shas: set[str] = state["audited_shas"]
+    tail_scan_state = state["tail_scan_state"]
+    if not state["seeded"]:
+        state["seeded"] = True
+        extra = (tail_scan_state or {}).get("extra_verified") or ()
+        partial = (tail_scan_state or {}).get("partial_extra_verified") or ()
+        _merge_supersedes_items(
+            audited_by_sha, (*state["cap_deferred_items"], *extra, *partial),
+            in_batch_shas=state["in_batch_shas"], sha_order=sha_order, norm_replayed=state["norm_replayed"],
+        )
+        audited_shas.update(audited_by_sha.keys())
+    to_audit = _select_later_audit_targets(
+        state["raw_commit_shas"], sha_order,
+        norm_target=norm_target, target_pos=target_pos,
+        excluded=state["excluded"], audited_shas=audited_shas,
+        norm_replayed=state["norm_replayed"],
+        full_scanned=bool(tail_scan_state and tail_scan_state.get("scanned")),
+        supersedes_prefilter_fn=state["supersedes_prefilter_fn"],
+    )
+    if to_audit:
+        new_verified, _ = state["run_audit_fn"](to_audit)
+        audited_shas.update(_normalize_sha(s) for s in to_audit)
+        _merge_supersedes_items(
+            audited_by_sha, new_verified,
+            in_batch_shas=state["in_batch_shas"], sha_order=sha_order, norm_replayed=state["norm_replayed"],
+        )
+    return [
+        audited_by_sha[csha]
+        for csha in sorted(audited_by_sha, key=lambda k: sha_order[k])
+        if sha_order[csha] > target_pos
+    ]
+
+
+def _build_prefiltered_supersedes_provider(
+    raw_commit_shas: Sequence[str],
+    sha_order: Mapping[str, int],
+    in_batch_shas: set[str],
+    already_replayed_shas: set[str],
+    run_audit_fn: Callable[[Sequence[str]], Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
+    supersedes_prefilter_fn: Callable[[Sequence[str], str], Sequence[str]],
+    *,
+    cap_deferred_items: Sequence[Dict[str, Any]],
+    tail_scan_state: Optional[Mapping[str, Any]],
+    isolated_unverified: Sequence[Any],
+    blocked_attestor_ledger: Sequence[Any],
+    structural_skip_shas: Sequence[str],
+) -> Callable[[str], List[Dict[str, Any]]]:
+    state: Dict[str, Any] = {
+        "raw_commit_shas": raw_commit_shas,
+        "sha_order": sha_order,
+        "in_batch_shas": in_batch_shas,
+        "norm_replayed": {_normalize_sha(s) for s in already_replayed_shas if _normalize_sha(s)},
+        "excluded": _collect_prefilter_excluded_shas(
+            in_batch_shas, cap_deferred_items, isolated_unverified, blocked_attestor_ledger, structural_skip_shas,
+        ),
+        "run_audit_fn": run_audit_fn,
+        "supersedes_prefilter_fn": supersedes_prefilter_fn,
+        "cap_deferred_items": cap_deferred_items,
+        "tail_scan_state": tail_scan_state,
+        "audited_by_sha": {},
+        "audited_shas": set(),
+        "seeded": False,
+    }
+    return lambda target_sha: _query_prefiltered_supersedes(target_sha, state)
+
+
+def build_tail_supersedes_provider(
+    raw_commit_shas: Sequence[str],
+    already_replayed_shas: set[str],
+    in_batch_verified: Sequence[Dict[str, Any]],
+    run_audit_fn: Callable[[Sequence[str]], Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
+    *,
+    cap_deferred_items: Sequence[Dict[str, Any]] = (),
+    tail_scan_state: Optional[Mapping[str, Any]] = None,
+    isolated_unverified: Sequence[Any] = (),
+    blocked_attestor_ledger: Sequence[Any] = (),
+    structural_skip_shas: Sequence[str] = (),
+    full_convergence_ref: Optional[str] = None,
+    supersedes_prefilter_fn: Optional[Callable[[Sequence[str], str], Sequence[str]]] = None,
+) -> Callable[[str], List[Dict[str, Any]]]:
+    """Return a lazy, cached provider of strictly-later verified tail commits for supersedes lookup.
+
+    Fail-Closed:
+    - Runs ``run_audit_fn`` at most once and only when a cherry-pick conflict actually needs a
+      cross-batch superseder (reusing ``tail_scan_state['extra_verified']`` when already scanned).
+    - Returns ONLY audited, verified items (including verified ``already_replayed_shas`` tagged as
+      already landed on main; never unverified commits).
+    - Filters strictly by ``raw_commit_shas`` order: only commits strictly after ``target_sha``
+      are returned; an unknown ``target_sha`` yields an empty list.
+    """
+    from _release_train_conflict_reconciliation import load_tail_supersedes_candidates
+
+    sha_order = _sha_order(raw_commit_shas)
+    in_batch_shas = {_commit_sha_of(item) for item in in_batch_verified if _commit_sha_of(item)}
+    if supersedes_prefilter_fn is not None:
+        _provider = _build_prefiltered_supersedes_provider(
+            raw_commit_shas, sha_order, in_batch_shas, already_replayed_shas,
+            run_audit_fn, supersedes_prefilter_fn,
+            cap_deferred_items=cap_deferred_items,
+            tail_scan_state=tail_scan_state,
+            isolated_unverified=isolated_unverified,
+            blocked_attestor_ledger=blocked_attestor_ledger,
+            structural_skip_shas=structural_skip_shas,
+        )
+        if full_convergence_ref:
+            setattr(_provider, "full_convergence_ref", full_convergence_ref)
+        return _provider
+    cache: Dict[str, Any] = {"loaded": False, "candidates": []}
+
+    def _load_candidates() -> List[Dict[str, Any]]:
+        if cache["loaded"]:
+            return cache["candidates"]
+        cache["loaded"] = True
+        cache["candidates"] = load_tail_supersedes_candidates(
+            raw_commit_shas, sha_order, in_batch_shas, cap_deferred_items,
+            already_replayed_shas, run_audit_fn,
+            tail_scan_state=tail_scan_state,
+            isolated_unverified=isolated_unverified,
+            blocked_attestor_ledger=blocked_attestor_ledger,
+            structural_skip_shas=structural_skip_shas,
+        )
+        return cache["candidates"]
+
+    def _provider(target_sha: str) -> List[Dict[str, Any]]:
+        target_pos = sha_order.get(_normalize_sha(target_sha))
+        if target_pos is None:
+            return []
+        return [
+            item for item in _load_candidates()
+            if sha_order.get(_commit_sha_of(item), -1) > target_pos
+        ]
+
+    if full_convergence_ref:
+        setattr(_provider, "full_convergence_ref", full_convergence_ref)
+    return _provider

@@ -42,7 +42,6 @@ from release_train_selection_replay import (
     _resolve_unverified_isolation,
     _audit_with_isolation_slot_budget,
     _slice_and_verify_batch_prefix,
-    _top_up_replayed_slots,
     _verify_integrated_pr_evidence,
     _verify_partial_batch_boundary,
     filter_remaining_isolated, prepare_staging_attested_batch, resolve_staging_integration_ref,

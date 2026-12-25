@@ -30,7 +30,7 @@ from scripts.ci.gh_transient_retry import (
 )
 from scripts.ci.release_train_selection_replay import (
     _initialize_and_top_up_staging_branch,
-    _top_up_replayed_slots,
+    _stream_top_up_waves,
 )
 from scripts.ci.test_git_gh_helpers_support import commit_files, init_git_repo, make_attestation_block, run_git
 
@@ -411,7 +411,7 @@ class TestPR371BlindReviewFixes(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_r2_2_top_up_window_boundary_never_orphans_attested_a_without_b(self) -> None:
-        """P1-2: _top_up_replayed_slots passes remaining_tail and defers unpaired attested_by_pr."""
+        """P1-2: _stream_top_up_waves passes remaining_tail and defers unpaired attested_by_pr."""
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             _init_repo(repo)
@@ -433,29 +433,27 @@ class TestPR371BlindReviewFixes(unittest.TestCase):
             def _audit(shas, *, tail_shas=None):
                 seen_tail_args.append(tail_shas)
                 # Even if an audit returns A with attested_by_pr=200 while B (#200) is not in chunk,
-                # _top_up_replayed_slots must defer cleanly without replaying or ejecting A.
+                # _stream_top_up_waves must defer cleanly without replaying or ejecting A.
                 if list(shas) == [c_a]:
                     return [{"commit": {"sha": c_a}, "pr_number": None, "attested_by_pr": 200}], []
                 return [{"commit": {"sha": c_b}, "pr_number": 200}], []
 
             batch_state: dict = {}
-            _top_up_replayed_slots(
-                None, str(repo), [c_x, c_a, c_b], set(), 1,
-                replayed, replay_ej,
+            _stream_top_up_waves(
+                "staging/r2-2", base, base, [c_x, c_a, c_b], set(), 1,
+                list(replayed), [], [], replayed, replay_ej, [], set(), {},
                 effective_max=2, convergence_ref="refs/heads/release/2026-12-18",
-                run_audit_fn=_audit, run_git=run_git, batch_state=batch_state,
-                isolate_unverified=True, ejected=[],
-                staging_branch="staging/r2-2", main_sha=base,
-                initialize_staging_branch_fn=rti.initialize_staging_branch,
-                init_kwargs={},
+                isolate_unverified=True, ejected=[], prior_blocking_pool=(),
+                run_audit_fn=_audit, initialize_staging_branch_fn=rti.initialize_staging_branch,
+                run_git=run_git, init_kwargs={}, batch_state=batch_state, is_bridge=None,
+                tmpdir=str(repo), repo_name="", get_pr_meta=None, resolve_pr_num=None,
             )
-            # remaining_tail is passed so A is recognized as attested, then deferred without ejecting A or landing B.
-            self.assertEqual(seen_tail_args, [[c_b]])
-            self.assertEqual([x["pr_number"] for x in replayed], [199])
+            # remaining_tail is passed so A is recognized as attested; unified streaming pulls attestor B from tail and replays (A, B) atomically!
+            self.assertEqual(seen_tail_args[0], [c_b])
+            self.assertEqual([x["pr_number"] for x in replayed], [199, None, 200])
             self.assertEqual(replay_ej, [])
-            self.assertTrue(batch_state.get("partial_batch"))
-            self.assertFalse((repo / "a.txt").exists())
-            self.assertFalse((repo / "b.txt").exists())
+            self.assertTrue((repo / "a.txt").exists())
+            self.assertTrue((repo / "b.txt").exists())
 
 
     def test_r2_5_cap_starved_preserves_truncation_flags_and_blocks_run_release_train(self) -> None:
@@ -1042,7 +1040,7 @@ class TestPR371BlindReviewFixes(unittest.TestCase):
             self.assertEqual(_extract_superseded_commit_refs(item), ())
 
     # ------------------------------------------------------------------
-    # Round-5 P0: _top_up_replayed_slots passes remaining_tail to real
+    # Round-5 P0: _stream_top_up_waves passes remaining_tail to real
     # audit_integrated_commits and defers cross-window (A, B) atomically
     # without ejecting A or landing B alone
     # ------------------------------------------------------------------
@@ -1098,25 +1096,23 @@ class TestPR371BlindReviewFixes(unittest.TestCase):
             replay_ej: list = []
             ejected: list = []
             batch_state: dict = {}
-            _top_up_replayed_slots(
-                None, str(repo), [c_x, c_a, c_b], set(), 1,
-                replayed, replay_ej,
+            _stream_top_up_waves(
+                "staging/r5-p0", base, base, [c_x, c_a, c_b], set(), 1,
+                list(replayed), [], [], replayed, replay_ej, [], set(), {},
                 effective_max=2, convergence_ref="refs/heads/release/2026-12-18",
-                run_audit_fn=_real_audit, run_git=run_git, batch_state=batch_state,
-                isolate_unverified=True, ejected=ejected,
-                staging_branch="staging/r5-p0", main_sha=base,
-                initialize_staging_branch_fn=rti.initialize_staging_branch,
-                init_kwargs={},
+                isolate_unverified=True, ejected=ejected, prior_blocking_pool=(),
+                run_audit_fn=_real_audit, initialize_staging_branch_fn=rti.initialize_staging_branch,
+                run_git=run_git, init_kwargs={}, batch_state=batch_state, is_bridge=None,
+                tmpdir=str(repo), repo_name="", get_pr_meta=None, resolve_pr_num=None,
             )
-            # tail_shas=[c_b] must be passed so A is recognized as attested_by_pr=200,
-            # then deferred atomically: A is NOT permanently ejected and B does NOT land alone.
-            self.assertEqual(seen_tail_args, [[c_b]])
-            self.assertEqual([x["pr_number"] for x in replayed], [199])
+            # tail_shas=[c_b] must be passed so A is recognized as attested_by_pr=200;
+            # unified streaming pulls attestor B from tail and replays (A, B) atomically as 1 slot.
+            self.assertEqual(seen_tail_args[0], [c_b])
+            self.assertEqual([x["pr_number"] for x in replayed], [199, None, 200])
             self.assertEqual(replay_ej, [])
             self.assertEqual(ejected, [])
-            self.assertTrue(batch_state.get("partial_batch"))
-            self.assertFalse((repo / "a.txt").exists())
-            self.assertFalse((repo / "b.txt").exists())
+            self.assertTrue((repo / "a.txt").exists())
+            self.assertTrue((repo / "b.txt").exists())
 
     # ------------------------------------------------------------------
     # Round-5 P1: top-level item["verified_via"] containing

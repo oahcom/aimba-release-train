@@ -626,7 +626,7 @@ class LocalGitReplayTests(unittest.TestCase):
             self.assertEqual(mt.returncode, 0)
 
     def test_top_up_replayed_slots_counts_only_successful_cherry_picks(self) -> None:
-        from scripts.ci.release_train_selection_replay import _top_up_replayed_slots
+        from scripts.ci.release_train_selection_replay import _stream_top_up_waves
 
         with tempfile.TemporaryDirectory(prefix="release-top-up-") as tmp:
             repo = Path(tmp) / "repo"
@@ -676,16 +676,20 @@ class LocalGitReplayTests(unittest.TestCase):
             self.assertEqual(len(ejected), 2)
 
             batch_state = {"partial_batch": True, "selected_commits": 2}
-            new_head = _top_up_replayed_slots(
-                None, str(repo), [c1, c2, c4, c5], set(), 2, replayed, ejected,
+            new_head, _ver, streamed = _stream_top_up_waves(
+                "release-staging/2026-12-11", main_sha, main_sha, [c1, c2, c4, c5], set(), 2,
+                [], [], [], replayed, ejected, [], set(), {},
                 effective_max=2, convergence_ref=release_sha,
+                isolate_unverified=False, ejected=[], prior_blocking_pool=(),
                 run_audit_fn=lambda shas: (
                     [{"commit": {"sha": s}, "pr_number": by_sha[s], "pr_meta": {"number": by_sha[s]}} for s in shas],
                     [],
                 ),
-                run_git=run_git, batch_state=batch_state,
+                initialize_staging_branch_fn=initialize_staging_branch,
+                run_git=run_git, init_kwargs={}, batch_state=batch_state,
+                is_bridge=None, tmpdir=str(repo), repo_name="", get_pr_meta=None, resolve_pr_num=None,
             )
-            self.assertIsNotNone(new_head)
+            self.assertTrue(streamed)
             self.assertEqual([item["pr_number"] for item in replayed], [304, 305])
             self.assertEqual(batch_state["selected_commits"], 2)
             self.assertTrue(batch_state["partial_batch"])
@@ -817,15 +821,19 @@ class LocalGitReplayTests(unittest.TestCase):
             self.assertEqual(called, [])
 
     def test_top_up_replayed_slots_fails_closed_on_unverified_when_isolation_disabled(self) -> None:
-        from scripts.ci.release_train_selection_replay import _top_up_replayed_slots
+        from scripts.ci.release_train_selection_replay import _stream_top_up_waves
         from scripts.ci import release_train_selection_replay as rtsr
 
         with self.assertRaises(rtsr.IntegrationAuditBlockedError):
-            _top_up_replayed_slots(
-                None, "/tmp", ["a" * 40, "b" * 40], set(), 1, [], [],
+            _stream_top_up_waves(
+                "staging", "0" * 40, "0" * 40, ["a" * 40, "b" * 40], set(), 1,
+                [], [], [], [], [], [], set(), {},
                 effective_max=2, convergence_ref="HEAD",
+                isolate_unverified=False, ejected=[], prior_blocking_pool=(),
                 run_audit_fn=lambda shas: ([], [{"pr_number": 701, "reason": "missing evidence"}]),
-                run_git=lambda _a: None, batch_state={}, isolate_unverified=False,
+                initialize_staging_branch_fn=initialize_staging_branch,
+                run_git=lambda _a: None, init_kwargs={}, batch_state={},
+                is_bridge=None, tmpdir="/tmp", repo_name="", get_pr_meta=None, resolve_pr_num=None,
             )
 
     def test_replay_records_replayed_sha_for_phase1c_zero_double_replay(self) -> None:
