@@ -1,10 +1,13 @@
 """Private release-branch sync, staging, and PR lifecycle helpers for release_train_integration."""
 from __future__ import annotations
 
-from dataclasses import dataclass
 from datetime import timedelta
-import inspect, os, re, sys
+from dataclasses import dataclass
+import inspect
+import os
 from pathlib import Path
+import re
+import sys
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 _CI_DIR = str(Path(__file__).resolve().parent)
@@ -12,30 +15,30 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 try:
+    from scripts.ci import _release_train_batch_floor as _bf
     from scripts.ci import _release_train_integration_helpers as _int_helpers
-    from scripts.ci._release_train_batch_floor import (
-        count_net_effective_issues, extend_unique_blocking_pool, extend_unique_ejections,
-        pack_stream_atomic_units, resolve_max_stream_waves, resolve_quota_hard_cap,
-        stream_item_sha as _stream_item_sha,
-    )
     from scripts.ci._release_train_integrated_conflict_guard import (
-        _eject_integrated_pr, _resolve_integrated_conflict_escalation_threshold,
+        _eject_integrated_pr,
+        _resolve_integrated_conflict_escalation_threshold,
     )
 except ImportError:  # pragma: no cover
+    import _release_train_batch_floor as _bf  # type: ignore[no-redef]
     import _release_train_integration_helpers as _int_helpers  # type: ignore[no-redef]
-    from _release_train_batch_floor import (  # type: ignore[no-redef]
-        count_net_effective_issues, extend_unique_blocking_pool, extend_unique_ejections,
-        pack_stream_atomic_units, resolve_max_stream_waves, resolve_quota_hard_cap,
-        stream_item_sha as _stream_item_sha,
-    )
     from _release_train_integrated_conflict_guard import (  # type: ignore[no-redef]
-        _eject_integrated_pr, _resolve_integrated_conflict_escalation_threshold,
+        _eject_integrated_pr,
+        _resolve_integrated_conflict_escalation_threshold,
     )
 
 from release_train_git_utils import replay_verified_commits
 
+_stream_item_sha = _bf.stream_item_sha
 
-def fetch_release_branch(fetch_refspec: Callable[[str], Any], verify_ref: Callable[[str], str], branch: str) -> str:
+
+def fetch_release_branch(
+    fetch_refspec: Callable[[str], Any],
+    verify_ref: Callable[[str], str],
+    branch: str,
+) -> str:
     """Fetch a release branch into an explicit remote-tracking ref and verify it."""
     ref = f"refs/remotes/origin/{branch}"
     fetch_refspec(f"refs/heads/{branch}:{ref}")
@@ -46,11 +49,19 @@ def fetch_release_branch(fetch_refspec: Callable[[str], Any], verify_ref: Callab
 
 
 def initialize_staging_branch(
-    staging_branch: str, main_sha: str, verified: Sequence[Mapping[str, Any]], run_git: Callable[[Sequence[str]], Any],
-    *, integration_ref: Optional[str] = None, has_unverified: bool = False, convergence_ref: Optional[str] = None,
-    landed_shas_out: Optional[set[str]] = None, max_replayed: int = 0,
+    staging_branch: str,
+    main_sha: str,
+    verified: Sequence[Mapping[str, Any]],
+    run_git: Callable[[Sequence[str]], Any],
+    *,
+    integration_ref: Optional[str] = None,
+    has_unverified: bool = False,
+    convergence_ref: Optional[str] = None,
+    landed_shas_out: Optional[set[str]] = None,
+    max_replayed: int = 0,
     external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
-    cap_deferred_out: Optional[List[str]] = None, commit_order: Optional[Mapping[str, int]] = None,
+    cap_deferred_out: Optional[List[str]] = None,
+    commit_order: Optional[Mapping[str, int]] = None,
 ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Preserve an already-integrated clean release DAG; otherwise replay on main."""
     if integration_ref and not has_unverified:
@@ -79,9 +90,14 @@ def initialize_staging_branch(
     if getattr(checkout, "returncode", 1) != 0:
         raise RuntimeError(f"Could not initialize {staging_branch} at main {main_sha}")
     replayed, ejected = replay_verified_commits(
-        verified, run_git, convergence_ref=convergence_ref, max_replayed=max_replayed,
-        landed_shas_out=landed_shas_out, external_later_items_fn=external_later_items_fn,
-        cap_deferred_out=cap_deferred_out, commit_order=commit_order,
+        verified,
+        run_git,
+        convergence_ref=convergence_ref,
+        max_replayed=max_replayed,
+        landed_shas_out=landed_shas_out,
+        external_later_items_fn=external_later_items_fn,
+        cap_deferred_out=cap_deferred_out,
+        commit_order=commit_order,
     )
     head = run_git(["rev-parse", "HEAD"])
     if getattr(head, "returncode", 1) != 0:
@@ -90,7 +106,11 @@ def initialize_staging_branch(
 
 
 def _resolve_partial_batch_convergence_ref(
-    run_git: Callable[[Sequence[str]], Any], integration_ref: str, *, partial_batch: bool, cut_sha: Optional[str],
+    run_git: Callable[[Sequence[str]], Any],
+    integration_ref: str,
+    *,
+    partial_batch: bool,
+    cut_sha: Optional[str],
 ) -> Tuple[str, Optional[str]]:
     """Align partial-batch convergence_ref to cut_sha (Fail-Closed on non-partial/invalid/non-ancestor)."""
     norm_cut = str(cut_sha or "").strip().lower()
@@ -134,8 +154,10 @@ def bind_staging_init_kwargs(
 
 
 def merge_replay_cap_deferred(
-    cap_deferred: List[str], replay_cap_deferred: Sequence[str],
-    replayed_integrated: Sequence[Mapping[str, Any]], batch_state: Optional[Dict[str, Any]],
+    cap_deferred: List[str],
+    replay_cap_deferred: Sequence[str],
+    replayed_integrated: Sequence[Mapping[str, Any]],
+    batch_state: Optional[Dict[str, Any]],
 ) -> bool:
     """Merge replay-time cap deferrals into ``cap_deferred`` and update ``batch_state``."""
     if not replay_cap_deferred:
@@ -148,14 +170,21 @@ def merge_replay_cap_deferred(
             seen_deferred.add(norm)
     if batch_state is not None:
         batch_state.update(
-            partial_batch=True, prefix_truncated=True, full_branch_fast_forward=False,
-            selected_commits=len(replayed_integrated), cap_deferred_commits=list(cap_deferred),
+            partial_batch=True,
+            prefix_truncated=True,
+            full_branch_fast_forward=False,
+            selected_commits=len(replayed_integrated),
+            cap_deferred_commits=list(cap_deferred),
         )
     return True
 
 
 def should_keep_release_branch_locked(
-    branch: str, *, today_branch: str, next_branch: str, promoted_today: bool = False,
+    branch: str,
+    *,
+    today_branch: str,
+    next_branch: str,
+    promoted_today: bool = False,
 ) -> bool:
     """Keep today's and future release branches writable; only archive past branches.
 
@@ -165,15 +194,26 @@ def should_keep_release_branch_locked(
     today_date = _int_helpers._parse_release_branch_date(today_branch)
     if branch_date is not None and today_date is not None:
         return branch_date < today_date
+    if branch == today_branch or branch == next_branch:
+        return False
     return False
 
 
 def sync_release_branch_to_main(
-    gh: Any, branch: str, *, locked: bool = False, base_branch: str = "main",
+    gh: Any,
+    branch: str,
+    *,
+    locked: bool = False,
+    base_branch: str = "main",
 ) -> Dict[str, Any]:
     """Safely fast-forward an unlocked release branch when it is behind main."""
     if locked:
-        return {"branch": branch, "status": "skipped_locked", "fast_forwarded": False, "warning": None}
+        return {
+            "branch": branch,
+            "status": "skipped_locked",
+            "fast_forwarded": False,
+            "warning": None,
+        }
 
     target_sha = str(gh.get_branch_sha(base_branch) or "").strip()
     if not target_sha:
@@ -193,14 +233,30 @@ def sync_release_branch_to_main(
         )
 
     if status == "identical":
-        return {"branch": branch, "status": "up_to_date", "fast_forwarded": False, "warning": None}
+        return {
+            "branch": branch,
+            "status": "up_to_date",
+            "fast_forwarded": False,
+            "warning": None,
+        }
 
     if status == "ahead" and behind_by == 0 and ahead_by > 0:
         gh.fast_forward_branch(branch, target_sha)
-        return {"branch": branch, "status": "fast_forwarded", "fast_forwarded": True, "target_sha": target_sha, "warning": None}
+        return {
+            "branch": branch,
+            "status": "fast_forwarded",
+            "fast_forwarded": True,
+            "target_sha": target_sha,
+            "warning": None,
+        }
 
     if status == "behind" and ahead_by == 0 and behind_by > 0:
-        return {"branch": branch, "status": "ahead_of_main", "fast_forwarded": False, "warning": None}
+        return {
+            "branch": branch,
+            "status": "ahead_of_main",
+            "fast_forwarded": False,
+            "warning": None,
+        }
 
     if status == "diverged" or (
         ahead_by > 0
@@ -552,7 +608,7 @@ def _record_stream_unverified(
     from release_train_integration import IntegrationAuditBlockedError
 
     filtered, blocked_attestors = split_blocked_attestor_ledger(more_unverified)
-    extend_unique_blocking_pool(blocking_pool, blocked_attestors)
+    _bf.extend_unique_blocking_pool(blocking_pool, blocked_attestors)
     filtered, _ = split_structural_skips(filtered)
     filtered = [
         u for u in filtered
@@ -562,7 +618,7 @@ def _record_stream_unverified(
         return False
     if not isolate_unverified:
         raise IntegrationAuditBlockedError(filtered)
-    extend_unique_blocking_pool(blocking_pool, filtered)
+    _bf.extend_unique_blocking_pool(blocking_pool, filtered)
     for uitem in filtered:
         raw_csha = _stream_item_sha(uitem)
         pr_num = uitem.get("pr_number")
@@ -577,7 +633,7 @@ def _record_stream_unverified(
                 entry[flag] = True
         if is_positive_int(uitem.get("attested_by_pr")):
             entry["attested_by_pr"] = int(uitem["attested_by_pr"])
-        extend_unique_ejections(
+        _bf.extend_unique_ejections(
             replay_ejections if valid_pr else ejected, (entry,),
             extra_seen=ejected if valid_pr else replay_ejections,
         )
@@ -605,7 +661,7 @@ def _pull_next_stream_wave(
     from _release_train_issue_bundle import normalize_prior_ejection_nodes
 
     if st.carry_over:
-        next_window, st.carry_over[:] = pack_stream_atomic_units(
+        next_window, st.carry_over[:] = _bf.pack_stream_atomic_units(
             st.carry_over, st.replayed, effective_max=ctx.effective_max, hard_cap=ctx.hard_cap,
         )
         return next_window, cursor, False, False, not bool(next_window)
@@ -639,11 +695,11 @@ def _pull_next_stream_wave(
         repo_name=ctx.repo_name, get_pr_meta=ctx.get_pr_meta, resolve_pr_num=ctx.resolve_pr_num,
         remaining_unverified=[*st.blocking_pool, *prior_ej], tail_scan_state=wave_tail_scan,
     )
-    extend_unique_blocking_pool(st.blocking_pool, wave_tail_scan.get("extra_unverified") or ())
-    extend_unique_ejections(st.ejected, wave_ejected, extra_seen=st.replay_ejections)
+    _bf.extend_unique_blocking_pool(st.blocking_pool, wave_tail_scan.get("extra_unverified") or ())
+    _bf.extend_unique_ejections(st.ejected, wave_ejected, extra_seen=st.replay_ejections)
     deferred_hit = _merge_wave_deferred_state(batch_state, wave_state)
     indeterminate_stop = any(e.get("reason") == "atomic_unit_blocked_by_indeterminate_blocker" for e in wave_ejected)
-    next_window, overflow = pack_stream_atomic_units(
+    next_window, overflow = _bf.pack_stream_atomic_units(
         prepared, st.replayed, effective_max=ctx.effective_max, hard_cap=ctx.hard_cap,
     )
     st.carry_over.extend(overflow)
@@ -693,7 +749,7 @@ def _replay_stream_wave(
     from _release_train_attested_replay import resolve_replay_max, rollback_unpaired_replayed_commits
     from _release_train_issue_bundle import collect_expected_atomic_units
 
-    remaining_quota = max(0, ctx.effective_max - count_net_effective_issues(st.replayed))
+    remaining_quota = max(0, ctx.effective_max - _bf.count_net_effective_issues(st.replayed))
     wave_replay_max = min(resolve_replay_max(next_window, remaining_quota), max(0, ctx.hard_cap - len(st.replayed)))
     if wave_replay_max <= 0:
         return integration_base_sha, False
@@ -726,7 +782,7 @@ def _replay_stream_wave(
         if wave_replayed:
             st.replayed.extend(wave_replayed)
     st.landed_shas.update(wave_landed)
-    extend_unique_ejections(st.replay_ejections, wave_ej, extra_seen=st.ejected)
+    _bf.extend_unique_ejections(st.replay_ejections, wave_ej, extra_seen=st.ejected)
     _merge_wave_cap_deferred(st.replay_cap_deferred, wave_cap_deferred)
     if st.replayed:
         pre_rb_len = len(st.replayed)
@@ -797,7 +853,7 @@ def _stream_wave_budget(
 ) -> Tuple[int, int, set[str]]:
     handled = _handled_stream_shas(st)
     st.carry_over[:] = [it for it in st.carry_over if _stream_item_sha(it).lower() not in handled]
-    need = max(0, effective_max - count_net_effective_issues(st.replayed))
+    need = max(0, effective_max - _bf.count_net_effective_issues(st.replayed))
     rem_commits = max(0, hard_cap - len(st.replayed))
     if not st.carry_over and cursor >= pending_len:
         return 0, 0, handled
@@ -821,14 +877,14 @@ def _stream_top_up_waves(
     """Unified streaming wave top-up: drain carry_over then scan pending until quota or exhaustion."""
     if os.environ.get("AIMBA_MAX_CAP_DEFERRED_REFILL_ROUNDS"):
         print("WARNING: AIMBA_MAX_CAP_DEFERRED_REFILL_ROUNDS is removed (Issue #477) and ignored", file=sys.stderr)
-    max_waves = resolve_max_stream_waves()
+    max_waves = _bf.resolve_max_stream_waves()
     if effective_max <= 0 or (batch_state or {}).get("cap_starved") or replay_cap_deferred:
         return integration_base_sha, verified_integrated, False
     pending = [
         sha for sha in raw_commit_shas
         if sha not in already_replayed_shas and not (is_bridge is not None and is_bridge(sha))
     ]
-    hard_cap = resolve_quota_hard_cap(effective_max)
+    hard_cap = _bf.resolve_quota_hard_cap(effective_max)
     wave0_supersedes_shas = frozenset(
         sha for it in (*verified_integrated, *replayed, *cap_deferred_items)
         if (sha := _stream_item_sha(it).lower())

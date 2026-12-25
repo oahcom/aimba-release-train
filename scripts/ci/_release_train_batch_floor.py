@@ -472,10 +472,14 @@ def classify_run_with_batch_floor(dec: BatchFloorDecision, rts: Any, *, promoted
     return (*rts.classify_execute_outcome(promoted=promoted, main_sha=main_sha, last_good_sha=last_good_sha, approval_decision=approval_decision, ejected=ejected), None)
 
 
-HARD_MAX_COMMITS_ENV_VAR, DEFAULT_HARD_MAX_COMMITS_MULTIPLIER = "AIMBA_HARD_MAX_COMMITS_PER_BATCH", 4
-MIN_HARD_MAX_COMMITS, MAX_HARD_MAX_COMMITS = 120, 1000
-MAX_STREAM_WAVES_ENV_VAR, DEFAULT_MAX_STREAM_WAVES = "AIMBA_MAX_STREAM_WAVES", 64
-MIN_MAX_STREAM_WAVES, MAX_MAX_STREAM_WAVES = 1, 1000
+HARD_MAX_COMMITS_ENV_VAR = "AIMBA_HARD_MAX_COMMITS_PER_BATCH"
+DEFAULT_HARD_MAX_COMMITS_MULTIPLIER = 4
+MIN_HARD_MAX_COMMITS = 120
+MAX_HARD_MAX_COMMITS = 1000
+MAX_STREAM_WAVES_ENV_VAR = "AIMBA_MAX_STREAM_WAVES"
+DEFAULT_MAX_STREAM_WAVES = 64
+MIN_MAX_STREAM_WAVES = 1
+MAX_MAX_STREAM_WAVES = 1000
 
 
 def _issue_unit_ids_for(items: Sequence[dict[str, Any]], indices: Sequence[int] | set[int]) -> set[str]:
@@ -486,21 +490,23 @@ def _issue_unit_ids_for(items: Sequence[dict[str, Any]], indices: Sequence[int] 
     return keys
 
 
+def _parse_bounded_int_env(name: str, raw: str, *, lo: int, hi: int, label: str = "decimal integer") -> int:
+    if not (raw.isascii() and raw.isdigit()):
+        raise ValueError(f"{name} must be a {label}, got {raw!r}")
+    parsed = int(raw)
+    if parsed < lo or parsed > hi:
+        raise ValueError(f"{name} must be in [{lo}, {hi}], got {parsed}")
+    return parsed
+
+
 def _resolve_hard_max_commits(effective_max: int) -> int:
     """Resolve bounded commit hard cap protecting against per-issue commit explosion."""
-    default_cap = max(effective_max * DEFAULT_HARD_MAX_COMMITS_MULTIPLIER, MIN_HARD_MAX_COMMITS)
     raw = (os.environ.get(HARD_MAX_COMMITS_ENV_VAR) or "").strip()
     if raw:
-        if not (raw.isascii() and raw.isdigit()):
-            raise ValueError(f"{HARD_MAX_COMMITS_ENV_VAR} must be a decimal integer, got {raw!r}")
-        parsed = int(raw)
-        min_allowed = effective_max if effective_max > 0 else 1
-        if parsed < min_allowed or parsed > MAX_HARD_MAX_COMMITS:
-            raise ValueError(
-                f"{HARD_MAX_COMMITS_ENV_VAR} must be in [{min_allowed}, {MAX_HARD_MAX_COMMITS}], got {parsed}"
-            )
-        return parsed
-    return default_cap
+        return _parse_bounded_int_env(
+            HARD_MAX_COMMITS_ENV_VAR, raw, lo=effective_max if effective_max > 0 else 1, hi=MAX_HARD_MAX_COMMITS,
+        )
+    return max(effective_max * DEFAULT_HARD_MAX_COMMITS_MULTIPLIER, MIN_HARD_MAX_COMMITS)
 
 
 def resolve_replay_max(verified_integrated: Sequence[dict[str, Any]], effective_max: int) -> int:
@@ -561,17 +567,15 @@ def resolve_max_stream_waves(max_waves: int | None = None, *, env_value: str | N
     if max_waves is not None:
         if isinstance(max_waves, bool) or not isinstance(max_waves, int):
             raise ValueError(f"{MAX_STREAM_WAVES_ENV_VAR} must be an integer, got {max_waves!r}")
-        parsed = max_waves
-    else:
-        text = (env_value if env_value is not None else os.environ.get(MAX_STREAM_WAVES_ENV_VAR) or "").strip()
-        if not text:
-            return DEFAULT_MAX_STREAM_WAVES
-        if not (text.isascii() and text.isdigit()):
-            raise ValueError(f"{MAX_STREAM_WAVES_ENV_VAR} must be a positive decimal integer, got {text!r}")
-        parsed = int(text)
-    if parsed < MIN_MAX_STREAM_WAVES or parsed > MAX_MAX_STREAM_WAVES:
-        raise ValueError(f"{MAX_STREAM_WAVES_ENV_VAR} must be in [{MIN_MAX_STREAM_WAVES}, {MAX_MAX_STREAM_WAVES}], got {parsed}")
-    return parsed
+        if max_waves < MIN_MAX_STREAM_WAVES or max_waves > MAX_MAX_STREAM_WAVES:
+            raise ValueError(f"{MAX_STREAM_WAVES_ENV_VAR} must be in [{MIN_MAX_STREAM_WAVES}, {MAX_MAX_STREAM_WAVES}], got {max_waves}")
+        return max_waves
+    text = (env_value if env_value is not None else os.environ.get(MAX_STREAM_WAVES_ENV_VAR) or "").strip()
+    if not text:
+        return DEFAULT_MAX_STREAM_WAVES
+    return _parse_bounded_int_env(
+        MAX_STREAM_WAVES_ENV_VAR, text, lo=MIN_MAX_STREAM_WAVES, hi=MAX_MAX_STREAM_WAVES, label="positive decimal integer",
+    )
 
 
 def stream_item_sha(item: Any) -> str:
@@ -590,22 +594,40 @@ def _ejection_dedup_key(entry: Any) -> tuple[str, int | None]:
 
 
 def extend_unique_ejections(
-    dst: list[dict[str, Any]], new_items: Sequence[dict[str, Any]], *, extra_seen: Sequence[Mapping[str, Any]] = (),
+    dst: list[dict[str, Any]],
+    new_items: Sequence[dict[str, Any]],
+    *,
+    extra_seen: Sequence[Mapping[str, Any]] = (),
 ) -> None:
-    """Append ejection entries idempotently by commit SHA (or PR number when commitless)."""
+    """Append ejection entries idempotently across SHA and commitless PR-number keys."""
     seen_shas: set[str] = set()
     seen_nums: set[int] = set()
-    for existing in (*dst, *extra_seen):
+    commitless_idx: dict[int, int] = {}
+    dst_len = len(dst)
+    for idx, existing in enumerate((*dst, *extra_seen)):
         sha, num = _ejection_dedup_key(existing)
-        (seen_shas.add(sha) if sha else seen_nums.add(num)) if (sha or num is not None) else None
-    for entry in new_items:
-        sha, num = _ejection_dedup_key(entry)
-        if (sha and sha in seen_shas) or (not sha and num is not None and num in seen_nums):
-            continue
         if sha:
             seen_shas.add(sha)
-        elif num is not None:
+        elif num is not None and idx < dst_len:
+            commitless_idx.setdefault(num, idx)
+        if num is not None:
             seen_nums.add(num)
+    for entry in new_items:
+        sha, num = _ejection_dedup_key(entry)
+        if sha:
+            if sha in seen_shas:
+                continue
+            seen_shas.add(sha)
+            if num is not None:
+                seen_nums.add(num)
+                if num in commitless_idx:
+                    dst[commitless_idx.pop(num)] = entry
+                    continue
+        elif num is not None:
+            if num in seen_nums:
+                continue
+            seen_nums.add(num)
+            commitless_idx[num] = len(dst)
         dst.append(entry)
 
 

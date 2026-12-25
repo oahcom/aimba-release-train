@@ -890,6 +890,29 @@ class TestIssue477PlanZRegressions(unittest.TestCase):
         self.assertEqual(len(dst), 3)
         self.assertEqual([e["number"] for e in dst], [4741, 4836, 9001])
 
+        # Mixed-key dedup: commitless -> SHA upgrades in place; SHA -> commitless skips;
+        # distinct SHAs for the same PR (multi-commit PR) remain preserved.
+        mixed: List[Dict[str, Any]] = [{"number": 9101, "reason": "commitless"}]
+        extend_unique_ejections(
+            mixed,
+            [
+                {"number": 9101, "commit": "e" * 40, "reason": "with-sha"},
+                {"number": 9101, "commit": "E" * 40, "reason": "dup-sha-case"},
+                {"number": 9101, "reason": "dup-commitless-after-sha"},
+                {"number": 9101, "commit": "f" * 40, "reason": "second-commit-same-pr"},
+                {"number": 9102, "commit": "1" * 40, "reason": "sha-first"},
+                {"number": 9102, "reason": "commitless-after-sha"},
+                {"number": 9103, "reason": "commitless-in-batch"},
+                {"number": 9103, "commit": "2" * 40, "reason": "sha-upgrades-in-batch"},
+                {"number": 4781, "reason": "commitless-blocked-by-extra-seen-sha"},
+            ],
+            extra_seen=extra,
+        )
+        self.assertEqual(
+            [(e["number"], e.get("commit")) for e in mixed],
+            [(9101, "e" * 40), (9101, "f" * 40), (9102, "1" * 40), (9103, "2" * 40)],
+        )
+
         pool: List[Any] = [{"commit": {"sha": "a" * 40}, "reason": "x"}]
         extend_unique_blocking_pool(
             pool,

@@ -23,22 +23,13 @@ try:
         prepare_staging_attested_batch, resolve_replay_max, resolve_staging_integration_ref,
         rollback_unpaired_replayed_commits, split_blocked_attestor_ledger, split_structural_skips, truncate_prepared_batch,
     )
-except ImportError:  # pragma: no cover
-    from _release_train_attested_replay import (  # type: ignore[no-redef]
-        _can_bridge_already_replayed_commits, _invoke_run_audit_with_tail, build_tail_supersedes_provider,
-        filter_remaining_isolated, log_staging_batch_summary as _log_staging_batch_summary,
-        prepare_staging_attested_batch, resolve_replay_max, resolve_staging_integration_ref,
-        rollback_unpaired_replayed_commits, split_blocked_attestor_ledger, split_structural_skips, truncate_prepared_batch,
-    )
-
-try:
     from scripts.ci._release_train_integrated_conflict_guard import invoke_eject_replay_failures
     from scripts.ci._release_train_batch_floor import (
         count_net_effective_issues, eval_isolation_scan_start, extend_unique_ejections,
     )
     from scripts.ci._release_train_integration_sync import (
-        _build_replayed_candidate_prs, _extract_rollup_checks, _pull_next_stream_wave,
-        _record_stream_unverified, _replay_stream_wave, _resolve_partial_batch_convergence_ref,
+        _build_replayed_candidate_prs, _pull_next_stream_wave,
+        _record_stream_unverified, _resolve_partial_batch_convergence_ref,
         _stream_item_sha, _stream_top_up_waves, bind_staging_init_kwargs,
         merge_replay_cap_deferred,
     )
@@ -47,14 +38,21 @@ try:
         _compute_verbatim_patch_id,
         _find_tree_equivalent_squash_prefix_shas,
     )
+    from scripts.ci._release_train_issue_bundle import collect_expected_atomic_units
 except ImportError:  # pragma: no cover
+    from _release_train_attested_replay import (  # type: ignore[no-redef]
+        _can_bridge_already_replayed_commits, _invoke_run_audit_with_tail, build_tail_supersedes_provider,
+        filter_remaining_isolated, log_staging_batch_summary as _log_staging_batch_summary,
+        prepare_staging_attested_batch, resolve_replay_max, resolve_staging_integration_ref,
+        rollback_unpaired_replayed_commits, split_blocked_attestor_ledger, split_structural_skips, truncate_prepared_batch,
+    )
     from _release_train_integrated_conflict_guard import invoke_eject_replay_failures  # type: ignore[no-redef]
     from _release_train_batch_floor import (  # type: ignore[no-redef]
         count_net_effective_issues, eval_isolation_scan_start, extend_unique_ejections,
     )
     from _release_train_integration_sync import (  # type: ignore[no-redef]
-        _build_replayed_candidate_prs, _extract_rollup_checks, _pull_next_stream_wave,
-        _record_stream_unverified, _replay_stream_wave, _resolve_partial_batch_convergence_ref,
+        _build_replayed_candidate_prs, _pull_next_stream_wave,
+        _record_stream_unverified, _resolve_partial_batch_convergence_ref,
         _stream_item_sha, _stream_top_up_waves, bind_staging_init_kwargs,
         merge_replay_cap_deferred,
     )
@@ -63,9 +61,6 @@ except ImportError:  # pragma: no cover
         _compute_verbatim_patch_id,
         _find_tree_equivalent_squash_prefix_shas,
     )
-try:
-    from scripts.ci._release_train_issue_bundle import collect_expected_atomic_units
-except ImportError:  # pragma: no cover
     from _release_train_issue_bundle import collect_expected_atomic_units  # type: ignore[no-redef]
 
 from release_train_common import IntegrationLookupCache, extract_pr_comment_bodies
