@@ -55,7 +55,7 @@ try:
     from scripts.ci._release_train_integrated_conflict_guard import invoke_eject_replay_failures
     from scripts.ci._release_train_batch_floor import (
         build_top_up_rollback_kwargs, compute_top_up_slot_budget, count_net_effective_issues,
-        eval_isolation_scan_start, resolve_quota_hard_cap, should_run_post_replay_top_up,
+        eval_isolation_scan_start, eval_surviving_quota, resolve_quota_hard_cap, should_run_post_replay_top_up,
     )
     from scripts.ci._release_train_integration_sync import _build_replayed_candidate_prs, _extract_rollup_checks, _resolve_partial_batch_convergence_ref, _update_top_up_batch_state, bind_staging_init_kwargs, merge_replay_cap_deferred, refill_cap_deferred_window
     from scripts.ci._release_train_git_probes import run_replay_git
@@ -64,7 +64,7 @@ except ImportError:  # pragma: no cover
     from _release_train_integrated_conflict_guard import invoke_eject_replay_failures  # type: ignore[no-redef]
     from _release_train_batch_floor import (  # type: ignore[no-redef]
         build_top_up_rollback_kwargs, compute_top_up_slot_budget, count_net_effective_issues,
-        eval_isolation_scan_start, resolve_quota_hard_cap, should_run_post_replay_top_up,
+        eval_isolation_scan_start, eval_surviving_quota, resolve_quota_hard_cap, should_run_post_replay_top_up,
     )
     from _release_train_integration_sync import _build_replayed_candidate_prs, _extract_rollup_checks, _resolve_partial_batch_convergence_ref, _update_top_up_batch_state, bind_staging_init_kwargs, merge_replay_cap_deferred, refill_cap_deferred_window  # type: ignore[no-redef]
     from _release_train_git_probes import run_replay_git  # type: ignore[no-redef]
@@ -503,26 +503,20 @@ def _audit_with_isolation_slot_budget(
     batch_state: Optional[Dict[str, Any]],
     run_audit_fn: Callable[[Sequence[str]], Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
     integration_ref: Optional[str] = None,
+    repo_name: str = "",
 ) -> Tuple[List[str], bool, Optional[str], List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Extend prefix scan past isolated unverified commits so head-of-line bad commits never starve max_commits."""
     commit_shas, partial_batch, cut_sha = _slice_and_verify_batch_prefix(
-        gh, tmpdir, main_sha, raw_commit_shas, already_replayed_shas,
-        effective_max=effective_max, bridge_expanded=bridge_expanded,
-        get_subject=get_subject, get_pr_meta=get_pr_meta,
-        resolve_pr_num=resolve_pr_num, is_bridge=is_bridge, batch_state=batch_state,
-        integration_ref=integration_ref,
+        gh, tmpdir, main_sha, raw_commit_shas, already_replayed_shas, effective_max=effective_max, bridge_expanded=bridge_expanded,
+        get_subject=get_subject, get_pr_meta=get_pr_meta, resolve_pr_num=resolve_pr_num, is_bridge=is_bridge, batch_state=batch_state, integration_ref=integration_ref,
     )
     pending = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
-    # Structural skips (zero-diff bridge parents) are excluded from the audited commit list; the
-    # tail/top-up scan must walk the same auditable sequence or the index arithmetic drifts.
     pending_auditable = [sha for sha in pending if not is_bridge(sha)]
     structural_pending = [sha for sha in pending if is_bridge(sha)]
-    verified, unverified = _invoke_run_audit_with_tail(
-        run_audit_fn, commit_shas, pending_auditable[len(commit_shas):] if partial_batch else (),
-    )
+    verified, unverified = _invoke_run_audit_with_tail(run_audit_fn, commit_shas, pending_auditable[len(commit_shas):] if partial_batch else ())
     verified_quota, hard_cap, do_scan = eval_isolation_scan_start(
-        verified, unverified, commit_shas,
-        partial_batch=partial_batch, effective_max=effective_max, isolate_unverified=isolate_unverified,
+        verified, unverified, commit_shas, partial_batch=partial_batch, effective_max=effective_max,
+        isolate_unverified=isolate_unverified, repo_name=repo_name, get_pr_meta=get_pr_meta,
     )
     if do_scan:
         cursor = len(commit_shas)
@@ -531,18 +525,17 @@ def _audit_with_isolation_slot_budget(
         parsed_cap = int(raw_scan_cap) if re.fullmatch(r"[0-9]+", raw_scan_cap) and int(raw_scan_cap) > 0 else default_scan_cap
         scan_cap = max(effective_max, min(5000, parsed_cap))
         max_scan = min(len(pending_auditable), scan_cap)
-        while cursor < max_scan and verified_quota < effective_max and len(verified) < hard_cap:
-            need = min(effective_max - verified_quota, hard_cap - len(verified))
+        surv_count = eval_surviving_quota(verified, unverified, repo_name=repo_name, get_pr_meta=get_pr_meta)[1]
+        while cursor < max_scan and verified_quota < effective_max and surv_count < hard_cap:
+            need = min(effective_max - verified_quota, hard_cap - surv_count)
             next_end = min(max_scan, cursor + need)
             expanded = pending_auditable[:next_end]
             if len(expanded) <= cursor:
                 break
             commit_shas = list(expanded)
-            verified, unverified = _invoke_run_audit_with_tail(
-                run_audit_fn, commit_shas, pending_auditable[len(commit_shas):],
-            )
+            verified, unverified = _invoke_run_audit_with_tail(run_audit_fn, commit_shas, pending_auditable[len(commit_shas):])
             cursor = len(commit_shas)
-            verified_quota = count_net_effective_issues(verified)
+            verified_quota, surv_count = eval_surviving_quota(verified, unverified, repo_name=repo_name, get_pr_meta=get_pr_meta)
             if not isolate_unverified and not all(isinstance(u, dict) and (u.get("structural_skip") or u.get("blocked_attestor")) for u in unverified):
                 break
 
@@ -646,6 +639,17 @@ def _record_top_up_unverified(
     return True
 
 
+def _split_unmatched_attested(
+    replayed: Sequence[Any], more_verified: Sequence[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    known_prs = {int(it["pr_number"]) for it in (*replayed, *more_verified) if isinstance(it, dict) and is_positive_int(it.get("pr_number"))}
+    ready, unmatched = [], []
+    for it in more_verified:
+        att = it.get("attested_by_pr") if isinstance(it, dict) else None
+        (unmatched if (is_positive_int(att) and int(att) not in known_prs) else ready).append(it)
+    return ready, unmatched
+
+
 def _top_up_replayed_slots(
     gh: Any,
     tmpdir: str,
@@ -718,18 +722,10 @@ def _top_up_replayed_slots(
             run_audit_fn, chunk, pending[cursor:],
         )
         if more_verified:
-            known_prs = {
-                int(it["pr_number"])
-                for it in (*replayed, *more_verified)
-                if isinstance(it, dict) and is_positive_int(it.get("pr_number"))
-            }
-            if any(
-                is_positive_int(it.get("attested_by_pr")) and int(it["attested_by_pr"]) not in known_prs
-                for it in more_verified
-                if isinstance(it, dict)
-            ):
-                cursor -= len(raw_chunk)
-                break
+            more_verified, unmatched_att = _split_unmatched_attested(replayed, more_verified)
+            if unmatched_att:
+                blocking_pool.extend(unmatched_att)
+                deferred_any = True
             pool_shas = {str((it.get("commit") or {}).get("sha") or "").strip().lower() for it in blocking_pool if isinstance(it, Mapping)}
             prior_ej = normalize_prior_ejection_nodes((*replay_ejections, *(ejected or ())), resolve_pr_num, exclude_shas=pool_shas)
             kept_more, deferred_more = partition_top_up_atomic_units(
@@ -750,19 +746,16 @@ def _top_up_replayed_slots(
         if _more_blocked_attestors:
             blocking_pool.extend(_more_blocked_attestors)
         more_unverified, _more_structural_skips = split_structural_skips(more_unverified)
-        if _record_top_up_unverified(
-            more_unverified,
-            isolate_unverified=isolate_unverified,
-            replay_ejections=replay_ejections,
-            ejected=ejected,
-        ):
+        if _record_top_up_unverified(more_unverified, isolate_unverified=isolate_unverified, replay_ejections=replay_ejections, ejected=ejected):
             isolated_any = True
         if more_verified:
             chunk_landed: set[str] = set()
+            ik = init_kwargs or {}
             more_replayed, more_ejected = replay_verified_commits(
                 more_verified, run_git, convergence_ref=convergence_ref,
                 max_replayed=min(max(need, len(more_verified)), rem_commits),
                 landed_shas_out=chunk_landed,
+                external_later_items_fn=ik.get("external_later_items_fn"), commit_order=ik.get("commit_order"),
             )
             if landed_shas is not None:
                 landed_shas.update(chunk_landed)
@@ -897,7 +890,11 @@ def _initialize_and_top_up_staging_branch(
     }
     expected_units = collect_expected_atomic_units(verified_integrated)
     landed_shas: set[str] = set()
-    effective_convergence_ref, aligned_cut_ref = _resolve_partial_batch_convergence_ref(run_git, integration_ref, partial_batch=partial_batch, cut_sha=None if cap_deferred else (cut_sha or (commit_shas[-1] if commit_shas else None)))
+    effective_convergence_ref, aligned_cut_ref = _resolve_partial_batch_convergence_ref(
+        run_git, integration_ref, partial_batch=partial_batch,
+        cut_sha=None if cap_deferred else (cut_sha or (commit_shas[-1] if commit_shas else None)),
+        verified_items=verified_integrated, prefix_shas=commit_shas or (),
+    )
     tail_supersedes_provider = build_tail_supersedes_provider(
         raw_commit_shas, already_replayed_shas, verified_integrated, run_audit_fn,
         cap_deferred_items=cap_deferred_items, tail_scan_state=tail_scan_state,

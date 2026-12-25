@@ -735,9 +735,7 @@ def clear_replay_transient_state(
 
 
 def partition_convergence_conflicts(
-    replayed: Sequence[Dict[str, Any]],
-    conflict_set: set[str],
-    run_git: Callable[[Sequence[str]], Any],
+    replayed: Sequence[Dict[str, Any]], conflict_set: set[str], run_git: Callable[[Sequence[str]], Any],
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Partition replayed commits against incremental conflict paths (Fail-Closed)."""
     conflicting_items: List[Dict[str, Any]] = []
@@ -745,10 +743,14 @@ def partition_convergence_conflicts(
     for item in replayed:
         sha = _item_commit_sha(item)
         item_conflicts = _changed_files_for_commit(sha, run_git) & conflict_set if conflict_set else set()
-        if not conflict_set or item_conflicts:
-            conflicting_items.append(item)
-        else:
-            keep_items.append(item)
+        (conflicting_items if (not conflict_set or item_conflicts) else keep_items).append(item)
+    hit_groups = {(str(it.get("replayed_sha") or "").lower(), bool(it.get("combined_empty_cancel"))) for it in conflicting_items if it.get("combined_bundle_replay") and it.get("replayed_sha")}
+    if hit_groups:
+        moved = [it for it in keep_items if it.get("combined_bundle_replay") and (str(it.get("replayed_sha") or "").lower(), bool(it.get("combined_empty_cancel"))) in hit_groups]
+        if moved:
+            moved_ids = {id(it) for it in moved}
+            conflicting_items.extend(moved)
+            keep_items = [it for it in keep_items if id(it) not in moved_ids]
     if not conflicting_items:
         conflicting_items, keep_items = list(replayed), []
     return conflicting_items, keep_items

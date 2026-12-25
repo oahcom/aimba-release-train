@@ -101,19 +101,17 @@ def initialize_staging_branch(
 
 
 def _resolve_partial_batch_convergence_ref(
-    run_git: Callable[[Sequence[str]], Any],
-    integration_ref: str,
-    *,
-    partial_batch: bool,
-    cut_sha: Optional[str],
+    run_git: Callable[[Sequence[str]], Any], integration_ref: str, *,
+    partial_batch: bool, cut_sha: Optional[str],
+    verified_items: Sequence[Mapping[str, Any]] = (), prefix_shas: Sequence[str] = (),
 ) -> Tuple[str, Optional[str]]:
-    """Align partial-batch convergence_ref to cut_sha (Fail-Closed on non-partial/invalid/non-ancestor)."""
+    """Align partial-batch convergence_ref to cut_sha (Fail-Closed on tail-pulled/invalid/non-ancestor)."""
     norm_cut = str(cut_sha or "").strip().lower()
-    if (
-        not partial_batch
-        or not re.fullmatch(r"[0-9a-f]{40}", norm_cut)
-        or getattr(run_git(["merge-base", "--is-ancestor", norm_cut, integration_ref]), "returncode", 1) != 0
-    ):
+    if prefix_shas and verified_items:
+        pfx = {str(s or "").strip().lower() for s in prefix_shas if str(s or "").strip()}
+        if any(str(((it.get("commit") or {}).get("sha") if isinstance(it.get("commit"), Mapping) else it.get("sha")) or "").strip().lower() not in pfx for it in verified_items if isinstance(it, Mapping)):
+            return integration_ref, None
+    if not partial_batch or not re.fullmatch(r"[0-9a-f]{40}", norm_cut) or getattr(run_git(["merge-base", "--is-ancestor", norm_cut, integration_ref]), "returncode", 1) != 0:
         return integration_ref, None
     return norm_cut, norm_cut
 

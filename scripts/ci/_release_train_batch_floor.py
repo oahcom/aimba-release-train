@@ -476,15 +476,28 @@ def resolve_quota_hard_cap(effective_max: int) -> int:
     return _resolve_hard_max_commits(effective_max) if effective_max > 0 else 0
 
 
+def eval_surviving_quota(
+    verified: Sequence[Mapping[str, Any]], unverified: Sequence[Any], *, repo_name: str = "", get_pr_meta: Any = None,
+) -> tuple[int, int]:
+    surv: Sequence[Mapping[str, Any]] = verified
+    if repo_name and verified and unverified:
+        from _release_train_issue_bundle import build_unified_atomic_units
+
+        surv, _ = build_unified_atomic_units(verified, unverified, repo_name, get_pr_meta=get_pr_meta)
+    return count_net_effective_issues(surv), len(surv)
+
+
 def eval_isolation_scan_start(
     verified: Sequence[Mapping[str, Any]], unverified: Sequence[Any], commit_shas: Sequence[str], *,
     partial_batch: bool, effective_max: int, isolate_unverified: bool,
+    repo_name: str = "", get_pr_meta: Any = None,
 ) -> tuple[int, int, bool]:
-    verified_quota, hard_cap = count_net_effective_issues(verified), resolve_quota_hard_cap(effective_max)
+    verified_quota, surv_count = eval_surviving_quota(verified, unverified, repo_name=repo_name, get_pr_meta=get_pr_meta)
+    hard_cap = resolve_quota_hard_cap(effective_max)
     skipped_in_audit = len(verified) + len(unverified) < len(commit_shas)
     only_excluded = bool(unverified) and all(isinstance(u, dict) and (u.get("structural_skip") or u.get("blocked_attestor")) for u in unverified)
     do_scan = (
-        partial_batch and effective_max > 0 and verified_quota < effective_max and len(verified) < hard_cap
+        partial_batch and effective_max > 0 and verified_quota < effective_max and surv_count < hard_cap
         and (not unverified or isolate_unverified or only_excluded or skipped_in_audit)
     )
     return verified_quota, hard_cap, do_scan

@@ -686,32 +686,27 @@ def _isolate_convergence_conflicts(
     conflicting_lower = {_item_commit_sha(item).lower() for item in conflicting_items}
     clear_replay_transient_state(landed_shas, supersedes_credit)
     surviving: List[Dict[str, Any]] = []
-    later_by_sha: Dict[str, Sequence[Mapping[str, Any]]] = {
-        _item_commit_sha(v): verified[i + 1 :] for i, v in enumerate(verified) if _item_commit_sha(v)
-    }
     # Pass 2 runs keep_items and retry_items in the original verified order. Ancestors only contain
     # commits that actually survived (or were skipped_empty) in this pass, so a retry whose parent
     # was isolated as conflicting/failed cannot borrow a stale Pass 1 SHA and bypass the guard.
     replay_ancestors: set[str] = set()
-    skipped_empty_keep = {
-        sha for v in verified
-        if (sha := _item_commit_sha(v)) and sha.lower() in prev_landed and sha.lower() not in conflicting_lower
-    }
+    skipped_empty_keep = {sha for v in verified if (sha := _item_commit_sha(v)) and sha.lower() in prev_landed and sha.lower() not in conflicting_lower}
     pass2_shas = {_item_commit_sha(item) for item in keep_items} | skipped_empty_keep
+    pass2_items = [item for item in verified if _item_commit_sha(item) in pass2_shas]
+    pass2_folded: set[str] = set()
     try:
-        for item in verified:
+        for idx, item in enumerate(pass2_items):
             if max_replayed > 0 and len(surviving) >= max_replayed:
                 break
-            sha = _item_commit_sha(item)
-            if sha not in pass2_shas:
+            if _item_commit_sha(item).lower() in pass2_folded:
                 continue
-            _replay_commit_into(
-                item, run_git, surviving, ejected_entries,
-                later_items=later_by_sha.get(sha, ()),
-                convergence_ref=convergence_ref,
+            _replay_step_with_combine(
+                item, pass2_items, idx, run_git, surviving, ejected_entries,
+                convergence_ref=convergence_ref, supersedes_credit=supersedes_credit,
+                landed_shas=landed_shas, folded_bundle_shas=pass2_folded,
+                external_later_items_fn=None, pulled_superseders=[],
+                base_conflict_set=base_conflict_set, reconcile_merge_back=True,
                 replayed_ancestors=replay_ancestors,
-                supersedes_credit=supersedes_credit,
-                landed_shas=landed_shas, base_conflict_set=base_conflict_set, reconcile_merge_back=True,
             )
         if surviving:
             still_conflict, still_files = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
@@ -721,8 +716,7 @@ def _isolate_convergence_conflicts(
                 return None
             still_new = [f for f in still_files if f not in base_conflict_set]
             if still_conflict and (bool(still_new) if base_had_conflict else True):
-                reset_proc = run_git(["reset", "--hard", base_head])
-                if getattr(reset_proc, "returncode", 1) != 0:
+                if getattr(run_git(["reset", "--hard", base_head]), "returncode", 1) != 0:
                     return None
                 clear_replay_transient_state(landed_shas, supersedes_credit)
                 conflicting_items.extend(surviving)
@@ -735,14 +729,8 @@ def _isolate_convergence_conflicts(
         raise
     ejected[:] = ejected_entries
     for item in conflicting_items:
-        ejection = {
-            "number": item.get("pr_number"),
-            "commit": _item_commit_sha(item),
-            "reason": f"merge_back_conflict_with_release_branch{detail}",
-            "transient": True,
-        }
-        attested_by_pr = item.get("attested_by_pr")
-        if is_positive_int(attested_by_pr):
+        ejection: Dict[str, Any] = {"number": item.get("pr_number"), "commit": _item_commit_sha(item), "reason": f"merge_back_conflict_with_release_branch{detail}", "transient": True}
+        if is_positive_int(attested_by_pr := item.get("attested_by_pr")):
             ejection["attested_by_pr"] = attested_by_pr
         ejected.append(ejection)
     return surviving
@@ -753,6 +741,7 @@ def _replay_step_with_combine(
     *, convergence_ref: Optional[str], supersedes_credit: Dict[str, Any], landed_shas: set[str],
     folded_bundle_shas: set[str], external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]],
     pulled_superseders: List[Mapping[str, Any]], base_conflict_set: set[str], reconcile_merge_back: bool,
+    replayed_ancestors: Optional[set[str]] = None,
 ) -> None:
     if try_upfront_combine_with_commit_replay(
         item, items_to_replay, idx, run_git, replayed, ejected, landed_shas, folded_bundle_shas,
@@ -762,7 +751,8 @@ def _replay_step_with_combine(
         return
     _replay_commit_into(
         item, run_git, replayed, ejected, later_items=items_to_replay[idx + 1 :],
-        convergence_ref=convergence_ref, supersedes_credit=supersedes_credit, landed_shas=landed_shas,
+        convergence_ref=convergence_ref, replayed_ancestors=replayed_ancestors,
+        supersedes_credit=supersedes_credit, landed_shas=landed_shas,
         external_later_items_fn=external_later_items_fn, pulled_superseder_out=pulled_superseders,
         base_conflict_set=base_conflict_set, reconcile_merge_back=reconcile_merge_back,
     )

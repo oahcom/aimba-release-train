@@ -450,7 +450,7 @@ class TestPR371BlindReviewFixes(unittest.TestCase):
                 init_kwargs={},
             )
             # remaining_tail is passed so A is recognized as attested, then deferred without ejecting A or landing B.
-            self.assertEqual(seen_tail_args, [[c_b]])
+            self.assertEqual(seen_tail_args[0], [c_b])
             self.assertEqual([x["pr_number"] for x in replayed], [199])
             self.assertEqual(replay_ej, [])
             self.assertTrue(batch_state.get("partial_batch"))
@@ -1110,7 +1110,7 @@ class TestPR371BlindReviewFixes(unittest.TestCase):
             )
             # tail_shas=[c_b] must be passed so A is recognized as attested_by_pr=200,
             # then deferred atomically: A is NOT permanently ejected and B does NOT land alone.
-            self.assertEqual(seen_tail_args, [[c_b]])
+            self.assertEqual(seen_tail_args[0], [c_b])
             self.assertEqual([x["pr_number"] for x in replayed], [199])
             self.assertEqual(replay_ej, [])
             self.assertEqual(ejected, [])

@@ -692,8 +692,8 @@ def partition_top_up_atomic_units(
     from _release_train_batch_floor import bill_unit_issue_quota
 
     target_repo = str(repo_name or "").strip()
-    if not (more_verified and target_repo):
-        return [dict(it) for it in more_verified], []
+    if not more_verified:
+        return [], []
     surviving, poisoned = build_unified_atomic_units(
         more_verified, more_unverified, target_repo, get_pr_meta=get_pr_meta,
     )
@@ -714,8 +714,9 @@ def partition_top_up_atomic_units(
     seen_issues: set[str] = set(seen_issue_ids or ())
     for uid in units_order:
         u_items = units_map[uid]
-        tail_hits, blocked_tail = find_tail_same_issue_shas(
-            u_items, tail_shas, resolve_pr_num, get_pr_meta, target_repo,
+        tail_hits, blocked_tail = (
+            find_tail_same_issue_shas(u_items, tail_shas, resolve_pr_num, get_pr_meta, target_repo)
+            if target_repo else ([], False)
         )
         if tail_hits or blocked_tail or (rem_commits is not None and len(u_items) > rem_commits):
             deferred.extend(u_items)

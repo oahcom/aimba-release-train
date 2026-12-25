@@ -518,7 +518,7 @@ def audit_and_replay_integration_branch(
         isolate_unverified=isolate_unverified,
         get_subject=get_subject, get_pr_meta=get_pr_meta,
         resolve_pr_num=resolve_pr_num, is_bridge=is_bridge, batch_state=batch_state,
-        run_audit_fn=run_audit, integration_ref=integration_ref,
+        run_audit_fn=run_audit, integration_ref=integration_ref, repo_name=repo,
     )
     if tail_blocked_attestor_ledger and batch_state is not None:
         batch_state["tail_blocked_attestor_ledger"] = list(tail_blocked_attestor_ledger)
