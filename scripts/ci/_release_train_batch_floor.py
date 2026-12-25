@@ -589,7 +589,7 @@ def stream_item_sha(item: Any) -> str:
 def _ejection_dedup_key(entry: Any) -> tuple[str, int | None]:
     if not isinstance(entry, Mapping):
         return "", None
-    raw_num = entry.get("number")
+    raw_num = entry.get("number") if entry.get("number") is not None else entry.get("pr_number")
     return stream_item_sha(entry).lower(), (int(raw_num) if is_positive_int(raw_num) else None)
 
 

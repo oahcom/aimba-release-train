@@ -913,6 +913,38 @@ class TestIssue477PlanZRegressions(unittest.TestCase):
             [(9101, "e" * 40), (9101, "f" * 40), (9102, "1" * 40), (9103, "2" * 40)],
         )
 
+        # Mixed-key dedup with "pr_number" (e.g. combine_with_commit_missing_target) and bool rejection.
+        pr_key_mixed: List[Dict[str, Any]] = [
+            {"pr_number": 3997, "reason": "commitless-pr-number"},
+            {"number": 3998, "commit": "4" * 40, "reason": "sha-with-number"},
+            {"pr_number": 1, "reason": "real-pr-1"},
+        ]
+        extend_unique_ejections(
+            pr_key_mixed,
+            [
+                {"pr_number": 3997, "commit": "3" * 40, "reason": "pr-number-sha-upgrade"},
+                {"number": 3997, "commit": "3" * 40, "reason": "dup-same-sha-number-key"},
+                {"number": 3997, "reason": "commitless-number-after-pr-number-sha"},
+                {"pr_number": 3997, "reason": "commitless-pr-number-after-sha"},
+                {"pr_number": 3998, "reason": "commitless-pr-number-after-number-sha"},
+                {"pr_number": 3999, "reason": "commitless-pr-number-in-batch"},
+                {"number": 3999, "commit": "5" * 40, "reason": "number-sha-upgrades-pr-number"},
+                {"pr_number": True, "reason": "bool-pr-number-not-pr-1"},
+                {"number": True, "reason": "bool-number-not-pr-1"},
+            ],
+        )
+        self.assertEqual(
+            [(e.get("number") if e.get("number") is not None else e.get("pr_number"), e.get("commit")) for e in pr_key_mixed],
+            [
+                (3997, "3" * 40),
+                (3998, "4" * 40),
+                (1, None),
+                (3999, "5" * 40),
+                (True, None),
+                (True, None),
+            ],
+        )
+
         pool: List[Any] = [{"commit": {"sha": "a" * 40}, "reason": "x"}]
         extend_unique_blocking_pool(
             pool,
