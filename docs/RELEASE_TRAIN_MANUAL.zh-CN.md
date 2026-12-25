@@ -76,13 +76,13 @@
   - `release_train.ensure_branch_locks` → `release_train_locking._ensure_branch_locks_impl` 联合 `release_train_github.GitHubCLI.get_branch_protection` 检查 `repo-profiles/*.json` 中的 `watchdog_enabled` 与 `lock_main`：若 `watchdog_enabled` 为 `false` 则 Fail-Closed 拒绝执行；启用时自动确保 `main` 处于锁定与受保护状态，并受 `recover_phase2_checkpoint` 约束，避免在合法 Phase 2 事务窗口内误锁。
 
 ### 3.3 批量晋升与冲突自愈全流水线（Phase 0 → Staging 重放 → 终审 → 二分隔离 → Phase 2 快进）
-- **核心模块**：`scripts/ci/release_train.py`、`scripts/ci/release_train_stages.py`、`scripts/ci/release_train_selection.py`、`scripts/ci/release_train_selection_replay.py`、`scripts/ci/_release_train_batch_floor.py`、`scripts/ci/_release_train_attested_replay.py`、`scripts/ci/_release_train_integration_sync.py`、`scripts/ci/_release_train_issue_bundle.py`、`scripts/ci/release_train_issue_binding.py`、`scripts/ci/_release_train_integrated_conflict_guard.py`、`scripts/ci/release_train_convergence.py`、`scripts/ci/release_train_convergence_runner.py`、`scripts/ci/release_train_promotion_isolation.py`、`scripts/ci/release_train_promotion_split.py`、`scripts/ci/release_train_phase2.py`、`scripts/ci/release_train_issue_close.py`、`scripts/ci/release_train_issue_bounce_back.py`。
+- **核心模块**：`scripts/ci/release_train.py`、`scripts/ci/release_train_stages.py`、`scripts/ci/release_train_selection.py`、`scripts/ci/release_train_selection_replay.py`、`scripts/ci/_release_train_batch_floor.py`、`scripts/ci/_release_train_attested_replay.py`、`scripts/ci/_release_train_integration_sync.py`、`scripts/ci/_release_train_combine_commit.py`、`scripts/ci/_release_train_conflict_reconciliation.py`、`scripts/ci/_release_train_issue_bundle.py`、`scripts/ci/release_train_issue_binding.py`、`scripts/ci/_release_train_integrated_conflict_guard.py`、`scripts/ci/release_train_convergence.py`、`scripts/ci/release_train_convergence_runner.py`、`scripts/ci/release_train_promotion_isolation.py`、`scripts/ci/release_train_promotion_split.py`、`scripts/ci/release_train_phase2.py`、`scripts/ci/release_train_issue_close.py`、`scripts/ci/release_train_issue_bounce_back.py`。
 - **端到端数据流**：
   1. **Phase 0 预检与未验签隔离**：`release_train.run_release_train` 经 `release_train_stages.stage_preflight_and_branch` 与 `prepare_staging_workspace` 建好隔离 staging 工作区；`release_train_selection.audit_and_replay_integration_branch` 联合 `release_train_selection_replay._audit_with_isolation_slot_budget` 审计当日 `release/*` 相对 `main` 的提交。开启 `AIMBA_ISOLATE_UNVERIFIED_INTEGRATED=1` 时，未通过验签的已合入提交会被隔离跳过而不阻塞后续有效提交。
   2. **Issue / 原子组绑定与物理硬上限**：`release_train_issue_binding.extract_linked_issue_numbers` 从 PR 元数据、标题与正文提取关联 Issue（排除 PR 自引用），`_release_train_issue_bundle.build_unified_atomic_units` 将同 Issue 提交及“老提交 + 补验签补丁”归并为原子组；`_release_train_attested_replay.prepare_staging_attested_batch` 按有效 Issue/原子组名额截断批次，并用 `AIMBA_HARD_MAX_COMMITS_PER_BATCH` 兜底物理提交条数上限。
-  3. **凑批门槛、尾批排空与 `cap_deferred` 多轮补窗重放**：
-     - `_release_train_batch_floor.py`（`count_net_effective_issues`、`bill_unit_issue_quota`、`resolve_min_commits`、`resolve_tail_drain_seconds`）依据 `AIMBA_MIN_ISSUES_PER_BATCH` 与 `AIMBA_BATCH_TAIL_DRAIN_SECONDS` 判断是否达到发车门槛；未达门槛且未超尾批排空窗口则输出 `batch_floor_decision` 并返回 `batch_underfilled_waiting`。
-     - 首轮重放若因冲突或已在 `main` 落地产生空缺，`_release_train_integration_sync.refill_cap_deferred_window` 在 `AIMBA_MAX_CAP_DEFERRED_REFILL_ROUNDS`（默认 `8`，上限 `64`）轮次内从 `cap_deferred` 截留池按序补窗重放，严格保持 5 路划分守恒与原子组同生共死回滚。
+  3. **凑批门槛、尾批排空与 Plan Z 统一流式补位波次引擎**：
+     - `_release_train_batch_floor.py`（`count_net_effective_issues`、`bill_unit_issue_quota`、`resolve_min_commits`、`resolve_tail_drain_seconds`、`_check_bypass`）依据 `AIMBA_MIN_ISSUES_PER_BATCH` 与 `AIMBA_BATCH_TAIL_DRAIN_SECONDS` 判断是否达到发车门槛；未达门槛且未满足旁路条件（如当日分支尚有开放 PR 导致 `open_pr_count_on_today_branch != 0` 抑制 `exhausted_with_blockers` 与 `tail_drain`）时输出 `batch_floor_decision` 并返回 `batch_underfilled_waiting`。
+     - 首轮重放若因冲突或已在 `main` 落地产生空缺，Plan Z 统一流式补位波次引擎 `_release_train_integration_sync._stream_top_up_waves` 会依次消费 `carry_over` 与剩余 `pending` 候选直至填满配额或耗尽队列，并由共享重放通道 `_release_train_combine_commit._run_replay_pass`（经 `release_train_git_utils._run_replay_pass` 统一承接 Pass 1 与收敛隔离 Pass 2）保持 `Aimba-Combine-With-Commit` 归并/折叠语义一致；增量收敛冲突按 `_release_train_conflict_reconciliation.partition_convergence_conflicts` 做合并原子组闭包切分（Fail-Closed）。
      - 当批次前缀存在非连续截断时，`_resolve_partial_batch_convergence_ref` 自动执行反向合并预检（退回整条 `release/*` 分支检查作为 Fail-Closed 安全底线）。
   4. **冲突升级计数器与 AI 自动解冲突收敛**：
      - 同一已合入提交反复重放冲突时，`_release_train_integrated_conflict_guard.invoke_eject_replay_failures` 在 `integrated_conflict_replay_state.json` 中累计冲突指纹计数；达到 `AIMBA_INTEGRATED_CONFLICT_ESCALATION_THRESHOLD`（默认 `2`，合法范围 `[1, 20]`）即触发升级处置。
@@ -167,7 +167,8 @@
 ## 四、线上日常运维与常用排查命令（`vm-43-ubuntu`）
 
 ### 1. 关键目录与状态文件
-- **拉取与快照执行入口**：`/opt/aimba-release-train/run_from_main.sh`（启动时从 `oahcom/aimba-release-train` 的 `main` 稀疏拉取 `scripts/ci`、`scripts/ops`、`14-ai-development/prompts` 到缓存目录 `/var/lib/aimba-release-train/main-scripts`，再物化为不可变快照 `/var/lib/aimba-release-train/main-scripts-snapshots/<HEAD_SHA>` 并从该快照执行，避免运行中途被并发同步覆盖）。
+- **拉取与快照执行入口**：`/opt/aimba-release-train/run_from_main.sh`（启动时从 `oahcom/aimba-release-train` 的 `main` 稀疏拉取 `scripts/ci`、`scripts/ops`、`prompts`、`14-ai-development/prompts` 到缓存目录 `/var/lib/aimba-release-train/main-scripts`，再物化为不可变快照 `/var/lib/aimba-release-train/main-scripts-snapshots/<HEAD_SHA>` 并从该快照执行，避免运行中途被并发同步覆盖）。
+- **宿主机登录 MOTD 入口**：本手册入口已集成到 `vm43` 登录提示 `/etc/update-motd.d/99-ops-guide`（由 `oahcom/vm43-ops` 的 `motd/99-ops-guide` 与 `docs/OPS_GUIDE.md` 纳管，经 `/opt/prod-repos/vm43-ops/apply.sh` 下发），所有登录 `vm43` 的用户均可在登录欢迎语中直接看到本地路径与 GitHub 链接。
 - **状态目录 `/var/lib/aimba-release-train/`**：
   - `status.json` 与 `status-oahcom__*.json`：`status.json` 是 `release_train_status.py` 的默认状态文件，供 AMBA `aimba-release-train-turbo.service`（未显式传 `--status-file`）记录最近一次周期摘要；`status-oahcom__<repo>.json` 是 `scripts/ci/config/repo-profiles/*.json` 中 `state_isolation.status_file` 声明的按仓隔离状态路径（用于多仓/单 PR 列车隔离运行态）。
   - `release-train.lock` / `release-train-oahcom__chatgpt-session-ops.lock`：仓库级防并发锁文件。
@@ -192,7 +193,7 @@ journalctl -u aimba-release-train-turbo.service --since "2 hours ago" --no-pager
 journalctl -u aimba-release-train-cso.service -n 50 --no-pager
 ```
 
-> **版本生效提醒**：`aimba-release-train-turbo.service` 是 `Type=simple` 常驻进程，内部跑 `run_forever()` 循环。往 `oahcom/aimba-release-train` 的 `main` 合入新修复后，如果日志里的 `scripts_sha=` 仍停在旧 SHA，需要按 `vm43-ops` 运维规范重启服务让 `run_from_main.sh` 拉取新版本。**严禁直接手改 `/etc/systemd/system/`**，所有服务配置变更必须先改 `oahcom/vm43-ops` 仓库再执行 `apply.sh`。
+> **版本生效提醒**：`aimba-release-train-turbo.service` 是 `Type=simple` 常驻进程，内部跑 `run_forever()` 循环。往 `oahcom/aimba-release-train` 的 `main` 合入新修复后，若日志里的 `scripts_sha=` 仍停在旧 SHA，须执行白名单入口 `sudo /usr/local/sbin/svc-deploy aimba-release-train-turbo`：该入口以 `restart_snapshot` 模式持有 `/run/lock/aimba-release-train-mode.lock`、校验冲突定时单元（`aimba-release-train.timer` / `aimba-release-train.service`）处于 `inactive`/`failed` 且 `turbo` 处于 `active`/`activating`/`failed`、解析目标 `origin/main` SHA 后重启服务触发 `run_from_main.sh` 拉取并物化新快照，随后执行 `30s` 新 `MainPID` 稳定性观察及 `aimba_turbo_deploy_gate.py` 卫生与 `expected_scripts_sha` 遥测校验（不支持 `rollback-1`/`rollback-2`，回滚须在 GitHub `main` revert 后重新执行）。**严禁直接手改 `/etc/systemd/system/`**，所有服务配置变更必须先改 `oahcom/vm43-ops` 仓库再执行 `/opt/prod-repos/vm43-ops/apply.sh`。
 
 ---
 
@@ -205,7 +206,7 @@ journalctl -u aimba-release-train-cso.service -n 50 --no-pager
 | `AIMBA_MAX_COMMITS_PER_BATCH` | 线上 `30` | 单批最多装入多少个**不同有效 Issue / 原子组**（名字历史沿用 `COMMITS`，实际已按 Issue/原子组口径计费，兼容 `AIMBA_MAX_ISSUES_PER_BATCH`）。调大吞吐更高，但单批冲突面和审批成本变大。 |
 | `AIMBA_HARD_MAX_COMMITS_PER_BATCH` | 默认公式 `max(effective_max * 4, 120)`，上限 `1000`（线上 30 Issue 时为 `120`） | 物理提交条数的绝对硬上限（`_release_train_attested_replay.py`），防止某几个大 Issue 包含过多提交把单批撑爆；非法值或越界 fail-closed。 |
 | `AIMBA_MIN_ISSUES_PER_BATCH` | 未配置且 `max_commits > 1` 时默认等于 `AIMBA_MAX_COMMITS_PER_BATCH`（线上即 `30`）；显式设 `0` 才关闭 | 批次最小发车门槛（`_release_train_batch_floor.py`），配合 `AIMBA_BATCH_TAIL_DRAIN_SECONDS`（默认 `300s`）使用；未凑够且未到尾流放行窗口时进入 `batch_underfilled_waiting` 等待新 PR，避免频繁小批空耗审批。 |
-| `AIMBA_MAX_CAP_DEFERRED_REFILL_ROUNDS` | 默认 `8`，允许范围 `[0, 64]`（非法值 fail-closed） | 首轮重放剔除冲突或空提交后，从 `cap_deferred` 截留池向后补窗的最大轮数（`_release_train_integration_sync.py`），防止无限循环。 |
+| `AIMBA_MAX_CAP_DEFERRED_REFILL_ROUNDS` | **已废弃/移除（Issue #477）** | Plan Z 统一流式补位引擎（`_release_train_integration_sync._stream_top_up_waves`）上线后该参数已移除且不再生效；若仍配置，启动补位时会向 stderr 打印 `WARNING: AIMBA_MAX_CAP_DEFERRED_REFILL_ROUNDS is removed (Issue #477) and ignored` 并直接忽略。 |
 | `AIMBA_ISOLATE_UNVERIFIED_INTEGRATED` | 线上 `1` | 开启后遇到未通过验签的已合入提交会将其隔离跳过，不让单颗坏提交卡死整条发布分支。 |
 | `AIMBA_DEFER_PHASE0_CI` | 线上 `1` | 延迟部分 Phase0 校验以加快批次筛选与重放反馈。 |
 | `AIMBA_OWNER_GATE_MAX_PRS_PER_CYCLE` | 源码默认 `2`（上限 `50`），线上 systemd 配置为 `10` | 每轮 `owner_gate` 最多扫描处理的候选 PR 数量（`owner_gate_state.py`），控制 GitHub API 速率和单轮耗时。 |
@@ -222,8 +223,8 @@ journalctl -u aimba-release-train-cso.service -n 50 --no-pager
 | `[release-train] event=batch_floor_decision reason=empty_batch`（JSON `"batch_admission_reason": "empty_batch"`）配合 `staging_batch_summary`（`cap_deferred > 0, replayed = 0`） | 首轮抽中的提交全部冲突或已在 `main` 落地，本轮没有有效重放产出（对应 `cycle_end` 常见落点为 `action=wait_blocked:ejected_prs` 或 `action=wait_blocked:owner_rejected`） | 1. 先核对日志里的 `scripts_sha` 是否已包含 PR `#473`（`7fbf582` 及之后）；旧版本不会自动消费 `cap_deferred` 补窗。<br>2. 若已是新版本仍 `empty_batch`，说明后续 `cap_deferred` 也全部被祖先依赖或文件重叠阻断，需先修头部真实冲突。 |
 | `action=wait_blocked:ejected_prs` / `atomic_unit_sibling_failed_rollback` | 某个原子组里有一条提交重放失败，同组其他兄弟提交被安全整体回滚 | 查日志里被点名的 `unit:issue:...` 和提交 SHA，先看 `git log --first-parent origin/main` 确认是否已在 `main` 落地；未落地则在当日 `release/*` 上提冲突归并补丁。 |
 | `action=wait_blocked:owner_rejected` | Owner 终审明确打回当前批次 | 在日志中查对应的 Owner 拒绝原因（如缺证据、架构红线、测试未覆盖），针对性补 PR 或证据后等下一轮重审，不要硬重启绕过。 |
-| `action=backoff_transient:batch_underfilled_waiting` | 批次净有效 Issue 数未达到 `AIMBA_MIN_ISSUES_PER_BATCH` 门槛，处于暂态退避等待凑批 | 正常凑批等待；确认 `batch_floor_decision` 中的 `net_issues` / `min` 与 `AIMBA_BATCH_TAIL_DRAIN_SECONDS`（默认 `300s`），待新 PR 合入或达到尾流放行窗口后自动推进。 |
-| `blocker_kind=main_sync_blocked` | `main` 同步回当日 `release/*` 存在真实合并冲突或门禁失败 | 拉取最新 `main` 与当日 `release/YYYY-MM-DD`，人工/子代理完成语义解冲突并提 PR 合入发布分支。 |
+| `action=backoff_transient:batch_underfilled_waiting` | 批次净有效 Issue 数未达到 `AIMBA_MIN_ISSUES_PER_BATCH` 门槛，或因当日分支存在开放 PR（`open_pr_count_on_today_branch != 0`）抑制了 `exhausted_with_blockers` / `tail_drain` 放行 | 核对 `batch_floor_decision` 中的 `net_issues` / `min` 与当日 `release/*` 开放 PR 列表；等待不足额批次通过 `exhausted_with_blockers` 晋升期间**不要**新开未就绪 PR，先确保已有开放 PR 检查全绿达到 `mergeStateStatus=CLEAN` 并由 `owner_gate` 自动合入。 |
+| `blocker_kind=main_sync_blocked` | `main` 同步回当日 `release/*` 的 `sync/main-to-release-*` PR 被阻断，需区分两类根因：<br>1. **真实 git 合并冲突**<br>2. **0 文件改动触发 AMBA CI 门禁**（`scripts/check_bilingual_docs.py` 禁止 0 变更路径 + `scripts/ci/pr_issue_lifecycle.py` 缺豁免标签） | 1. **真实冲突**：拉取最新 `main` 与当日 `release/YYYY-MM-DD`，完成语义解冲突并合入发布分支。<br>2. **0 改动门禁**：为同步 PR 贴 `no-issue-required` 标签，正文补齐 `BILINGUAL-MANIFEST: COMPLETE` 与 `Related issue(s): NONE`（且不含任何 `#NNN` Issue 引用），补充三语纯 LF 同步审计文档使变更路径非空，CI 全绿后交由 `turbo` 自动合入（**严禁 `--admin` 强合**）。 |
 | `ALERT [STALL_CIRCUIT_OPEN]` | 相同拓扑指纹连续多轮阻塞，触发停滞熔断告警 | 列车已确认单纯重试无法自愈；必须先按上述阻塞日志定位根因，解决并推进分支 SHA 后熔断自动解除。 |
 | `circuit-open-*.json` 存在（`cso` 仓） | 合入后自动部署 `so-mcp` 失败，单 PR 列车已熔断停发 | 检查 `so-mcp` 服务日志与健康检查，修复线上故障确认恢复正常后，按 `vm43-ops` 流程清理熔断状态。 |
 
@@ -234,7 +235,7 @@ journalctl -u aimba-release-train-cso.service -n 50 --no-pager
 
 ## 七、实战踩坑与不可拆除的安全护栏（附源码定位）
 
-以下 6 条均来自 2026-12-24 线上真实故障复盘，改动对应模块时必须守住：
+以下 10 条均来自 2026-12-24 至 2026-12-25 线上真实故障与生产实战复盘，改动对应模块或操作发布列车时必须守住：
 
 1. **合入 `release/*` 的 PR 常缺 `closingIssuesReferences`，不能只靠该字段算 Issue 名额**
    - **对应模块**：`scripts/ci/_release_train_batch_floor.py`（`extract_item_issue_keys`）、`scripts/ci/release_train_issue_binding.py`（`extract_linked_issue_numbers`）、`scripts/ci/_release_train_issue_bundle.py`
@@ -245,13 +246,13 @@ journalctl -u aimba-release-train-cso.service -n 50 --no-pager
    - **对应模块**：`scripts/ci/_release_train_batch_floor.py`（`bill_unit_issue_quota`）、`scripts/ci/_release_train_attested_replay.py`、`scripts/ci/_release_train_issue_bundle.py`
    - **原因与护栏**：无 Issue 元数据的原子/补验签组合若按提交条数逐条扣名额，会严重挤压正常 Issue 窗口。这类组合必须整体只占 1 个名额，单批物理提交数膨胀由 `AIMBA_HARD_MAX_COMMITS_PER_BATCH`（默认公式 `max(effective_max * 4, 120)`、上限 `1000`，线上 30 Issue 时为 `120`）兜底。
 
-3. **批次名额口径必须在 4 处逻辑全链路统一**
-   - **对应模块**：`scripts/ci/release_train_selection_replay.py`（`_audit_with_isolation_slot_budget`，初筛隔离补位）、`scripts/ci/_release_train_attested_replay.py`（`truncate_prepared_batch`，批次截断）、`scripts/ci/_release_train_integration_sync.py`（`refill_cap_deferred_window`，截留重放补窗）、`scripts/ci/release_train_selection_replay.py` 与 `scripts/ci/_release_train_issue_bundle.py`（`partition_top_up_atomic_units`，重放失败后补位）。
-   - **护栏**：四处必须统一按“不同有效 Issue / 原子组”计数，严禁只在其中一处改口径导致上下游配额错位。
+3. **批次名额口径必须在初筛、截断与 Plan Z 流式补位全链路统一**
+   - **对应模块**：`scripts/ci/release_train_selection_replay.py`（`_audit_with_isolation_slot_budget`，初筛隔离补位）、`scripts/ci/_release_train_attested_replay.py`（`truncate_prepared_batch`，批次截断）、`scripts/ci/_release_train_integration_sync.py`（`_stream_top_up_waves`，Plan Z 统一流式补位波次引擎）、`scripts/ci/_release_train_combine_commit.py`（`_run_replay_pass`，Pass 1/Pass 2 共享重放通道）。
+   - **护栏**：全链路必须统一按“不同有效 Issue / 原子组”计数，严禁只在局部环节改口径导致上下游配额错位。
 
-4. **存在 `cap_deferred` 截留池时，首轮 `replayed=0` 不得直接 `empty_batch` 退出**
-   - **对应模块**：`scripts/ci/_release_train_integration_sync.py`（`refill_cap_deferred_window`）
-   - **护栏**：首轮选中的提交全部冲突或被跳过时，必须按序从 `cap_deferred` 补窗重放，同时严格维持 5 路划分守恒（不丢任何候选）及祖先/文件重叠阻断与原子回滚不变量。
+4. **存在 `cap_deferred` / `pending` 候选时，首轮 `replayed=0` 不得直接 `empty_batch` 退出**
+   - **对应模块**：`scripts/ci/_release_train_integration_sync.py`（`_stream_top_up_waves`）、`scripts/ci/_release_train_conflict_reconciliation.py`（`partition_convergence_conflicts`）
+   - **护栏**：首轮选中的提交全部冲突或被跳过时，必须由 `_stream_top_up_waves` 按序消费 `carry_over` 与后续 `pending` 候选流式补位，同时严格维持 5 路划分守恒（不丢任何候选）、合并原子组闭包切分（`partition_convergence_conflicts`）及祖先/文件重叠阻断与原子回滚不变量。
 
 5. **反向合并预检在非连续截断时退回检查整条 `release/*` 分支是故意的安全底线**
    - **对应模块**：`scripts/ci/release_train_selection_replay.py` → `scripts/ci/_release_train_integration_sync.py`（`_resolve_partial_batch_convergence_ref`）→ `scripts/ci/release_train_git_utils.py`
@@ -259,6 +260,28 @@ journalctl -u aimba-release-train-cso.service -n 50 --no-pager
 
 6. **排障先拿日志与 `git log --first-parent` 实证，严格区分“列车调度卡死”与“业务真冲突”**
    - **护栏**：不要凭印象反复重跑，也不要把业务代码真冲突误改到调度器里绕过。
+
+7. **`Aimba-Combine-With-Commit` 冲突/踢出收敛闭环与回执格式硬约束**
+   - **对应模块**：`scripts/ci/_release_train_combine_commit.py`、`scripts/ci/publish_review_evidence.py`、`scripts/ci/release_train_common.py`（`parse_strict_final_verdict`）、`oahcom/vm43-ops` `bin/svc-gemini-receipts`
+   - **护栏**：
+     - PR 正文与提交信息 `%B`（subject+body）必须字节级一致地携带 `Aimba-Combine-With-Commit: <40位hex>` trailer（禁止写入 commit subject；单原子组最多 `MAX_COMBINE_UNIT_COMMITS - 1 = 5` 个目标提交）。
+     - Schema V2 `AIMBA_REVIEW_EVIDENCE` 必须配套声明 `combine_with_commits` 与 `verified_pr_body_sha256`。
+     - 通过 `sudo /usr/local/sbin/svc-gemini-receipts record-pr-review` 写入 Gemini HMAC 审查回执时，`reviewer_slot` 必须为字符串 `"reviewer_1"` 或 `"reviewer_2"`，且审核回复末尾必须独立成行输出 `FINAL_VERDICT: APPROVE`（禁止在同一行追加解释文字）。
+
+8. **阻断/隔离标签与 Owner 拒绝隔离语义不可混用**
+   - **对应模块**：`scripts/ci/owner_rejection.py`、`scripts/ci/release_train_common.py`（`owner_reject_isolation_comment_state`）、`scripts/ci/_release_train_attestation_helpers.py`（`_has_hard_non_convergeable_label`）、`scripts/ci/_release_train_integrated_conflict_guard.py`（`NEEDS_OWNER_TRIAGE_LABEL`）
+   - **护栏**：
+     - `release-ejected`：**严禁人工摘除该标签强行重试**；必须通过合规的 `Aimba-Combine-With-Commit` 归并补丁或独立替代 PR 解决根因。
+     - `needs-owner-triage`：临时隔离标签，用于在个别损坏/死锁原子组卡住队列时先放行健康下游批次；根因修复或归并就绪后必须及时移除，不可长期遗留。
+     - `<!-- aimba-owner-reject-isolation: ... -->`：Owner 终审打回写入的硬不可收敛隔离标记，**不能**通过 `Aimba-Combine-With-Commit` 恢复，必须另提独立替代 PR 解决。
+
+9. **`AIMBA_REVIEW_EVIDENCE` 中 `worker_session` 的双校验器命名陷阱**
+   - **对应模块**：`scripts/ci/release_train_receipt_ledger.py`（`verify_review_sessions_with_providers`）、`scripts/ci/release_train_common.py`（`NON_CHATGPT_WORKER_RE`）、AMBA 仓 `scripts/ci/check_release_boarding_preflight.py`（`NAMED_WORKER_SESSION_RE`）
+   - **原因与护栏**：`verify_review_sessions_with_providers` 遇到纯 UUID 格式的 `worker_session` 时会按 `worker_is_uuid=True` 查询 ChatGPT `so-mcp` 的 `chatgpt_jobs` 表，导致非 ChatGPT worker（Gemini / OpenCode / Antigravity 子代理）报错 `has no succeeded execution record in so-mcp`；同时 AMBA 仓 `check_release_boarding_preflight.py` 会拒绝未识别前缀（如 `flash-worker-*`）。因此非 ChatGPT worker 必须使用匹配 `NON_CHATGPT_WORKER_RE`（`^(?:gemini[-:]|opencode-)[a-z0-9][a-z0-9._-]{2,63}$`，兼容 `NAMED_WORKER_SESSION_RE`）的标识，例如 `gemini-<suffix>` 或 `opencode-<suffix>`。
+
+10. **凑批等待期间开放 PR 对 `exhausted_with_blockers` / `tail_drain` 的抑制**
+    - **对应模块**：`scripts/ci/_release_train_batch_floor.py`（`_check_bypass`、`evaluate_batch_floor`）
+    - **原因与护栏**：只要当日 `release/YYYY-MM-DD` 上存在任何检查未全绿的开放 `ready-for-release` PR（`open_pr_count_on_today_branch != 0`），`_check_bypass` 会同时抑制 `exhausted_with_blockers` 与 `tail_drain` 放行，使列车停留在 `batch_underfilled_waiting`。等待不足额批次通过 `exhausted_with_blockers` 晋升期间，不要往当日 `release/*` 新开未就绪 PR，先确保已有开放 PR 检查全绿达到 `mergeStateStatus=CLEAN` 并由 `owner_gate` 自动合入。
 
 ---
 
