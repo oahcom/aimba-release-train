@@ -449,8 +449,8 @@ class OrderedCoalescingTests(unittest.TestCase):
             self.assertEqual(extra, [])
             self.assertEqual([it["pr_number"] for it in safe], [511])
 
-    # 6. Top-up window never splits an Issue Bundle or (A, B) pair
-    def test_06_top_up_window_never_splits_issue_bundle_or_attested_pair(self) -> None:
+    # 6. Top-up window defers an unverified sibling instead of splitting its Issue Bundle
+    def test_06_top_up_window_defers_unverified_sibling_without_splitting_bundle(self) -> None:
         with tempfile.TemporaryDirectory(prefix="art-pr2-topup-") as tmp:
             repo, main_sha = _init_repo(Path(tmp))
             _ok(repo, "checkout", "-b", "release/2026-12-18")

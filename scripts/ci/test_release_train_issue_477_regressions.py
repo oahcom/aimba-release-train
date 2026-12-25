@@ -375,5 +375,37 @@ class TestIssue477PlanZRegressions(unittest.TestCase):
             self.assertIn(c2.lower(), landed_shas)
 
 
+    def test_zero_progress_wave_breaks_loop_and_legacy_env_warns(self) -> None:
+        """A wave that makes no progress must terminate (circuit breaker); removed env var warns."""
+        import io
+        import os
+        from contextlib import redirect_stderr
+        from unittest import mock
+        import scripts.ci.release_train_selection_replay as srp
+        calls: List[int] = []
+
+        def _stuck(ctx, pending, cursor, carry_over, *a, **k):
+            calls.append(1)
+            if len(calls) > 5:
+                raise AssertionError("zero-progress loop did not terminate")
+            return [], cursor, False, False, False, False
+
+        buf = io.StringIO()
+        with mock.patch.object(srp, "_pull_next_stream_wave", _stuck), \
+                mock.patch.dict(os.environ, {"AIMBA_MAX_CAP_DEFERRED_REFILL_ROUNDS": "3"}), \
+                redirect_stderr(buf):
+            head, ver, streamed = _stream_top_up_waves(
+                "s", "m", "head", ["a1", "b2"], set(), 0, [], [], [], [], [], [], set(), {},
+                effective_max=2, convergence_ref="r", isolate_unverified=False, ejected=[],
+                prior_blocking_pool=(), run_audit_fn=lambda shas: ([], []),
+                initialize_staging_branch_fn=lambda *a, **k: None, run_git=lambda a: None,
+                init_kwargs={}, batch_state={}, is_bridge=None, tmpdir=".", repo_name=REPO,
+                get_pr_meta=None, resolve_pr_num=None,
+            )
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(streamed)
+        self.assertIn("AIMBA_MAX_CAP_DEFERRED_REFILL_ROUNDS", buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

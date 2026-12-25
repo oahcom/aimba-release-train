@@ -820,6 +820,8 @@ def _stream_top_up_waves(
     get_pr_meta: Optional[Callable[[int], Any]], resolve_pr_num: Optional[Callable[[str], Optional[int]]],
 ) -> Tuple[str, List[Dict[str, Any]], bool]:
     """Unified streaming wave top-up: drain carry_over then scan pending until quota or exhaustion."""
+    if os.environ.get("AIMBA_MAX_CAP_DEFERRED_REFILL_ROUNDS"):
+        print("WARNING: AIMBA_MAX_CAP_DEFERRED_REFILL_ROUNDS is removed (Issue #477) and ignored", file=sys.stderr)
     if effective_max <= 0 or (batch_state or {}).get("cap_starved") or replay_cap_deferred:
         return integration_base_sha, verified_integrated, False
     pending = [sha for sha in raw_commit_shas if sha not in already_replayed_shas and not (is_bridge is not None and is_bridge(sha))]
