@@ -1,5 +1,5 @@
 {
-  "prod_total_sloc": 42445,
+  "prod_total_sloc": 42628,
   "prod_file_count": 79,
   "max_function_cc": 25,
   "max_function_depth": 5,
@@ -16,8 +16,8 @@
     "_release_train_auto_merge.py:_validate_live_pr_state": 35,
     "_release_train_auto_merge.py:maybe_auto_squash_merge": 64,
     "_release_train_auto_merge_helpers.py:_resolve_bounded_float": 26,
-    "_release_train_conflict_reconciliation.py:reconcile_post_replay_merge_back_conflict": 55,
-    "_release_train_conflict_reconciliation.py:select_conflict_reconciliation_strategy": 41,
+    "_release_train_conflict_reconciliation.py:reconcile_post_replay_merge_back_conflict": 47,
+    "_release_train_conflict_reconciliation.py:select_conflict_reconciliation_strategy": 39,
     "_release_train_diff_fingerprint.py:compute_pr_diff_fingerprint_result": 36,
     "_release_train_diff_fingerprint.py:ensure_commits_fetched": 35,
     "_release_train_http_deadline.py:_dispatch_gemini_bridge_loop": 32,

@@ -274,7 +274,6 @@ class TestProductionLineBudgetsAndExports(unittest.TestCase):
         legacy_line_ratchet = {
             "owner_verdict.py": 1737,
             "owner_gate_state.py": 1573,
-            "_release_train_attested_replay.py": 1164,
         }
         prod_files = sorted(
             p for p in _CI_DIR.rglob("*.py")

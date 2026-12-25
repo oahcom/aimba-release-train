@@ -411,7 +411,7 @@ class TestPR371BlindReviewFixes(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_r2_2_top_up_window_boundary_never_orphans_attested_a_without_b(self) -> None:
-        """P1-2: _top_up_replayed_slots passes remaining_tail and defers unpaired attested_by_pr."""
+        """P1-2: _stream_top_up_waves passes remaining_tail and defers unpaired attested_by_pr."""
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             _init_repo(repo)
@@ -433,7 +433,7 @@ class TestPR371BlindReviewFixes(unittest.TestCase):
             def _audit(shas, *, tail_shas=None):
                 seen_tail_args.append(tail_shas)
                 # Even if an audit returns A with attested_by_pr=200 while B (#200) is not in chunk,
-                # _top_up_replayed_slots must defer cleanly without replaying or ejecting A.
+                # _stream_top_up_waves must defer cleanly without replaying or ejecting A.
                 if list(shas) == [c_a]:
                     return [{"commit": {"sha": c_a}, "pr_number": None, "attested_by_pr": 200}], []
                 return [{"commit": {"sha": c_b}, "pr_number": 200}], []
@@ -1040,7 +1040,7 @@ class TestPR371BlindReviewFixes(unittest.TestCase):
             self.assertEqual(_extract_superseded_commit_refs(item), ())
 
     # ------------------------------------------------------------------
-    # Round-5 P0: _top_up_replayed_slots passes remaining_tail to real
+    # Round-5 P0: _stream_top_up_waves passes remaining_tail to real
     # audit_integrated_commits and defers cross-window (A, B) atomically
     # without ejecting A or landing B alone
     # ------------------------------------------------------------------

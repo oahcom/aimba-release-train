@@ -426,7 +426,7 @@ class TestPhase2IssueCloseAndConvergenceFixes(unittest.TestCase):
 
 
 class TestSelectionReplayAndGitUtilsFixes(unittest.TestCase):
-    """Verify no double-accounting in _top_up_replayed_slots, incremental merge-tree, and empty cherry-pick skip."""
+    """Verify no double-accounting in _stream_top_up_waves, incremental merge-tree, and empty cherry-pick skip."""
 
     def test_top_up_replayed_slots_isolate_unverified_no_double_accounting(self) -> None:
         ejected: List[Dict[str, Any]] = []

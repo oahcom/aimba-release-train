@@ -335,7 +335,7 @@ class TestCapDeferredWindowRefill(unittest.TestCase):
             self.assertEqual(commit_shas_cap, shas[:4])
 
     def test_f_top_up_replayed_slots_counts_by_distinct_effective_issues_bounded_by_hard_cap(self) -> None:
-        """(f) _top_up_replayed_slots counts replayed quota by distinct Issues (not raw commits)."""
+        """(f) _stream_top_up_waves counts replayed quota by distinct Issues (not raw commits)."""
         with tempfile.TemporaryDirectory(prefix="art-topup-issue-") as tmp:
             repo = Path(tmp)
             _init_repo(repo)
@@ -350,7 +350,7 @@ class TestCapDeferredWindowRefill(unittest.TestCase):
             _ok(repo, "cherry-pick", c1, c2)
 
             # Already replayed: 2 commits (c1, c2) for 1 Issue (#9500). With effective_max=2,
-            # 1 Issue slot remains, so _top_up_replayed_slots must pull in Issue #9501 (c3)
+            # 1 Issue slot remains, so _stream_top_up_waves must pull in Issue #9501 (c3)
             # instead of stopping early because len(replayed)==2 >= effective_max(2).
             replayed = [
                 _verified_item(c1, 601, issues=[9500]),

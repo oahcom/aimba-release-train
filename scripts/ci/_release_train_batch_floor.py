@@ -15,8 +15,10 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 try:
+    from scripts.ci.release_train_common import is_positive_int
     from scripts.ci.release_train_issue_binding import extract_linked_issue_numbers
 except ImportError:  # pragma: no cover
+    from release_train_common import is_positive_int  # type: ignore[no-redef]
     from release_train_issue_binding import extract_linked_issue_numbers  # type: ignore[no-redef]
 
 MIN_COMMITS_ENV_VAR = "AIMBA_MIN_COMMITS_PER_BATCH"
@@ -470,9 +472,87 @@ def classify_run_with_batch_floor(dec: BatchFloorDecision, rts: Any, *, promoted
     return (*rts.classify_execute_outcome(promoted=promoted, main_sha=main_sha, last_good_sha=last_good_sha, approval_decision=approval_decision, ejected=ejected), None)
 
 
-def resolve_quota_hard_cap(effective_max: int) -> int:
-    from _release_train_attested_replay import _resolve_hard_max_commits
+HARD_MAX_COMMITS_ENV_VAR = "AIMBA_HARD_MAX_COMMITS_PER_BATCH"
+DEFAULT_HARD_MAX_COMMITS_MULTIPLIER = 4
+MIN_HARD_MAX_COMMITS = 120
+MAX_HARD_MAX_COMMITS = 1000
 
+
+def _issue_unit_ids_for(items: Sequence[dict[str, Any]], indices: Sequence[int] | set[int]) -> set[str]:
+    """Return distinct normalized ``issue:<N>`` keys present in ``indices``."""
+    keys: set[str] = set()
+    for idx in indices:
+        keys.update(extract_item_issue_keys(items[idx]))
+    return keys
+
+
+def _resolve_hard_max_commits(effective_max: int) -> int:
+    """Resolve bounded commit hard cap protecting against per-issue commit explosion."""
+    default_cap = max(effective_max * DEFAULT_HARD_MAX_COMMITS_MULTIPLIER, MIN_HARD_MAX_COMMITS)
+    raw = (os.environ.get(HARD_MAX_COMMITS_ENV_VAR) or "").strip()
+    if raw:
+        if not (raw.isascii() and raw.isdigit()):
+            raise ValueError(f"{HARD_MAX_COMMITS_ENV_VAR} must be a decimal integer, got {raw!r}")
+        parsed = int(raw)
+        min_allowed = effective_max if effective_max > 0 else 1
+        if parsed < min_allowed or parsed > MAX_HARD_MAX_COMMITS:
+            raise ValueError(
+                f"{HARD_MAX_COMMITS_ENV_VAR} must be in [{min_allowed}, {MAX_HARD_MAX_COMMITS}], got {parsed}"
+            )
+        return parsed
+    return default_cap
+
+
+def resolve_replay_max(verified_integrated: Sequence[dict[str, Any]], effective_max: int) -> int:
+    """Expand replay cap to admitted batch size when issue-unit or attested packing is active."""
+    if effective_max > 0 and (
+        _issue_unit_ids_for(verified_integrated, range(len(verified_integrated)))
+        or any(is_positive_int(item.get("attested_by_pr")) for item in verified_integrated)
+        or len(group_atomic_issue_unit_indices(verified_integrated)) < len(verified_integrated)
+    ):
+        return min(max(effective_max, len(verified_integrated)), _resolve_hard_max_commits(effective_max))
+    return effective_max
+
+
+def log_staging_batch_summary(
+    batch_state: Mapping[str, Any] | None,
+    prepared: Sequence[Any],
+    verified: Sequence[Any],
+    cap_deferred: Sequence[Any],
+    replayed_before_rb: int,
+    replayed: Sequence[Any],
+    replay_ejections: Sequence[Any],
+    landed_shas: set[str],
+    *,
+    configured_max: int = 0,
+    replay_max: int = 0,
+    rollback_unpaired_count: int | None = None,
+) -> None:
+    issue_units = len(_issue_unit_ids_for(verified, range(len(verified))))
+    rb_unpaired = (
+        max(0, rollback_unpaired_count)
+        if rollback_unpaired_count is not None
+        else max(0, replayed_before_rb - len(replayed))
+    )
+    raw_selected = batch_state.get("selected_commits") if batch_state is not None else None
+    selected_commits = (
+        raw_selected
+        if isinstance(raw_selected, int) and not isinstance(raw_selected, bool)
+        else len(verified)
+    )
+    cap_starved = bool(batch_state.get("cap_starved")) if batch_state is not None else False
+    print(
+        f"[release-train] event=staging_batch_summary prepared={len(prepared)} verified={len(verified)} "
+        f"configured_max={configured_max} replay_max={replay_max} selected_issue_units={issue_units} "
+        f"selected_commits={selected_commits} cap_deferred={len(cap_deferred)} cap_starved={cap_starved} "
+        f"replayed={len(replayed)} rollback_unpaired={rb_unpaired} "
+        f"replay_ejections={len(replay_ejections)} landed_shas={len(landed_shas)}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def resolve_quota_hard_cap(effective_max: int) -> int:
     return _resolve_hard_max_commits(effective_max) if effective_max > 0 else 0
 
 

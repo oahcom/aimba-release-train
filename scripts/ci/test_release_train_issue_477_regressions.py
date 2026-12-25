@@ -419,7 +419,7 @@ class TestIssue477PlanZRegressions(unittest.TestCase):
             calls.append(1)
             if len(calls) > 5:
                 raise AssertionError("zero-progress loop did not terminate")
-            return [], cursor, False, False, False, False
+            return [], cursor, False, False, False
 
         buf = io.StringIO()
         with mock.patch.object(rtis, "_pull_next_stream_wave", _stuck), \
@@ -639,6 +639,9 @@ class TestIssue477PlanZRegressions(unittest.TestCase):
 
     def test_high_conflict_slow_progress_waves_reach_quota_without_false_circuit_break(self) -> None:
         """Multi-wave high-conflict stream advances slowly past conflicts until quota is met."""
+        import io
+        from contextlib import redirect_stderr
+
         with tempfile.TemporaryDirectory(prefix="art-477-slow-") as tmp:
             repo = Path(tmp)
             _init_repo(repo)
@@ -664,25 +667,95 @@ class TestIssue477PlanZRegressions(unittest.TestCase):
             meta_map = {it["pr_number"]: it["pr_meta"] for it in items.values()}
             sha_to_pr = {sha: it["pr_number"] for sha, it in items.items()}
             batch_state: Dict[str, Any] = {"prefix_truncated": True, "partial_batch": True}
-            _base, replayed, replay_ej = _initialize_and_top_up_staging_branch(
-                object(), str(repo), main_sha, "release/2026-12-25", "staging/477-slow",
-                "refs/heads/release/2026-12-25",
-                cut_sha=b1, partial_batch=True,
-                raw_commit_shas=[base, b1, b2, g1, b3, b4, g2],
-                already_replayed_shas={base},
-                commit_shas=[b1], commit_shas_count=1,
-                verified_integrated=[items[b1]],
-                unverified_integrated=[], isolated_unverified=[],
-                effective_max=2, isolate_unverified=True,
-                ejected=[], batch_state=batch_state,
-                run_audit_fn=lambda shas: ([dict(items[s]) for s in shas if s in items], []),
-                initialize_staging_branch_fn=rti.initialize_staging_branch,
-                eject_replay_failures_fn=lambda *_a, **_kw: None,
-                repo_name=REPO, get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
-            )
+            buf = io.StringIO()
+            with redirect_stderr(buf):
+                _base, replayed, replay_ej = _initialize_and_top_up_staging_branch(
+                    object(), str(repo), main_sha, "release/2026-12-25", "staging/477-slow",
+                    "refs/heads/release/2026-12-25",
+                    cut_sha=b1, partial_batch=True,
+                    raw_commit_shas=[base, b1, b2, g1, b3, b4, g2],
+                    already_replayed_shas={base},
+                    commit_shas=[b1], commit_shas_count=1,
+                    verified_integrated=[items[b1]],
+                    unverified_integrated=[], isolated_unverified=[],
+                    effective_max=2, isolate_unverified=True,
+                    ejected=[], batch_state=batch_state,
+                    run_audit_fn=lambda shas: ([dict(items[s]) for s in shas if s in items], []),
+                    initialize_staging_branch_fn=rti.initialize_staging_branch,
+                    eject_replay_failures_fn=lambda *_a, **_kw: None,
+                    repo_name=REPO, get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
+                )
             self.assertEqual([it["pr_number"] for it in replayed], [953, 956])
             self.assertEqual(count_net_effective_issues(replayed), 2)
             self.assertEqual({e["commit"] for e in replay_ej}, {b1, b2, b3, b4})
+            self.assertEqual(batch_state.get("selected_commits"), 2)
+            self.assertIn("selected_commits=2", buf.getvalue())
+
+    def test_wave1_overflow_into_carry_over_never_leaks_wave0_supersedes_in_wave2(self) -> None:
+        """Wave 1 overflow into st.carry_over consumed in Wave 2 must never hit Wave 0 tail_supersedes_provider."""
+        from unittest import mock
+
+        aaaa = "a" * 40
+        bbbb = "b" * 40
+        cccc = "c" * 40
+        item_a = _verified_item(aaaa, 961, issues=[9601])
+        item_b = _verified_item(bbbb, 962, issues=[9602])
+        item_c = _verified_item(cccc, 963, issues=[9603])
+
+        provider_calls: List[str] = []
+
+        def wave0_provider(target_sha: str) -> List[Dict[str, Any]]:
+            provider_calls.append(target_sha)
+            return [{"commit": {"sha": "d" * 40}, "pr_number": 999}]
+
+        def _audit(shas: Sequence[str], *, tail_shas: Sequence[str] = ()):
+            # Wave 1 scans [bbbb] and prepare_staging_attested_batch returns [bbbb, cccc] so cccc overflows into carry_over.
+            if list(shas) == [bbbb]:
+                return [dict(item_b), dict(item_c)], []
+            return [], []
+
+        wave_idx = {"n": 0}
+
+        def _fake_replay(items, run_git, **kw):
+            ext_fn = kw.get("external_later_items_fn")
+            wave_idx["n"] += 1
+            shas = [it["commit"]["sha"] for it in items]
+            # Probe both Wave 0 SHA (aaaa) and current wave's SHA through the provider passed to replay.
+            self.assertIsNotNone(ext_fn)
+            wave0_res = ext_fn(aaaa)
+            self.assertEqual(len(wave0_res), 1)
+            for s in shas:
+                self.assertEqual(ext_fn(s), (), f"Wave 0 supersedes provider leaked to non-Wave-0 SHA {s}")
+            if shas == [bbbb]:
+                # Wave 1 fails to replay bbbb so quota remains open and Wave 2 drains cccc from st.carry_over.
+                return [], [{"number": 962, "commit": bbbb, "reason": "conflict"}]
+            return list(items), []
+
+        replayed = [dict(item_a)]
+        replay_ej: List[Dict[str, Any]] = []
+        batch_state: Dict[str, Any] = {}
+
+        def _fake_git(args: Sequence[str]):
+            return type("_Proc", (), {"returncode": 0, "stdout": "e" * 40 + "\n", "stderr": ""})()
+
+        with mock.patch.object(rtis, "replay_verified_commits", side_effect=_fake_replay):
+            _head, _ver, streamed = _stream_top_up_waves(
+                "staging/w1-overflow", "0" * 40, aaaa, [aaaa, bbbb, cccc], set(), 1,
+                [dict(item_a)], [], [], replayed, replay_ej, [], set(), {},
+                effective_max=2, convergence_ref="refs/heads/release/2026-12-25",
+                isolate_unverified=True, ejected=[], prior_blocking_pool=(),
+                run_audit_fn=_audit,
+                initialize_staging_branch_fn=lambda *a, **k: (aaaa, replayed, replay_ej),
+                run_git=_fake_git,
+                init_kwargs={"external_later_items_fn": wave0_provider},
+                batch_state=batch_state, is_bridge=None, tmpdir=".", repo_name=REPO,
+                get_pr_meta=None, resolve_pr_num=None,
+            )
+        self.assertTrue(streamed)
+        self.assertEqual(wave_idx["n"], 2)
+        self.assertEqual([it["commit"]["sha"] for it in replayed], [aaaa, cccc])
+        # Underlying Wave 0 provider was ONLY ever invoked for aaaa (Wave 0), never for bbbb or cccc.
+        self.assertEqual(set(provider_calls), {aaaa})
 
     def test_resolve_wave0_convergence_cut_guards_batch_rewritten_and_empty_commit_shas(self) -> None:
         """batch_rewritten reorder/truncation or empty commit_shas falls back to None; HOL isolation keeps cut."""

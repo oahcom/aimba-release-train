@@ -600,7 +600,11 @@ def _stream_item_sha(item: Mapping[str, Any]) -> str:
 def _handled_stream_shas(st: _StreamWaveState) -> set[str]:
     return (
         {_stream_item_sha(it).lower() for it in st.replayed if _stream_item_sha(it)}
-        | {str(e.get("commit") or "").strip().lower() for e in st.replay_ejections if isinstance(e, Mapping) and e.get("commit")}
+        | {
+            str(e.get("commit") or "").strip().lower()
+            for e in st.replay_ejections
+            if isinstance(e, Mapping) and e.get("commit")
+        }
         | {str(s).strip().lower() for s in st.landed_shas if s}
     )
 
@@ -627,7 +631,10 @@ def _record_stream_unverified(
     filtered, blocked_attestors = split_blocked_attestor_ledger(more_unverified)
     blocking_pool.extend(blocked_attestors)
     filtered, _ = split_structural_skips(filtered)
-    filtered = [u for u in filtered if not (isinstance(u, dict) and (u.get("structural_skip") or u.get("blocked_attestor")))]
+    filtered = [
+        u for u in filtered
+        if not (isinstance(u, dict) and (u.get("structural_skip") or u.get("blocked_attestor")))
+    ]
     if not filtered:
         return False
     if not isolate_unverified:
@@ -637,7 +644,11 @@ def _record_stream_unverified(
         raw_csha = _stream_item_sha(uitem)
         pr_num = uitem.get("pr_number")
         valid_pr = is_positive_int(pr_num)
-        entry: Dict[str, Any] = {"number": pr_num if valid_pr else 0, "commit": raw_csha, "reason": f"evidence: {uitem.get('reason') or 'evidence verification failed'}"}
+        entry: Dict[str, Any] = {
+            "number": pr_num if valid_pr else 0,
+            "commit": raw_csha,
+            "reason": f"evidence: {uitem.get('reason') or 'evidence verification failed'}",
+        }
         for flag in ("deferred", "transient"):
             if uitem.get(flag) is True:
                 entry[flag] = True
@@ -662,37 +673,42 @@ def _merge_wave_deferred_state(batch_state: Optional[Dict[str, Any]], wave_state
 def _pull_next_stream_wave(
     ctx: _StreamWaveContext, st: _StreamWaveState, pending: Sequence[str], cursor: int,
     handled_shas: set[str], need: int, rem_commits: int,
-) -> Tuple[List[Dict[str, Any]], int, bool, bool, bool, bool]:
+) -> Tuple[List[Dict[str, Any]], int, bool, bool, bool]:
     """Pull next atomic wave from carry_over or pending[cursor:] via canonical prepare_staging_attested_batch."""
     from _release_train_attested_replay import _invoke_run_audit_with_tail, prepare_staging_attested_batch
     from _release_train_batch_floor import pack_stream_atomic_units
     from _release_train_issue_bundle import normalize_prior_ejection_nodes
 
     if st.carry_over:
-        next_window, st.carry_over[:] = pack_stream_atomic_units(st.carry_over, st.replayed, effective_max=ctx.effective_max, hard_cap=ctx.hard_cap)
-        return next_window, cursor, False, False, not bool(next_window), True
+        next_window, st.carry_over[:] = pack_stream_atomic_units(
+            st.carry_over, st.replayed, effective_max=ctx.effective_max, hard_cap=ctx.hard_cap,
+        )
+        return next_window, cursor, False, False, not bool(next_window)
     if cursor >= len(pending):
-        return [], cursor, False, False, True, False
+        return [], cursor, False, False, True
     next_end = min(len(pending), cursor + min(need, rem_commits))
     chunk = [sha for sha in pending[cursor:next_end] if sha.lower() not in handled_shas]
     cursor = next_end
     if not chunk:
-        return [], cursor, False, False, False, False
+        return [], cursor, False, False, False
     more_verified, more_unverified = _invoke_run_audit_with_tail(ctx.run_audit_fn, chunk, pending[cursor:])
     isolated_hit = _record_stream_unverified(
         more_unverified, isolate_unverified=ctx.isolate_unverified,
         replay_ejections=st.replay_ejections, ejected=ctx.ejected, blocking_pool=st.blocking_pool,
     )
     if not more_verified:
-        return [], cursor, isolated_hit, False, False, False
+        return [], cursor, isolated_hit, False, False
     pool_shas = {_stream_item_sha(it).lower() for it in st.blocking_pool if isinstance(it, Mapping)} - {""}
-    prior_ej = normalize_prior_ejection_nodes((*st.replay_ejections, *ctx.ejected), ctx.resolve_pr_num, exclude_shas=pool_shas)
+    prior_ej = normalize_prior_ejection_nodes(
+        (*st.replay_ejections, *ctx.ejected), ctx.resolve_pr_num, exclude_shas=pool_shas,
+    )
     wave_state: Dict[str, Any] = {}
     wave_ejected: List[Dict[str, Any]] = []
     wave_tail_scan: Dict[str, Any] = {}
     batch_state = ctx.batch_state
     prepared = prepare_staging_attested_batch(
-        more_verified, pending, set(ctx.already_replayed_shas) | handled_shas, ctx.run_audit_fn, wave_ejected, wave_state,
+        more_verified, pending, set(ctx.already_replayed_shas) | handled_shas,
+        ctx.run_audit_fn, wave_ejected, wave_state,
         isolated_unverified=(), repo_dir=ctx.tmpdir,
         blocked_attestor_ledger=(batch_state or {}).get("blocked_attestor_ledger") or (),
         repo_name=ctx.repo_name, get_pr_meta=ctx.get_pr_meta, resolve_pr_num=ctx.resolve_pr_num,
@@ -707,12 +723,16 @@ def _pull_next_stream_wave(
     ctx.ejected.extend(wave_ejected)
     deferred_hit = _merge_wave_deferred_state(batch_state, wave_state)
     indeterminate_stop = any(e.get("reason") == "atomic_unit_blocked_by_indeterminate_blocker" for e in wave_ejected)
-    next_window, overflow = pack_stream_atomic_units(prepared, st.replayed, effective_max=ctx.effective_max, hard_cap=ctx.hard_cap)
+    next_window, overflow = pack_stream_atomic_units(
+        prepared, st.replayed, effective_max=ctx.effective_max, hard_cap=ctx.hard_cap,
+    )
     st.carry_over.extend(overflow)
-    return next_window, cursor, isolated_hit, deferred_hit, indeterminate_stop, False
+    return next_window, cursor, isolated_hit, deferred_hit, indeterminate_stop
 
 
-def _build_wave_init_kwargs(init_kwargs: Mapping[str, Any], convergence_ref: str, ext_later: Any, **overrides: Any) -> Dict[str, Any]:
+def _build_wave_init_kwargs(
+    init_kwargs: Mapping[str, Any], convergence_ref: str, ext_later: Any, **overrides: Any,
+) -> Dict[str, Any]:
     kw: Dict[str, Any] = {**init_kwargs, "integration_ref": None, "has_unverified": True}
     for k, v in (("convergence_ref", convergence_ref), ("external_later_items_fn", ext_later), *overrides.items()):
         if k in kw:
@@ -747,7 +767,7 @@ def _merge_wave_cap_deferred(replay_cap_deferred: List[str], wave_cap_deferred: 
 
 def _replay_stream_wave(
     ctx: _StreamWaveContext, st: _StreamWaveState, integration_base_sha: str,
-    next_window: Sequence[Dict[str, Any]], *, allow_tail_supersedes: bool,
+    next_window: Sequence[Dict[str, Any]],
 ) -> Tuple[str, bool]:
     """Replay one streaming wave with isolated wave_landed state and post-wave atomic rollback."""
     from _release_train_attested_replay import resolve_replay_max, rollback_unpaired_replayed_commits
@@ -766,17 +786,22 @@ def _replay_stream_wave(
     wave_landed: set[str] = set()
     wave_cap_deferred: List[str] = []
     base_ext_later = ctx.init_kwargs.get("external_later_items_fn")
-    ext_later = base_ext_later if allow_tail_supersedes else None
+    scoped_ext_later = _make_wave0_scoped_supersedes(base_ext_later, ctx.wave0_supersedes_shas)
     if not st.replayed:
-        wkw = _build_wave_init_kwargs(ctx.init_kwargs, ctx.convergence_ref, ext_later, max_replayed=wave_replay_max, landed_shas_out=wave_landed, cap_deferred_out=wave_cap_deferred)
-        wave_base, wave_replayed, wave_ej = ctx.init_fn(ctx.staging_branch, ctx.main_sha, next_window, ctx.run_git, **wkw)
+        wkw = _build_wave_init_kwargs(
+            ctx.init_kwargs, ctx.convergence_ref, scoped_ext_later,
+            max_replayed=wave_replay_max, landed_shas_out=wave_landed, cap_deferred_out=wave_cap_deferred,
+        )
+        wave_base, wave_replayed, wave_ej = ctx.init_fn(
+            ctx.staging_branch, ctx.main_sha, next_window, ctx.run_git, **wkw,
+        )
         if wave_replayed:
             st.replayed[:] = list(wave_replayed)
             integration_base_sha = wave_base
     else:
         wave_replayed, wave_ej = replay_verified_commits(
             next_window, ctx.run_git, convergence_ref=ctx.convergence_ref, max_replayed=wave_replay_max,
-            landed_shas_out=wave_landed, external_later_items_fn=ext_later,
+            landed_shas_out=wave_landed, external_later_items_fn=scoped_ext_later,
             cap_deferred_out=wave_cap_deferred, commit_order=ctx.init_kwargs.get("commit_order"),
         )
         if wave_replayed:
@@ -786,12 +811,15 @@ def _replay_stream_wave(
     _merge_wave_cap_deferred(st.replay_cap_deferred, wave_cap_deferred)
     if st.replayed:
         pre_rb_len = len(st.replayed)
-        rb_ext_later = base_ext_later if allow_tail_supersedes else _make_wave0_scoped_supersedes(base_ext_later, ctx.wave0_supersedes_shas)
-        rb_kw = _build_wave_init_kwargs(ctx.init_kwargs, ctx.convergence_ref, rb_ext_later, max_replayed=min(max(ctx.effective_max, len(st.attempt_verified)), ctx.hard_cap))
+        rb_kw = _build_wave_init_kwargs(
+            ctx.init_kwargs, ctx.convergence_ref, scoped_ext_later,
+            max_replayed=min(max(ctx.effective_max, len(st.attempt_verified)), ctx.hard_cap),
+        )
         rb_base, rb_rep, rb_ej = rollback_unpaired_replayed_commits(
             ctx.staging_branch, ctx.main_sha, integration_base_sha, st.replayed, st.replay_ejections,
             ctx.init_fn, ctx.run_git, rb_kw, expected_units=st.expected_units,
-            landed_shas=st.landed_shas if "landed_shas_out" in ctx.init_kwargs else None, original_verified=st.attempt_verified,
+            landed_shas=st.landed_shas if "landed_shas_out" in ctx.init_kwargs else None,
+            original_verified=st.attempt_verified,
         )
         st.replayed[:] = rb_rep
         st.replay_ejections[:] = rb_ej
@@ -812,7 +840,10 @@ def _replay_stream_wave(
 def _requeue_wave_orphans(st: _StreamWaveState, next_window: Sequence[Dict[str, Any]]) -> None:
     handled_after = _handled_stream_shas(st)
     rcd_set = {s.strip().lower() for s in st.replay_cap_deferred if s}
-    orphaned = [it for it in next_window if (s := _stream_item_sha(it).lower()) and s not in handled_after and s not in rcd_set]
+    orphaned = [
+        it for it in next_window
+        if (s := _stream_item_sha(it).lower()) and s not in handled_after and s not in rcd_set
+    ]
     if orphaned:
         st.carry_over[:] = [*orphaned, *st.carry_over]
 
@@ -828,7 +859,11 @@ def _finalize_stream_batch_state(
     if batch_state is None:
         return
     has_cap_deferred = bool(cap_deferred or st.replay_cap_deferred)
-    has_deferred = bool(deferred_any or batch_state.get("deferred_issue_bundle_commits") or batch_state.get("deferred_attested_commits"))
+    has_deferred = bool(
+        deferred_any
+        or batch_state.get("deferred_issue_bundle_commits")
+        or batch_state.get("deferred_attested_commits")
+    )
     has_isolated = bool(st.replay_ejections or isolated_any or batch_state.get("has_isolated_commits"))
     batch_state["selected_commits"] = len(st.replayed)
     batch_state["cap_deferred_commits"] = list(cap_deferred)
@@ -902,17 +937,30 @@ def _stream_top_up_waves(
         if need <= 0 or rem_commits <= 0:
             break
         ran_wave = True
-        progress_before = (cursor, len(st.replayed), len(st.replay_ejections), len(st.landed_shas), len(ejected), len(st.carry_over))
-        next_window, cursor, iso_hit, def_hit, stop_now, from_carry = _pull_next_stream_wave(ctx, st, pending, cursor, handled, need, rem_commits)
+        progress_before = (
+            cursor, len(st.replayed), len(st.replay_ejections),
+            len(st.landed_shas), len(ejected), len(st.carry_over),
+        )
+        next_window, cursor, iso_hit, def_hit, stop_now = _pull_next_stream_wave(
+            ctx, st, pending, cursor, handled, need, rem_commits,
+        )
         isolated_any = isolated_any or iso_hit
         deferred_any = deferred_any or def_hit
         if next_window:
-            integration_base_sha, added = _replay_stream_wave(ctx, st, integration_base_sha, next_window, allow_tail_supersedes=from_carry)
+            integration_base_sha, added = _replay_stream_wave(
+                ctx, st, integration_base_sha, next_window,
+            )
             streamed_any = streamed_any or added
             _requeue_wave_orphans(st, next_window)
-        progress_after = (cursor, len(st.replayed), len(st.replay_ejections), len(st.landed_shas), len(ejected), len(st.carry_over))
+        progress_after = (
+            cursor, len(st.replayed), len(st.replay_ejections),
+            len(st.landed_shas), len(ejected), len(st.carry_over),
+        )
         if stop_now or st.replay_cap_deferred or progress_after == progress_before:
             break
     if ran_wave or len(st.carry_over) < len(cap_deferred_items):
-        _finalize_stream_batch_state(st, cap_deferred, batch_state, has_unscanned=(cursor < len(pending)), isolated_any=isolated_any, deferred_any=deferred_any)
+        _finalize_stream_batch_state(
+            st, cap_deferred, batch_state,
+            has_unscanned=(cursor < len(pending)), isolated_any=isolated_any, deferred_any=deferred_any,
+        )
     return integration_base_sha, st.attempt_verified, streamed_any

@@ -41,7 +41,10 @@ try:
         merge_replay_cap_deferred,
     )
     from scripts.ci._release_train_git_probes import run_replay_git
-    from scripts.ci._release_train_tree_prefix_skip import _compute_verbatim_patch_id, _find_tree_equivalent_squash_prefix_shas
+    from scripts.ci._release_train_tree_prefix_skip import (
+        _compute_verbatim_patch_id,
+        _find_tree_equivalent_squash_prefix_shas,
+    )
 except ImportError:  # pragma: no cover
     from _release_train_integrated_conflict_guard import invoke_eject_replay_failures  # type: ignore[no-redef]
     from _release_train_batch_floor import count_net_effective_issues, eval_isolation_scan_start  # type: ignore[no-redef]
@@ -52,7 +55,10 @@ except ImportError:  # pragma: no cover
         merge_replay_cap_deferred,
     )
     from _release_train_git_probes import run_replay_git  # type: ignore[no-redef]
-    from _release_train_tree_prefix_skip import _compute_verbatim_patch_id, _find_tree_equivalent_squash_prefix_shas  # type: ignore[no-redef]
+    from _release_train_tree_prefix_skip import (  # type: ignore[no-redef]
+        _compute_verbatim_patch_id,
+        _find_tree_equivalent_squash_prefix_shas,
+    )
 try:
     from scripts.ci._release_train_issue_bundle import collect_expected_atomic_units
 except ImportError:  # pragma: no cover
@@ -61,7 +67,12 @@ except ImportError:  # pragma: no cover
 from release_train_common import IntegrationLookupCache, extract_pr_comment_bodies
 from release_train_evidence import normalize_timestamp_field
 from release_train_issue_close import _parse_closing_issue_refs, make_github_issue_verifier, verify_pr_issue_binding
-from release_train_integration import IntegrationAuditBlockedError, _parse_release_branch_date, _zero_diff_bridge_release_parent, extract_pr_numbers_from_commits
+from release_train_integration import (
+    IntegrationAuditBlockedError,
+    _parse_release_branch_date,
+    _zero_diff_bridge_release_parent,
+    extract_pr_numbers_from_commits,
+)
 
 _CHERRY_PICK_FOOTER_RE = re.compile(r"(?m)^\(cherry picked from commit ([0-9a-f]{40})\)$")
 
@@ -623,12 +634,21 @@ def _initialize_and_top_up_staging_branch(
     # Truncate atomic units before replay (distinct-Issue quota; single-slot attested pairs).
     verified_integrated, cap_deferred = truncate_prepared_batch(prepared_before_truncation, effective_max)
     cap_deferred_sha_set = {sha.strip().lower() for sha in cap_deferred if sha}
-    cap_deferred_items = [it for it in prepared_before_truncation if str(((it.get("commit") or {}).get("sha")) or "").strip().lower() in cap_deferred_sha_set]
+    cap_deferred_items = [
+        it for it in prepared_before_truncation
+        if str(((it.get("commit") or {}).get("sha")) or "").strip().lower() in cap_deferred_sha_set
+    ]
     if cap_deferred:
         partial_batch = True
         cut_sha = None
         if batch_state is not None:
-            batch_state.update(partial_batch=True, prefix_truncated=True, full_branch_fast_forward=False, selected_commits=len(verified_integrated), cap_deferred_commits=list(cap_deferred))
+            batch_state.update(
+                partial_batch=True,
+                prefix_truncated=True,
+                full_branch_fast_forward=False,
+                selected_commits=len(verified_integrated),
+                cap_deferred_commits=list(cap_deferred),
+            )
             if not verified_integrated:
                 batch_state["cap_starved"] = True
     run_git = lambda args: run_replay_git(tmpdir, args)

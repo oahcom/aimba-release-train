@@ -16,35 +16,25 @@ sys.modules.setdefault("scripts.ci.release_train_git_utils", sys.modules[__name_
 
 try:
     from scripts.ci.release_train_signal_guard import (
-        RunCancelledError,
-        get_active_signal_guard,
-        run_cancellable_subprocess,
+        RunCancelledError, get_active_signal_guard, run_cancellable_subprocess,
     )
-    from scripts.ci._release_train_git_probes import DEFAULT_REPLAY_GIT_TIMEOUT_SECONDS, REPLAY_GIT_TIMEOUT_SECONDS_ENV
+    from scripts.ci._release_train_git_probes import (
+        DEFAULT_REPLAY_GIT_TIMEOUT_SECONDS, REPLAY_GIT_TIMEOUT_SECONDS_ENV,
+        _is_missing_ancestor_cherry_pick_conflict, _read_head_hex40, merge_tree_conflicts,
+    )
     from scripts.ci._release_train_turbo_runtime import parse_bounded_float_env
-except ImportError:  # pragma: no cover
-    from release_train_signal_guard import (  # type: ignore[no-redef]
-        RunCancelledError,
-        get_active_signal_guard,
-        run_cancellable_subprocess,
-    )
-    from _release_train_git_probes import DEFAULT_REPLAY_GIT_TIMEOUT_SECONDS, REPLAY_GIT_TIMEOUT_SECONDS_ENV  # type: ignore[no-redef]
-    from _release_train_turbo_runtime import parse_bounded_float_env  # type: ignore[no-redef]
-
-_ORIG_SUBPROCESS_RUN = subprocess.run
-_SAFE_GIT_CONFIG_FLAGS: Tuple[str, ...] = (
-    "-c", "gc.auto=0",
-    "-c", "maintenance.auto=false",
-    "-c", "fetch.writeCommitGraph=false",
-)
-
-try:
     from scripts.ci.release_train_common import _LOWER_HEX40_RE as _HEX40_RE, is_hex40, is_positive_int
-except ImportError:  # pragma: no cover
-    from release_train_common import _LOWER_HEX40_RE as _HEX40_RE, is_hex40, is_positive_int  # type: ignore[no-redef]
-try:
-    from scripts.ci._release_train_issue_bundle import _build_combined_bundle_tree, try_fold_same_issue_bundle_after_conflict
-    from scripts.ci._release_train_combine_commit import _replay_step_with_combine as _combine_replay_step, _run_replay_pass as _combine_run_replay_pass, _should_cap_defer_item, try_upfront_combine_with_commit_replay
+    from scripts.ci._release_train_combine_commit import (
+        _replay_step_with_combine as _combine_replay_step,
+        _run_replay_pass as _combine_run_replay_pass,
+        _should_cap_defer_item,
+        try_upfront_combine_with_commit_replay,
+    )
+    from scripts.ci._release_train_issue_bundle import (
+        _build_combined_bundle_tree,
+        collect_squash_preserved_markers,
+        try_fold_same_issue_bundle_after_conflict,
+    )
     from scripts.ci._release_train_conflict_reconciliation import (
         _changed_files_for_commit, _credit_shas_for, _evidence_matches_item, _extract_superseded_commit_refs,
         _extract_verified_pr_body, _has_verifiable_non_retroactive_evidence, _item_commit_sha, _matches_commit_sha,
@@ -53,8 +43,26 @@ try:
         partition_convergence_conflicts, reconcile_post_replay_merge_back_conflict, select_conflict_reconciliation_strategy,
     )
 except ImportError:  # pragma: no cover
-    from _release_train_issue_bundle import _build_combined_bundle_tree, try_fold_same_issue_bundle_after_conflict  # type: ignore[no-redef]
-    from _release_train_combine_commit import _replay_step_with_combine as _combine_replay_step, _run_replay_pass as _combine_run_replay_pass, _should_cap_defer_item, try_upfront_combine_with_commit_replay  # type: ignore[no-redef]
+    from release_train_signal_guard import (  # type: ignore[no-redef]
+        RunCancelledError, get_active_signal_guard, run_cancellable_subprocess,
+    )
+    from _release_train_git_probes import (  # type: ignore[no-redef]
+        DEFAULT_REPLAY_GIT_TIMEOUT_SECONDS, REPLAY_GIT_TIMEOUT_SECONDS_ENV,
+        _is_missing_ancestor_cherry_pick_conflict, _read_head_hex40, merge_tree_conflicts,
+    )
+    from _release_train_turbo_runtime import parse_bounded_float_env  # type: ignore[no-redef]
+    from release_train_common import _LOWER_HEX40_RE as _HEX40_RE, is_hex40, is_positive_int  # type: ignore[no-redef]
+    from _release_train_combine_commit import (  # type: ignore[no-redef]
+        _replay_step_with_combine as _combine_replay_step,
+        _run_replay_pass as _combine_run_replay_pass,
+        _should_cap_defer_item,
+        try_upfront_combine_with_commit_replay,
+    )
+    from _release_train_issue_bundle import (  # type: ignore[no-redef]
+        _build_combined_bundle_tree,
+        collect_squash_preserved_markers,
+        try_fold_same_issue_bundle_after_conflict,
+    )
     from _release_train_conflict_reconciliation import (  # type: ignore[no-redef]
         _changed_files_for_commit, _credit_shas_for, _evidence_matches_item, _extract_superseded_commit_refs,
         _extract_verified_pr_body, _has_verifiable_non_retroactive_evidence, _item_commit_sha, _matches_commit_sha,
@@ -62,22 +70,13 @@ except ImportError:  # pragma: no cover
         clear_replay_transient_state, eject_unbacked_supersedes_replays, emit_conflict_reconciliation_audit,
         partition_convergence_conflicts, reconcile_post_replay_merge_back_conflict, select_conflict_reconciliation_strategy,
     )
-try:
-    from scripts.ci._release_train_git_probes import (
-        _is_missing_ancestor_cherry_pick_conflict,
-        _read_head_hex40,
-        merge_tree_conflicts,
-    )
-except ImportError:  # pragma: no cover
-    from _release_train_git_probes import (  # type: ignore[no-redef]
-        _is_missing_ancestor_cherry_pick_conflict,
-        _read_head_hex40,
-        merge_tree_conflicts,
-    )
-try:
-    from scripts.ci._release_train_issue_bundle import collect_squash_preserved_markers
-except ImportError:  # pragma: no cover
-    from _release_train_issue_bundle import collect_squash_preserved_markers  # type: ignore[no-redef]
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_SAFE_GIT_CONFIG_FLAGS: Tuple[str, ...] = (
+    "-c", "gc.auto=0",
+    "-c", "maintenance.auto=false",
+    "-c", "fetch.writeCommitGraph=false",
+)
 _THREAD_HELD_REPO_LOCKS = threading.local()
 
 def _lock_key(repo_dir: Path) -> str:
@@ -727,11 +726,21 @@ def _isolate_convergence_conflicts(
     return surviving
 
 def _replay_step_with_combine(*args: Any, **kwargs: Any) -> None:
-    _combine_replay_step(*args, replay_commit_into_fn=_replay_commit_into, has_verified_evidence_fn=_has_verifiable_non_retroactive_evidence, evidence_matches_fn=_evidence_matches_item, build_combined_tree_fn=_build_combined_bundle_tree, try_fold_bundle_fn=try_fold_same_issue_bundle_after_conflict, **kwargs)
+    _combine_replay_step(
+        *args, replay_commit_into_fn=_replay_commit_into,
+        has_verified_evidence_fn=_has_verifiable_non_retroactive_evidence,
+        evidence_matches_fn=_evidence_matches_item,
+        build_combined_tree_fn=_build_combined_bundle_tree,
+        try_fold_bundle_fn=try_fold_same_issue_bundle_after_conflict, **kwargs,
+    )
 
 
 def _run_replay_pass(*args: Any, **kwargs: Any) -> None:
-    _combine_run_replay_pass(*args, replay_step_fn=_replay_step_with_combine, credit_shas_fn=_credit_shas_for, append_superseders_fn=append_pulled_superseders_ordered, **kwargs)
+    _combine_run_replay_pass(
+        *args, replay_step_fn=_replay_step_with_combine,
+        credit_shas_fn=_credit_shas_for,
+        append_superseders_fn=append_pulled_superseders_ordered, **kwargs,
+    )
 
 def replay_verified_commits(
     verified: Sequence[Mapping[str, Any]],
