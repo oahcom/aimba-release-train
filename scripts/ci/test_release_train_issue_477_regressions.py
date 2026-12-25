@@ -14,6 +14,7 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 import scripts.ci.release_train_integration as rti
+import scripts.ci._release_train_integration_sync as rtis
 from scripts.ci._release_train_batch_floor import (
     REASON_EXHAUSTED_WITH_BLOCKERS,
     count_net_effective_issues,
@@ -24,6 +25,7 @@ from scripts.ci._release_train_issue_bundle import build_unified_atomic_units
 from scripts.ci.release_train_git_utils import replay_verified_commits
 from scripts.ci.release_train_selection_replay import (
     _initialize_and_top_up_staging_branch,
+    _resolve_wave0_convergence_cut,
     _stream_top_up_waves,
 )
 
@@ -63,6 +65,9 @@ def _verified_item(
     *,
     issues: Optional[List[int]] = None,
     body: str = "",
+    supersedes: Optional[List[str]] = None,
+    combine_with: Optional[List[str]] = None,
+    merged_at: str = "2026-12-25T00:00:00Z",
 ) -> Dict[str, Any]:
     closing = [{"number": n, "repository": {"nameWithOwner": REPO}} for n in (issues or ())]
     body_text = body or "".join(f"Closes #{n}\n" for n in (issues or ()))
@@ -71,13 +76,18 @@ def _verified_item(
         "verified_via": "ci_gate",
         "verified_pr_body_sha256": hashlib.sha256(body_text.encode("utf-8")).hexdigest(),
     }
+    if supersedes is not None:
+        ev["supersedes_commits"] = list(supersedes)
+    if combine_with is not None:
+        ev["combine_with_commits"] = list(combine_with)
     return {
         "commit": {"sha": sha},
         "pr_number": pr_number,
         "pr_meta": {
             "number": pr_number,
             "state": "MERGED",
-            "mergedAt": "2026-12-25T00:00:00Z",
+            "createdAt": merged_at,
+            "mergedAt": merged_at,
             "headRefOid": sha,
             "mergeCommit": {"oid": sha},
             "labels": [],
@@ -245,24 +255,46 @@ class TestIssue477PlanZRegressions(unittest.TestCase):
             self.assertFalse((repo / "clean_b.txt").exists())
 
     def test_defect_3b_consecutive_empty_cancel_bundles_same_head_sha_isolated_by_anchor(self) -> None:
-        """Defect #3b: two consecutive combined_empty_cancel=True bundles sharing head_sha stay distinct via anchor."""
+        """Defect #3b: real-git two consecutive combined_empty_cancel=True bundles sharing head_sha stay distinct."""
         with tempfile.TemporaryDirectory(prefix="art-477-d3b-") as tmp:
             repo = Path(tmp)
             _init_repo(repo)
-            base = _commit(repo, {"f1.txt": "0\n", "f2.txt": "0\n"}, "base")
-            c1 = _commit(repo, {"f1.txt": "1\n"}, "b1-a")
-            c2 = _commit(repo, {"f1.txt": "0\n"}, "b1-b")
-            c3 = _commit(repo, {"f2.txt": "1\n"}, "b2-a")
-            c4 = _commit(repo, {"f2.txt": "0\n"}, "b2-b")
+            base = _commit(repo, {"shared.txt": "base\n", "f1.txt": "0\n", "f2.txt": "0\n"}, "base")
+            _ok(repo, "checkout", "-b", "release/2026-12-25", base)
+            c1 = _commit(repo, {"shared.txt": "b1\n", "f1.txt": "1\n"}, "feat: b1-a (#401)")
+            _ok(repo, "revert", "--no-edit", c1)
+            c2 = _ok(repo, "rev-parse", "HEAD")
+            c3 = _commit(repo, {"shared.txt": "b2\n", "f2.txt": "1\n"}, "feat: b2-a (#403)")
+            _ok(repo, "revert", "--no-edit", c3)
+            c4 = _ok(repo, "rev-parse", "HEAD")
+
+            _ok(repo, "checkout", "main")
+            head_before = _commit(repo, {"shared.txt": "main-line\n"}, "fix: main line")
             run_git = lambda args: _git(repo, *args)
 
-            same_head = base
-            replayed = [
-                {"pr_number": 401, "commit": {"sha": c1}, "combined_bundle_replay": True, "combined_empty_cancel": True, "combined_bundle_anchor_sha": c1, "replayed_sha": same_head},
-                {"pr_number": 402, "commit": {"sha": c2}, "combined_bundle_replay": True, "combined_empty_cancel": True, "combined_bundle_anchor_sha": c1, "replayed_sha": same_head},
-                {"pr_number": 403, "commit": {"sha": c3}, "combined_bundle_replay": True, "combined_empty_cancel": True, "combined_bundle_anchor_sha": c3, "replayed_sha": same_head},
-                {"pr_number": 404, "commit": {"sha": c4}, "combined_bundle_replay": True, "combined_empty_cancel": True, "combined_bundle_anchor_sha": c3, "replayed_sha": same_head},
-            ]
+            v1 = _verified_item(c1, 401, issues=[4001])
+            v2 = _verified_item(
+                c2, 402, issues=[4001],
+                body=f"Revert b1-a\nCloses #4001\n<!-- aimba-combine-with-commit: {c1} -->\n",
+                combine_with=[c1],
+            )
+            v3 = _verified_item(c3, 403, issues=[4002])
+            v4 = _verified_item(
+                c4, 404, issues=[4002],
+                body=f"Revert b2-a\nCloses #4002\n<!-- aimba-combine-with-commit: {c3} -->\n",
+                combine_with=[c3],
+            )
+            replayed, ejected = replay_verified_commits([v1, v2, v3, v4], run_git)
+            self.assertEqual(ejected, [])
+            self.assertEqual(len(replayed), 4)
+            self.assertTrue(all(r.get("combined_empty_cancel") is True for r in replayed))
+            self.assertTrue(all(r.get("replayed_sha") == head_before for r in replayed))
+            self.assertEqual(replayed[0].get("combined_bundle_anchor_sha"), c1)
+            self.assertEqual(replayed[1].get("combined_bundle_anchor_sha"), c1)
+            self.assertEqual(replayed[2].get("combined_bundle_anchor_sha"), c3)
+            self.assertEqual(replayed[3].get("combined_bundle_anchor_sha"), c3)
+            self.assertEqual(_ok(repo, "rev-parse", "HEAD"), head_before)
+
             conf, keep = partition_convergence_conflicts(replayed, {"f1.txt"}, run_git)
             self.assertEqual([it["pr_number"] for it in conf], [401, 402])
             self.assertEqual([it["pr_number"] for it in keep], [403, 404])
@@ -381,17 +413,16 @@ class TestIssue477PlanZRegressions(unittest.TestCase):
         import os
         from contextlib import redirect_stderr
         from unittest import mock
-        import scripts.ci.release_train_selection_replay as srp
         calls: List[int] = []
 
-        def _stuck(ctx, pending, cursor, carry_over, *a, **k):
+        def _stuck(ctx, st, pending, cursor, *a, **k):
             calls.append(1)
             if len(calls) > 5:
                 raise AssertionError("zero-progress loop did not terminate")
             return [], cursor, False, False, False, False
 
         buf = io.StringIO()
-        with mock.patch.object(srp, "_pull_next_stream_wave", _stuck), \
+        with mock.patch.object(rtis, "_pull_next_stream_wave", _stuck), \
                 mock.patch.dict(os.environ, {"AIMBA_MAX_CAP_DEFERRED_REFILL_ROUNDS": "3"}), \
                 redirect_stderr(buf):
             head, ver, streamed = _stream_top_up_waves(
@@ -405,6 +436,274 @@ class TestIssue477PlanZRegressions(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertFalse(streamed)
         self.assertIn("AIMBA_MAX_CAP_DEFERRED_REFILL_ROUNDS", buf.getvalue())
+
+    def test_wave1_rollback_full_rebuild_preserves_wave0_supersedes_without_leaking_to_wave1(self) -> None:
+        """Wave 1 full rebuild must preserve Wave 0 external supersedes while withholding it from Wave 1 SHAs."""
+        with tempfile.TemporaryDirectory(prefix="art-477-w1rb-") as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base = _commit(repo, {"sup.txt": "base\n", "w1_bad.txt": "base\n"}, "base")
+            _ok(repo, "checkout", "-b", "release/2026-12-25", base)
+            c0 = _commit(repo, {"sup.txt": "c0-old\n", "c0_keep.txt": "keep\n"}, "feat: w0 superseded (#701)")
+            c1_ok = _commit(repo, {"w1_ok.txt": "ok\n"}, "feat: w1 part A (#702)")
+            c1_bad = _commit(repo, {"w1_bad.txt": "rel-bad\n"}, "feat: w1 part B (#703)")
+            c2_clean = _commit(repo, {"w2_clean.txt": "clean\n"}, "feat: w2 clean (#704)")
+            c_sup = _commit(repo, {"sup.txt": "main-sup\n", "sup_landed.txt": "yes\n"}, "fix: supersede c0 (#705)")
+            _ok(repo, "checkout", "main")
+            main_sha = _commit(repo, {"sup.txt": "main-sup\n", "w1_bad.txt": "main-bad\n"}, "main hotfix")
+
+            items = {
+                c0: _verified_item(c0, 701, issues=[7001], merged_at="2026-12-18T00:00:00Z"),
+                c1_ok: _verified_item(c1_ok, 702, issues=[7002]),
+                c1_bad: _verified_item(c1_bad, 703, issues=[7002]),
+                c2_clean: _verified_item(c2_clean, 704, issues=[7003]),
+                c_sup: _verified_item(c_sup, 705, issues=[7004], supersedes=[c0], merged_at="2026-12-18T00:00:00Z"),
+            }
+            meta_map = {it["pr_number"]: it["pr_meta"] for it in items.values()}
+            sha_to_pr = {sha: it["pr_number"] for sha, it in items.items()}
+            batch_state: Dict[str, Any] = {}
+            base_sha, replayed, replay_ej = _initialize_and_top_up_staging_branch(
+                object(), str(repo), main_sha, "release/2026-12-25", "staging/477-w1rb",
+                "refs/heads/release/2026-12-25",
+                cut_sha=c0, partial_batch=True,
+                raw_commit_shas=[base, c0, c1_ok, c1_bad, c2_clean, c_sup],
+                already_replayed_shas={base},
+                commit_shas=[c0], commit_shas_count=1,
+                verified_integrated=[items[c0]],
+                unverified_integrated=[], isolated_unverified=[],
+                effective_max=3, isolate_unverified=True,
+                ejected=[], batch_state=batch_state,
+                run_audit_fn=lambda shas: ([dict(items[s]) for s in shas if s in items], []),
+                initialize_staging_branch_fn=rti.initialize_staging_branch,
+                eject_replay_failures_fn=lambda *_a, **_kw: None,
+                repo_name=REPO, get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
+            )
+            self.assertEqual([it["pr_number"] for it in replayed], [701, 705, 704])
+            self.assertEqual({e["commit"] for e in replay_ej}, {c1_ok, c1_bad})
+            files = set(_ok(repo, "ls-tree", "-r", "--name-only", base_sha).splitlines())
+            self.assertIn("c0_keep.txt", files)
+            self.assertIn("sup_landed.txt", files)
+            self.assertIn("w2_clean.txt", files)
+            self.assertNotIn("w1_ok.txt", files)
+
+            # Direct scope check: _make_wave0_scoped_supersedes allows Wave 0 SHAs and blocks Wave 1 SHAs.
+            provider = lambda sha: [{"sha": sha}]
+            scoped = rtis._make_wave0_scoped_supersedes(provider, frozenset({c0.lower()}))
+            assert scoped is not None
+            self.assertEqual(scoped(c0), [{"sha": c0}])
+            self.assertEqual(scoped(c1_bad), ())
+
+    def test_extra_unverified_propagates_across_waves_and_pool_shas_reads_flat_keys(self) -> None:
+        """Tail-discovered extra_unverified writes back to blocking_pool so later waves block same-issue siblings."""
+        self.assertEqual(rtis._stream_item_sha({"commit": {"sha": "aaa"}}), "aaa")
+        self.assertEqual(rtis._stream_item_sha({"commit_sha": "bbb"}), "bbb")
+        self.assertEqual(rtis._stream_item_sha({"sha": "ccc"}), "ccc")
+        self.assertEqual(rtis._stream_item_sha({"commit": "ddd"}), "ddd")
+
+        with tempfile.TemporaryDirectory(prefix="art-477-extra-u-") as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base = _commit(repo, {"base.txt": "0\n"}, "base")
+            _ok(repo, "checkout", "-b", "release/2026-12-25", base)
+            c0 = _commit(repo, {"f0.txt": "0\n"}, "feat: w0 (#801)")
+            c1 = _commit(repo, {"f1.txt": "1\n"}, "feat: i802 part 1 (#802)")
+            c2 = _commit(repo, {"f2.txt": "2\n"}, "feat: i802 unverified (#803)")
+            c3 = _commit(repo, {"f3.txt": "3\n"}, "feat: i802 part 3 (#804)")
+            c4 = _commit(repo, {"f4.txt": "4\n"}, "feat: i803 clean (#805)")
+            _ok(repo, "checkout", "main")
+
+            items = {
+                c0: _verified_item(c0, 801, issues=[8001]),
+                c1: _verified_item(c1, 802, issues=[8002]),
+                c3: _verified_item(c3, 804, issues=[8002]),
+                c4: _verified_item(c4, 805, issues=[8003]),
+            }
+            unver_c2 = _verified_item(c2, 803, issues=[8002])
+            unver_c2["reason"] = "missing_ci"
+            meta_map = {it["pr_number"]: it["pr_meta"] for it in [*items.values(), unver_c2]}
+            sha_to_pr = {sha: it["pr_number"] for sha, it in items.items()}
+            sha_to_pr[c2] = 803
+            audit_calls: List[List[str]] = []
+
+            def _audit(shas: Sequence[str], *, tail_shas: Sequence[str] = ()):
+                audit_calls.append(list(shas))
+                ver = [dict(items[s]) for s in shas if s in items]
+                unv = [dict(unver_c2)] if c2 in shas else []
+                return ver, unv
+
+            ejected: List[Dict[str, Any]] = []
+            batch_state: Dict[str, Any] = {}
+            _base, replayed, _rej = _initialize_and_top_up_staging_branch(
+                object(), str(repo), base, "release/2026-12-25", "staging/477-extra-u",
+                "refs/heads/release/2026-12-25",
+                cut_sha=c0, partial_batch=True,
+                raw_commit_shas=[base, c0, c1, c2, c3, c4],
+                already_replayed_shas={base},
+                commit_shas=[c0], commit_shas_count=1,
+                verified_integrated=[items[c0]],
+                unverified_integrated=[], isolated_unverified=[],
+                effective_max=2, isolate_unverified=True,
+                ejected=ejected, batch_state=batch_state,
+                run_audit_fn=_audit,
+                initialize_staging_branch_fn=rti.initialize_staging_branch,
+                eject_replay_failures_fn=lambda *_a, **_kw: None,
+                repo_name=REPO, get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
+            )
+            self.assertEqual([it["pr_number"] for it in replayed], [801, 805])
+            self.assertNotIn(802, [it["pr_number"] for it in replayed])
+            self.assertNotIn(804, [it["pr_number"] for it in replayed])
+
+    def test_same_wave_full_rollback_preserves_convergence_ref_and_logs_wave0_rollback(self) -> None:
+        """Full same-wave rollback must not clear convergence_ref_out; Wave 0 rollback_unpaired stays visible in logs."""
+        import io
+        from contextlib import redirect_stderr
+
+        with tempfile.TemporaryDirectory(prefix="art-477-fullrb-") as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base = _commit(repo, {"bad.txt": "base\n"}, "base")
+            _ok(repo, "checkout", "-b", "release/2026-12-25", base)
+            c0 = _commit(repo, {"w0.txt": "0\n"}, "feat: w0 clean (#901)")
+            c1_ok = _commit(repo, {"w1_a.txt": "a\n"}, "feat: w1 part A (#902)")
+            c1_bad = _commit(repo, {"bad.txt": "rel\n"}, "feat: w1 part B (#903)")
+            _ok(repo, "checkout", "main")
+            main_sha = _commit(repo, {"bad.txt": "main\n"}, "main hotfix")
+
+            items = {
+                c0: _verified_item(c0, 901, issues=[9001]),
+                c1_ok: _verified_item(c1_ok, 902, issues=[9002]),
+                c1_bad: _verified_item(c1_bad, 903, issues=[9002]),
+            }
+            meta_map = {it["pr_number"]: it["pr_meta"] for it in items.values()}
+            sha_to_pr = {sha: it["pr_number"] for sha, it in items.items()}
+            conv_out: List[str] = []
+            _base, replayed, replay_ej = _initialize_and_top_up_staging_branch(
+                object(), str(repo), main_sha, "release/2026-12-25", "staging/477-fullrb",
+                "refs/heads/release/2026-12-25",
+                cut_sha=c0, partial_batch=True,
+                raw_commit_shas=[base, c0, c1_ok, c1_bad],
+                already_replayed_shas={base},
+                commit_shas=[c0], commit_shas_count=1,
+                verified_integrated=[items[c0]],
+                unverified_integrated=[], isolated_unverified=[],
+                effective_max=2, isolate_unverified=True,
+                ejected=[], batch_state={},
+                run_audit_fn=lambda shas: ([dict(items[s]) for s in shas if s in items], []),
+                initialize_staging_branch_fn=rti.initialize_staging_branch,
+                eject_replay_failures_fn=lambda *_a, **_kw: None,
+                repo_name=REPO, get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
+                convergence_ref_out=conv_out,
+            )
+            self.assertEqual([it["pr_number"] for it in replayed], [901])
+            self.assertEqual({e["commit"] for e in replay_ej}, {c1_ok, c1_bad})
+            self.assertEqual(conv_out, [c0])
+
+        with tempfile.TemporaryDirectory(prefix="art-477-w0log-") as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base = _commit(repo, {"bad.txt": "base\n"}, "base")
+            _ok(repo, "checkout", "-b", "release/2026-12-25", base)
+            w0_ok = _commit(repo, {"w0_a.txt": "a\n"}, "feat: w0 part A (#911)")
+            w0_bad = _commit(repo, {"bad.txt": "rel\n"}, "feat: w0 part B (#912)")
+            w1_clean = _commit(repo, {"w1_ok.txt": "ok\n"}, "feat: w1 clean (#913)")
+            _ok(repo, "checkout", "main")
+            main_sha = _commit(repo, {"bad.txt": "main\n"}, "main hotfix")
+
+            items = {
+                w0_ok: _verified_item(w0_ok, 911, issues=[9100]),
+                w0_bad: _verified_item(w0_bad, 912, issues=[9100]),
+                w1_clean: _verified_item(w1_clean, 913, issues=[9101]),
+            }
+            meta_map = {it["pr_number"]: it["pr_meta"] for it in items.values()}
+            sha_to_pr = {sha: it["pr_number"] for sha, it in items.items()}
+            buf = io.StringIO()
+            with redirect_stderr(buf):
+                _base2, replayed2, _ej2 = _initialize_and_top_up_staging_branch(
+                    object(), str(repo), main_sha, "release/2026-12-25", "staging/477-w0log",
+                    "refs/heads/release/2026-12-25",
+                    cut_sha=w0_bad, partial_batch=True,
+                    raw_commit_shas=[base, w0_ok, w0_bad, w1_clean],
+                    already_replayed_shas={base},
+                    commit_shas=[w0_ok, w0_bad], commit_shas_count=2,
+                    verified_integrated=[items[w0_ok], items[w0_bad]],
+                    unverified_integrated=[], isolated_unverified=[],
+                    effective_max=1, isolate_unverified=True,
+                    ejected=[], batch_state={},
+                    run_audit_fn=lambda shas: ([dict(items[s]) for s in shas if s in items], []),
+                    initialize_staging_branch_fn=rti.initialize_staging_branch,
+                    eject_replay_failures_fn=lambda *_a, **_kw: None,
+                    repo_name=REPO, get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
+                )
+            self.assertEqual([it["pr_number"] for it in replayed2], [913])
+            self.assertIn("rollback_unpaired=1", buf.getvalue())
+
+    def test_high_conflict_slow_progress_waves_reach_quota_without_false_circuit_break(self) -> None:
+        """Multi-wave high-conflict stream advances slowly past conflicts until quota is met."""
+        with tempfile.TemporaryDirectory(prefix="art-477-slow-") as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base = _commit(repo, {"hot.txt": "base\n"}, "base")
+            _ok(repo, "checkout", "-b", "release/2026-12-25", base)
+            b1 = _commit(repo, {"hot.txt": "rel-1\n"}, "feat: bad 1 (#951)")
+            b2 = _commit(repo, {"hot.txt": "rel-2\n"}, "feat: bad 2 (#952)")
+            g1 = _commit(repo, {"good1.txt": "1\n"}, "feat: good 1 (#953)")
+            b3 = _commit(repo, {"hot.txt": "rel-3\n"}, "feat: bad 3 (#954)")
+            b4 = _commit(repo, {"hot.txt": "rel-4\n"}, "feat: bad 4 (#955)")
+            g2 = _commit(repo, {"good2.txt": "2\n"}, "feat: good 2 (#956)")
+            _ok(repo, "checkout", "main")
+            main_sha = _commit(repo, {"hot.txt": "main\n"}, "main hotfix")
+
+            items = {
+                b1: _verified_item(b1, 951, issues=[9501]),
+                b2: _verified_item(b2, 952, issues=[9502]),
+                g1: _verified_item(g1, 953, issues=[9503]),
+                b3: _verified_item(b3, 954, issues=[9504]),
+                b4: _verified_item(b4, 955, issues=[9505]),
+                g2: _verified_item(g2, 956, issues=[9506]),
+            }
+            meta_map = {it["pr_number"]: it["pr_meta"] for it in items.values()}
+            sha_to_pr = {sha: it["pr_number"] for sha, it in items.items()}
+            batch_state: Dict[str, Any] = {"prefix_truncated": True, "partial_batch": True}
+            _base, replayed, replay_ej = _initialize_and_top_up_staging_branch(
+                object(), str(repo), main_sha, "release/2026-12-25", "staging/477-slow",
+                "refs/heads/release/2026-12-25",
+                cut_sha=b1, partial_batch=True,
+                raw_commit_shas=[base, b1, b2, g1, b3, b4, g2],
+                already_replayed_shas={base},
+                commit_shas=[b1], commit_shas_count=1,
+                verified_integrated=[items[b1]],
+                unverified_integrated=[], isolated_unverified=[],
+                effective_max=2, isolate_unverified=True,
+                ejected=[], batch_state=batch_state,
+                run_audit_fn=lambda shas: ([dict(items[s]) for s in shas if s in items], []),
+                initialize_staging_branch_fn=rti.initialize_staging_branch,
+                eject_replay_failures_fn=lambda *_a, **_kw: None,
+                repo_name=REPO, get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
+            )
+            self.assertEqual([it["pr_number"] for it in replayed], [953, 956])
+            self.assertEqual(count_net_effective_issues(replayed), 2)
+            self.assertEqual({e["commit"] for e in replay_ej}, {b1, b2, b3, b4})
+
+    def test_resolve_wave0_convergence_cut_guards_batch_rewritten_and_empty_commit_shas(self) -> None:
+        """batch_rewritten reorder/truncation or empty commit_shas falls back to None; HOL isolation keeps cut."""
+        it1 = {"commit": {"sha": "aaa"}}
+        it2 = {"commit": {"sha": "bbb"}}
+        it3 = {"commit": {"sha": "ccc"}}
+        # Reorder without new SHA -> batch_rewritten must fall back to None.
+        self.assertIsNone(_resolve_wave0_convergence_cut(
+            [it2, it1], ["aaa", "bbb"], ["aaa", "bbb"],
+            {"skip_reason": "batch_rewritten"}, cap_deferred=(), cut_sha="bbb",
+        ))
+        # Empty commit_shas -> must fall back to None.
+        self.assertIsNone(_resolve_wave0_convergence_cut(
+            [it1], ["aaa"], [],
+            {"skip_reason": "batch_rewritten"}, cap_deferred=(), cut_sha="aaa",
+        ))
+        # HOL unverified isolation subset (pre_prepare_shas == prepared_shas) -> preserves cut_sha.
+        self.assertEqual(_resolve_wave0_convergence_cut(
+            [it3], ["ccc"], ["aaa", "bbb", "ccc"],
+            {"skip_reason": "batch_rewritten"}, cap_deferred=(), cut_sha="ccc",
+        ), "ccc")
 
 
 if __name__ == "__main__":

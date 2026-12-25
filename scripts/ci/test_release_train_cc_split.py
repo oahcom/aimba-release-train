@@ -261,10 +261,38 @@ class TestProductionLineBudgetsAndExports(unittest.TestCase):
             "_pr_owner_gate_dispatch.py": 800,
             "release_train_turbo.py": 800,
             "_release_train_turbo_lifecycle.py": 800,
+            "release_train_selection_replay.py": 800,
+            "release_train_git_utils.py": 950,
         }
         for filename, limit in budgets.items():
             count = len((_CI_DIR / filename).read_text(encoding="utf-8").splitlines())
             self.assertLess(count, limit, f"{filename} has {count} lines (limit < {limit})")
+
+    def test_all_ci_production_modules_under_1000_line_baseline(self) -> None:
+        # Historical non-PR legacy files >= 1,000 lines are ratcheted non-increasing;
+        # every other scripts/ci production module must stay strictly < 1,000 lines.
+        legacy_line_ratchet = {
+            "owner_verdict.py": 1737,
+            "owner_gate_state.py": 1573,
+            "_release_train_attested_replay.py": 1164,
+        }
+        prod_files = sorted(
+            p for p in _CI_DIR.rglob("*.py")
+            if "__pycache__" not in p.relative_to(_CI_DIR).parts
+            and not p.name.startswith("test_")
+            and not p.name.startswith("_test_")
+            and not p.name.endswith(("_test_helpers.py", "_test_support.py"))
+        )
+        violations: List[Tuple[str, int, str]] = []
+        for py in prod_files:
+            rel = py.relative_to(_CI_DIR).as_posix()
+            count = len(py.read_text(encoding="utf-8").splitlines())
+            if rel in legacy_line_ratchet:
+                if count > legacy_line_ratchet[rel]:
+                    violations.append((rel, count, f"<= {legacy_line_ratchet[rel]}"))
+            elif count >= 1000:
+                violations.append((rel, count, "< 1000"))
+        self.assertEqual(violations, [], f"Production single-file line-count violations: {violations}")
 
     def test_public_and_internal_reexports_preserved(self) -> None:
         self.assertIs(promo_split.CIQueueTimeoutError, promo_iso.CIQueueTimeoutError)

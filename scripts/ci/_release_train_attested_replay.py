@@ -11,57 +11,19 @@ sys.modules.setdefault("_release_train_attested_replay", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci._release_train_attested_replay", sys.modules[__name__])
 
 try:
-    from scripts.ci._release_train_attestation_helpers import (
-        _collect_verified_attestors,
-        _match_verified_attestor,
-        _promote_attested_blocked_records,
-        parse_retroactive_attestation_commits,
-    )
-    from scripts.ci._release_train_batch_floor import (
-        bill_unit_issue_quota,
-        extract_item_issue_keys,
-        group_atomic_issue_unit_indices,
-    )
-    from scripts.ci._release_train_conflict_reconciliation import (
-        load_tail_supersedes_candidates,
-    )
+    from scripts.ci._release_train_attestation_helpers import _collect_verified_attestors, _match_verified_attestor, _promote_attested_blocked_records, parse_retroactive_attestation_commits
+    from scripts.ci._release_train_batch_floor import bill_unit_issue_quota, extract_item_issue_keys, group_atomic_issue_unit_indices
+    from scripts.ci._release_train_conflict_reconciliation import load_tail_supersedes_candidates
     from scripts.ci.release_train_common import is_hex40, is_positive_int, read_local_commit_messages
-    from scripts.ci._release_train_issue_bundle import (
-        build_unified_atomic_units,
-        extract_pr_issue_bundle_keys,
-        find_tail_same_issue_shas,
-        resolve_missing_tail_attestors,
-    )
-    from scripts.ci.release_train_convergence import (
-        bundle_attested_convergence_pairs,
-        enforce_replayed_pair_atomicity,
-    )
+    from scripts.ci._release_train_issue_bundle import build_unified_atomic_units, extract_pr_issue_bundle_keys, find_tail_same_issue_shas, resolve_missing_tail_attestors
+    from scripts.ci.release_train_convergence import bundle_attested_convergence_pairs, enforce_replayed_pair_atomicity
 except ImportError:  # pragma: no cover
-    from _release_train_attestation_helpers import (  # type: ignore[no-redef]
-        _collect_verified_attestors,
-        _match_verified_attestor,
-        _promote_attested_blocked_records,
-        parse_retroactive_attestation_commits,
-    )
-    from _release_train_batch_floor import (  # type: ignore[no-redef]
-        bill_unit_issue_quota,
-        extract_item_issue_keys,
-        group_atomic_issue_unit_indices,
-    )
-    from _release_train_conflict_reconciliation import (  # type: ignore[no-redef]
-        load_tail_supersedes_candidates,
-    )
+    from _release_train_attestation_helpers import _collect_verified_attestors, _match_verified_attestor, _promote_attested_blocked_records, parse_retroactive_attestation_commits  # type: ignore[no-redef]
+    from _release_train_batch_floor import bill_unit_issue_quota, extract_item_issue_keys, group_atomic_issue_unit_indices  # type: ignore[no-redef]
+    from _release_train_conflict_reconciliation import load_tail_supersedes_candidates  # type: ignore[no-redef]
     from release_train_common import is_hex40, is_positive_int, read_local_commit_messages  # type: ignore[no-redef]
-    from _release_train_issue_bundle import (  # type: ignore[no-redef]
-        build_unified_atomic_units,
-        extract_pr_issue_bundle_keys,
-        find_tail_same_issue_shas,
-        resolve_missing_tail_attestors,
-    )
-    from release_train_convergence import (  # type: ignore[no-redef]
-        bundle_attested_convergence_pairs,
-        enforce_replayed_pair_atomicity,
-    )
+    from _release_train_issue_bundle import build_unified_atomic_units, extract_pr_issue_bundle_keys, find_tail_same_issue_shas, resolve_missing_tail_attestors  # type: ignore[no-redef]
+    from release_train_convergence import bundle_attested_convergence_pairs, enforce_replayed_pair_atomicity  # type: ignore[no-redef]
 
 
 def _normalize_sha(value: Any) -> str:
@@ -489,6 +451,8 @@ def prepare_staging_attested_batch(
     rem_isolated = filter_remaining_isolated(isolated_unverified, bundled)
     rem_unverified = filter_remaining_isolated(remaining_unverified, bundled)
     blocking_pool = [*rem_unverified, *rem_isolated, *extra_unverified, *blocked_attestor_ledger, *deferred]
+    if tail_scan_state is not None:
+        tail_scan_state["extra_unverified"] = list(extra_unverified)
     bundled, unit_deferred = build_unified_atomic_units(
         bundled, blocking_pool, repo_name, blocked_issues=blocked_tail_issues, get_pr_meta=get_pr_meta,
     )
@@ -622,10 +586,11 @@ def log_staging_batch_summary(
     batch_state: Optional[Mapping[str, Any]], prepared: Sequence[Any], verified: Sequence[Any],
     cap_deferred: Sequence[Any], replayed_before_rb: int, replayed: Sequence[Any],
     replay_ejections: Sequence[Any], landed_shas: set[str],
-    *, configured_max: int = 0, replay_max: int = 0,
+    *, configured_max: int = 0, replay_max: int = 0, rollback_unpaired_count: Optional[int] = None,
 ) -> None:
     issue_units = len(_issue_unit_ids_for(verified, range(len(verified))))
-    print(f"[release-train] event=staging_batch_summary prepared={len(prepared)} verified={len(verified)} configured_max={configured_max} replay_max={replay_max} selected_issue_units={issue_units} selected_commits={len(verified)} cap_deferred={len(cap_deferred)} cap_starved={bool(batch_state.get('cap_starved')) if batch_state is not None else False} replayed={len(replayed)} rollback_unpaired={max(0, replayed_before_rb - len(replayed))} replay_ejections={len(replay_ejections)} landed_shas={len(landed_shas)}", file=sys.stderr, flush=True)
+    rb_unpaired = max(0, rollback_unpaired_count) if rollback_unpaired_count is not None else max(0, replayed_before_rb - len(replayed))
+    print(f"[release-train] event=staging_batch_summary prepared={len(prepared)} verified={len(verified)} configured_max={configured_max} replay_max={replay_max} selected_issue_units={issue_units} selected_commits={len(verified)} cap_deferred={len(cap_deferred)} cap_starved={bool(batch_state.get('cap_starved')) if batch_state is not None else False} replayed={len(replayed)} rollback_unpaired={rb_unpaired} replay_ejections={len(replay_ejections)} landed_shas={len(landed_shas)}", file=sys.stderr, flush=True)
 
 
 def _merge_supersedes_items(

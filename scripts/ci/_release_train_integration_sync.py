@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from dataclasses import dataclass
 import inspect
 import os
 from pathlib import Path
@@ -307,26 +308,14 @@ def retarget_open_prs(
 
 
 def _rollover_audit_log(
-    status: str,
-    *,
-    old_base: Optional[str],
-    new_base: str,
-    retargeted: Sequence[int] = (),
-    failed: Sequence[Mapping[str, Any]] = (),
-    checked_bases: Sequence[str] = (),
-    refused_bases: Sequence[Mapping[str, Any]] = (),
-    reason: Optional[str] = None,
+    status: str, *, old_base: Optional[str], new_base: str, retargeted: Sequence[int] = (),
+    failed: Sequence[Mapping[str, Any]] = (), checked_bases: Sequence[str] = (),
+    refused_bases: Sequence[Mapping[str, Any]] = (), reason: Optional[str] = None,
 ) -> Dict[str, Any]:
     record: Dict[str, Any] = {
-        "event": "rollover_retarget",
-        "status": status,
-        "old_base": old_base,
-        "new_base": new_base,
-        "checked_bases": list(checked_bases),
-        "retargeted_count": len(retargeted),
-        "failed_count": len(failed),
-        "refused_count": len(refused_bases),
-        "reason": reason or status,
+        "event": "rollover_retarget", "status": status, "old_base": old_base, "new_base": new_base,
+        "checked_bases": list(checked_bases), "retargeted_count": len(retargeted),
+        "failed_count": len(failed), "refused_count": len(refused_bases), "reason": reason or status,
     }
     print(
         f"[release-train] rollover_retarget status={status} old_base={old_base} "
@@ -337,6 +326,25 @@ def _rollover_audit_log(
         file=sys.stderr,
     )
     return record
+
+
+def _rollover_outcome(
+    status: str, *, old_base: Optional[str], new_base: str, reason: Optional[str] = None,
+    checked_bases: Sequence[str] = (), refused_bases: Optional[Sequence[Mapping[str, Any]]] = None,
+    retargeted: Sequence[int] = (), failed: Sequence[Mapping[str, Any]] = (), **extra: Any,
+) -> Dict[str, Any]:
+    audit = _rollover_audit_log(
+        status, old_base=old_base, new_base=new_base, retargeted=retargeted,
+        failed=failed, checked_bases=checked_bases, refused_bases=refused_bases or (), reason=reason,
+    )
+    out: Dict[str, Any] = {
+        "status": status, "old_base": old_base, "new_base": new_base, **extra,
+        "checked_bases": list(checked_bases), "retargeted": list(retargeted),
+        "failed": list(failed), "audit": audit,
+    }
+    if refused_bases is not None:
+        out["refused_bases"] = list(refused_bases)
+    return out
 
 
 def _discover_older_release_bases(gh: Any, today_date: Any, yesterday_branch: str) -> List[str]:
@@ -376,28 +384,16 @@ def retarget_rollover_open_prs(
     """
     today_date = _int_helpers._parse_release_branch_date(today_branch)
     if today_date is None:
-        audit = _rollover_audit_log("skipped_invalid_branch", old_base=None, new_base=today_branch, reason="invalid_today_branch")
-        return {"status": "skipped_invalid_branch", "old_base": None, "new_base": today_branch, "checked_bases": [], "retargeted": [], "failed": [], "audit": audit}
+        return _rollover_outcome("skipped_invalid_branch", old_base=None, new_base=today_branch, reason="invalid_today_branch")
     yesterday_branch = f"release/{(today_date - timedelta(days=1)).isoformat()}"
     if not callable(getattr(gh, "branch_exists", None)) or not callable(getattr(gh, "compare_branches", None)):
-        audit = _rollover_audit_log("skipped_unsupported_client", old_base=yesterday_branch, new_base=today_branch, reason="unsupported_client")
-        return {
-            "status": "skipped_unsupported_client",
-            "old_base": yesterday_branch,
-            "new_base": today_branch,
-            "checked_bases": [],
-            "retargeted": [],
-            "failed": [],
-            "audit": audit,
-        }
+        return _rollover_outcome("skipped_unsupported_client", old_base=yesterday_branch, new_base=today_branch, reason="unsupported_client")
     if not gh.branch_exists(today_branch):
-        audit = _rollover_audit_log("skipped_today_missing", old_base=yesterday_branch, new_base=today_branch, reason="today_branch_missing")
-        return {"status": "skipped_today_missing", "old_base": yesterday_branch, "new_base": today_branch, "checked_bases": [], "retargeted": [], "failed": [], "audit": audit}
+        return _rollover_outcome("skipped_today_missing", old_base=yesterday_branch, new_base=today_branch, reason="today_branch_missing")
     candidate_bases = _discover_older_release_bases(gh, today_date, yesterday_branch)
     existing_bases = [base for base in candidate_bases if gh.branch_exists(base)]
     if not existing_bases:
-        audit = _rollover_audit_log("skipped_yesterday_missing", old_base=yesterday_branch, new_base=today_branch, reason="yesterday_branch_missing")
-        return {"status": "skipped_yesterday_missing", "old_base": yesterday_branch, "new_base": today_branch, "checked_bases": [], "retargeted": [], "failed": [], "audit": audit}
+        return _rollover_outcome("skipped_yesterday_missing", old_base=yesterday_branch, new_base=today_branch, reason="yesterday_branch_missing")
     eligible_bases: List[Tuple[str, str]] = []
     refused_bases: List[Dict[str, Any]] = []
     for old_base in existing_bases:
@@ -420,40 +416,18 @@ def retarget_rollover_open_prs(
     primary_old_base = yesterday_branch if yesterday_branch in existing_bases else existing_bases[0]
     if not eligible_bases:
         first_refused = refused_bases[0]
-        audit = _rollover_audit_log(
-            "refused_not_ancestor",
-            old_base=first_refused["old_base"],
-            new_base=today_branch,
-            checked_bases=existing_bases,
-            refused_bases=refused_bases,
-            reason=f"not_ancestor:{first_refused['compare_status']}",
+        return _rollover_outcome(
+            "refused_not_ancestor", old_base=first_refused["old_base"], new_base=today_branch,
+            reason=f"not_ancestor:{first_refused['compare_status']}", checked_bases=existing_bases,
+            refused_bases=refused_bases, ahead_by=first_refused["ahead_by"],
+            compare_status=first_refused["compare_status"],
         )
-        return {
-            "status": "refused_not_ancestor",
-            "old_base": first_refused["old_base"],
-            "new_base": today_branch,
-            "ahead_by": first_refused["ahead_by"],
-            "compare_status": first_refused["compare_status"],
-            "checked_bases": existing_bases,
-            "refused_bases": refused_bases,
-            "retargeted": [],
-            "failed": [],
-            "audit": audit,
-        }
     if dry_run or bool(getattr(gh, "dry_run", False)):
-        audit = _rollover_audit_log("dry_run", old_base=primary_old_base, new_base=today_branch, checked_bases=existing_bases, refused_bases=refused_bases, reason="dry_run")
-        return {
-            "status": "dry_run",
-            "old_base": primary_old_base,
-            "new_base": today_branch,
-            "ahead_by": 0,
-            "compare_status": eligible_bases[0][1],
-            "checked_bases": existing_bases,
-            "refused_bases": refused_bases,
-            "retargeted": [],
-            "failed": [],
-            "audit": audit,
-        }
+        return _rollover_outcome(
+            "dry_run", old_base=primary_old_base, new_base=today_branch, reason="dry_run",
+            checked_bases=existing_bases, refused_bases=refused_bases,
+            ahead_by=0, compare_status=eligible_bases[0][1],
+        )
     retargeted: List[int] = []
     seen_retargeted: set[int] = set()
     failures: List[Dict[str, Any]] = []
@@ -472,112 +446,52 @@ def retarget_rollover_open_prs(
             entry.setdefault("old_base", old_base)
             failures.append(entry)
     status = "partial_failure" if failures else ("retargeted" if retargeted else ("refused_not_ancestor" if refused_bases else "no_open_prs"))
-    audit = _rollover_audit_log(
-        status,
-        old_base=primary_old_base,
-        new_base=today_branch,
-        retargeted=retargeted,
-        failed=failures,
-        checked_bases=existing_bases,
-        refused_bases=refused_bases,
-        reason=status,
+    return _rollover_outcome(
+        status, old_base=primary_old_base, new_base=today_branch, reason=status,
+        checked_bases=existing_bases, refused_bases=refused_bases,
+        retargeted=retargeted, failed=failures, ahead_by=0, compare_status=eligible_bases[0][1],
     )
-    return {
-        "status": status,
-        "old_base": primary_old_base,
-        "new_base": today_branch,
-        "ahead_by": 0,
-        "compare_status": eligible_bases[0][1],
-        "checked_bases": existing_bases,
-        "refused_bases": refused_bases,
-        "retargeted": retargeted,
-        "failed": failures,
-        "audit": audit,
-    }
 
 
 def eject_replay_failures(
-    gh: Any,
-    replay_ejections: Sequence[Mapping[str, Any]],
-    today_branch: str,
-    *,
-    main_sha: str = "",
-    conflict_state_path: Optional[Path] = None,
-    lock_file: Optional[Union[str, Path]] = None,
+    gh: Any, replay_ejections: Sequence[Mapping[str, Any]], today_branch: str, *,
+    main_sha: str = "", conflict_state_path: Optional[Path] = None, lock_file: Optional[Union[str, Path]] = None,
 ) -> None:
     """Apply Phase 0 replay failures to GitHub PR state when a PR number exists."""
-    escalation_threshold = _resolve_integrated_conflict_escalation_threshold()
+    eject_kw: Dict[str, Any] = {
+        "stage": "phase0_replay", "main_sha": main_sha, "conflict_state_path": conflict_state_path,
+        "lock_file": lock_file, "escalation_threshold": _resolve_integrated_conflict_escalation_threshold(),
+    }
     for item in replay_ejections:
         pr_num = item.get("number")
         raw_reason = str(item.get("reason") or "replay_conflict")
         if pr_num is None:
             attested_pr = item.get("attested_by_pr")
-            has_attested_pr = (
-                isinstance(attested_pr, int)
-                and not isinstance(attested_pr, bool)
-                and attested_pr > 0
-            )
+            has_attested_pr = isinstance(attested_pr, int) and not isinstance(attested_pr, bool) and attested_pr > 0
             commit_sha = str(item.get("commit") or "").strip()
             if has_attested_pr and raw_reason == "cherry_pick_conflict_after_main_hotfix":
                 sha_suffix = f" (attested commit {commit_sha[:12]})" if commit_sha else ""
-                phase0_reason = f"Phase 0 replay on {today_branch}: {raw_reason}{sha_suffix}"
                 _eject_integrated_pr(
-                    gh,
-                    attested_pr,
-                    today_branch,
-                    raw_reason,
-                    phase0_reason,
-                    stage="phase0_replay",
-                    main_sha=main_sha,
-                    conflict_state_path=conflict_state_path,
-                    lock_file=lock_file,
+                    gh, attested_pr, today_branch, raw_reason,
+                    f"Phase 0 replay on {today_branch}: {raw_reason}{sha_suffix}",
                     eject_message=f"Failed Phase 0 replay on {today_branch}: {raw_reason}{sha_suffix}",
-                    escalation_threshold=escalation_threshold,
+                    **eject_kw,
                 )
                 continue
             if item.get("transient"):
-                commit_label = commit_sha[:12] if commit_sha else "unknown"
-                print(
-                    f"WARNING: deferring unassociated commit {commit_label} on {today_branch} "
-                    f"without permanent ejection label: {raw_reason}",
-                    file=sys.stderr,
-                )
+                print(f"WARNING: deferring unassociated commit {commit_sha[:12] or 'unknown'} on {today_branch} without permanent ejection label: {raw_reason}", file=sys.stderr)
             continue
         pr_int = int(pr_num)
         phase0_reason = f"Phase 0 replay on {today_branch}: {raw_reason}"
         if "merge_back_conflict_with_release_branch" in raw_reason:
-            _eject_integrated_pr(
-                gh,
-                pr_int,
-                today_branch,
-                raw_reason,
-                phase0_reason,
-                stage="phase0_replay",
-                main_sha=main_sha,
-                conflict_state_path=conflict_state_path,
-                lock_file=lock_file,
-                escalation_threshold=escalation_threshold,
-            )
+            _eject_integrated_pr(gh, pr_int, today_branch, raw_reason, phase0_reason, **eject_kw)
             continue
         if item.get("transient"):
-            print(
-                f"WARNING: deferring PR #{pr_int} on {today_branch} "
-                f"without permanent ejection label: {raw_reason}",
-                file=sys.stderr,
-            )
+            print(f"WARNING: deferring PR #{pr_int} on {today_branch} without permanent ejection label: {raw_reason}", file=sys.stderr)
             continue
         _eject_integrated_pr(
-            gh,
-            pr_int,
-            today_branch,
-            raw_reason,
-            phase0_reason,
-            stage="phase0_replay",
-            main_sha=main_sha,
-            conflict_state_path=conflict_state_path,
-            lock_file=lock_file,
-            eject_message=f"Failed Phase 0 replay on {today_branch}: {raw_reason}",
-            escalation_threshold=escalation_threshold,
+            gh, pr_int, today_branch, raw_reason, phase0_reason,
+            eject_message=f"Failed Phase 0 replay on {today_branch}: {raw_reason}", **eject_kw,
         )
 
 
@@ -631,3 +545,374 @@ def _build_replayed_candidate_prs(
             cand.atomic_unit_id = uid
         integrated_prs.append(cand)
     return integrated_prs
+
+
+@dataclass(frozen=True)
+class _StreamWaveContext:
+    """Typed immutable context shared across streaming wave top-up helpers."""
+
+    staging_branch: str
+    main_sha: str
+    convergence_ref: str
+    effective_max: int
+    hard_cap: int
+    already_replayed_shas: set[str]
+    isolate_unverified: bool
+    ejected: List[Dict[str, Any]]
+    run_audit_fn: Callable[..., Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]]
+    init_fn: Callable[..., Any]
+    run_git: Callable[[Sequence[str]], Any]
+    init_kwargs: Mapping[str, Any]
+    batch_state: Optional[Dict[str, Any]]
+    tmpdir: str
+    repo_name: str
+    get_pr_meta: Optional[Callable[[int], Any]]
+    resolve_pr_num: Optional[Callable[[str], Optional[int]]]
+    wave0_supersedes_shas: frozenset[str] = frozenset()
+    rollback_unpaired_out: Optional[List[int]] = None
+
+
+@dataclass
+class _StreamWaveState:
+    """Mutable cross-wave state threaded through streaming wave top-up helpers."""
+
+    carry_over: List[Dict[str, Any]]
+    blocking_pool: List[Any]
+    attempt_verified: List[Dict[str, Any]]
+    replayed: List[Dict[str, Any]]
+    replay_ejections: List[Dict[str, Any]]
+    replay_cap_deferred: List[str]
+    landed_shas: set[str]
+    expected_units: Dict[str, frozenset[str]]
+
+
+def _stream_item_sha(item: Mapping[str, Any]) -> str:
+    if not isinstance(item, Mapping):
+        return ""
+    commit = item.get("commit")
+    if isinstance(commit, Mapping):
+        raw = commit.get("sha") or item.get("commit_sha") or item.get("sha")
+    else:
+        raw = item.get("commit_sha") or item.get("sha") or commit
+    return str(raw or "").strip()
+
+
+def _handled_stream_shas(st: _StreamWaveState) -> set[str]:
+    return (
+        {_stream_item_sha(it).lower() for it in st.replayed if _stream_item_sha(it)}
+        | {str(e.get("commit") or "").strip().lower() for e in st.replay_ejections if isinstance(e, Mapping) and e.get("commit")}
+        | {str(s).strip().lower() for s in st.landed_shas if s}
+    )
+
+
+def _extend_stream_ejections(dst: List[Dict[str, Any]], new_items: Sequence[Dict[str, Any]]) -> None:
+    seen = {str(e.get("commit") or "").strip().lower() for e in dst if isinstance(e, Mapping) and e.get("commit")}
+    for entry in new_items:
+        sha = str(entry.get("commit") or "").strip().lower() if isinstance(entry, Mapping) else ""
+        if not sha or sha not in seen:
+            if sha:
+                seen.add(sha)
+            dst.append(entry)
+
+
+def _record_stream_unverified(
+    more_unverified: Sequence[Dict[str, Any]], *, isolate_unverified: bool,
+    replay_ejections: List[Dict[str, Any]], ejected: List[Dict[str, Any]], blocking_pool: List[Any],
+) -> bool:
+    """Split and record unverified items discovered during incremental streaming waves."""
+    from _release_train_attested_replay import split_blocked_attestor_ledger, split_structural_skips
+    from release_train_common import is_positive_int
+    from release_train_integration import IntegrationAuditBlockedError
+
+    filtered, blocked_attestors = split_blocked_attestor_ledger(more_unverified)
+    blocking_pool.extend(blocked_attestors)
+    filtered, _ = split_structural_skips(filtered)
+    filtered = [u for u in filtered if not (isinstance(u, dict) and (u.get("structural_skip") or u.get("blocked_attestor")))]
+    if not filtered:
+        return False
+    if not isolate_unverified:
+        raise IntegrationAuditBlockedError(filtered)
+    blocking_pool.extend(filtered)
+    for uitem in filtered:
+        raw_csha = _stream_item_sha(uitem)
+        pr_num = uitem.get("pr_number")
+        valid_pr = is_positive_int(pr_num)
+        entry: Dict[str, Any] = {"number": pr_num if valid_pr else 0, "commit": raw_csha, "reason": f"evidence: {uitem.get('reason') or 'evidence verification failed'}"}
+        for flag in ("deferred", "transient"):
+            if uitem.get(flag) is True:
+                entry[flag] = True
+        if is_positive_int(uitem.get("attested_by_pr")):
+            entry["attested_by_pr"] = int(uitem["attested_by_pr"])
+        (replay_ejections if valid_pr else ejected).append(entry)
+    return True
+
+
+def _merge_wave_deferred_state(batch_state: Optional[Dict[str, Any]], wave_state: Mapping[str, Any]) -> bool:
+    deferred_hit = bool(wave_state.get("deferred_attested_commits") or wave_state.get("deferred_issue_bundle_commits"))
+    if batch_state is not None:
+        for key in ("deferred_attested_commits", "deferred_issue_bundle_commits"):
+            vals = wave_state.get(key) or []
+            if vals:
+                existing = list(batch_state.get(key) or ())
+                seen_v = {str(s).strip().lower() for s in existing}
+                batch_state[key] = [*existing, *(s for s in vals if str(s).strip().lower() not in seen_v)]
+    return deferred_hit
+
+
+def _pull_next_stream_wave(
+    ctx: _StreamWaveContext, st: _StreamWaveState, pending: Sequence[str], cursor: int,
+    handled_shas: set[str], need: int, rem_commits: int,
+) -> Tuple[List[Dict[str, Any]], int, bool, bool, bool, bool]:
+    """Pull next atomic wave from carry_over or pending[cursor:] via canonical prepare_staging_attested_batch."""
+    from _release_train_attested_replay import _invoke_run_audit_with_tail, prepare_staging_attested_batch
+    from _release_train_batch_floor import pack_stream_atomic_units
+    from _release_train_issue_bundle import normalize_prior_ejection_nodes
+
+    if st.carry_over:
+        next_window, st.carry_over[:] = pack_stream_atomic_units(st.carry_over, st.replayed, effective_max=ctx.effective_max, hard_cap=ctx.hard_cap)
+        return next_window, cursor, False, False, not bool(next_window), True
+    if cursor >= len(pending):
+        return [], cursor, False, False, True, False
+    next_end = min(len(pending), cursor + min(need, rem_commits))
+    chunk = [sha for sha in pending[cursor:next_end] if sha.lower() not in handled_shas]
+    cursor = next_end
+    if not chunk:
+        return [], cursor, False, False, False, False
+    more_verified, more_unverified = _invoke_run_audit_with_tail(ctx.run_audit_fn, chunk, pending[cursor:])
+    isolated_hit = _record_stream_unverified(
+        more_unverified, isolate_unverified=ctx.isolate_unverified,
+        replay_ejections=st.replay_ejections, ejected=ctx.ejected, blocking_pool=st.blocking_pool,
+    )
+    if not more_verified:
+        return [], cursor, isolated_hit, False, False, False
+    pool_shas = {_stream_item_sha(it).lower() for it in st.blocking_pool if isinstance(it, Mapping)} - {""}
+    prior_ej = normalize_prior_ejection_nodes((*st.replay_ejections, *ctx.ejected), ctx.resolve_pr_num, exclude_shas=pool_shas)
+    wave_state: Dict[str, Any] = {}
+    wave_ejected: List[Dict[str, Any]] = []
+    wave_tail_scan: Dict[str, Any] = {}
+    batch_state = ctx.batch_state
+    prepared = prepare_staging_attested_batch(
+        more_verified, pending, set(ctx.already_replayed_shas) | handled_shas, ctx.run_audit_fn, wave_ejected, wave_state,
+        isolated_unverified=(), repo_dir=ctx.tmpdir,
+        blocked_attestor_ledger=(batch_state or {}).get("blocked_attestor_ledger") or (),
+        repo_name=ctx.repo_name, get_pr_meta=ctx.get_pr_meta, resolve_pr_num=ctx.resolve_pr_num,
+        remaining_unverified=[*st.blocking_pool, *prior_ej], tail_scan_state=wave_tail_scan,
+    )
+    for extra_u in wave_tail_scan.get("extra_unverified") or ():
+        usha = _stream_item_sha(extra_u).lower()
+        if not usha or usha not in pool_shas:
+            if usha:
+                pool_shas.add(usha)
+            st.blocking_pool.append(extra_u)
+    ctx.ejected.extend(wave_ejected)
+    deferred_hit = _merge_wave_deferred_state(batch_state, wave_state)
+    indeterminate_stop = any(e.get("reason") == "atomic_unit_blocked_by_indeterminate_blocker" for e in wave_ejected)
+    next_window, overflow = pack_stream_atomic_units(prepared, st.replayed, effective_max=ctx.effective_max, hard_cap=ctx.hard_cap)
+    st.carry_over.extend(overflow)
+    return next_window, cursor, isolated_hit, deferred_hit, indeterminate_stop, False
+
+
+def _build_wave_init_kwargs(init_kwargs: Mapping[str, Any], convergence_ref: str, ext_later: Any, **overrides: Any) -> Dict[str, Any]:
+    kw: Dict[str, Any] = {**init_kwargs, "integration_ref": None, "has_unverified": True}
+    for k, v in (("convergence_ref", convergence_ref), ("external_later_items_fn", ext_later), *overrides.items()):
+        if k in kw:
+            kw[k] = v
+    return kw
+
+
+def _make_wave0_scoped_supersedes(
+    base_ext_later: Optional[Callable[[str], Sequence[Mapping[str, Any]]]], allowed_shas: frozenset[str],
+) -> Optional[Callable[[str], Sequence[Mapping[str, Any]]]]:
+    """Restrict Wave 0 frozen supersedes provider strictly to Wave 0/carry_over SHAs during full rebuild."""
+    if base_ext_later is None or not allowed_shas:
+        return None
+
+    def _scoped(target_sha: str) -> Sequence[Mapping[str, Any]]:
+        if str(target_sha or "").strip().lower() not in allowed_shas:
+            return ()
+        return base_ext_later(target_sha)
+
+    full_conv = getattr(base_ext_later, "full_convergence_ref", None)
+    if full_conv:
+        setattr(_scoped, "full_convergence_ref", full_conv)
+    return _scoped
+
+
+def _merge_wave_cap_deferred(replay_cap_deferred: List[str], wave_cap_deferred: Sequence[str]) -> None:
+    if not wave_cap_deferred:
+        return
+    seen_rcd = {s.strip().lower() for s in replay_cap_deferred if s}
+    replay_cap_deferred.extend(s for s in wave_cap_deferred if s and s.strip().lower() not in seen_rcd)
+
+
+def _replay_stream_wave(
+    ctx: _StreamWaveContext, st: _StreamWaveState, integration_base_sha: str,
+    next_window: Sequence[Dict[str, Any]], *, allow_tail_supersedes: bool,
+) -> Tuple[str, bool]:
+    """Replay one streaming wave with isolated wave_landed state and post-wave atomic rollback."""
+    from _release_train_attested_replay import resolve_replay_max, rollback_unpaired_replayed_commits
+    from _release_train_batch_floor import count_net_effective_issues
+    from _release_train_issue_bundle import collect_expected_atomic_units
+
+    remaining_quota = max(0, ctx.effective_max - count_net_effective_issues(st.replayed))
+    wave_replay_max = min(resolve_replay_max(next_window, remaining_quota), max(0, ctx.hard_cap - len(st.replayed)))
+    if wave_replay_max <= 0:
+        return integration_base_sha, False
+    before_replayed_shas = {_stream_item_sha(it).lower() for it in st.replayed if _stream_item_sha(it)}
+    seen_attempt = {_stream_item_sha(it).lower() for it in st.attempt_verified if _stream_item_sha(it)}
+    st.attempt_verified.extend(it for it in next_window if _stream_item_sha(it).lower() not in seen_attempt)
+    for uid, shas in collect_expected_atomic_units(next_window).items():
+        st.expected_units[uid] = frozenset((*st.expected_units.get(uid, ()), *shas))
+    wave_landed: set[str] = set()
+    wave_cap_deferred: List[str] = []
+    base_ext_later = ctx.init_kwargs.get("external_later_items_fn")
+    ext_later = base_ext_later if allow_tail_supersedes else None
+    if not st.replayed:
+        wkw = _build_wave_init_kwargs(ctx.init_kwargs, ctx.convergence_ref, ext_later, max_replayed=wave_replay_max, landed_shas_out=wave_landed, cap_deferred_out=wave_cap_deferred)
+        wave_base, wave_replayed, wave_ej = ctx.init_fn(ctx.staging_branch, ctx.main_sha, next_window, ctx.run_git, **wkw)
+        if wave_replayed:
+            st.replayed[:] = list(wave_replayed)
+            integration_base_sha = wave_base
+    else:
+        wave_replayed, wave_ej = replay_verified_commits(
+            next_window, ctx.run_git, convergence_ref=ctx.convergence_ref, max_replayed=wave_replay_max,
+            landed_shas_out=wave_landed, external_later_items_fn=ext_later,
+            cap_deferred_out=wave_cap_deferred, commit_order=ctx.init_kwargs.get("commit_order"),
+        )
+        if wave_replayed:
+            st.replayed.extend(wave_replayed)
+    st.landed_shas.update(wave_landed)
+    _extend_stream_ejections(st.replay_ejections, wave_ej)
+    _merge_wave_cap_deferred(st.replay_cap_deferred, wave_cap_deferred)
+    if st.replayed:
+        pre_rb_len = len(st.replayed)
+        rb_ext_later = base_ext_later if allow_tail_supersedes else _make_wave0_scoped_supersedes(base_ext_later, ctx.wave0_supersedes_shas)
+        rb_kw = _build_wave_init_kwargs(ctx.init_kwargs, ctx.convergence_ref, rb_ext_later, max_replayed=min(max(ctx.effective_max, len(st.attempt_verified)), ctx.hard_cap))
+        rb_base, rb_rep, rb_ej = rollback_unpaired_replayed_commits(
+            ctx.staging_branch, ctx.main_sha, integration_base_sha, st.replayed, st.replay_ejections,
+            ctx.init_fn, ctx.run_git, rb_kw, expected_units=st.expected_units,
+            landed_shas=st.landed_shas if "landed_shas_out" in ctx.init_kwargs else None, original_verified=st.attempt_verified,
+        )
+        st.replayed[:] = rb_rep
+        st.replay_ejections[:] = rb_ej
+        if ctx.rollback_unpaired_out is not None and pre_rb_len > len(st.replayed):
+            ctx.rollback_unpaired_out.append(pre_rb_len - len(st.replayed))
+        if rb_base:
+            integration_base_sha = rb_base
+    after_replayed_shas = {_stream_item_sha(it).lower() for it in st.replayed if _stream_item_sha(it)}
+    added_any = bool(after_replayed_shas - before_replayed_shas)
+    if added_any:
+        head = ctx.run_git(["rev-parse", "HEAD"])
+        if getattr(head, "returncode", 1) != 0:
+            raise RuntimeError("Could not resolve staging HEAD after streaming wave replay")
+        integration_base_sha = str(head.stdout).strip()
+    return integration_base_sha, added_any
+
+
+def _requeue_wave_orphans(st: _StreamWaveState, next_window: Sequence[Dict[str, Any]]) -> None:
+    handled_after = _handled_stream_shas(st)
+    rcd_set = {s.strip().lower() for s in st.replay_cap_deferred if s}
+    orphaned = [it for it in next_window if (s := _stream_item_sha(it).lower()) and s not in handled_after and s not in rcd_set]
+    if orphaned:
+        st.carry_over[:] = [*orphaned, *st.carry_over]
+
+
+def _finalize_stream_batch_state(
+    st: _StreamWaveState, cap_deferred: List[str], batch_state: Optional[Dict[str, Any]],
+    *, has_unscanned: bool, isolated_any: bool, deferred_any: bool,
+) -> None:
+    handled = _handled_stream_shas(st)
+    st.replay_cap_deferred[:] = [s for s in st.replay_cap_deferred if s and s.strip().lower() not in handled]
+    st.carry_over[:] = [it for it in st.carry_over if _stream_item_sha(it).lower() not in handled]
+    cap_deferred[:] = [s for it in st.carry_over if (s := _stream_item_sha(it))]
+    if batch_state is None:
+        return
+    has_cap_deferred = bool(cap_deferred or st.replay_cap_deferred)
+    has_deferred = bool(deferred_any or batch_state.get("deferred_issue_bundle_commits") or batch_state.get("deferred_attested_commits"))
+    has_isolated = bool(st.replay_ejections or isolated_any or batch_state.get("has_isolated_commits"))
+    batch_state["selected_commits"] = len(st.replayed)
+    batch_state["cap_deferred_commits"] = list(cap_deferred)
+    batch_state["prefix_truncated"] = bool(has_unscanned or has_cap_deferred)
+    batch_state["partial_batch"] = bool(has_unscanned or has_cap_deferred or has_deferred or has_isolated)
+    if has_isolated:
+        batch_state["has_isolated_commits"] = True
+
+
+def _stream_wave_budget(
+    st: _StreamWaveState, pending_len: int, cursor: int, effective_max: int, hard_cap: int,
+) -> Tuple[int, int, set[str]]:
+    from _release_train_batch_floor import count_net_effective_issues
+
+    handled = _handled_stream_shas(st)
+    st.carry_over[:] = [it for it in st.carry_over if _stream_item_sha(it).lower() not in handled]
+    need = max(0, effective_max - count_net_effective_issues(st.replayed))
+    rem_commits = max(0, hard_cap - len(st.replayed))
+    if not st.carry_over and cursor >= pending_len:
+        return 0, 0, handled
+    return need, rem_commits, handled
+
+
+def _stream_top_up_waves(
+    staging_branch: str, main_sha: str, integration_base_sha: str, raw_commit_shas: Sequence[str],
+    already_replayed_shas: set[str], initial_cursor: int, verified_integrated: List[Dict[str, Any]],
+    cap_deferred_items: Sequence[Dict[str, Any]], cap_deferred: List[str], replayed: List[Dict[str, Any]],
+    replay_ejections: List[Dict[str, Any]], replay_cap_deferred: List[str], landed_shas: set[str],
+    expected_units: Dict[str, frozenset[str]], *, effective_max: int, convergence_ref: str,
+    isolate_unverified: bool, ejected: List[Dict[str, Any]], prior_blocking_pool: Sequence[Any],
+    run_audit_fn: Callable[..., Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
+    initialize_staging_branch_fn: Callable[..., Any], run_git: Callable[[Sequence[str]], Any],
+    init_kwargs: Mapping[str, Any], batch_state: Optional[Dict[str, Any]],
+    is_bridge: Optional[Callable[[str], bool]], tmpdir: str, repo_name: str,
+    get_pr_meta: Optional[Callable[[int], Any]], resolve_pr_num: Optional[Callable[[str], Optional[int]]],
+    rollback_unpaired_out: Optional[List[int]] = None,
+) -> Tuple[str, List[Dict[str, Any]], bool]:
+    """Unified streaming wave top-up: drain carry_over then scan pending until quota or exhaustion."""
+    from _release_train_batch_floor import resolve_quota_hard_cap
+
+    if os.environ.get("AIMBA_MAX_CAP_DEFERRED_REFILL_ROUNDS"):
+        print("WARNING: AIMBA_MAX_CAP_DEFERRED_REFILL_ROUNDS is removed (Issue #477) and ignored", file=sys.stderr)
+    if effective_max <= 0 or (batch_state or {}).get("cap_starved") or replay_cap_deferred:
+        return integration_base_sha, verified_integrated, False
+    pending = [
+        sha for sha in raw_commit_shas
+        if sha not in already_replayed_shas and not (is_bridge is not None and is_bridge(sha))
+    ]
+    hard_cap = resolve_quota_hard_cap(effective_max)
+    wave0_supersedes_shas = frozenset(
+        sha for it in (*verified_integrated, *replayed, *cap_deferred_items)
+        if (sha := _stream_item_sha(it).lower())
+    )
+    ctx = _StreamWaveContext(
+        staging_branch=staging_branch, main_sha=main_sha, convergence_ref=convergence_ref,
+        effective_max=effective_max, hard_cap=hard_cap, already_replayed_shas=already_replayed_shas,
+        isolate_unverified=isolate_unverified, ejected=ejected, run_audit_fn=run_audit_fn,
+        init_fn=initialize_staging_branch_fn, run_git=run_git, init_kwargs=init_kwargs,
+        batch_state=batch_state, tmpdir=tmpdir, repo_name=repo_name,
+        get_pr_meta=get_pr_meta, resolve_pr_num=resolve_pr_num,
+        wave0_supersedes_shas=wave0_supersedes_shas, rollback_unpaired_out=rollback_unpaired_out,
+    )
+    st = _StreamWaveState(
+        carry_over=list(cap_deferred_items), blocking_pool=list(prior_blocking_pool),
+        attempt_verified=list(verified_integrated), replayed=replayed, replay_ejections=replay_ejections,
+        replay_cap_deferred=replay_cap_deferred, landed_shas=landed_shas, expected_units=expected_units,
+    )
+    cursor, streamed_any, isolated_any, deferred_any, ran_wave = initial_cursor, False, False, False, False
+    while True:
+        need, rem_commits, handled = _stream_wave_budget(st, len(pending), cursor, effective_max, hard_cap)
+        if need <= 0 or rem_commits <= 0:
+            break
+        ran_wave = True
+        progress_before = (cursor, len(st.replayed), len(st.replay_ejections), len(st.landed_shas), len(ejected), len(st.carry_over))
+        next_window, cursor, iso_hit, def_hit, stop_now, from_carry = _pull_next_stream_wave(ctx, st, pending, cursor, handled, need, rem_commits)
+        isolated_any = isolated_any or iso_hit
+        deferred_any = deferred_any or def_hit
+        if next_window:
+            integration_base_sha, added = _replay_stream_wave(ctx, st, integration_base_sha, next_window, allow_tail_supersedes=from_carry)
+            streamed_any = streamed_any or added
+            _requeue_wave_orphans(st, next_window)
+        progress_after = (cursor, len(st.replayed), len(st.replay_ejections), len(st.landed_shas), len(ejected), len(st.carry_over))
+        if stop_now or st.replay_cap_deferred or progress_after == progress_before:
+            break
+    if ran_wave or len(st.carry_over) < len(cap_deferred_items):
+        _finalize_stream_batch_state(st, cap_deferred, batch_state, has_unscanned=(cursor < len(pending)), isolated_any=isolated_any, deferred_any=deferred_any)
+    return integration_base_sha, st.attempt_verified, streamed_any

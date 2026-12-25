@@ -488,3 +488,28 @@ def eval_isolation_scan_start(
         and (not unverified or isolate_unverified or only_excluded or skipped_in_audit)
     )
     return verified_quota, hard_cap, do_scan
+
+
+def pack_stream_atomic_units(
+    candidates: Sequence[dict[str, Any]], replayed: Sequence[dict[str, Any]], *, effective_max: int, hard_cap: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Pack whole atomic units from candidates into remaining batch quota without splitting units."""
+    items = list(candidates)
+    if effective_max <= 0 or not items or len(replayed) >= hard_cap:
+        return [], items
+    seen_issues: set[str] = set()
+    used_quota = sum(bill_unit_issue_quota([replayed[i] for i in grp], seen_issues) for grp in group_atomic_issue_unit_indices(replayed))
+    if used_quota >= effective_max:
+        return [], items
+    used_commits, kept = len(replayed), set()
+    for unit in group_atomic_issue_unit_indices(items):
+        if used_commits + len(kept) + len(unit) > hard_cap:
+            break
+        probe = set(seen_issues)
+        cost = bill_unit_issue_quota([items[i] for i in unit], probe)
+        if cost > 0 and used_quota + cost > effective_max and (used_commits > 0 or kept or not probe):
+            break
+        kept.update(unit)
+        seen_issues = probe
+        used_quota += cost
+    return [items[i] for i in range(len(items)) if i in kept], [items[i] for i in range(len(items)) if i not in kept]
