@@ -16,20 +16,60 @@ sys.modules.setdefault("scripts.ci.release_train_git_utils", sys.modules[__name_
 
 try:
     from scripts.ci.release_train_signal_guard import (
-        RunCancelledError,
-        get_active_signal_guard,
-        run_cancellable_subprocess,
+        RunCancelledError, get_active_signal_guard, run_cancellable_subprocess,
     )
-    from scripts.ci._release_train_git_probes import DEFAULT_REPLAY_GIT_TIMEOUT_SECONDS, REPLAY_GIT_TIMEOUT_SECONDS_ENV
+    from scripts.ci._release_train_git_probes import (
+        DEFAULT_REPLAY_GIT_TIMEOUT_SECONDS, REPLAY_GIT_TIMEOUT_SECONDS_ENV,
+        _is_missing_ancestor_cherry_pick_conflict, _read_head_hex40, merge_tree_conflicts,
+    )
     from scripts.ci._release_train_turbo_runtime import parse_bounded_float_env
+    from scripts.ci.release_train_common import _LOWER_HEX40_RE as _HEX40_RE, is_hex40, is_positive_int
+    from scripts.ci._release_train_combine_commit import (
+        _replay_step_with_combine as _combine_replay_step,
+        _run_replay_pass as _combine_run_replay_pass,
+        _should_cap_defer_item,
+        try_upfront_combine_with_commit_replay,
+    )
+    from scripts.ci._release_train_issue_bundle import (
+        _build_combined_bundle_tree,
+        collect_squash_preserved_markers,
+        try_fold_same_issue_bundle_after_conflict,
+    )
+    from scripts.ci._release_train_conflict_reconciliation import (
+        _changed_files_for_commit, _credit_shas_for, _evidence_matches_item, _extract_superseded_commit_refs,
+        _extract_verified_pr_body, _has_verifiable_non_retroactive_evidence, _item_commit_sha, _matches_commit_sha,
+        _path_exists_in_ref, _restore_paths_from_ref, append_pulled_superseders_ordered, apply_conflict_reconciliation,
+        clear_replay_transient_state, eject_unbacked_supersedes_replays, emit_conflict_reconciliation_audit,
+        partition_convergence_conflicts, reconcile_post_replay_merge_back_conflict, select_conflict_reconciliation_strategy,
+    )
 except ImportError:  # pragma: no cover
     from release_train_signal_guard import (  # type: ignore[no-redef]
-        RunCancelledError,
-        get_active_signal_guard,
-        run_cancellable_subprocess,
+        RunCancelledError, get_active_signal_guard, run_cancellable_subprocess,
     )
-    from _release_train_git_probes import DEFAULT_REPLAY_GIT_TIMEOUT_SECONDS, REPLAY_GIT_TIMEOUT_SECONDS_ENV  # type: ignore[no-redef]
+    from _release_train_git_probes import (  # type: ignore[no-redef]
+        DEFAULT_REPLAY_GIT_TIMEOUT_SECONDS, REPLAY_GIT_TIMEOUT_SECONDS_ENV,
+        _is_missing_ancestor_cherry_pick_conflict, _read_head_hex40, merge_tree_conflicts,
+    )
     from _release_train_turbo_runtime import parse_bounded_float_env  # type: ignore[no-redef]
+    from release_train_common import _LOWER_HEX40_RE as _HEX40_RE, is_hex40, is_positive_int  # type: ignore[no-redef]
+    from _release_train_combine_commit import (  # type: ignore[no-redef]
+        _replay_step_with_combine as _combine_replay_step,
+        _run_replay_pass as _combine_run_replay_pass,
+        _should_cap_defer_item,
+        try_upfront_combine_with_commit_replay,
+    )
+    from _release_train_issue_bundle import (  # type: ignore[no-redef]
+        _build_combined_bundle_tree,
+        collect_squash_preserved_markers,
+        try_fold_same_issue_bundle_after_conflict,
+    )
+    from _release_train_conflict_reconciliation import (  # type: ignore[no-redef]
+        _changed_files_for_commit, _credit_shas_for, _evidence_matches_item, _extract_superseded_commit_refs,
+        _extract_verified_pr_body, _has_verifiable_non_retroactive_evidence, _item_commit_sha, _matches_commit_sha,
+        _path_exists_in_ref, _restore_paths_from_ref, append_pulled_superseders_ordered, apply_conflict_reconciliation,
+        clear_replay_transient_state, eject_unbacked_supersedes_replays, emit_conflict_reconciliation_audit,
+        partition_convergence_conflicts, reconcile_post_replay_merge_back_conflict, select_conflict_reconciliation_strategy,
+    )
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
 _SAFE_GIT_CONFIG_FLAGS: Tuple[str, ...] = (
@@ -37,63 +77,6 @@ _SAFE_GIT_CONFIG_FLAGS: Tuple[str, ...] = (
     "-c", "maintenance.auto=false",
     "-c", "fetch.writeCommitGraph=false",
 )
-
-try:
-    from scripts.ci.release_train_common import _LOWER_HEX40_RE as _HEX40_RE, is_hex40, is_positive_int
-except ImportError:  # pragma: no cover
-    from release_train_common import _LOWER_HEX40_RE as _HEX40_RE, is_hex40, is_positive_int  # type: ignore[no-redef]
-try:
-    from scripts.ci._release_train_issue_bundle import _build_combined_bundle_tree, try_fold_same_issue_bundle_after_conflict
-    from scripts.ci._release_train_combine_commit import try_upfront_combine_with_commit_replay
-    from scripts.ci._release_train_conflict_reconciliation import (_credit_shas_for, _evidence_matches_item, _has_verifiable_non_retroactive_evidence,
-        _changed_files_for_commit, _extract_superseded_commit_refs,
-        _extract_verified_pr_body, _has_verifiable_non_retroactive_evidence,
-        _item_commit_sha,
-        _matches_commit_sha,
-        _path_exists_in_ref,
-        _restore_paths_from_ref,
-        append_pulled_superseders_ordered,
-        apply_conflict_reconciliation,
-        clear_replay_transient_state,
-        eject_unbacked_supersedes_replays,
-        emit_conflict_reconciliation_audit,
-        partition_convergence_conflicts,
-        reconcile_post_replay_merge_back_conflict, select_conflict_reconciliation_strategy,
-    )
-except ImportError:  # pragma: no cover
-    from _release_train_issue_bundle import _build_combined_bundle_tree, try_fold_same_issue_bundle_after_conflict  # type: ignore[no-redef]
-    from _release_train_combine_commit import try_upfront_combine_with_commit_replay  # type: ignore[no-redef]
-    from _release_train_conflict_reconciliation import (_credit_shas_for, _evidence_matches_item, _has_verifiable_non_retroactive_evidence,  # type: ignore[no-redef]
-        _changed_files_for_commit, _extract_superseded_commit_refs,
-        _extract_verified_pr_body, _has_verifiable_non_retroactive_evidence,
-        _item_commit_sha,
-        _matches_commit_sha,
-        _path_exists_in_ref,
-        _restore_paths_from_ref,
-        append_pulled_superseders_ordered,
-        apply_conflict_reconciliation,
-        clear_replay_transient_state,
-        eject_unbacked_supersedes_replays,
-        emit_conflict_reconciliation_audit,
-        partition_convergence_conflicts,
-        reconcile_post_replay_merge_back_conflict, select_conflict_reconciliation_strategy,
-    )
-try:
-    from scripts.ci._release_train_git_probes import (
-        _is_missing_ancestor_cherry_pick_conflict,
-        _read_head_hex40,
-        merge_tree_conflicts,
-    )
-except ImportError:  # pragma: no cover
-    from _release_train_git_probes import (  # type: ignore[no-redef]
-        _is_missing_ancestor_cherry_pick_conflict,
-        _read_head_hex40,
-        merge_tree_conflicts,
-    )
-try:
-    from scripts.ci._release_train_issue_bundle import collect_squash_preserved_markers
-except ImportError:  # pragma: no cover
-    from _release_train_issue_bundle import collect_squash_preserved_markers  # type: ignore[no-redef]
 _THREAD_HELD_REPO_LOCKS = threading.local()
 
 def _lock_key(repo_dir: Path) -> str:
@@ -686,33 +669,28 @@ def _isolate_convergence_conflicts(
     conflicting_lower = {_item_commit_sha(item).lower() for item in conflicting_items}
     clear_replay_transient_state(landed_shas, supersedes_credit)
     surviving: List[Dict[str, Any]] = []
-    later_by_sha: Dict[str, Sequence[Mapping[str, Any]]] = {
-        _item_commit_sha(v): verified[i + 1 :] for i, v in enumerate(verified) if _item_commit_sha(v)
-    }
-    # Pass 2 runs keep_items and retry_items in the original verified order. Ancestors only contain
-    # commits that actually survived (or were skipped_empty) in this pass, so a retry whose parent
-    # was isolated as conflicting/failed cannot borrow a stale Pass 1 SHA and bypass the guard.
+    # Pass 2 runs surviving items in original verified order through the shared replay kernel.
+    # Ancestors only contain commits that actually survived (or were skipped_empty) in this pass,
+    # so a retry whose parent was isolated cannot borrow a stale Pass 1 SHA.
     replay_ancestors: set[str] = set()
     skipped_empty_keep = {
         sha for v in verified
         if (sha := _item_commit_sha(v)) and sha.lower() in prev_landed and sha.lower() not in conflicting_lower
     }
     pass2_shas = {_item_commit_sha(item) for item in keep_items} | skipped_empty_keep
+    pass2_items = [item for item in verified if _item_commit_sha(item) in pass2_shas]
     try:
-        for item in verified:
-            if max_replayed > 0 and len(surviving) >= max_replayed:
-                break
-            sha = _item_commit_sha(item)
-            if sha not in pass2_shas:
-                continue
-            _replay_commit_into(
-                item, run_git, surviving, ejected_entries,
-                later_items=later_by_sha.get(sha, ()),
-                convergence_ref=convergence_ref,
-                replayed_ancestors=replay_ancestors,
-                supersedes_credit=supersedes_credit,
-                landed_shas=landed_shas, base_conflict_set=base_conflict_set, reconcile_merge_back=True,
-            )
+        _run_replay_pass(
+            pass2_items, run_git, surviving, ejected_entries,
+            convergence_ref=convergence_ref,
+            supersedes_credit=supersedes_credit if supersedes_credit is not None else {},
+            landed_shas=landed_shas if landed_shas is not None else set(),
+            base_conflict_set=base_conflict_set,
+            reconcile_merge_back=True,
+            max_replayed=max_replayed,
+            enforce_required_slots=False,
+            replayed_ancestors=replay_ancestors,
+        )
         if surviving:
             still_conflict, still_files = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
             if still_conflict is None:
@@ -747,28 +725,21 @@ def _isolate_convergence_conflicts(
         ejected.append(ejection)
     return surviving
 
-def _replay_step_with_combine(
-    item: Mapping[str, Any], items_to_replay: Sequence[Mapping[str, Any]], idx: int,
-    run_git: Callable[[Sequence[str]], Any], replayed: List[Dict[str, Any]], ejected: List[Dict[str, Any]],
-    *, convergence_ref: Optional[str], supersedes_credit: Dict[str, Any], landed_shas: set[str],
-    folded_bundle_shas: set[str], external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]],
-    pulled_superseders: List[Mapping[str, Any]], base_conflict_set: set[str], reconcile_merge_back: bool,
-) -> None:
-    if try_upfront_combine_with_commit_replay(
-        item, items_to_replay, idx, run_git, replayed, ejected, landed_shas, folded_bundle_shas,
+def _replay_step_with_combine(*args: Any, **kwargs: Any) -> None:
+    _combine_replay_step(
+        *args, replay_commit_into_fn=_replay_commit_into,
         has_verified_evidence_fn=_has_verifiable_non_retroactive_evidence,
-        evidence_matches_fn=_evidence_matches_item, build_combined_tree_fn=_build_combined_bundle_tree,
-    ):
-        return
-    _replay_commit_into(
-        item, run_git, replayed, ejected, later_items=items_to_replay[idx + 1 :],
-        convergence_ref=convergence_ref, supersedes_credit=supersedes_credit, landed_shas=landed_shas,
-        external_later_items_fn=external_later_items_fn, pulled_superseder_out=pulled_superseders,
-        base_conflict_set=base_conflict_set, reconcile_merge_back=reconcile_merge_back,
+        evidence_matches_fn=_evidence_matches_item,
+        build_combined_tree_fn=_build_combined_bundle_tree,
+        try_fold_bundle_fn=try_fold_same_issue_bundle_after_conflict, **kwargs,
     )
-    try_fold_same_issue_bundle_after_conflict(
-        item, items_to_replay, idx, run_git, replayed, ejected, landed_shas, folded_bundle_shas,
-        has_verified_evidence_fn=_has_verifiable_non_retroactive_evidence,
+
+
+def _run_replay_pass(*args: Any, **kwargs: Any) -> None:
+    _combine_run_replay_pass(
+        *args, replay_step_fn=_replay_step_with_combine,
+        credit_shas_fn=_credit_shas_for,
+        append_superseders_fn=append_pulled_superseders_ordered, **kwargs,
     )
 
 def replay_verified_commits(
@@ -838,7 +809,6 @@ def replay_verified_commits(
         queued_shas: set[str] = {
             _item_commit_sha(it).lower() for it in items_to_replay if _item_commit_sha(it)
         }
-        required_superseder_shas: set[str] = set(); folded_bundle_shas: set[str] = set()
         attempt_cap_deferred: List[str] = []
 
         def _filtered_external_later(target_sha: str) -> Sequence[Mapping[str, Any]]:
@@ -854,47 +824,14 @@ def replay_verified_commits(
         if external_later_items_fn is not None and getattr(external_later_items_fn, "full_convergence_ref", None):
             setattr(_filtered_external_later, "full_convergence_ref", getattr(external_later_items_fn, "full_convergence_ref"))
 
-        idx = 0
-        while idx < len(items_to_replay):
-            item = items_to_replay[idx]
-            raw_sha = _item_commit_sha(item)
-            norm_sha = raw_sha.lower()
-            if norm_sha in folded_bundle_shas: idx += 1; continue
-            if max_replayed > 0:
-                if len(replayed) >= max_replayed:
-                    break
-                required_attestor_prs = {
-                    int(it["attested_by_pr"])
-                    for it in replayed
-                    if is_positive_int(it.get("attested_by_pr"))
-                }
-                def _is_required(cand: Mapping[str, Any]) -> bool:
-                    csha = _item_commit_sha(cand).lower()
-                    if csha and csha in required_superseder_shas:
-                        return True
-                    cpr = cand.get("pr_number")
-                    return is_positive_int(cpr) and int(cpr) in required_attestor_prs
-                if not _is_required(item):
-                    remaining_required = sum(1 for later in items_to_replay[idx + 1 :] if _is_required(later))
-                    if len(replayed) + remaining_required >= max_replayed:
-                        if raw_sha:
-                            attempt_cap_deferred.append(raw_sha)
-                        idx += 1
-                        continue
-            pulled_superseders: List[Mapping[str, Any]] = []
-            _replay_step_with_combine(
-                item, items_to_replay, idx, run_git, replayed, ejected,
-                convergence_ref=convergence_ref, supersedes_credit=supersedes_credit, landed_shas=landed_shas,
-                folded_bundle_shas=folded_bundle_shas,
-                external_later_items_fn=_filtered_external_later if external_later_items_fn is not None else None,
-                pulled_superseders=pulled_superseders, base_conflict_set=base_conflict_set,
-                reconcile_merge_back=check_convergence,
-            )
-            required_superseder_shas.update(s.lower() for s in _credit_shas_for(supersedes_credit, raw_sha))
-            append_pulled_superseders_ordered(
-                items_to_replay, idx, raw_sha, pulled_superseders, queued_shas, order_map,
-            )
-            idx += 1
+        _run_replay_pass(
+            items_to_replay, run_git, replayed, ejected,
+            convergence_ref=convergence_ref, supersedes_credit=supersedes_credit, landed_shas=landed_shas,
+            base_conflict_set=base_conflict_set, reconcile_merge_back=check_convergence,
+            max_replayed=max_replayed, enforce_required_slots=True,
+            external_later_items_fn=_filtered_external_later if external_later_items_fn is not None else None,
+            queued_shas=queued_shas, order_map=order_map, cap_deferred_out=attempt_cap_deferred,
+        )
         if check_convergence and convergence_ref and replayed:
             isolated = _isolate_convergence_conflicts(
                 convergence_ref, base_head, base_had_conflict, base_conflict_set, replayed, ejected, run_git,

@@ -1805,7 +1805,7 @@ class ConvergenceRunnerTests(unittest.TestCase):
             self.assertIn("c0.txt", tree_files)
             self.assertNotIn("a.txt", tree_files)
             self.assertNotIn("b.txt", tree_files)
-            self.assertEqual(audit_chunks, [[sha_a, sha_c2]])
+            self.assertEqual(audit_chunks, [[sha_a, sha_c2], [sha_b], [sha_b]])
             self.assertEqual(batch_state.get("selected_commits"), 1)
             self.assertTrue(batch_state.get("partial_batch"))
 
