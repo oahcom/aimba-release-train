@@ -11,12 +11,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 try:
     from scripts.ci.owner_scope_roster import (
-        _GIT_REMOTE_REPO_RE,
         _HEX40_RE,
-        _RAW_DIFF_HEADER_RE,
-        _REPO_ID_RE,
-        _parse_git_raw_diff_z,
-        _resolve_repo_id_from_git_remote,
         collect_git_raw_diff_entries,
         compute_owner_domain_scope_fingerprint,
         map_changed_paths_to_owners,
@@ -25,12 +20,7 @@ try:
     )
 except ImportError:
     from owner_scope_roster import (  # type: ignore[no-redef]
-        _GIT_REMOTE_REPO_RE,
         _HEX40_RE,
-        _RAW_DIFF_HEADER_RE,
-        _REPO_ID_RE,
-        _parse_git_raw_diff_z,
-        _resolve_repo_id_from_git_remote,
         collect_git_raw_diff_entries,
         compute_owner_domain_scope_fingerprint,
         map_changed_paths_to_owners,

@@ -18,26 +18,18 @@ try:
         parse_retroactive_attestation_commits,
     )
     from scripts.ci._release_train_batch_floor import (
-        DEFAULT_HARD_MAX_COMMITS_MULTIPLIER,
         HARD_MAX_COMMITS_ENV_VAR,
-        MAX_HARD_MAX_COMMITS,
-        MIN_HARD_MAX_COMMITS,
-        _issue_unit_ids_for,
         _resolve_hard_max_commits,
         bill_unit_issue_quota,
+        extend_unique_ejections,
         extract_item_issue_keys,
         group_atomic_issue_unit_indices,
         log_staging_batch_summary,
         resolve_replay_max,
     )
     from scripts.ci._release_train_combine_commit import (
-        _build_prefiltered_supersedes_provider,
-        _collect_prefilter_excluded_shas,
         _commit_sha_of,
-        _merge_supersedes_items,
         _normalize_sha,
-        _query_prefiltered_supersedes,
-        _select_later_audit_targets,
         _sha_order,
         build_tail_supersedes_provider,
     )
@@ -60,26 +52,18 @@ except ImportError:  # pragma: no cover
         parse_retroactive_attestation_commits,
     )
     from _release_train_batch_floor import (  # type: ignore[no-redef]
-        DEFAULT_HARD_MAX_COMMITS_MULTIPLIER,
         HARD_MAX_COMMITS_ENV_VAR,
-        MAX_HARD_MAX_COMMITS,
-        MIN_HARD_MAX_COMMITS,
-        _issue_unit_ids_for,
         _resolve_hard_max_commits,
         bill_unit_issue_quota,
+        extend_unique_ejections,
         extract_item_issue_keys,
         group_atomic_issue_unit_indices,
         log_staging_batch_summary,
         resolve_replay_max,
     )
     from _release_train_combine_commit import (  # type: ignore[no-redef]
-        _build_prefiltered_supersedes_provider,
-        _collect_prefilter_excluded_shas,
         _commit_sha_of,
-        _merge_supersedes_items,
         _normalize_sha,
-        _query_prefiltered_supersedes,
-        _select_later_audit_targets,
         _sha_order,
         build_tail_supersedes_provider,
     )
@@ -510,21 +494,14 @@ def prepare_staging_attested_batch(
         sha_order = _sha_order(raw_commit_shas)
         fallback_idx = len(sha_order)
         bundled.sort(key=lambda item: sha_order.get(_commit_sha_of(item).strip().lower(), fallback_idx))
-    for item in deferred:
-        ejected.append({
-            "number": item.get("pr_number"),
-            "commit": _commit_sha_of(item),
-            "reason": "deferred_orphan_attested_commit",
-            "transient": True,
-        })
-    for item in unit_deferred:
-        ejected.append({
-            "number": item.get("pr_number"),
-            "commit": _commit_sha_of(item),
-            "reason": item.get("reason") or "atomic_unit_blocked_by_unverified_sibling",
-            "deferred": True,
-            "transient": True,
-        })
+    extend_unique_ejections(ejected, [
+        {"number": item.get("pr_number"), "commit": _commit_sha_of(item), "reason": "deferred_orphan_attested_commit", "transient": True}
+        for item in deferred
+    ])
+    extend_unique_ejections(ejected, [
+        {"number": item.get("pr_number"), "commit": _commit_sha_of(item), "reason": item.get("reason") or "atomic_unit_blocked_by_unverified_sibling", "deferred": True, "transient": True}
+        for item in unit_deferred
+    ])
     if batch_state is not None:
         if deferred:
             batch_state["partial_batch"] = bool(bundled)
@@ -649,20 +626,6 @@ def rollback_unpaired_replayed_commits(
     except (TypeError, ValueError):
         supports_landed_out = False
 
-    def _extend_ejections_dedup(new_items: Sequence[Dict[str, Any]]) -> None:
-        seen = {
-            _normalize_sha(e.get("commit"))
-            for e in replay_ejections
-            if isinstance(e, Mapping) and str(e.get("commit") or "").strip()
-        }
-        for ej in new_items:
-            ej_sha = _normalize_sha(ej.get("commit")) if isinstance(ej, Mapping) else ""
-            if ej_sha and ej_sha in seen:
-                continue
-            if ej_sha:
-                seen.add(ej_sha)
-            replay_ejections.append(ej)
-
     max_passes = len(original_verified if original_verified is not None else cur_replayed) + 2
     for _ in range(max_passes):
         rollback_needed = False
@@ -684,7 +647,7 @@ def rollback_unpaired_replayed_commits(
                 landed_shas.update(cur_landed)
             _sync_cap_deferred_out(cap_deferred_out, preserved_cap_deferred, cur_replayed, replay_ejections)
             return cur_base, cur_replayed, replay_ejections
-        _extend_ejections_dedup(extra_ejections)
+        extend_unique_ejections(replay_ejections, extra_ejections)
         if original_verified is not None:
             ejected_shas = {
                 _normalize_sha(e.get("commit"))
@@ -718,7 +681,7 @@ def rollback_unpaired_replayed_commits(
         )
         if pass_cap_deferred:
             preserved_cap_deferred.extend(pass_cap_deferred)
-        _extend_ejections_dedup(cur_new_ejections)
+        extend_unique_ejections(replay_ejections, cur_new_ejections)
         if cur_landed is not None and not supports_landed_out:
             cur_landed = {_commit_sha_of(it) for it in cur_replayed if _commit_sha_of(it)}
         cur_new_ejections = list(replay_ejections)

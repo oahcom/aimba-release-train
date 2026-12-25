@@ -652,7 +652,7 @@ class NestedBridgeExpansionTests(unittest.TestCase):
 class TopUpStructuralSkipTests(unittest.TestCase):
     """Gemini P1: top-up scans and ejections never consume structural skips."""
 
-    def test_record_top_up_unverified_ignores_structural_skip_rows(self) -> None:
+    def test_record_stream_unverified_ignores_structural_skip_rows(self) -> None:
         ejections: List[Dict[str, Any]] = []
         ejected: List[Dict[str, Any]] = []
         handled = _record_stream_unverified(
@@ -666,7 +666,7 @@ class TopUpStructuralSkipTests(unittest.TestCase):
         self.assertEqual(ejections, [])
         self.assertEqual(ejected, [])
 
-    def test_record_top_up_unverified_ignores_blocked_attestor_rows(self) -> None:
+    def test_record_stream_unverified_ignores_blocked_attestor_rows(self) -> None:
         """P1: blocked-attestor rows are decided upstream and must never become ejections."""
         blocked = {
             "commit": {"sha": "c" * 40}, "pr_number": 7200,

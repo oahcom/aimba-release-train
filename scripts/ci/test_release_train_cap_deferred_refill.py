@@ -334,7 +334,7 @@ class TestCapDeferredWindowRefill(unittest.TestCase):
             self.assertEqual(len(verified_cap), 4)
             self.assertEqual(commit_shas_cap, shas[:4])
 
-    def test_f_top_up_replayed_slots_counts_by_distinct_effective_issues_bounded_by_hard_cap(self) -> None:
+    def test_f_stream_top_up_waves_counts_by_distinct_effective_issues_bounded_by_hard_cap(self) -> None:
         """(f) _stream_top_up_waves counts replayed quota by distinct Issues (not raw commits)."""
         with tempfile.TemporaryDirectory(prefix="art-topup-issue-") as tmp:
             repo = Path(tmp)

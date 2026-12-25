@@ -476,6 +476,10 @@ HARD_MAX_COMMITS_ENV_VAR = "AIMBA_HARD_MAX_COMMITS_PER_BATCH"
 DEFAULT_HARD_MAX_COMMITS_MULTIPLIER = 4
 MIN_HARD_MAX_COMMITS = 120
 MAX_HARD_MAX_COMMITS = 1000
+MAX_STREAM_WAVES_ENV_VAR = "AIMBA_MAX_STREAM_WAVES"
+DEFAULT_MAX_STREAM_WAVES = 64
+MIN_MAX_STREAM_WAVES = 1
+MAX_MAX_STREAM_WAVES = 1000
 
 
 def _issue_unit_ids_for(items: Sequence[dict[str, Any]], indices: Sequence[int] | set[int]) -> set[str]:
@@ -486,21 +490,23 @@ def _issue_unit_ids_for(items: Sequence[dict[str, Any]], indices: Sequence[int] 
     return keys
 
 
+def _parse_bounded_int_env(name: str, raw: str, *, lo: int, hi: int, label: str = "decimal integer") -> int:
+    if not (raw.isascii() and raw.isdigit()):
+        raise ValueError(f"{name} must be a {label}, got {raw!r}")
+    parsed = int(raw)
+    if parsed < lo or parsed > hi:
+        raise ValueError(f"{name} must be in [{lo}, {hi}], got {parsed}")
+    return parsed
+
+
 def _resolve_hard_max_commits(effective_max: int) -> int:
     """Resolve bounded commit hard cap protecting against per-issue commit explosion."""
-    default_cap = max(effective_max * DEFAULT_HARD_MAX_COMMITS_MULTIPLIER, MIN_HARD_MAX_COMMITS)
     raw = (os.environ.get(HARD_MAX_COMMITS_ENV_VAR) or "").strip()
     if raw:
-        if not (raw.isascii() and raw.isdigit()):
-            raise ValueError(f"{HARD_MAX_COMMITS_ENV_VAR} must be a decimal integer, got {raw!r}")
-        parsed = int(raw)
-        min_allowed = effective_max if effective_max > 0 else 1
-        if parsed < min_allowed or parsed > MAX_HARD_MAX_COMMITS:
-            raise ValueError(
-                f"{HARD_MAX_COMMITS_ENV_VAR} must be in [{min_allowed}, {MAX_HARD_MAX_COMMITS}], got {parsed}"
-            )
-        return parsed
-    return default_cap
+        return _parse_bounded_int_env(
+            HARD_MAX_COMMITS_ENV_VAR, raw, lo=effective_max if effective_max > 0 else 1, hi=MAX_HARD_MAX_COMMITS,
+        )
+    return max(effective_max * DEFAULT_HARD_MAX_COMMITS_MULTIPLIER, MIN_HARD_MAX_COMMITS)
 
 
 def resolve_replay_max(verified_integrated: Sequence[dict[str, Any]], effective_max: int) -> int:
@@ -554,6 +560,86 @@ def log_staging_batch_summary(
 
 def resolve_quota_hard_cap(effective_max: int) -> int:
     return _resolve_hard_max_commits(effective_max) if effective_max > 0 else 0
+
+
+def resolve_max_stream_waves(max_waves: int | None = None, *, env_value: str | None = None) -> int:
+    """Resolve bounded streaming wave limit from explicit arg or AIMBA_MAX_STREAM_WAVES."""
+    if max_waves is not None:
+        if isinstance(max_waves, bool) or not isinstance(max_waves, int):
+            raise ValueError(f"{MAX_STREAM_WAVES_ENV_VAR} must be an integer, got {max_waves!r}")
+        if max_waves < MIN_MAX_STREAM_WAVES or max_waves > MAX_MAX_STREAM_WAVES:
+            raise ValueError(f"{MAX_STREAM_WAVES_ENV_VAR} must be in [{MIN_MAX_STREAM_WAVES}, {MAX_MAX_STREAM_WAVES}], got {max_waves}")
+        return max_waves
+    text = (env_value if env_value is not None else os.environ.get(MAX_STREAM_WAVES_ENV_VAR) or "").strip()
+    if not text:
+        return DEFAULT_MAX_STREAM_WAVES
+    return _parse_bounded_int_env(
+        MAX_STREAM_WAVES_ENV_VAR, text, lo=MIN_MAX_STREAM_WAVES, hi=MAX_MAX_STREAM_WAVES, label="positive decimal integer",
+    )
+
+
+def stream_item_sha(item: Any) -> str:
+    if not isinstance(item, Mapping):
+        return ""
+    commit = item.get("commit")
+    raw = (commit.get("sha") or item.get("commit_sha") or item.get("sha")) if isinstance(commit, Mapping) else (item.get("commit_sha") or item.get("sha") or commit)
+    return str(raw or "").strip()
+
+
+def _ejection_dedup_key(entry: Any) -> tuple[str, int | None]:
+    if not isinstance(entry, Mapping):
+        return "", None
+    raw_num = entry.get("number") if entry.get("number") is not None else entry.get("pr_number")
+    return stream_item_sha(entry).lower(), (int(raw_num) if is_positive_int(raw_num) else None)
+
+
+def extend_unique_ejections(
+    dst: list[dict[str, Any]],
+    new_items: Sequence[dict[str, Any]],
+    *,
+    extra_seen: Sequence[Mapping[str, Any]] = (),
+) -> None:
+    """Append ejection entries idempotently across SHA and commitless PR-number keys."""
+    seen_shas: set[str] = set()
+    seen_nums: set[int] = set()
+    commitless_idx: dict[int, int] = {}
+    dst_len = len(dst)
+    for idx, existing in enumerate((*dst, *extra_seen)):
+        sha, num = _ejection_dedup_key(existing)
+        if sha:
+            seen_shas.add(sha)
+        elif num is not None and idx < dst_len:
+            commitless_idx.setdefault(num, idx)
+        if num is not None:
+            seen_nums.add(num)
+    for entry in new_items:
+        sha, num = _ejection_dedup_key(entry)
+        if sha:
+            if sha in seen_shas:
+                continue
+            seen_shas.add(sha)
+            if num is not None:
+                seen_nums.add(num)
+                if num in commitless_idx:
+                    dst[commitless_idx.pop(num)] = entry
+                    continue
+        elif num is not None:
+            if num in seen_nums:
+                continue
+            seen_nums.add(num)
+            commitless_idx[num] = len(dst)
+        dst.append(entry)
+
+
+def extend_unique_blocking_pool(blocking_pool: list[Any], items: Sequence[Any]) -> None:
+    """Append unverified/blocked items to blocking_pool idempotently by commit SHA."""
+    seen = {sha for it in blocking_pool if (sha := stream_item_sha(it).lower())}
+    for item in items:
+        sha = stream_item_sha(item).lower()
+        if not sha or sha not in seen:
+            if sha:
+                seen.add(sha)
+            blocking_pool.append(item)
 
 
 def eval_isolation_scan_start(

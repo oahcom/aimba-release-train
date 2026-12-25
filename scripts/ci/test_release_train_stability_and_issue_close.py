@@ -428,7 +428,7 @@ class TestPhase2IssueCloseAndConvergenceFixes(unittest.TestCase):
 class TestSelectionReplayAndGitUtilsFixes(unittest.TestCase):
     """Verify no double-accounting in _stream_top_up_waves, incremental merge-tree, and empty cherry-pick skip."""
 
-    def test_top_up_replayed_slots_isolate_unverified_no_double_accounting(self) -> None:
+    def test_stream_top_up_waves_isolate_unverified_no_double_accounting(self) -> None:
         ejected: List[Dict[str, Any]] = []
         replay_ejections: List[Dict[str, Any]] = []
         replayed: List[Dict[str, Any]] = []
@@ -612,7 +612,7 @@ class TestSelectionReplayAndGitUtilsFixes(unittest.TestCase):
             self.assertEqual(replayed[0]["replayed_sha"], head_after)
             self.assertNotEqual(head_after, main_sha)
 
-    def test_top_up_replayed_slots_rejects_invalid_pr_number_types(self) -> None:
+    def test_stream_top_up_waves_rejects_invalid_pr_number_types(self) -> None:
         ejected: List[Dict[str, Any]] = []
         replay_ejections: List[Dict[str, Any]] = []
         replayed: List[Dict[str, Any]] = []

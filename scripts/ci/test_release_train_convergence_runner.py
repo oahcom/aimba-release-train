@@ -1296,14 +1296,16 @@ class ConvergenceRunnerTests(unittest.TestCase):
             sha="a" * 40, pr_number=101, subject="feat: A", downstream_prs=(102,),
             overlapping_files=("a.py",), labels=("release-ejected",),
         )
-        res = run_transient_convergence_hook(
-            repo="oahcom/aimba-release-train",
-            release_branch="release/2026-12-15",
-            repo_dir=".",
-            blocking_ancestors=[anc],
-            ai_eval_fn=lambda p: ai_called.append(p) or '{"action":"attest","reason":"ok"}',
-            ejection_reasons_by_sha={"scan_incomplete:pr_metadata:" + ("a" * 40): "api error"},
-        )
+        with tempfile.TemporaryDirectory() as td:
+            res = run_transient_convergence_hook(
+                repo="oahcom/aimba-release-train",
+                release_branch="release/2026-12-15",
+                repo_dir=td,
+                state_path=Path(td) / "convergence-state.json",
+                blocking_ancestors=[anc],
+                ai_eval_fn=lambda p: ai_called.append(p) or '{"action":"attest","reason":"ok"}',
+                ejection_reasons_by_sha={"scan_incomplete:pr_metadata:" + ("a" * 40): "api error"},
+            )
         self.assertEqual(ai_called, [])
         self.assertEqual(len(res), 1)
         self.assertEqual(res[0].status, "skipped_guardrail")
@@ -1405,7 +1407,7 @@ class ConvergenceRunnerTests(unittest.TestCase):
             branches = _git(root, "branch", "--list", res.branch_name)
             self.assertEqual(branches.strip(), "")
 
-    def test_28_top_up_replayed_slots_rolls_back_unpaired_attested_commit_in_real_git(self) -> None:
+    def test_28_stream_top_up_waves_rolls_back_unpaired_attested_commit_in_real_git(self) -> None:
         from scripts.ci.release_train_integration import initialize_staging_branch
         from scripts.ci.release_train_selection import _initialize_and_top_up_staging_branch
 
@@ -1726,7 +1728,7 @@ class ConvergenceRunnerTests(unittest.TestCase):
             self.assertGreaterEqual(len(fsync_calls), 2)
             self.assertTrue((root / "fsync_state.json").is_file())
 
-    def test_34_top_up_replayed_slots_rolls_back_when_attestor_unverified_and_more_verified_empty(self) -> None:
+    def test_34_stream_top_up_waves_rolls_back_when_attestor_unverified_and_more_verified_empty(self) -> None:
         from scripts.ci.release_train_integration import initialize_staging_branch
         from scripts.ci.release_train_selection import _initialize_and_top_up_staging_branch
 
