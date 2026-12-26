@@ -601,6 +601,9 @@ class PrefixBatchPromotionIntegrationTest(unittest.TestCase):
         self.assertNotIn((self.today, True), self.gh.unlocks)
 
     def test_partial_batch_cut_convergence_aligns_and_fails_closed(self) -> None:
+        self.git.run("checkout", "main")
+        self.base = self.git.commit("iso.txt", "v0\n", "chore: seed iso v0")
+        self.git.run("push", "origin", "main")
         self.git.run("checkout", "-B", self.today, self.base)
         c1 = self.git.commit("iso.txt", "v1\n", "feat: iso v1 (#101)")
         c2 = self.git.commit("iso.txt", "v2\n", "feat: iso v2 (#102)")

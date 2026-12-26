@@ -334,17 +334,51 @@ class OrderedCoalescingTests(unittest.TestCase):
                 eject_replay_failures_fn=lambda *_a, **_k: None,
                 repo_name=REPO, get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
             )
+            self.assertEqual([it["pr_number"] for it in replayed], [412])
+            ej_by_sha = {e["commit"]: e for e in replay_ej}
+            self.assertIn(s1, ej_by_sha)
+            self.assertIn(s3, ej_by_sha)
+            self.assertNotIn(s2, ej_by_sha)
+            tree_files = _ok(repo, "ls-tree", "--name-only", head).splitlines()
+            self.assertNotIn("a.txt", tree_files)
+            self.assertIn("dep.txt", tree_files)
+            self.assertEqual(run_git(repo, "show", f"{head}:dep.txt", check=True).stdout, "line1\nline2\n")
+
+    # 4c2. Dependency safety (modify/modify): pre-existing file conflict still fails closed atomically
+    def test_04c2_sparse_tier1_modify_modify_dependent_still_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-pr420-dep-mm-") as tmp:
+            repo, _ = _init_repo(Path(tmp))
+            main_sha = _commit(repo, {"dep.txt": "line0\nline1\n"}, "chore: seed dep.txt")
+            _ok(repo, "checkout", "-b", "release/2026-12-18")
+            s1 = _commit(repo, {"a.txt": "1\n"}, "feat: issue 410 part 1 (#411)")
+            s2 = _commit(repo, {"dep.txt": "line0\nline1\nline2\n"}, "feat: dependency (#412)")
+            s3 = _commit(repo, {"dep.txt": "line0\nline1\nline2-updated\n"}, "feat: issue 410 part 2 (#413)")
+            v1, v2, v3 = _pr_item(411, s1, [410]), _pr_item(412, s2, [411]), _pr_item(413, s3, [410])
+            meta_map = {411: v1["pr_meta"], 412: v2["pr_meta"], 413: v3["pr_meta"]}
+            sha_to_pr = {s1: 411, s2: 412, s3: 413}
+
+            bs: Dict[str, Any] = {}
+            head, replayed, replay_ej = _initialize_and_top_up_staging_branch(
+                None, str(repo), main_sha, "release/2026-12-18", "release-staging/dep-mm", "release/2026-12-18",
+                cut_sha=None, partial_batch=False, raw_commit_shas=[s1, s2, s3],
+                already_replayed_shas=set(), commit_shas=[s1, s2, s3], commit_shas_count=3,
+                verified_integrated=[v1, v2, v3], unverified_integrated=[], isolated_unverified=[],
+                effective_max=1, isolate_unverified=True, ejected=[], batch_state=bs,
+                run_audit_fn=lambda _s: ([], []), initialize_staging_branch_fn=initialize_staging_branch,
+                eject_replay_failures_fn=lambda *_a, **_k: None,
+                repo_name=REPO, get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
+            )
             self.assertEqual(replayed, [])
             ej_by_sha = {e["commit"]: e for e in replay_ej}
             self.assertIn(s1, ej_by_sha)
             self.assertIn(s3, ej_by_sha)
             self.assertIn(s2, ej_by_sha)
             self.assertIn("merge_back_conflict_with_release_branch", ej_by_sha[s2].get("reason", ""))
-            self.assertTrue(ej_by_sha[s2].get("transient"))
+            self.assertIs(ej_by_sha[s2].get("transient"), True)
             self.assertEqual(head, main_sha)
             tree_files = _ok(repo, "ls-tree", "--name-only", head).splitlines()
             self.assertNotIn("a.txt", tree_files)
-            self.assertNotIn("dep.txt", tree_files)
+            self.assertEqual(run_git(repo, "show", f"{head}:dep.txt", check=True).stdout, "line0\nline1\n")
 
     # 4d. P2-1 boundary: non-textual semantic dependency applies without cherry-pick conflict (guarded by post-replay CI)
     def test_04d_cross_batch_non_textual_semantic_dependency_boundary(self) -> None:
