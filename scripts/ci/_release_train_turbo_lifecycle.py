@@ -51,10 +51,16 @@ def resolve_owner_gate_bg_loop_enabled(
 ) -> bool:
     if explicit is not None:
         return bool(explicit)
-    raw = ((os.environ if env is None else env).get(OWNER_GATE_BG_LOOP_ENABLED_ENV) or "").strip().lower()
-    if not raw:
+    raw_val = (os.environ if env is None else env).get(OWNER_GATE_BG_LOOP_ENABLED_ENV)
+    if raw_val is None or not str(raw_val).strip():
         return True
-    return raw not in {"0", "false", "no", "off"}
+    raw = str(raw_val).strip().lower()
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    print(f"[turbo] WARNING: invalid {OWNER_GATE_BG_LOOP_ENABLED_ENV}={raw_val!r}; failing closed (disabled)", file=sys.stderr)
+    return False
 
 
 def resolve_owner_gate_bg_interval_seconds(

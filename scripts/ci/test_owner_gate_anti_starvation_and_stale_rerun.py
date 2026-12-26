@@ -699,5 +699,55 @@ class TestStaleCheckIdempotentRerunAndMergeContract(unittest.TestCase):
             self.assertEqual(reason_fb_diff, "ok")
 
 
+
+    def test_boolean_rollback_toggles_fail_closed_with_stderr_warning(self) -> None:
+        """Both AIMBA_OWNER_GATE_STALE_RERUN_ENABLED and AIMBA_OWNER_GATE_BG_LOOP_ENABLED must fail closed with stderr WARNING on invalid values."""
+        import contextlib
+        import io
+        from scripts.ci._release_train_auto_merge_helpers import (
+            OWNER_GATE_STALE_RERUN_ENABLED_ENV,
+            is_stale_rerun_enabled,
+        )
+        from scripts.ci._release_train_turbo_lifecycle import (
+            OWNER_GATE_BG_LOOP_ENABLED_ENV,
+            resolve_owner_gate_bg_loop_enabled,
+        )
+
+        cases = [
+            (OWNER_GATE_STALE_RERUN_ENABLED_ENV, lambda e: is_stale_rerun_enabled(env=e)),
+            (OWNER_GATE_BG_LOOP_ENABLED_ENV, lambda e: resolve_owner_gate_bg_loop_enabled(env=e)),
+        ]
+        for env_name, fn in cases:
+            # Unset or empty -> default True, no warning
+            for raw_env in ({}, {env_name: ""}, {env_name: "   "}):
+                buf = io.StringIO()
+                with contextlib.redirect_stderr(buf):
+                    self.assertTrue(fn(raw_env), msg=f"{env_name} {raw_env!r}")
+                self.assertEqual(buf.getvalue(), "")
+
+            # Valid truthy -> True, no warning
+            for val in ("1", "true", "TRUE", "Yes", " on "):
+                buf = io.StringIO()
+                with contextlib.redirect_stderr(buf):
+                    self.assertTrue(fn({env_name: val}), msg=f"{env_name}={val!r}")
+                self.assertEqual(buf.getvalue(), "")
+
+            # Valid falsy -> False, no warning
+            for val in ("0", "false", "FALSE", "No", " off "):
+                buf = io.StringIO()
+                with contextlib.redirect_stderr(buf):
+                    self.assertFalse(fn({env_name: val}), msg=f"{env_name}={val!r}")
+                self.assertEqual(buf.getvalue(), "")
+
+            # Invalid spellings -> Fail-Closed False + stderr WARNING
+            for bad in ("offf", "falsee", "disabled", "2"):
+                buf = io.StringIO()
+                with contextlib.redirect_stderr(buf):
+                    self.assertFalse(fn({env_name: bad}), msg=f"{env_name}={bad!r}")
+                err_out = buf.getvalue()
+                self.assertIn("WARNING", err_out, msg=f"{env_name}={bad!r}")
+                self.assertIn(env_name, err_out, msg=f"{env_name}={bad!r}")
+
+
 if __name__ == "__main__":
     unittest.main()

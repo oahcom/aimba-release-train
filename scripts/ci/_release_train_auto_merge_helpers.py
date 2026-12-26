@@ -496,11 +496,17 @@ STALE_RERUNS_MAX_ENTRIES = 500
 
 
 def is_stale_rerun_enabled(*, env: Mapping[str, str] | None = None) -> bool:
-    """Return True unless AIMBA_OWNER_GATE_STALE_RERUN_ENABLED is explicitly disabled."""
-    raw = (os.environ if env is None else env).get(OWNER_GATE_STALE_RERUN_ENABLED_ENV)
-    if raw is None or not str(raw).strip():
+    """Return whether stale pr-gate auto-rerun is enabled (Fail-Closed on invalid values)."""
+    raw_val = (os.environ if env is None else env).get(OWNER_GATE_STALE_RERUN_ENABLED_ENV)
+    if raw_val is None or not str(raw_val).strip():
         return True
-    return str(raw).strip().lower() not in {"0", "false", "no", "off"}
+    raw = str(raw_val).strip().lower()
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    print(f"[owner-gate] WARNING: invalid {OWNER_GATE_STALE_RERUN_ENABLED_ENV}={raw_val!r}; failing closed (disabled)", file=sys.stderr)
+    return False
 
 
 def resolve_stale_rerun_max_per_head(

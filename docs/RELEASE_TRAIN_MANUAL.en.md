@@ -212,10 +212,10 @@ Most frequently tuned parameters for production `aimba-release-train-turbo.servi
 | `AIMBA_ISOLATE_UNVERIFIED_INTEGRATED` | Prod `1` | Isolates and skips unverified integrated commits instead of letting one bad commit jam the entire release branch. |
 | `AIMBA_DEFER_PHASE0_CI` | Prod `1` | Defers selected Phase 0 checks to speed up batch selection and replay feedback. |
 | `AIMBA_OWNER_GATE_MAX_PRS_PER_CYCLE` | Source default `2` (upper cap `50`); prod systemd `10` | Maximum candidate PRs scanned/processed per `owner_gate` cycle (`owner_gate_state.py`), bounding GitHub API rate and cycle latency. |
-| `AIMBA_OWNER_GATE_BG_LOOP_ENABLED` | Default `1` (`0` disables) | Enables periodic `owner-gate-bg` keep-alive ticks during long cycles (`_release_train_turbo_lifecycle.py`); `0` reverts to single-shot per cycle. |
+| `AIMBA_OWNER_GATE_BG_LOOP_ENABLED` | Default `1` (`0`/`false`/`no`/`off` disables; invalid values fail closed to disabled with stderr `WARNING`) | Enables periodic `owner-gate-bg` keep-alive ticks during long cycles (`_release_train_turbo_lifecycle.py`); disabling reverts to single-shot per cycle. |
 | `AIMBA_OWNER_GATE_BG_INTERVAL_SECONDS` | Default `90.0` (range `[15.0, 1800.0]`) | Lock-free self-pipe `selectors` interval in seconds between `owner-gate-bg` keep-alive ticks; wakes immediately on stop, cycle completion, or cross-cycle handoff. |
 | `AIMBA_OWNER_GATE_BG_MAX_RUNS_PER_CYCLE` | Default `40` (range `[1, 200]`) | Maximum `owner-gate-bg` keep-alive ticks per single long cycle, bounding GitHub API volume. |
-| `AIMBA_OWNER_GATE_STALE_RERUN_ENABLED` | Default `1` (`0` disables) | Enables idempotent automatic rerun of failed `pr-gate.yml` runs predating the latest valid receipt or 2/2 Review Evidence (`_release_train_auto_merge_helpers.py`). |
+| `AIMBA_OWNER_GATE_STALE_RERUN_ENABLED` | Default `1` (`0`/`false`/`no`/`off` disables; invalid values fail closed to disabled with stderr `WARNING`) | Enables idempotent automatic rerun of failed `pr-gate.yml` runs predating the latest valid receipt or 2/2 Review Evidence (`_release_train_auto_merge_helpers.py`). |
 | `AIMBA_OWNER_GATE_STALE_RERUN_MAX_PER_HEAD` | Default `2` (range `[1, 5]`) | Maximum automatic stale-check reruns per `(repo, pr_number, head_sha)`; stops and logs `stale_check_rerun_cap_reached` once exhausted. |
 | `AIMBA_EVAL_PROVIDER` | Prod `gemini_with_chatgpt_fallback` | Owner review execution engine; prefers local Gemini Bridge (`127.0.0.1:3394,3393`) and falls back to ChatGPT when unavailable. |
 

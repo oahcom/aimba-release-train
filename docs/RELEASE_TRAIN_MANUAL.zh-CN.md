@@ -212,10 +212,10 @@ journalctl -u aimba-release-train-cso.service -n 50 --no-pager
 | `AIMBA_ISOLATE_UNVERIFIED_INTEGRATED` | 线上 `1` | 开启后遇到未通过验签的已合入提交会将其隔离跳过，不让单颗坏提交卡死整条发布分支。 |
 | `AIMBA_DEFER_PHASE0_CI` | 线上 `1` | 延迟部分 Phase0 校验以加快批次筛选与重放反馈。 |
 | `AIMBA_OWNER_GATE_MAX_PRS_PER_CYCLE` | 源码默认 `2`（上限 `50`），线上 systemd 配置为 `10` | 每轮 `owner_gate` 最多扫描处理的候选 PR 数量（`owner_gate_state.py`），控制 GitHub API 速率和单轮耗时。 |
-| `AIMBA_OWNER_GATE_BG_LOOP_ENABLED` | 默认 `1`（设 `0` 关闭） | 控制长周期期间 `owner-gate-bg` 是否周期性保活巡检（`_release_train_turbo_lifecycle.py`）；设 `0` 退回旧版每周期仅执行 1 次。 |
+| `AIMBA_OWNER_GATE_BG_LOOP_ENABLED` | 默认 `1`（`0`/`false`/`no`/`off` 关闭；非法值 Fail-Closed 关闭并输出 stderr `WARNING`） | 控制长周期期间 `owner-gate-bg` 是否周期性保活巡检（`_release_train_turbo_lifecycle.py`）；关闭后退回旧版每周期仅执行 1 次。 |
 | `AIMBA_OWNER_GATE_BG_INTERVAL_SECONDS` | 默认 `90.0`（范围 `[15.0, 1800.0]`） | `owner-gate-bg` 保活线程两拍之间的无锁自管道 `selectors` 等待间隔秒数；收到停止、周期结束或跨周期接力信号时立即唤醒。 |
 | `AIMBA_OWNER_GATE_BG_MAX_RUNS_PER_CYCLE` | 默认 `40`（范围 `[1, 200]`） | 单个长周期内 `owner-gate-bg` 保活巡检的最大轮次上限，防止极端长周期无限刷 API。 |
-| `AIMBA_OWNER_GATE_STALE_RERUN_ENABLED` | 默认 `1`（设 `0` 关闭） | 控制是否对早于最新合法回执/2/2 Review Evidence 的失败 `pr-gate.yml` 检查执行幂等自动重跑（`_release_train_auto_merge_helpers.py`）。 |
+| `AIMBA_OWNER_GATE_STALE_RERUN_ENABLED` | 默认 `1`（`0`/`false`/`no`/`off` 关闭；非法值 Fail-Closed 关闭并输出 stderr `WARNING`） | 控制是否对早于最新合法回执/2/2 Review Evidence 的失败 `pr-gate.yml` 检查执行幂等自动重跑（`_release_train_auto_merge_helpers.py`）。 |
 | `AIMBA_OWNER_GATE_STALE_RERUN_MAX_PER_HEAD` | 默认 `2`（范围 `[1, 5]`） | 单个 `(repo, pr_number, head_sha)` 允许自动重跑陈旧失败检查的最大次数；达上限后输出 `stale_check_rerun_cap_reached` 停止重跑。 |
 | `AIMBA_EVAL_PROVIDER` | 线上 `gemini_with_chatgpt_fallback` | Owner 评审执行引擎；优先走本地 Gemini Bridge（`127.0.0.1:3394,3393`），不可用时降级回退 ChatGPT。 |
 
