@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -14,6 +15,7 @@ from contextlib import redirect_stderr
 from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 _CI_DIR = str(Path(__file__).resolve().parent)
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
@@ -48,7 +50,6 @@ class _StubRolloverGH:
         fail_prs: set[int] | None = None,
         dry_run: bool = False,
         all_open_prs: list[dict] | None = None,
-        release_branches: list[str] | None = None,
     ) -> None:
         self.existing_branches = set(existing_branches)
         self.compare_result = dict(compare_result)
@@ -56,7 +57,6 @@ class _StubRolloverGH:
         self.fail_prs = set(fail_prs or set())
         self.dry_run = dry_run
         self.all_open_prs = list(all_open_prs) if all_open_prs is not None else None
-        self.release_branches = list(release_branches) if release_branches is not None else None
         self.compare_calls: list[tuple[str, str]] = []
         self.list_calls: list[str] = []
         self.retarget_calls: list[tuple[int, str]] = []
@@ -80,11 +80,6 @@ class _StubRolloverGH:
             for base, prs in self.open_prs_by_base.items()
             for pr in prs
         ]
-
-    def list_release_branches(self) -> list[str]:
-        if self.release_branches is not None:
-            return list(self.release_branches)
-        return sorted(self.existing_branches)
 
     def retarget_pr_base(self, pr_number: int, new_base: str) -> None:
         if pr_number in self.fail_prs:
@@ -665,6 +660,483 @@ class SigtermPayloadAndTeardownTests(unittest.TestCase):
         finally:
             sg.terminate_process_group = orig_term
 
+
+class _RealGitRolloverGH:
+    """Git-backed GitHub client stub computing compare_branches from a real local git repository."""
+
+    def __init__(
+        self,
+        repo_dir: Path,
+        open_prs: list[dict],
+        *,
+        comment_error: Exception | None = None,
+        existing_comments: dict[int, list[dict]] | None = None,
+        list_comments_error: Exception | None = None,
+    ) -> None:
+        self.repo_dir = repo_dir
+        self.open_prs = [dict(p) for p in open_prs]
+        self.comment_error = comment_error
+        self.existing_comments: dict[int, list[dict]] = {
+            k: [dict(c) for c in v] for k, v in (existing_comments or {}).items()
+        }
+        self.list_comments_error = list_comments_error
+        self.dry_run = False
+        self.compare_calls: list[tuple[str, str]] = []
+        self.retarget_calls: list[tuple[int, str]] = []
+        self.comment_calls: list[tuple[int, str]] = []
+        self.list_comments_calls: list[int] = []
+        self.list_release_branches_calls = 0
+
+    def _git(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", *args], cwd=str(self.repo_dir), capture_output=True, text=True, check=False, timeout=20
+        )
+
+    def branch_exists(self, branch: str) -> bool:
+        return self._git("show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 0
+
+    def compare_branches(self, base: str, head: str) -> dict:
+        self.compare_calls.append((base, head))
+        ahead = int(self._git("rev-list", "--count", f"{base}..{head}").stdout.strip())
+        behind = int(self._git("rev-list", "--count", f"{head}..{base}").stdout.strip())
+        if ahead == 0 and behind == 0:
+            status = "identical"
+        elif ahead == 0 and behind > 0:
+            status = "behind"
+        elif ahead > 0 and behind == 0:
+            status = "ahead"
+        else:
+            status = "diverged"
+        return {"status": status, "ahead_by": ahead, "behind_by": behind}
+
+    def list_open_prs_for_diagnostics(self) -> list[dict]:
+        return [{"number": p["number"], "baseRefName": p["base"]} for p in self.open_prs]
+
+    def list_release_branches(self) -> list[str]:
+        self.list_release_branches_calls += 1
+        out = self._git("for-each-ref", "--format=%(refname:short)", "refs/heads/release/").stdout
+        return [ln.strip() for ln in out.splitlines() if ln.strip()]
+
+    def list_open_prs_by_base(self, base: str) -> list[dict]:
+        return [{"number": p["number"]} for p in self.open_prs if p["base"] == base]
+
+    def retarget_pr_base(self, pr_number: int, new_base: str) -> None:
+        self.retarget_calls.append((pr_number, new_base))
+        for p in self.open_prs:
+            if p["number"] == pr_number:
+                p["base"] = new_base
+
+    def list_pr_comments(self, pr_number: int) -> list[dict]:
+        self.list_comments_calls.append(pr_number)
+        if self.list_comments_error is not None:
+            raise self.list_comments_error
+        return list(self.existing_comments.get(pr_number, []))
+
+    def comment_pr(self, pr_number: int, body: str) -> None:
+        if self.comment_error is not None:
+            raise self.comment_error
+        self.comment_calls.append((pr_number, body))
+        self.existing_comments.setdefault(pr_number, []).append({"body": body})
+
+
+class Issue486RolloverRetargetIntegrationTests(unittest.TestCase):
+    def _init_git_repo(self, td: Path) -> Path:
+        def _git(*args: str) -> None:
+            subprocess.run(["git", *args], cwd=str(td), capture_output=True, text=True, check=True)
+
+        _git("init", "-b", "main")
+        _git("config", "user.name", "test-bot")
+        _git("config", "user.email", "test-bot@aimba.local")
+        (td / "base.txt").write_text("base\n", encoding="utf-8")
+        _git("add", "base.txt")
+        _git("commit", "-m", "initial")
+        return td
+
+    def test_real_git_scenarios_ancestor_ahead_diverged_historical_and_no_open_prs(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_td:
+            repo = self._init_git_repo(Path(raw_td))
+            _git = lambda *a: subprocess.run(["git", *a], cwd=str(repo), capture_output=True, text=True, check=True)
+
+            # Diverged old historical branch release/2026-12-10 (NO open PRs).
+            _git("checkout", "-b", "release/2026-12-10", "main")
+            (repo / "old_diverge.txt").write_text("diverged\n", encoding="utf-8")
+            _git("add", "old_diverge.txt")
+            _git("commit", "-m", "old diverged commit")
+
+            # release/2026-12-25 at main, release/2026-12-26 ahead of release/2026-12-25 by 1 commit.
+            _git("checkout", "-b", "release/2026-12-25", "main")
+            _git("checkout", "-b", "release/2026-12-26", "release/2026-12-25")
+            (repo / "today.txt").write_text("today\n", encoding="utf-8")
+            _git("add", "today.txt")
+            _git("commit", "-m", "today commit")
+
+            # Scenario A + C: clean release/2026-12-25 (with open PRs) + diverged release/2026-12-10 (0 open PRs).
+            gh_a = _RealGitRolloverGH(
+                repo,
+                [{"number": 4855, "base": "release/2026-12-25"}, {"number": 4856, "base": "main"}],
+            )
+            stderr_a = io.StringIO()
+            with redirect_stderr(stderr_a):
+                res_a = retarget_rollover_open_prs(gh_a, "release/2026-12-26")
+            self.assertEqual(res_a["status"], "retargeted")
+            self.assertEqual(res_a["retargeted"], [4855])
+            self.assertEqual(res_a["checked_bases"], ["release/2026-12-25"])
+            self.assertEqual(gh_a.list_release_branches_calls, 0)
+            self.assertEqual(gh_a.compare_calls, [("release/2026-12-26", "release/2026-12-25")])
+            self.assertEqual(len(gh_a.comment_calls), 1)
+            self.assertIn("<!-- aimba-rollover-retarget: old_base=release/2026-12-25 new_base=release/2026-12-26 -->", gh_a.comment_calls[0][1])
+            self.assertIn("rollover_retarget status=retargeted", stderr_a.getvalue())
+
+            # No open PRs on older release/* -> fast no_open_prs with checked_bases=0 and 0 compare calls.
+            gh_empty = _RealGitRolloverGH(repo, [{"number": 4856, "base": "main"}])
+            stderr_e = io.StringIO()
+            with redirect_stderr(stderr_e):
+                res_e = retarget_rollover_open_prs(gh_empty, "release/2026-12-26")
+            self.assertEqual(res_e["status"], "no_open_prs")
+            self.assertEqual(res_e["checked_bases"], [])
+            self.assertEqual(gh_empty.compare_calls, [])
+            self.assertEqual(gh_empty.list_release_branches_calls, 0)
+            self.assertIn("checked_bases=0", stderr_e.getvalue())
+
+            # Scenario B: add 1 commit on release/2026-12-25 not in release/2026-12-26 -> refused_not_ancestor.
+            _git("checkout", "release/2026-12-25")
+            (repo / "extra.txt").write_text("unmerged\n", encoding="utf-8")
+            _git("add", "extra.txt")
+            _git("commit", "-m", "extra commit on yesterday")
+            gh_b = _RealGitRolloverGH(repo, [{"number": 4857, "base": "release/2026-12-25"}])
+            stderr_b = io.StringIO()
+            with redirect_stderr(stderr_b):
+                res_b = retarget_rollover_open_prs(gh_b, "release/2026-12-26")
+            self.assertEqual(res_b["status"], "refused_not_ancestor")
+            self.assertEqual(gh_b.retarget_calls, [])
+            self.assertEqual(res_b["refused_bases"][0]["open_pr_numbers"], [4857])
+            self.assertIn("rollover_retarget_refused", stderr_b.getvalue())
+            self.assertIn("open_pr_numbers=[4857]", stderr_b.getvalue())
+
+    def test_env_switches_bounds_and_non_fatal_comment_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_td:
+            repo = self._init_git_repo(Path(raw_td))
+            _git = lambda *a: subprocess.run(["git", *a], cwd=str(repo), capture_output=True, text=True, check=True)
+            _git("checkout", "-b", "release/2026-12-25", "main")
+            _git("checkout", "-b", "release/2026-12-26", "main")
+
+            # AIMBA_ROLLOVER_RETARGET_ENABLED=0 skips before any gh API call.
+            gh_off = _RealGitRolloverGH(repo, [{"number": 10, "base": "release/2026-12-25"}])
+            stderr_off = io.StringIO()
+            with mock.patch.dict(os.environ, {"AIMBA_ROLLOVER_RETARGET_ENABLED": "0"}, clear=False), redirect_stderr(stderr_off):
+                res_off = retarget_rollover_open_prs(gh_off, "release/2026-12-26")
+            self.assertEqual(res_off["status"], "disabled_by_env")
+            self.assertEqual(gh_off.compare_calls, [])
+            self.assertEqual(gh_off.retarget_calls, [])
+            self.assertIn("status=disabled_by_env", stderr_off.getvalue())
+
+            # AIMBA_ROLLOVER_RETARGET_MAX_PRS=1 truncates 3 open PRs to 1 + truncated_count=2.
+            gh_cap = _RealGitRolloverGH(
+                repo,
+                [{"number": n, "base": "release/2026-12-25"} for n in (11, 12, 13)],
+            )
+            with mock.patch.dict(os.environ, {"AIMBA_ROLLOVER_RETARGET_MAX_PRS": "1"}, clear=False), redirect_stderr(io.StringIO()):
+                res_cap = retarget_rollover_open_prs(gh_cap, "release/2026-12-26")
+            self.assertEqual(res_cap["status"], "retargeted")
+            self.assertEqual(res_cap["retargeted"], [11])
+            self.assertEqual(res_cap["max_prs"], 1)
+            self.assertEqual(res_cap["truncated_count"], 2)
+
+            # Boundary values 20 and 100 accepted; invalid values fail closed with ValueError.
+            for valid_val in ("1", "20", "100"):
+                gh_v = _RealGitRolloverGH(repo, [])
+                with mock.patch.dict(os.environ, {"AIMBA_ROLLOVER_RETARGET_MAX_PRS": valid_val}, clear=False), redirect_stderr(io.StringIO()):
+                    res_v = retarget_rollover_open_prs(gh_v, "release/2026-12-26")
+                self.assertEqual(res_v["max_prs"], int(valid_val))
+            for bad_val in ("0", "-1", "101", "abc"):
+                with mock.patch.dict(os.environ, {"AIMBA_ROLLOVER_RETARGET_MAX_PRS": bad_val}, clear=False):
+                    with self.assertRaises(ValueError):
+                        retarget_rollover_open_prs(_RealGitRolloverGH(repo, []), "release/2026-12-26")
+
+            # AIMBA_ROLLOVER_RETARGET_COMMENT_ENABLED=0 skips comments cleanly.
+            gh_nocmt = _RealGitRolloverGH(repo, [{"number": 21, "base": "release/2026-12-25"}])
+            with mock.patch.dict(os.environ, {"AIMBA_ROLLOVER_RETARGET_COMMENT_ENABLED": "0"}, clear=False), redirect_stderr(io.StringIO()):
+                res_nocmt = retarget_rollover_open_prs(gh_nocmt, "release/2026-12-26")
+            self.assertEqual(res_nocmt["status"], "retargeted")
+            self.assertEqual(gh_nocmt.comment_calls, [])
+
+            # Comment API failure is non-fatal: retarget stays "retargeted" with comment_failed=1.
+            gh_cmterr = _RealGitRolloverGH(
+                repo,
+                [{"number": 22, "base": "release/2026-12-25"}],
+                comment_error=RuntimeError("502 Bad Gateway"),
+            )
+            stderr_cmterr = io.StringIO()
+            with redirect_stderr(stderr_cmterr):
+                res_cmterr = retarget_rollover_open_prs(gh_cmterr, "release/2026-12-26")
+            self.assertEqual(res_cmterr["status"], "retargeted")
+            self.assertEqual(res_cmterr["retargeted"], [22])
+            self.assertEqual(res_cmterr["failed"], [])
+            self.assertEqual(res_cmterr["comment_failed"], 1)
+            self.assertIn("WARNING: rollover_retarget comment failed for PR #22", stderr_cmterr.getvalue())
+
+    def test_pre_cycle_hooks_runs_rollover_retarget_during_main_sync_waiting_but_not_permanent(self) -> None:
+        for wait_action in ("pr_created", "pr_pending"):
+            retarget_calls: list[str] = []
+            owner_gate_calls: list[str] = []
+            with tempfile.TemporaryDirectory() as td:
+                summary = turbo_helpers.run_pre_cycle_governance_hooks(
+                    repo="oahcom/AiMemoryBrainArchitecture",
+                    cst_date="2026-12-26",
+                    repo_dir=td,
+                    run_main_sync=True,
+                    run_owner_gate=True,
+                    active_release_branch="release/2026-12-26",
+                    main_sync_fn=lambda **_kw: SimpleNamespace(action=wait_action, pr_number=4854),
+                    retarget_rollover_fn=lambda _r, br: (retarget_calls.append(br), {"status": "retargeted", "retargeted": [4855], "failed": []})[1],
+                    owner_gate_fn=lambda **kw: owner_gate_calls.append(kw["active_release_branch"]) or [],
+                )
+            self.assertEqual(retarget_calls, ["release/2026-12-26"], msg=f"action={wait_action}")
+            self.assertEqual(summary["rollover_retarget"]["status"], "retargeted")
+            self.assertTrue(summary["main_sync_blocked"])
+            self.assertEqual(summary["main_sync_wait_mode"], "waiting")
+            self.assertEqual(owner_gate_calls, [], "owner_gate must stay gated during main_sync wait")
+
+        # Permanent main_sync failure must still skip rollover_retarget.
+        for perm_action in ("conflict_blocked", "error"):
+            retarget_calls = []
+            with tempfile.TemporaryDirectory() as td:
+                summary = turbo_helpers.run_pre_cycle_governance_hooks(
+                    repo="oahcom/AiMemoryBrainArchitecture",
+                    cst_date="2026-12-26",
+                    repo_dir=td,
+                    run_main_sync=True,
+                    run_owner_gate=True,
+                    active_release_branch="release/2026-12-26",
+                    main_sync_fn=lambda **_kw: SimpleNamespace(action=perm_action, pr_number=None),
+                    retarget_rollover_fn=lambda _r, br: (retarget_calls.append(br), {"status": "retargeted"})[1],
+                    owner_gate_fn=lambda **_kw: [],
+                )
+            self.assertEqual(retarget_calls, [], msg=f"permanent action={perm_action} must skip rollover")
+            self.assertIsNone(summary["rollover_retarget"])
+            self.assertTrue(summary["main_sync_blocked"])
+            self.assertEqual(summary["main_sync_wait_mode"], "permanent")
+
+        # Refused rollover during main_sync waiting must fail closed to wait_mode="blocked".
+        with tempfile.TemporaryDirectory() as td:
+            summary = turbo_helpers.run_pre_cycle_governance_hooks(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                cst_date="2026-12-26",
+                repo_dir=td,
+                run_main_sync=True,
+                run_owner_gate=True,
+                active_release_branch="release/2026-12-26",
+                main_sync_fn=lambda **_kw: SimpleNamespace(action="pr_pending", pr_number=4854),
+                retarget_rollover_fn=lambda _r, _br: {"status": "refused_not_ancestor"},
+                owner_gate_fn=lambda **_kw: [],
+            )
+        self.assertTrue(summary["main_sync_blocked"])
+        self.assertEqual(summary["main_sync_wait_mode"], "blocked")
+        self.assertEqual(summary["owner_gate"], {"action": "owner_gate_skipped_rollover_retarget_failed"})
+
+    def test_post_rollover_audit_comment_deduplicates_and_fails_safe_on_query_error(self) -> None:
+        from scripts.ci._release_train_integration_helpers import post_rollover_audit_comment
+        from scripts.ci._release_train_turbo_runtime import UnreapedChildProcessError
+        from scripts.ci.release_train_github import GitHubCLI
+
+        with tempfile.TemporaryDirectory() as raw_td:
+            repo = self._init_git_repo(Path(raw_td))
+            gh = _RealGitRolloverGH(repo, [])
+            failures: list[dict] = []
+            # First call posts 1 comment; repeated call / retry sees marker and skips.
+            post_rollover_audit_comment(
+                gh, 4855, "release/2026-12-25", "release/2026-12-26",
+                compare_status="behind", comment_failures=failures,
+            )
+            post_rollover_audit_comment(
+                gh, 4855, "release/2026-12-25", "release/2026-12-26",
+                compare_status="behind", comment_failures=failures,
+            )
+            self.assertEqual(len(gh.comment_calls), 1)
+            self.assertEqual(gh.list_comments_calls, [4855, 4855])
+            self.assertEqual(failures, [])
+
+            # Transient failure querying existing comments fails safe: logs warning and does NOT spam.
+            gh_err = _RealGitRolloverGH(repo, [], list_comments_error=RuntimeError("503 Service Unavailable"))
+            err_failures: list[dict] = []
+            stderr_buf = io.StringIO()
+            with redirect_stderr(stderr_buf):
+                post_rollover_audit_comment(
+                    gh_err, 4856, "release/2026-12-25", "release/2026-12-26",
+                    compare_status="identical", comment_failures=err_failures,
+                )
+            self.assertEqual(gh_err.comment_calls, [])
+            self.assertEqual(len(err_failures), 1)
+            self.assertIn("503 Service Unavailable", err_failures[0]["error"])
+            self.assertIn("comment dedup check failed for PR #4856", stderr_buf.getvalue())
+
+            # Cancellation/unreaped errors during comment listing propagate immediately.
+            for exc_obj in (
+                InterruptedError("sigint"),
+                RunCancelledError("sigterm"),
+                UnreapedChildProcessError("gh", 5.0),
+            ):
+                gh_cancel = _RealGitRolloverGH(repo, [], list_comments_error=exc_obj)
+                with self.assertRaises(type(exc_obj)):
+                    post_rollover_audit_comment(
+                        gh_cancel, 4857, "release/2026-12-25", "release/2026-12-26",
+                        compare_status="identical",
+                    )
+
+        # Verify GitHubCLI.list_pr_comments parses paginated --slurp responses.
+        cli = GitHubCLI("oahcom/AiMemoryBrainArchitecture", dry_run=False)
+        with mock.patch.object(
+            cli, "_run_with_transient_retry",
+            return_value=json.dumps([[{"body": "first"}], [{"body": "second"}]]),
+        ) as mock_run:
+            comments = cli.list_pr_comments(4855)
+        self.assertEqual(comments, [{"body": "first"}, {"body": "second"}])
+        self.assertIn("repos/oahcom/AiMemoryBrainArchitecture/issues/4855/comments?per_page=100", mock_run.call_args.args[0])
+
+    def test_invalid_rollover_enabled_env_fails_closed_and_cross_base_max_prs_truncates(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_td:
+            repo = self._init_git_repo(Path(raw_td))
+            _git = lambda *a: subprocess.run(["git", *a], cwd=str(repo), capture_output=True, text=True, check=True)
+            for br in ("release/2026-12-23", "release/2026-12-24", "release/2026-12-25", "release/2026-12-26"):
+                _git("checkout", "-b", br, "main")
+
+            # Invalid AIMBA_ROLLOVER_RETARGET_ENABLED values fail closed to disabled_by_env.
+            for bad_bool in ("maybe", "2", "enabled"):
+                gh_bad = _RealGitRolloverGH(repo, [{"number": 31, "base": "release/2026-12-25"}])
+                stderr_bad = io.StringIO()
+                with mock.patch.dict(os.environ, {"AIMBA_ROLLOVER_RETARGET_ENABLED": bad_bool}, clear=False), redirect_stderr(stderr_bad):
+                    res_bad = retarget_rollover_open_prs(gh_bad, "release/2026-12-26")
+                self.assertEqual(res_bad["status"], "disabled_by_env", msg=f"bad_bool={bad_bool}")
+                self.assertEqual(gh_bad.compare_calls, [])
+                self.assertEqual(gh_bad.retarget_calls, [])
+                self.assertIn("failing closed to False", stderr_bad.getvalue())
+
+            # Cross multiple older branches hitting AIMBA_ROLLOVER_RETARGET_MAX_PRS=3 truncates remainder accurately.
+            gh_multi = _RealGitRolloverGH(
+                repo,
+                [
+                    {"number": 101, "base": "release/2026-12-23"},
+                    {"number": 102, "base": "release/2026-12-23"},
+                    {"number": 201, "base": "release/2026-12-24"},
+                    {"number": 202, "base": "release/2026-12-24"},
+                    {"number": 301, "base": "release/2026-12-25"},
+                    {"number": 302, "base": "release/2026-12-25"},
+                ],
+            )
+            stderr_multi = io.StringIO()
+            with mock.patch.dict(os.environ, {"AIMBA_ROLLOVER_RETARGET_MAX_PRS": "3"}, clear=False), redirect_stderr(stderr_multi):
+                res_multi = retarget_rollover_open_prs(gh_multi, "release/2026-12-26")
+            self.assertEqual(res_multi["status"], "retargeted")
+            self.assertEqual(res_multi["retargeted"], [101, 102, 201])
+            self.assertEqual(res_multi["max_prs"], 3)
+            self.assertEqual(res_multi["truncated_count"], 3)
+            self.assertIn("truncated_count=3", stderr_multi.getvalue())
+
+    def test_stage_preflight_propagates_interrupted_and_unreaped_errors_directly(self) -> None:
+        from scripts.ci._release_train_turbo_runtime import UnreapedChildProcessError
+
+        class _FakeGH:
+            def __init__(self, repo: str, dry_run: bool = False) -> None:
+                self.repo = repo
+                self.dry_run = dry_run
+
+        class _FakeStatus:
+            def mark_running(self, **kwargs) -> None:
+                pass
+
+        class _FakeGuard:
+            def callback(self, fn) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "sessions.sqlite3"
+            db_path.write_text("", encoding="utf-8")
+            cfg = TrainRunConfig(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                dry_run=False,
+                lock_path=Path(td) / "rt.lock",
+                timeout_per_pr=60,
+                batch_size=10,
+                require_review_evidence=False,
+                chatgpt_eval_cmd=None,
+                approval_issue=None,
+                session_db=str(db_path),
+                effective_max_commits=20,
+            )
+            for exc_obj in (
+                InterruptedError("interrupted"),
+                RunCancelledError("cancelled"),
+                UnreapedChildProcessError("gh", 5.0),
+            ):
+                rt = SimpleNamespace(
+                    GitHubCLI=_FakeGH,
+                    CST=CST,
+                    datetime=datetime,
+                    daily_release_branches=lambda _dt: ("release/2026-12-15", "release/2026-12-16"),
+                    daily_release_tag=lambda _dt: "v2026.12.15",
+                    make_sqlite_session_verifier=lambda *_a, **_kw: (lambda *_x: (True, "ok")),
+                    run_startup_preflight=lambda *_a, **_kw: None,
+                    _verify_baseline_digest=lambda *_a, **_kw: None,
+                    _resolve_baseline_digest_path=lambda *_a, **_kw: Path(td) / "digest.md",
+                    resolve_target_release_branch=lambda *_a, **_kw: BranchSelection(
+                        target_date=date(2026, 12, 15),
+                        today_branch="release/2026-12-15",
+                        next_branch="release/2026-12-16",
+                        today_branch_exists=True,
+                        selection_status="today_branch",
+                    ),
+                    load_required_checks=lambda: ["CI"],
+                    retarget_rollover_open_prs=lambda *_a, _e=exc_obj, **_kw: (_ for _ in ()).throw(_e),
+                    select_eligible_prs=lambda *_a, **_kw: ([], []),
+                )
+                with self.assertRaises(type(exc_obj)):
+                    stage_preflight_and_branch(
+                        cfg,
+                        release_date=None,
+                        train_status=_FakeStatus(),
+                        release_guard=_FakeGuard(),
+                        rt=rt,
+                    )
+
+
+
+    def test_post_rollover_audit_comment_skips_list_and_comment_in_dry_run(self) -> None:
+        from scripts.ci._release_train_integration_helpers import post_rollover_audit_comment
+
+        class _DryRunGh:
+            dry_run = True
+            list_calls = 0
+            comment_calls = 0
+
+            def list_pr_comments(self, pr_number: int) -> list[dict]:
+                self.list_calls += 1
+                return []
+
+            def comment_pr(self, pr_number: int, body: str) -> None:
+                self.comment_calls += 1
+
+        gh = _DryRunGh()
+        post_rollover_audit_comment(gh, 498, "release/2026-12-25", "release/2026-12-26", compare_status="identical")
+        self.assertEqual(gh.list_calls, 0)
+        self.assertEqual(gh.comment_calls, 0)
+
+    def test_list_open_prs_for_diagnostics_warns_on_1000_limit_truncation(self) -> None:
+        from scripts.ci.release_train_github import GitHubCLI
+
+        gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture", dry_run=False)
+        full_payload = json.dumps([{"number": i, "baseRefName": "release/2026-12-26"} for i in range(1000)])
+        small_payload = json.dumps([{"number": 1, "baseRefName": "release/2026-12-26"}])
+
+        with mock.patch.object(gh, "_run_with_transient_retry", return_value=full_payload), mock.patch("sys.stderr", new=io.StringIO()) as err:
+            items = gh.list_open_prs_for_diagnostics()
+        self.assertEqual(len(items), 1000)
+        self.assertIn("WARNING: list_open_prs_for_diagnostics", err.getvalue())
+        self.assertIn("--limit 1000", err.getvalue())
+
+        with mock.patch.object(gh, "_run_with_transient_retry", return_value=small_payload), mock.patch("sys.stderr", new=io.StringIO()) as err2:
+            items2 = gh.list_open_prs_for_diagnostics()
+        self.assertEqual(len(items2), 1)
+        self.assertEqual(err2.getvalue(), "")
 
 if __name__ == "__main__":
     unittest.main()

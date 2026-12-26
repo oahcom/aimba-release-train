@@ -22,6 +22,7 @@ jobs:
         scripts/ci/test_release_train_signal_cleanup_real.py
         scripts/ci/test_release_train_l0_multiprocess_sigterm_resume.py
         scripts/ci/test_release_train_main_sync_sigterm_resume.py
+        scripts/ci/test_release_train_rollover_sigterm_resume.py
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
