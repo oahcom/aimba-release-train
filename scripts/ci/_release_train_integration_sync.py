@@ -604,8 +604,9 @@ def _record_stream_unverified(
 ) -> bool:
     """Split and record unverified items discovered during incremental streaming waves."""
     from _release_train_attested_replay import split_blocked_attestor_ledger, split_structural_skips
+    from gh_transient_retry import is_transient_audit_record
     from release_train_common import is_positive_int
-    from release_train_integration import IntegrationAuditBlockedError
+    from release_train_integration import IntegrationAuditBlockedError, TransientAuditError
 
     filtered, blocked_attestors = split_blocked_attestor_ledger(more_unverified)
     _bf.extend_unique_blocking_pool(blocking_pool, blocked_attestors)
@@ -616,6 +617,8 @@ def _record_stream_unverified(
     ]
     if not filtered:
         return False
+    if transient := [u for u in filtered if is_transient_audit_record(u)]:
+        raise TransientAuditError(transient)
     if not isolate_unverified:
         raise IntegrationAuditBlockedError(filtered)
     _bf.extend_unique_blocking_pool(blocking_pool, filtered)

@@ -25,7 +25,7 @@ try:
     )
     from scripts.ci._release_train_integrated_conflict_guard import invoke_eject_replay_failures
     from scripts.ci._release_train_batch_floor import (
-        count_net_effective_issues, eval_isolation_scan_start, extend_unique_ejections,
+        count_net_effective_issues, eval_isolation_scan_start, extend_unique_ejections, should_stop_isolation_scan,
     )
     from scripts.ci._release_train_integration_sync import (
         _build_replayed_candidate_prs, _pull_next_stream_wave,
@@ -48,7 +48,7 @@ except ImportError:  # pragma: no cover
     )
     from _release_train_integrated_conflict_guard import invoke_eject_replay_failures  # type: ignore[no-redef]
     from _release_train_batch_floor import (  # type: ignore[no-redef]
-        count_net_effective_issues, eval_isolation_scan_start, extend_unique_ejections,
+        count_net_effective_issues, eval_isolation_scan_start, extend_unique_ejections, should_stop_isolation_scan,
     )
     from _release_train_integration_sync import (  # type: ignore[no-redef]
         _build_replayed_candidate_prs, _pull_next_stream_wave,
@@ -63,11 +63,13 @@ except ImportError:  # pragma: no cover
     )
     from _release_train_issue_bundle import collect_expected_atomic_units  # type: ignore[no-redef]
 
+from gh_transient_retry import is_transient_audit_record
 from release_train_common import IntegrationLookupCache, extract_pr_comment_bodies
 from release_train_evidence import normalize_timestamp_field
 from release_train_issue_close import _parse_closing_issue_refs, make_github_issue_verifier, verify_pr_issue_binding
 from release_train_integration import (
     IntegrationAuditBlockedError,
+    TransientAuditError,
     _parse_release_branch_date,
     _zero_diff_bridge_release_parent,
     extract_pr_numbers_from_commits,
@@ -448,6 +450,8 @@ def _resolve_unverified_isolation(
     """Fail-Closed on unverified commits unless isolation is enabled and verified survivors or candidates remain."""
     if not unverified_integrated:
         return list(verified_integrated), [], partial_batch
+    if transient := [u for u in unverified_integrated if is_transient_audit_record(u)]:
+        raise TransientAuditError(transient)
     if not isolate_unverified or (not verified_integrated and not has_candidate_prs):
         raise IntegrationAuditBlockedError(unverified_integrated)
     from release_train_common import isolate_unverified_with_atomic_bundles
@@ -528,7 +532,7 @@ def _audit_with_isolation_slot_budget(
             )
             cursor = len(commit_shas)
             verified_quota = count_net_effective_issues(verified)
-            if not isolate_unverified and not all(isinstance(u, dict) and (u.get("structural_skip") or u.get("blocked_attestor")) for u in unverified):
+            if should_stop_isolation_scan(unverified, isolate_unverified=isolate_unverified):
                 break
 
         partial_batch = len(commit_shas) < len(pending_auditable)

@@ -451,7 +451,7 @@ class TestCapDeferredWindowRefill(unittest.TestCase):
             dec = evaluate_run_batch_floor(
                 _OldTsGH(), str(repo), "release/2026-12-24", True,
                 effective_max_commits=2, effective_min_commits=2, tail_drain_seconds=300,
-                integrated_prs=replayed, surviving_prs=[], eligible=[], skipped=[],
+                integrated_prs=replayed, surviving_prs=[],
                 prefix_truncated=bool(batch_state.get("prefix_truncated")),
                 batch_state=batch_state, ejected=[],
             )
@@ -542,7 +542,7 @@ class TestCapDeferredWindowRefill(unittest.TestCase):
             dec = evaluate_run_batch_floor(
                 _OldTsGH(), str(repo), "release/2026-12-24", True,
                 effective_max_commits=2, effective_min_commits=2, tail_drain_seconds=300,
-                integrated_prs=replayed, surviving_prs=[], eligible=[], skipped=[],
+                integrated_prs=replayed, surviving_prs=[],
                 prefix_truncated=prefix_truncated,
                 batch_state=batch_state, ejected=ejected,
             )

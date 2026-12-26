@@ -13,11 +13,11 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _release_train_batch_floor import (
-    BATCH_FLOOR_BLOCKER_KIND, MIN_COMMITS_ENV_VAR, MIN_ISSUES_ENV_VAR, READY_FOR_RELEASE_LABEL, REASON_BATCH_CAPACITY_PACKED,
-    REASON_BATCH_FULL_30, REASON_EMPTY_BATCH, REASON_EXHAUSTED_WITH_BLOCKERS,
+    BATCH_FLOOR_BLOCKER_KIND, MIN_COMMITS_ENV_VAR, MIN_ISSUES_ENV_VAR, REASON_BATCH_CAPACITY_PACKED,
+    REASON_BATCH_FULL_30, REASON_BATCH_FULL_50, REASON_EMPTY_BATCH, REASON_EXHAUSTED_WITH_BLOCKERS,
     REASON_FLOOR_DISABLED, REASON_PRIORITY_HOTFIX, REASON_TAIL_DRAIN,
-    REASON_UNDERFILLED_WAITING, _classify_skipped_prs, _latest_timestamp,
-    _parse_epoch_seconds, _resolve_quiet_elapsed, batch_floor_result_fields,
+    REASON_UNDERFILLED_WAITING, _latest_timestamp,
+    _parse_epoch_seconds, _resolve_hard_max_commits, _resolve_quiet_elapsed, batch_floor_result_fields,
     classify_run_with_batch_floor, count_net_effective_commits, count_net_effective_issues, deferred_promotion_stub,
     evaluate_batch_floor, evaluate_run_batch_floor, extract_item_issue_keys, resolve_min_commits, resolve_tail_drain_seconds,
 )
@@ -44,11 +44,11 @@ class _FakeGH:
 
 
 def _eval(**overrides):
-    return evaluate_batch_floor(**{**dict(effective_max_commits=30, effective_min_commits=30), **overrides})
+    return evaluate_batch_floor(**{**dict(effective_max_commits=50, effective_min_commits=50), **overrides})
 
 
 def _eval_run(gh_output: str = "1700000000", *, exc: Exception | None = None, **overrides):
-    kw = dict(effective_max_commits=30, effective_min_commits=30, tail_drain_seconds=300, integrated_prs=_prs(4), surviving_prs=[], eligible=[], skipped=[], prefix_truncated=False, batch_state={}, ejected=[])
+    kw = dict(effective_max_commits=50, effective_min_commits=50, tail_drain_seconds=300, integrated_prs=_prs(4), surviving_prs=[], prefix_truncated=False, batch_state={}, ejected=[])
     return evaluate_run_batch_floor(_FakeGH(gh_output, exc), "/tmp", "release/2026-12-21", True, **{**kw, **overrides})
 
 
@@ -57,15 +57,16 @@ class TestBatchFloorResolvers(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("AIMBA_MIN_COMMITS_PER_BATCH", None)
             os.environ.pop("AIMBA_BATCH_TAIL_DRAIN_SECONDS", None)
-            for max_c, exp in ((30, 30), (2, 2), (1, 0), (0, 0)):
+            for max_c, exp in ((50, 50), (30, 30), (2, 2), (1, 0), (0, 0)):
                 with self.subTest(max_c=max_c):
                     self.assertEqual(resolve_min_commits(max_c), exp)
+            self.assertEqual(_resolve_hard_max_commits(50), 200)
             self.assertEqual(resolve_tail_drain_seconds(), 300)
-        self.assertEqual((resolve_min_commits(30, min_commits=0), resolve_min_commits(30, env_value="0"), resolve_min_commits(10, min_commits=30)), (0, 0, 10))
+        self.assertEqual((resolve_min_commits(50, min_commits=0), resolve_min_commits(50, env_value="0"), resolve_min_commits(10, min_commits=50)), (0, 0, 10))
         self.assertEqual((resolve_tail_drain_seconds(env_value="120"), resolve_tail_drain_seconds(60, env_value="120")), (120, 60))
         for bad in (dict(min_commits=-1), dict(env_value="abc")):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
-                resolve_min_commits(30, **bad)
+                resolve_min_commits(50, **bad)
 
 
 class TestBatchFloorEvaluation(unittest.TestCase):
@@ -77,30 +78,35 @@ class TestBatchFloorEvaluation(unittest.TestCase):
 
     def test_basic_promotion_and_deferral_reasons(self) -> None:
         cases = [
-            ("full_30", dict(integrated_prs=_prs(18, start=1), surviving_prs=_prs(12, start=101), remaining_eligible_prs=_prs(3, start=201)), True, REASON_BATCH_FULL_30, 30),
-            ("disabled", dict(effective_min_commits=0, integrated_prs=_prs(1), remaining_eligible_prs=_prs(5, start=50)), True, REASON_FLOOR_DISABLED, 1),
+            ("full_50", dict(integrated_prs=_prs(30, start=1), surviving_prs=_prs(20, start=101)), True, REASON_BATCH_FULL_50, 50),
+            ("full_30_explicit", dict(effective_max_commits=30, effective_min_commits=30, integrated_prs=_prs(18, start=1), surviving_prs=_prs(12, start=101)), True, REASON_BATCH_FULL_30, 30),
+            ("underfilled_49_fresh", dict(integrated_prs=_prs(49, start=1), latest_commit_timestamp=1000, now_epoch=1010, tail_drain_seconds=300), False, REASON_UNDERFILLED_WAITING, 49),
+            ("disabled", dict(effective_min_commits=0, integrated_prs=_prs(1)), True, REASON_FLOOR_DISABLED, 1),
             ("empty", dict(integrated_prs=[], surviving_prs=[]), True, REASON_EMPTY_BATCH, 0),
-            ("hotfix_member", dict(integrated_prs=_prs(1, labels=("Priority:P0-Hotfix",)), remaining_eligible_prs=_prs(5, start=50)), True, REASON_PRIORITY_HOTFIX, 1),
-            ("hotfix_non_member", dict(integrated_prs=_prs(2, start=1), remaining_eligible_prs=_prs(1, start=99, labels=("Priority:P0-Hotfix",)), open_pr_count_on_today_branch=1), False, REASON_UNDERFILLED_WAITING, 2),
+            ("hotfix_member", dict(integrated_prs=_prs(1, labels=("Priority:P0-Hotfix",))), True, REASON_PRIORITY_HOTFIX, 1),
+            ("underfilled_fresh_wait", dict(integrated_prs=_prs(2, start=1), latest_commit_timestamp=1000, now_epoch=1010), False, REASON_UNDERFILLED_WAITING, 2),
         ]
         for name, kw, allow, reason, net in cases:
             with self.subTest(case=name):
                 d = _eval(**kw)
                 self.assertEqual((d.allow_promotion, d.reason, d.net_effective_commits), (allow, reason, net))
-        d_pending = _eval(integrated_prs=_prs(5), pending_check_prs=[{"number": 99, "reason": "pr head checks not all green: CI", "labels": [READY_FOR_RELEASE_LABEL]}], open_pr_count_on_today_branch=1)
-        self.assertFalse(d_pending.allow_promotion)
-        self.assertEqual((d_pending.reason, d_pending.blocker_kind), (REASON_UNDERFILLED_WAITING, BATCH_FLOOR_BLOCKER_KIND))
-        self.assertGreaterEqual(d_pending.retry_after_seconds or 0, 1)
+        d_fresh = _eval(
+            integrated_prs=_prs(5),
+            latest_commit_timestamp=1000,
+            now_epoch=1285,
+            tail_drain_seconds=300,
+        )
+        self.assertFalse(d_fresh.allow_promotion)
+        self.assertEqual((d_fresh.reason, d_fresh.blocker_kind, d_fresh.retry_after_seconds), (REASON_UNDERFILLED_WAITING, BATCH_FLOOR_BLOCKER_KIND, 15))
 
-    def test_tail_drain_cap_deferred_and_fail_closed_matrix(self) -> None:
+    def test_tail_drain_cap_deferred_and_open_pr_decoupling_matrix(self) -> None:
         cases = [
-            ("fresh_defers", dict(integrated_prs=_prs(4), open_pr_count_on_today_branch=0, latest_commit_timestamp=1000, now_epoch=1010, tail_drain_seconds=300), False, REASON_UNDERFILLED_WAITING),
-            ("none_ts_fails_closed", dict(integrated_prs=_prs(4), open_pr_count_on_today_branch=0, latest_commit_timestamp=None), False, REASON_UNDERFILLED_WAITING),
-            ("quiet_promotes", dict(integrated_prs=_prs(4), open_pr_count_on_today_branch=0, latest_commit_timestamp=1000, now_epoch=1305, tail_drain_seconds=300), True, REASON_TAIL_DRAIN),
-            ("truncated_blocks", dict(integrated_prs=_prs(4), open_pr_count_on_today_branch=0, latest_commit_timestamp=1000, now_epoch=1500, tail_drain_seconds=300, has_unscanned_commits=True), False, REASON_UNDERFILLED_WAITING),
-            ("open_none_fails_closed", dict(integrated_prs=_prs(4), open_pr_count_on_today_branch=None, latest_commit_timestamp=1000, now_epoch=2000, tail_drain_seconds=300), False, REASON_UNDERFILLED_WAITING),
-            ("cap_deferred_packed", dict(integrated_prs=_prs(28), open_pr_count_on_today_branch=0, latest_commit_timestamp=1000, now_epoch=1500, tail_drain_seconds=300, cap_deferred=True), True, REASON_BATCH_CAPACITY_PACKED),
-            ("cap_deferred_beats_unscanned_and_open", dict(integrated_prs=_prs(28), remaining_eligible_prs=_prs(2, start=100), open_pr_count_on_today_branch=2, has_unscanned_commits=True, cap_deferred=True), True, REASON_BATCH_CAPACITY_PACKED),
+            ("fresh_defers", dict(integrated_prs=_prs(4), latest_commit_timestamp=1000, now_epoch=1010, tail_drain_seconds=300), False, REASON_UNDERFILLED_WAITING),
+            ("none_ts_fails_closed", dict(integrated_prs=_prs(4), latest_commit_timestamp=None), False, REASON_UNDERFILLED_WAITING),
+            ("quiet_promotes", dict(integrated_prs=_prs(4), latest_commit_timestamp=1000, now_epoch=1305, tail_drain_seconds=300), True, REASON_TAIL_DRAIN),
+            ("truncated_blocks", dict(integrated_prs=_prs(4), latest_commit_timestamp=1000, now_epoch=1500, tail_drain_seconds=300, has_unscanned_commits=True), False, REASON_UNDERFILLED_WAITING),
+            ("cap_deferred_packed", dict(integrated_prs=_prs(48), latest_commit_timestamp=1000, now_epoch=1500, tail_drain_seconds=300, cap_deferred=True), True, REASON_BATCH_CAPACITY_PACKED),
+            ("cap_deferred_beats_unscanned", dict(integrated_prs=_prs(48), has_unscanned_commits=True, cap_deferred=True), True, REASON_BATCH_CAPACITY_PACKED),
         ]
         for name, kw, allow, reason in cases:
             with self.subTest(case=name):
@@ -110,7 +116,7 @@ class TestBatchFloorEvaluation(unittest.TestCase):
     def test_future_timestamp_non_finite_and_epoch_zero(self) -> None:
         buf = io.StringIO()
         with redirect_stderr(buf):
-            d = _eval(integrated_prs=_prs(4), open_pr_count_on_today_branch=0, latest_commit_timestamp=2000, now_epoch=1000, tail_drain_seconds=0)
+            d = _eval(integrated_prs=_prs(4), latest_commit_timestamp=2000, now_epoch=1000, tail_drain_seconds=0)
         self.assertEqual((d.allow_promotion, d.reason), (False, REASON_UNDERFILLED_WAITING))
         self.assertIn("event=batch_floor_future_commit_timestamp", buf.getvalue())
         for bad in (float("nan"), float("inf"), float("-inf"), True, False):
@@ -119,9 +125,22 @@ class TestBatchFloorEvaluation(unittest.TestCase):
         self.assertEqual(_resolve_quiet_elapsed(surviving_prs=[{"number": 1, "commit_timestamp": 1000}], latest_commit_timestamp=None, latest_surviving_timestamp=0.0, now_epoch=10), 10.0)
 
     def test_exhausted_with_blockers_and_surviving_timestamps(self) -> None:
-        d = _eval(integrated_prs=_prs(6), skipped_open_prs=[{"number": 101, "reason": "missing review evidence"}], open_pr_count_on_today_branch=0, blocked_commits=[{"sha": "a" * 40}], ejected_commits=[{"number": 4023}])
+        # Commit-level blockers promote immediately as exhausted_with_blockers.
+        d = _eval(
+            integrated_prs=_prs(6),
+            blocked_commits=[{"sha": "a" * 40}],
+            ejected_commits=[{"number": 4023}],
+        )
         self.assertEqual((d.allow_promotion, d.reason, d.blocker_summary["blocked_count"], d.blocker_summary["ejected_count"]), (True, REASON_EXHAUSTED_WITH_BLOCKERS, 1, 1))
+        self.assertNotIn("skipped_blocked_count", d.blocker_summary)
         self.assertEqual(d.to_dict()["batch_admission_reason"], REASON_EXHAUSTED_WITH_BLOCKERS)
+        d_quiet = _eval(
+            integrated_prs=_prs(6),
+            latest_commit_timestamp=1000,
+            now_epoch=1305,
+            tail_drain_seconds=300,
+        )
+        self.assertEqual((d_quiet.allow_promotion, d_quiet.reason), (True, REASON_TAIL_DRAIN))
         surv = [{"number": 99, "commit_timestamp": 1000}]
         cases = [
             ("wait", dict(surviving_prs=surv, now_epoch=1010), False, REASON_UNDERFILLED_WAITING, 10.0),
@@ -131,35 +150,26 @@ class TestBatchFloorEvaluation(unittest.TestCase):
         ]
         for name, extra, allow, reason, quiet in cases:
             with self.subTest(case=name):
-                res = _eval(integrated_prs=_prs(4), open_pr_count_on_today_branch=0, latest_commit_timestamp=900, tail_drain_seconds=300, **extra)
+                res = _eval(integrated_prs=_prs(4), latest_commit_timestamp=900, tail_drain_seconds=300, **extra)
                 self.assertEqual((res.allow_promotion, res.reason, res.quiet_elapsed_seconds), (allow, reason, quiet))
 
 
 class TestRunBatchFloorAndTurbo(unittest.TestCase):
-    def test_skip_classification_real_prefixes_and_unknown_no_forged_label(self) -> None:
-        skipped = [
-            (101, "missing_linked_issue: PR body must reference an issue"),
-            (102, "schema v2 required for review evidence"),
-            (103, "totally unrecognized gate failure"),
-        ]
-        buf = io.StringIO()
-        with redirect_stderr(buf):
-            pending, blocked = _classify_skipped_prs(skipped)
-        self.assertEqual([x["number"] for x in blocked], [101, 102])
-        self.assertEqual(pending, [{"number": 103, "reason": "totally unrecognized gate failure"}])
-        self.assertNotIn("labels", pending[0])
-        self.assertIn("event=batch_floor_unknown_skip_reason", buf.getvalue())
-
-        dec_blk = _eval_run(skipped=skipped[:2])
-        self.assertEqual((dec_blk.allow_promotion, dec_blk.reason, dec_blk.blocker_summary["skipped_blocked_count"]), (True, REASON_EXHAUSTED_WITH_BLOCKERS, 2))
-        dec_unk = _eval_run(skipped=[(101, "transient github api timeout")], batch_state={"deferred_issue_bundle_commits": [{"sha": "d" * 40}]})
-        self.assertEqual((dec_unk.allow_promotion, dec_unk.reason), (False, REASON_UNDERFILLED_WAITING))
+    def test_run_batch_floor_tail_drain_and_commit_blockers(self) -> None:
+        # Stale release branch promotes via tail_drain.
+        dec_tail = _eval_run()
+        self.assertEqual((dec_tail.allow_promotion, dec_tail.reason), (True, REASON_TAIL_DRAIN))
+        # Commit-level blocker promotes via exhausted_with_blockers.
+        dec_blk = _eval_run(
+            batch_state={"deferred_issue_bundle_commits": [{"sha": "d" * 40}]},
+        )
+        self.assertEqual((dec_blk.allow_promotion, dec_blk.reason, dec_blk.blocker_summary["blocked_count"]), (True, REASON_EXHAUSTED_WITH_BLOCKERS, 1))
 
     def test_deferred_attested_commits_and_selected_commits_ignored(self) -> None:
-        dec = _eval_run(skipped=[(201, "missing_linked_issue: missing")], batch_state={"deferred_attested_commits": [{"sha": "f" * 40}]})
-        self.assertEqual((dec.allow_promotion, dec.reason, dec.blocker_summary["blocked_count"], dec.blocker_summary["skipped_blocked_count"], dec.blocker_summary["skipped_blocked_sample"]), (True, REASON_EXHAUSTED_WITH_BLOCKERS, 1, 1, ["pr:201"]))
+        dec = _eval_run(batch_state={"deferred_attested_commits": [{"sha": "f" * 40}]})
+        self.assertEqual((dec.allow_promotion, dec.reason, dec.blocker_summary["blocked_count"]), (True, REASON_EXHAUSTED_WITH_BLOCKERS, 1))
         now = int(time.time())
-        dec_wait = _eval_run(str(now - 10), integrated_prs=_prs(1), surviving_prs=[{"number": 50, "commit_timestamp": now - 10}], batch_state={"selected_commits": 29})
+        dec_wait = _eval_run(str(now - 10), integrated_prs=_prs(1), surviving_prs=[{"number": 50, "commit_timestamp": now - 10}], batch_state={"selected_commits": 49})
         self.assertEqual((dec_wait.allow_promotion, dec_wait.reason, dec_wait.net_effective_commits), (False, REASON_UNDERFILLED_WAITING, 2))
 
     def test_surviving_git_log_failure_logs_and_falls_back(self) -> None:
@@ -202,28 +212,16 @@ class TestRunBatchFloorAndTurbo(unittest.TestCase):
         stub = deferred_promotion_stub()
         self.assertFalse(stub.promoted)
         self.assertIn("batch_admission_reason", batch_floor_result_fields(_eval(integrated_prs=_prs(1))))
-        rs, blk, br, retry = classify_run_with_batch_floor(_eval(integrated_prs=_prs(1), open_pr_count_on_today_branch=1), SimpleNamespace(), promoted=False, main_sha="m", last_good_sha="g", approval_decision=None, ejected=[])
+        rs, blk, br, retry = classify_run_with_batch_floor(_eval(integrated_prs=_prs(1), latest_commit_timestamp=1000, now_epoch=1010), SimpleNamespace(), promoted=False, main_sha="m", last_good_sha="g", approval_decision=None, ejected=[])
         self.assertEqual((rs, blk, br), ("waiting_for_batch_fill", True, REASON_UNDERFILLED_WAITING))
         self.assertGreaterEqual(retry or 0, 1)
 
 
-    def test_transient_skip_prefixes_stay_pending_and_status_normalized(self) -> None:
-        from _release_train_batch_floor import _classify_skipped_prs
+    def test_status_normalized_str_sha_and_invalid_iso_fail_closed(self) -> None:
+        from _release_train_batch_floor import _item_identifier, _parse_epoch_seconds
         from _release_train_turbo_helpers import classify_retry_outcome_impl
-        for reason in ("api_error:502", "verifier_error:timeout", "linked_issue_verifier_unavailable:down", "gate_error:retry"):
-            with self.subTest(reason=reason):
-                pending, blocked = _classify_skipped_prs(((99, reason),))
-                self.assertEqual(len(pending), 1)
-                self.assertEqual(blocked, [])
         outcome, wait, kind = classify_retry_outcome_impl(status="  WAITING_FOR_BATCH_FILL  ", promoted=False, blocking_reason="", wait_seconds=45, ejected=(), error_type="", partial_batch=False)
         self.assertEqual((outcome, wait, kind), ("blocked_transient", 45, "batch_underfilled_waiting"))
-
-
-    def test_evidence_prefixes_str_sha_and_invalid_iso_fail_closed(self) -> None:
-        from _release_train_batch_floor import _classify_skipped_prs, _item_identifier, _parse_epoch_seconds
-        pending, blocked = _classify_skipped_prs(((1, "review verification error: 502"), (2, "rebase tree mismatch: foo"), (3, "replay patch verification failed")))
-        self.assertEqual([p["number"] for p in pending], [1])
-        self.assertEqual([b["number"] for b in blocked], [2, 3])
         self.assertEqual(_item_identifier("  ABC123  "), "sha:abc123")
         self.assertIsNone(_parse_epoch_seconds("not-an-iso-timestamp"))
 
@@ -292,7 +290,7 @@ class TestBatchFloorByIssueContract(unittest.TestCase):
             for i in range(15)
             for j in range(2)
         ]
-        d = _eval(integrated_prs=items, open_pr_count_on_today_branch=1)
+        d = _eval(integrated_prs=items, latest_commit_timestamp=1000, now_epoch=1010)
         self.assertEqual((d.allow_promotion, d.reason, d.net_effective_commits, d.net_effective_issues), (False, REASON_UNDERFILLED_WAITING, 30, 15))
         self.assertEqual(d.to_dict()["net_effective_issues"], 15)
         self.assertEqual(batch_floor_result_fields(d)["net_effective_issues"], 15)
@@ -315,25 +313,25 @@ class TestBatchFloorByIssueContract(unittest.TestCase):
         self.assertEqual(count_net_effective_commits(items), 4)
         self.assertEqual(count_net_effective_issues(items), 2)
 
-    def test_30_issues_55_commits_promotes_and_four_bypasses_preserved(self) -> None:
+    def test_50_issues_75_commits_promotes_and_four_bypasses_preserved(self) -> None:
         full_items = []
         pr_id = 1
-        for issue_idx in range(30):
+        for issue_idx in range(50):
             cnt = 2 if issue_idx < 25 else 1
             for _ in range(cnt):
                 full_items.append({"number": pr_id, "closing_issues": [5000 + issue_idx]})
                 pr_id += 1
-        self.assertEqual(len(full_items), 55)
-        d_full = _eval(integrated_prs=full_items, open_pr_count_on_today_branch=2)
-        self.assertEqual((d_full.allow_promotion, d_full.reason, d_full.net_effective_commits, d_full.net_effective_issues), (True, REASON_BATCH_FULL_30, 55, 30))
+        self.assertEqual(len(full_items), 75)
+        d_full = _eval(integrated_prs=full_items)
+        self.assertEqual((d_full.allow_promotion, d_full.reason, d_full.net_effective_commits, d_full.net_effective_issues), (True, REASON_BATCH_FULL_50, 75, 50))
 
         under = [{"number": i * 2 + j + 1, "closing_issues": [6000 + i]} for i in range(15) for j in range(2)]
         under_hotfix = [dict(under[0], labels=["priority:p0-hotfix"]), *under[1:]]
         bypass_cases = [
-            ("hotfix", dict(integrated_prs=under_hotfix, open_pr_count_on_today_branch=2), REASON_PRIORITY_HOTFIX),
-            ("cap_packed", dict(integrated_prs=under, open_pr_count_on_today_branch=2, cap_deferred=True), REASON_BATCH_CAPACITY_PACKED),
-            ("tail_drain", dict(integrated_prs=under, open_pr_count_on_today_branch=0, latest_commit_timestamp=1000, now_epoch=1305, tail_drain_seconds=300), REASON_TAIL_DRAIN),
-            ("exhausted_blockers", dict(integrated_prs=under, open_pr_count_on_today_branch=0, blocked_commits=[{"sha": "f" * 40}]), REASON_EXHAUSTED_WITH_BLOCKERS),
+            ("hotfix", dict(integrated_prs=under_hotfix), REASON_PRIORITY_HOTFIX),
+            ("cap_packed", dict(integrated_prs=under, cap_deferred=True), REASON_BATCH_CAPACITY_PACKED),
+            ("tail_drain", dict(integrated_prs=under, latest_commit_timestamp=1000, now_epoch=1305, tail_drain_seconds=300), REASON_TAIL_DRAIN),
+            ("exhausted_blockers", dict(integrated_prs=under, blocked_commits=[{"sha": "f" * 40}]), REASON_EXHAUSTED_WITH_BLOCKERS),
         ]
         for name, kw, expected_reason in bypass_cases:
             with self.subTest(bypass=name):
@@ -413,6 +411,30 @@ class TestBatchFloorByIssueContract(unittest.TestCase):
         lower_cost = count_net_effective_issues(items)
         self.assertEqual(upper_cost, 1)
         self.assertEqual(lower_cost, 1)
+
+    def test_open_pr_and_unknown_kwargs_rejected_by_strict_signature(self) -> None:
+        from scripts.ci._release_train_batch_floor import evaluate_run_batch_floor
+
+        for bad_kw in (
+            {"open_pr_count_on_today_branch": 3},
+            {"remaining_eligible_prs": [{"number": 2}]},
+            {"has_unscanned_commit": True},
+        ):
+            with self.subTest(bad_kw=bad_kw):
+                with self.assertRaises(TypeError):
+                    evaluate_batch_floor(
+                        effective_max_commits=50,
+                        effective_min_commits=50,
+                        integrated_prs=[{"number": 1}],
+                        **bad_kw,
+                    )
+        with self.assertRaises(TypeError):
+            evaluate_run_batch_floor(
+                mock.MagicMock(), "/tmp", "release/2026-12-26", False,
+                effective_max_commits=50, effective_min_commits=50, tail_drain_seconds=300,
+                integrated_prs=[{"number": 1}], surviving_prs=[], prefix_truncated=False,
+                batch_state={}, ejected=[], eligible=[],
+            )
 
 
 if __name__ == "__main__":

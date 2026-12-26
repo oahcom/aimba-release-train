@@ -7,7 +7,7 @@
     "mode": "daily_batch_ff",
     "target_branch_pattern": "^release/\\d{4}-\\d{2}-\\d{2}$",
     "max_diff_bytes": null,
-    "max_commits_per_batch": 30,
+    "max_commits_per_batch": 50,
     "require_linked_issue": true
   },
   "review_gate": {

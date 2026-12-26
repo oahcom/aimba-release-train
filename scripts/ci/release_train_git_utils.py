@@ -420,16 +420,20 @@ def _try_reconcile_cherry_pick_conflict(
         return None
     credit: Dict[str, str] = {}
     pulled_local: List[Mapping[str, Any]] = []
-    strategy = _select_conflict_reconciliation_strategy(
-        sha,
-        unmerged_files,
-        later_items,
-        convergence_ref,
-        run_git,
-        credit,
-        external_later_items_fn=external_later_items_fn,
-        pulled_superseder_out=pulled_local, current_item=current_item,
-    )
+    try:
+        strategy = _select_conflict_reconciliation_strategy(
+            sha,
+            unmerged_files,
+            later_items,
+            convergence_ref,
+            run_git,
+            credit,
+            external_later_items_fn=external_later_items_fn,
+            pulled_superseder_out=pulled_local, current_item=current_item,
+        )
+    except BaseException:
+        run_git(["cherry-pick", "--abort"])
+        raise
     if strategy is None:
         return None
     _raw_sup = credit.get(sha)

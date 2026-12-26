@@ -1,6 +1,7 @@
 """Release train candidate PR selection, check evaluation, release notes, bisect, and integration replay."""
 from __future__ import annotations
 
+import functools
 import inspect
 import json
 import os
@@ -26,13 +27,15 @@ from release_train_common import (
 from release_train_check_runs import check_run_recency_key
 from release_train_evidence import resolve_selection_commit_timestamp, verify_review_evidence
 from release_train_issue_close import make_github_issue_verifier, verify_pr_issue_binding
+from gh_transient_retry import fail_closed_on_transient_errors, pause_transient_fail_closed
 from release_train_integration import (
     IntegrationAuditBlockedError,
+    TransientAuditError,
     _is_clean_main_convergence_merge,
     _zero_diff_bridge_release_parent,
+    extract_pr_numbers_from_commits,
 )
 from _release_train_issue_bundle import _resolve_tail_pr_num, build_tail_pr_resolver
-from release_train_integration import extract_pr_numbers_from_commits
 from release_train_selection_replay import (
     _ReleaseBaseResolver,
     _build_replayed_candidate_prs,
@@ -414,6 +417,14 @@ def _finalize_replayed_batch(
     return integrated_prs
 
 
+def _make_paused_call(fn: Callable[..., Any]) -> Callable[..., Any]:
+    @functools.wraps(fn)
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        with pause_transient_fail_closed():
+            return fn(*args, **kwargs)
+    return _wrapped
+
+
 def audit_and_replay_integration_branch(
     gh: Any,
     repo: str,
@@ -448,132 +459,132 @@ def audit_and_replay_integration_branch(
 ) -> Tuple[str, List[CandidatePR]]:
     """Audit pre-integrated commits on today_branch and replay verified ones onto staging_branch."""
     integration_ref = f"refs/remotes/origin/{today_branch}"
-    fetch_release_branch_fn(lambda refspec: gh._git_remote(["fetch", "origin", refspec], cwd=tmpdir), lambda ref: gh._run(["git", "rev-parse", "--verify", ref], cwd=tmpdir), today_branch)
-    base_resolver = _ReleaseBaseResolver(gh, tmpdir, today_branch, fetch_release_branch_fn)
-    lookup_cache = lookup_cache if lookup_cache is not None else IntegrationLookupCache()
-    raw_commit_shas, bridge_expanded = _collect_raw_integration_commits(gh, tmpdir, main_sha, today_branch, integration_ref, lookup_cache, base_resolver)
-    mb_target = raw_commit_shas[0] if raw_commit_shas else integration_ref
-    already_replayed_shas = _find_already_replayed_shas(
-        gh, tmpdir, main_sha, mb_target,
-        candidate_shas=set(raw_commit_shas),
-        raw_commit_shas=raw_commit_shas,
-    )
-    for sha in raw_commit_shas:
-        if sha not in already_replayed_shas and _is_clean_main_convergence_merge(sha, repo_dir=tmpdir, main_sha=main_sha):
-            already_replayed_shas.add(sha)
-    lookup_cache.record_already_replayed_shas(already_replayed_shas)
-    get_pr_meta = lambda pr_num: lookup_cache.get_pr_metadata(pr_num, gh.get_pr_metadata_for_integration_audit)
-    rate_limit_fn = lambda: json.loads(gh._run(["gh", "api", "rate_limit"]))
-    resolve_pr_num = lambda s: lookup_cache.resolve_pr_number(
-        s, lambda sha: resolve_pr_number_by_commit_sha_fn(repo, sha, gh._run, rate_limit_query_fn=rate_limit_fn),
-    )
-    get_subject = lambda s: lookup_cache.get_subject(s, lambda sha: gh._run(["git", "show", "-s", "--format=%s", sha], cwd=tmpdir).strip())
-    is_bridge = lambda s: lookup_cache.is_zero_diff_bridge(
-        s,
-        lambda sha: _zero_diff_bridge_release_parent(
-            sha,
-            repo_dir=tmpdir,
-            main_sha=main_sha,
-            integration_branch=today_branch,
-            list_earlier_release_bases=base_resolver.list_earlier_release_bases,
-            verify_ancestor_release_base=base_resolver.verify_ancestor_release_base,
-        ) is not None,
-    )
-    issue_verifier = make_github_issue_verifier(gh)
-    verify_integrated_pr = lambda meta: lookup_cache.verify_pr_evidence(meta, lambda m: _verify_integrated_pr_evidence(
-        m, gh=gh, repo=repo, tmpdir=tmpdir,
-        verify_review_evidence_fn=verify_review_evidence_fn,
-        integration_sess_verifier=integration_sess_verifier,
-        issue_verifier=issue_verifier,
-    ))
-    audit_kwargs = {
-        "repo_dir": tmpdir,
-        "fetch_commit": lambda sha: gh._git_remote(["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir),
-        "resolve_pr_number": resolve_pr_num,
-        "integration_branch": today_branch,
-        "verify_ancestor_release_base": base_resolver.verify_ancestor_release_base,
-        "main_sha": main_sha, "already_replayed_shas": already_replayed_shas,
-        "list_earlier_release_bases": base_resolver.list_earlier_release_bases,
-    }
-    effective_max = resolve_max_commits(max_commits)
-    tail_blocked_attestor_ledger: List[Dict[str, Any]] = []
-
-    def run_audit(shas: Sequence[str], *, tail_shas: Sequence[str] = ()) -> Any:
-        call_kwargs = dict(audit_kwargs)
-        # Each audit call owns its tail ledger: stale rows from an earlier call (scan/top-up)
-        # would otherwise be double-counted into this batch's blocked-attestor ledger.
-        tail_blocked_attestor_ledger.clear()
-        if tail_shas:
-            call_kwargs["tail_commit_shas"] = tuple(tail_shas)
-            call_kwargs["tail_blocked_attestor_ledger"] = tail_blocked_attestor_ledger
-        return invoke_audit_fn(
-            audit_integrated_commits_fn,
-            [{"sha": s, "subject": get_subject(s)} for s in shas],
-            get_pr_meta, verify_integrated_pr, call_kwargs,
+    with fail_closed_on_transient_errors(TransientAuditError.from_cause):
+        fetch_release_branch_fn(lambda refspec: gh._git_remote(["fetch", "origin", refspec], cwd=tmpdir), lambda ref: gh._run(["git", "rev-parse", "--verify", ref], cwd=tmpdir), today_branch)
+        base_resolver = _ReleaseBaseResolver(gh, tmpdir, today_branch, fetch_release_branch_fn)
+        lookup_cache = lookup_cache if lookup_cache is not None else IntegrationLookupCache()
+        raw_commit_shas, bridge_expanded = _collect_raw_integration_commits(gh, tmpdir, main_sha, today_branch, integration_ref, lookup_cache, base_resolver)
+        mb_target = raw_commit_shas[0] if raw_commit_shas else integration_ref
+        already_replayed_shas = _find_already_replayed_shas(
+            gh, tmpdir, main_sha, mb_target,
+            candidate_shas=set(raw_commit_shas),
+            raw_commit_shas=raw_commit_shas,
         )
-    commit_shas, partial_batch, cut_sha, verified_integrated, unverified_integrated = _audit_with_isolation_slot_budget(
-        gh, tmpdir, main_sha, raw_commit_shas, already_replayed_shas,
-        effective_max=effective_max, bridge_expanded=bridge_expanded,
-        isolate_unverified=isolate_unverified,
-        get_subject=get_subject, get_pr_meta=get_pr_meta,
-        resolve_pr_num=resolve_pr_num, is_bridge=is_bridge, batch_state=batch_state,
-        run_audit_fn=run_audit, integration_ref=integration_ref,
-    )
-    if tail_blocked_attestor_ledger and batch_state is not None:
-        batch_state["tail_blocked_attestor_ledger"] = list(tail_blocked_attestor_ledger)
-    # Split non-actionable ledger rows out before coalescing: blocked-attestor and structural-skip
-    # rows are already decided upstream and must never be merged, promoted or re-ejected.
-    unverified_integrated, blocked_attestor_ledger = split_blocked_attestor_ledger(unverified_integrated)
-    if blocked_attestor_ledger and batch_state is not None:
-        batch_state["blocked_attestor_ledger"] = blocked_attestor_ledger
-    # Zero-diff bridge parents are excluded from the audited denominator (so verified_count can
-    # equal commit_shas_count and the bridge can hold), but they are never dropped silently: they
-    # are re-materialized here as structural-skip ledger rows and split out before coalescing.
-    structural_skip_shas = (batch_state or {}).get("structural_skip_shas") or ()
-    if structural_skip_shas:
-        known_shas = {
-            str(((rec.get("commit") or {}).get("sha")) or "").strip().lower()
-            for rec in [*verified_integrated, *unverified_integrated]
-            if isinstance(rec, dict)
+        for sha in raw_commit_shas:
+            if sha not in already_replayed_shas and _is_clean_main_convergence_merge(sha, repo_dir=tmpdir, main_sha=main_sha):
+                already_replayed_shas.add(sha)
+        lookup_cache.record_already_replayed_shas(already_replayed_shas)
+        get_pr_meta = lambda pr_num: lookup_cache.get_pr_metadata(pr_num, gh.get_pr_metadata_for_integration_audit)
+        rate_limit_fn = lambda: json.loads(gh._run(["gh", "api", "rate_limit"]))
+        resolve_pr_num = lambda s: lookup_cache.resolve_pr_number(
+            s, lambda sha: resolve_pr_number_by_commit_sha_fn(repo, sha, gh._run, rate_limit_query_fn=rate_limit_fn),
+        )
+        get_subject = lambda s: lookup_cache.get_subject(s, lambda sha: gh._run(["git", "show", "-s", "--format=%s", sha], cwd=tmpdir).strip())
+        is_bridge = lambda s: lookup_cache.is_zero_diff_bridge(
+            s,
+            lambda sha: _zero_diff_bridge_release_parent(
+                sha,
+                repo_dir=tmpdir,
+                main_sha=main_sha,
+                integration_branch=today_branch,
+                list_earlier_release_bases=base_resolver.list_earlier_release_bases,
+                verify_ancestor_release_base=base_resolver.verify_ancestor_release_base,
+            ) is not None,
+        )
+        issue_verifier = make_github_issue_verifier(gh)
+        verify_integrated_pr = lambda meta: lookup_cache.verify_pr_evidence(meta, lambda m: _verify_integrated_pr_evidence(
+            m, gh=gh, repo=repo, tmpdir=tmpdir,
+            verify_review_evidence_fn=verify_review_evidence_fn,
+            integration_sess_verifier=integration_sess_verifier,
+            issue_verifier=issue_verifier,
+        ))
+        audit_kwargs = {
+            "repo_dir": tmpdir,
+            "fetch_commit": lambda sha: gh._git_remote(["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir),
+            "resolve_pr_number": resolve_pr_num,
+            "integration_branch": today_branch,
+            "verify_ancestor_release_base": base_resolver.verify_ancestor_release_base,
+            "main_sha": main_sha, "already_replayed_shas": already_replayed_shas,
+            "list_earlier_release_bases": base_resolver.list_earlier_release_bases,
         }
-        for sha in structural_skip_shas:
-            if str(sha).strip().lower() in known_shas:
-                continue
-            unverified_integrated.append({
-                "commit": {"sha": sha},
-                "pr_number": None,
-                "reason": "zero_diff_bridge_parent:structural_skip",
-                "structural_skip": True,
-            })
-    unverified_integrated, structural_skips = split_structural_skips(unverified_integrated)
-    if structural_skips and batch_state is not None:
-        batch_state["structural_skips"] = structural_skips
-    integrated_commits = [{"sha": sha, "subject": get_subject(sha)} for sha in commit_shas]
-    emit_diagnostics_fn(gh, verified_integrated, today_branch)
-    verified_integrated, isolated_unverified, partial_batch = _resolve_unverified_isolation(
-        verified_integrated, unverified_integrated,
-        isolate_unverified=isolate_unverified, get_pr_meta=get_pr_meta,
-        ejected=ejected, partial_batch=partial_batch, batch_state=batch_state,
-        has_candidate_prs=has_candidate_prs,
-    )
-    resolve_tail_pr_num = build_tail_pr_resolver(
-        gh=gh, repo_dir=tmpdir, get_subject=get_subject, get_pr_meta=get_pr_meta,
-        resolve_pr_num=resolve_pr_num, lookup_cache=lookup_cache,
-    )
+        effective_max = resolve_max_commits(max_commits)
+        tail_blocked_attestor_ledger: List[Dict[str, Any]] = []
 
-    remaining_isolated: List[Dict[str, Any]] = []
-    integration_base_sha, replayed_integrated, replay_ejections = _initialize_and_top_up_staging_branch(
-        gh, tmpdir, main_sha, today_branch, staging_branch, integration_ref,
-        cut_sha=cut_sha, partial_batch=partial_batch, raw_commit_shas=raw_commit_shas,
-        already_replayed_shas=already_replayed_shas, commit_shas=commit_shas, commit_shas_count=len(integrated_commits),
-        verified_integrated=verified_integrated, unverified_integrated=unverified_integrated,
-        isolated_unverified=isolated_unverified, effective_max=effective_max, isolate_unverified=isolate_unverified,
-        ejected=ejected, batch_state=batch_state, run_audit_fn=run_audit,
-        initialize_staging_branch_fn=initialize_staging_branch_fn, eject_replay_failures_fn=eject_replay_failures_fn,
-        lock_file=lock_file, remaining_isolated_out=remaining_isolated, is_bridge=is_bridge,
-        repo_name=repo, get_pr_meta=get_pr_meta, resolve_pr_num=resolve_tail_pr_num,
-        convergence_ref_out=convergence_ref_out,
-    )
+        def run_audit(shas: Sequence[str], *, tail_shas: Sequence[str] = ()) -> Any:
+            call_kwargs = dict(audit_kwargs)
+            tail_blocked_attestor_ledger.clear()
+            if tail_shas:
+                call_kwargs["tail_commit_shas"] = tuple(tail_shas)
+                call_kwargs["tail_blocked_attestor_ledger"] = tail_blocked_attestor_ledger
+            return invoke_audit_fn(
+                audit_integrated_commits_fn,
+                [{"sha": s, "subject": get_subject(s)} for s in shas],
+                get_pr_meta, verify_integrated_pr, call_kwargs,
+            )
+        commit_shas, partial_batch, cut_sha, verified_integrated, unverified_integrated = _audit_with_isolation_slot_budget(
+            gh, tmpdir, main_sha, raw_commit_shas, already_replayed_shas,
+            effective_max=effective_max, bridge_expanded=bridge_expanded,
+            isolate_unverified=isolate_unverified,
+            get_subject=get_subject, get_pr_meta=get_pr_meta,
+            resolve_pr_num=resolve_pr_num, is_bridge=is_bridge, batch_state=batch_state,
+            run_audit_fn=run_audit, integration_ref=integration_ref,
+        )
+        if tail_blocked_attestor_ledger and batch_state is not None:
+            batch_state["tail_blocked_attestor_ledger"] = list(tail_blocked_attestor_ledger)
+        # Split non-actionable ledger rows out before coalescing: blocked-attestor and structural-skip
+        # rows are already decided upstream and must never be merged, promoted or re-ejected.
+        unverified_integrated, blocked_attestor_ledger = split_blocked_attestor_ledger(unverified_integrated)
+        if blocked_attestor_ledger and batch_state is not None:
+            batch_state["blocked_attestor_ledger"] = blocked_attestor_ledger
+        # Zero-diff bridge parents are excluded from the audited denominator (so verified_count can
+        # equal commit_shas_count and the bridge can hold), but they are never dropped silently: they
+        # are re-materialized here as structural-skip ledger rows and split out before coalescing.
+        structural_skip_shas = (batch_state or {}).get("structural_skip_shas") or ()
+        if structural_skip_shas:
+            known_shas = {
+                str(((rec.get("commit") or {}).get("sha")) or "").strip().lower()
+                for rec in [*verified_integrated, *unverified_integrated]
+                if isinstance(rec, dict)
+            }
+            for sha in structural_skip_shas:
+                if str(sha).strip().lower() in known_shas:
+                    continue
+                unverified_integrated.append({
+                    "commit": {"sha": sha},
+                    "pr_number": None,
+                    "reason": "zero_diff_bridge_parent:structural_skip",
+                    "structural_skip": True,
+                })
+        unverified_integrated, structural_skips = split_structural_skips(unverified_integrated)
+        if structural_skips and batch_state is not None:
+            batch_state["structural_skips"] = structural_skips
+        integrated_commits = [{"sha": sha, "subject": get_subject(sha)} for sha in commit_shas]
+        _make_paused_call(emit_diagnostics_fn)(gh, verified_integrated, today_branch)
+        verified_integrated, isolated_unverified, partial_batch = _resolve_unverified_isolation(
+            verified_integrated, unverified_integrated,
+            isolate_unverified=isolate_unverified, get_pr_meta=get_pr_meta,
+            ejected=ejected, partial_batch=partial_batch, batch_state=batch_state,
+            has_candidate_prs=has_candidate_prs,
+        )
+        resolve_tail_pr_num = build_tail_pr_resolver(
+            gh=gh, repo_dir=tmpdir, get_subject=get_subject, get_pr_meta=get_pr_meta,
+            resolve_pr_num=resolve_pr_num, lookup_cache=lookup_cache,
+        )
+
+        remaining_isolated: List[Dict[str, Any]] = []
+        integration_base_sha, replayed_integrated, replay_ejections = _initialize_and_top_up_staging_branch(
+            gh, tmpdir, main_sha, today_branch, staging_branch, integration_ref,
+            cut_sha=cut_sha, partial_batch=partial_batch, raw_commit_shas=raw_commit_shas,
+            already_replayed_shas=already_replayed_shas, commit_shas=commit_shas, commit_shas_count=len(integrated_commits),
+            verified_integrated=verified_integrated, unverified_integrated=unverified_integrated,
+            isolated_unverified=isolated_unverified, effective_max=effective_max, isolate_unverified=isolate_unverified,
+            ejected=ejected, batch_state=batch_state, run_audit_fn=run_audit,
+            initialize_staging_branch_fn=initialize_staging_branch_fn,
+            eject_replay_failures_fn=_make_paused_call(eject_replay_failures_fn),
+            lock_file=lock_file, remaining_isolated_out=remaining_isolated, is_bridge=is_bridge,
+            repo_name=repo, get_pr_meta=get_pr_meta, resolve_pr_num=resolve_tail_pr_num,
+            convergence_ref_out=convergence_ref_out,
+        )
     _eject_isolated_unverified_prs(gh, remaining_isolated, today_branch)
     integrated_prs = _finalize_replayed_batch(
         gh, repo, today_branch, integration_base_sha, replayed_integrated, remaining_isolated, replay_ejections,
