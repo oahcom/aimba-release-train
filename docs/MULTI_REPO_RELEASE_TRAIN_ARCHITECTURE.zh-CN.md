@@ -4,9 +4,9 @@
 >
 > - **总需求 Issue**：`oahcom/aimba-release-train#496`
 > - **宿主机运行面联动 Issue**：`oahcom/vm43-ops#205`
-> - **设计状态**：【架构设计 v1.1（已完成本地 Gemini 独立对抗审稿并合入全部 P0/P1/P2 加固）/ 未合入 `main`，线上运行态零变更】
+> - **设计状态**：【架构设计 v1.2（已完成本地 Gemini 独立对抗审稿 + 独立冷启动子代理审计与全文/跨 Issue 一致性闭环修订）/ 未合入 `main`，线上运行态零变更】
 > - **基线锚点（2026-12-26）**：
->   - `oahcom/aimba-release-train` `origin/main`：`f095794aa20e6ad66c6dee1c6add256447246919`
+>   - `oahcom/aimba-release-train` `origin/main`：`75e3500036ff3e85c70f028bfdbc127a7baa7ec3`（含 `#497`、`#499`）
 >   - `oahcom/vm43-ops` `origin/main`：`de249497a930b47aac5f774ea1fb92e9a7d8afc9`
 
 ---
@@ -25,9 +25,9 @@
    - **合并模式与评审门禁耦合**：`repo_profile.py:215-253` 强制 `single_pr_squash` 只能用 `gemini_receipts`，禁止挂接 `owner_gate_and_review_evidence` 与 `require_linked_issue`。
    - **单租户运行态文件与基线路径**：`owner_gate_state.py:667`（`pr_owner_gate_attempts.json`）、`_release_train_integrated_conflict_guard.py:21`（`integrated_conflict_replay_state.json`）、`release_train_turbo.py:164` / `chatgpt_eval_dispatch.py:64,184` / `release_train_preflight.py:24` 强绑定 `/var/lib/aimba/baseline_digest.md`（及 AMBA 专属三键）、`mirror.git`、`status.json`。
    - **OIDC 触发网关单仓耦合**：`owner_gate_http_trigger.py:75,94,111,195,346` 仅支持单一 `allowed_repository` 字符串且内嵌于 AMBA Turbo 进程独占 `127.0.0.1:8794`。
-   - **跨仓 `required_ci` 回退漏洞**：`release_train_locking.py:415` 在 `required_ci.source == "repo_origin_main_file"` 时调用无参 `load_required_checks_fn()`，会误读控制面本地 AMBA `main-required-contexts.json` 或硬编码 `REQUIRED_CHECKS`。
+   - **跨仓 `required_ci` 回退漏洞**：`release_train_locking.py:415` 在 `required_ci.source == "repo_origin_main_file"` 时调用无参 `load_required_checks_fn()`（历史设计成因：早期仅 AMBA 单仓使用 `repo_origin_main_file`，因此未向该函数传入目标 `repo` 参数）；多仓化后若不传入目标仓参数，会误读控制面本地 AMBA `main-required-contexts.json` 或硬编码 `REQUIRED_CHECKS`。
    - **HMAC v1 缺显式 `repo` 绑定**：`_owner_approval_hmac.py:51-55,338-351` 表结构与 HMAC 签名载荷未包含 `repo` 字段，多仓共享 `owner_approval_attestations.sqlite3` 且存在同源/fork 共享 commit SHA 时存在跨仓重放语义风险。
-   - **宿主机单租户瓶颈**：`vm43-ops:opt/provenance-verifier/config.py:699` 仅允许单仓、`bin/aimba-pr-preflight-stamp:313` 白名单仅 AMBA、`systemd/aimba-lock-watchdog.service` 硬编码 3 仓。
+   - **宿主机单租户瓶颈**：`vm43-ops:opt/provenance-verifier/config.py:14,41-42`（全文共 65 行，`allowed_repository` 字段与 `PROVENANCE_ALLOWED_REPOSITORY` 环境变量）仅允许单仓、`bin/aimba-pr-preflight-stamp:65,68,75,103,604`（单租户尝试/基线路径常量与 `ALLOWED_REPOS` 白名单）仅含 AMBA、`systemd/aimba-lock-watchdog.service:29`（`ExecStart`）硬编码 3 仓。
 
 ### 1.2 L0 不可破坏不变量（承接 `#320`、`#353`、`vm43-ops#160`）
 1. **单向无环信任链 DAG**：`[root/sudo 人工审批] -> oahcom/vm43-ops -> oahcom/aimba-release-train -> 全部活跃业务仓`。
@@ -79,7 +79,7 @@ flowchart TD
 
 ### 信任与隔离边界
 1. **凭据层硬隔离**：`so-mcp` 仅持只读 PAT（`/etc/so-mcp/repo-baselines-sync.env`）；Owner HMAC 密钥（`/etc/aimba/owner-approval-hmac.key`）与 Ed25519 私钥（`/etc/aimba-owner-gate/signing.key`）严格 `0400/0600 root:root`，非 root 仅能通过 `aimba-pr-preflight-stamp` 白名单包装器调用；**发布列车主 `GH_TOKEN`/GitHub App 对 `oahcom/vm43-ops` 物理禁止授予 `contents:write`/`administration:write` 权限**，`vm43-ops` 只读预审必须使用独立最小权限 Token（仅 `contents:read` + `pull_requests:write` 评论），从凭据层守死 L0 单向信任链。
-2. **状态隔离与租约回收边界**：每仓独占 `lock_file`、`<lock_file>.tx.json`、`status-<slug>.json`、`attempts-<slug>.json`、`integrated-conflict-<slug>.json`、`circuit-open-<slug>.json`、`mirror-<slug>.git`（跨仓唯一性由 `load_all_repo_profiles()` 启动时 Fail-Closed 校验）；所有尝试占位与全局评审并发槽强制携带 `lease_expires_at` 租约时间戳，进程被 `SIGKILL` 强杀后由服务端自动回收，杜绝永久死锁。
+2. **状态隔离与租约回收边界**：每仓独占 `lock_file`、`<lock_file>.tx.json`、`status-<slug>.json`、`attempts-<slug>.json`、`integrated-conflict-<slug>.json`、`circuit_breaker_path`（存量 `oahcom/chatgpt-session-ops` 保留既有 URL 编码路径 `circuit-open-oahcom_2fchatgpt-session-ops.json` 保障升级窗口不断开既有熔断状态；新纳管带 `deploy_service` 的仓库使用 `circuit-open-<slug>.json`，全部由 Profile 显式声明）、`mirror-<slug>.git`（跨仓唯一性由 `load_all_repo_profiles()` 启动时 Fail-Closed 校验）；所有尝试占位与全局评审并发槽强制携带 `lease_expires_at` 租约时间戳，进程被 `SIGKILL` 强杀后由服务端自动回收，杜绝永久死锁。
 3. **代码、配置与防自削弱门禁边界**：目标仓的 `release-owners.json`、Owner 提示词、必需 CI 文件一律从 `origin/<default_branch>` 可信引用读取；目标仓调用的 Reusable Workflows 一律固定 40 位 commit SHA 且**严禁信任 caller `inputs` 传入的 `repo`/`pr`/`sha`**（全部从 `github.*` 上下文自取）；同时在控制面内置**不可绕过的受保护治理路径拦截器（`protected_governance_paths`）**——任何改动 `scripts/ci/config/release-owners.json`、`.ai/owners/**`、`scripts/ci/config/main-required-contexts.json`、`.github/workflows/**`（及 `aimba-release-train` 核心调度脚本）的 PR **一律禁止自动合入**，必须管理员人工 Approve + `CODEOWNERS` 硬锁，彻底堵死“单 PR 自削弱门禁”与“控制面自举锁死”闭环。
 
 ---
@@ -89,13 +89,13 @@ flowchart TD
 ### 4.1 `RepoProfile` Schema v2（`scripts/ci/config/repo-profiles/<owner>__<repo>.json`）
 - 兼容过渡：控制面同时支持 `schema_version: 1`（存量过渡）与 `schema_version: 2`（多仓标准）；禁止未知字段（`extra` 一律抛 `RepoProfileError`）；拒绝任何符号链接与相对路径。
 - **关键变更**：
-  1. 解除 `single_pr_squash` 与 `gemini_receipts` 的强绑定：`single_pr_squash` 允许选择 `review_gate.provider` 为 `"owner_gate_and_review_evidence"` 或 `"gemini_receipts"`，并允许 `require_linked_issue: true | false`。
+  1. 解除 `single_pr_squash` 与 `gemini_receipts` 的强绑定：`single_pr_squash` 允许选择 `review_gate.provider` 为 `"owner_gate_and_review_evidence"` 或 `"gemini_receipts"`，并允许 `require_linked_issue: true | false`。同时实施 **Fail-Closed 互斥约束**：当 `review_gate.provider == "owner_gate_and_review_evidence"` 时，强制要求 `clean_review_rounds == 0`、`reviews_per_round == 0`、`gemini_hmac_key_path is null`（与现网 `oahcom__AiMemoryBrainArchitecture.json:18-20` 保持一致，杜绝双模歧义），否则抛 `RepoProfileError`。
   2. 新增 `pre_review_only: bool`（默认 `false`）：当且仅当 `enabled: false` 且 `pre_review_only: true`（如 `oahcom/vm43-ops`）时，允许 OIDC 触发只读 Owner Gate 预审评论，严禁任何自动合入、解锁与看门狗操作。
   3. 新增 `owners_config_source`（`"target_origin_main"` | `"control_plane"`，多仓默认 `"target_origin_main"`）。
   4. 新增 `review_gate.non_blocking_baseline_noise: list[str]`（将 AMBA 专属噪音豁免从 `_owner_approval_stage.py` 移入 AMBA Profile，其他仓默认为空列表 `[]`）。
-  5. 新增 `baseline`: `{ "mode": "repo_baseline" | "aimba_digest", "digest_path": "/var/lib/so-mcp/repo-baselines/<slug>/baseline_digest.json", "max_age_seconds": 3600 }`（有界 `[60, 86400]`）。
+  5. 沿用并平铺扩展既有 `review_gate` 基线字段（向后兼容 `repo_profile.py:58` 既有的 `review_gate.baseline_mode`）：`review_gate.baseline_mode`（`"repo_baseline" | "aimba_digest"`）、`review_gate.baseline_digest_path`（绝对路径，如 `/var/lib/so-mcp/repo-baselines/<slug>/baseline_digest.json`）、`review_gate.baseline_max_age_seconds`（整数，有界 `[60, 86400]`）。
   6. 新增 `oidc_trigger`: `{ "enabled": bool, "caller_workflow_path": ".github/workflows/owner-gate-oidc-trigger.yml", "reusable_workflow_ref_prefix": "oahcom/aimba-release-train/.github/workflows/reusable-owner-gate-oidc.yml@" }`。
-  7. 扩展 `state_isolation`：补齐 `integrated_conflict_state_file` 与 `git_mirror_path` 并纳入跨 Profile 唯一性防碰撞校验。
+  7. 扩展 `state_isolation`：补齐 `integrated_conflict_state_file` 与 `git_mirror_path` 并纳入跨 Profile 唯一性防碰撞校验；`post_merge_deploy.circuit_breaker_path` 对存量 `chatgpt-session-ops` 保留原 `_2f` 路径以保障零迁移风险，新仓采用 `circuit-open-<slug>.json`。
   8. 新增 `governance_flags`: `{ "bilingual_sync_required": false, "require_eleven_questions": true, "auto_squash_merge": true }`（`pre_review_only: true` 时强制 `auto_squash_merge: false`，否则 Fail-Closed）。
 
 ```json
@@ -118,9 +118,9 @@ flowchart TD
     "owners_config_path": "scripts/ci/config/release-owners.json",
     "eval_provider": "gemini_with_chatgpt_fallback",
     "require_review_evidence": true,
-    "clean_review_rounds": 2,
-    "reviews_per_round": 2,
-    "gemini_hmac_key_path": "/etc/aimba/gemini-receipt-hmac.key",
+    "clean_review_rounds": 0,
+    "reviews_per_round": 0,
+    "gemini_hmac_key_path": null,
     "baseline_mode": "repo_baseline",
     "baseline_digest_path": "/var/lib/so-mcp/repo-baselines/oahcom__chatgpt-session-ops/baseline_digest.json",
     "baseline_max_age_seconds": 3600,
@@ -158,7 +158,7 @@ flowchart TD
   },
   "post_merge_deploy": {
     "deploy_service": "so-mcp",
-    "circuit_breaker_path": "/var/lib/aimba-release-train/circuit-open-oahcom__chatgpt-session-ops.json",
+    "circuit_breaker_path": "/var/lib/aimba-release-train/circuit-open-oahcom_2fchatgpt-session-ops.json",
     "deploy_unit_globs": ["deploy/**/*.service", "deploy/**/*.timer", "deploy/**/*.socket", "deploy/**/*.conf"],
     "lockfile_globs": ["**/Cargo.lock", "**/package-lock.json", "**/poetry.lock", "**/uv.lock", "**/yarn.lock", "**/pnpm-lock.yaml"]
   },
@@ -227,14 +227,14 @@ flowchart TD
 
 | 环境变量 | 适用组件 | 默认值 | 合法范围（越界/非法立即 Fail-Closed） | 作用 |
 | :--- | :--- | :---: | :---: | :--- |
-| `AIMBA_GLOBAL_EVAL_MAX_CONCURRENCY` | 控制面全局 | `3` | 整数 `[1, 8]` | 跨仓共享 Gemini/ChatGPT 评审全局 `flock` 并发槽上限 |
+| `AIMBA_GLOBAL_EVAL_MAX_CONCURRENCY` | 控制面全局 | `3` | 整数 `[1, 8]` | 跨仓共享 Gemini/ChatGPT 评审 SQLite 租约并发槽位表（`/var/lib/aimba-release-train/eval_slots.sqlite3`）上限 |
 | `AIMBA_EVAL_SLOT_WAIT_TIMEOUT_SECONDS` | 控制面全局 | `180` | 整数 `[10, 1800]` | 获取全局评审并发槽的最大等待秒数 |
 | `AIMBA_OWNER_GATE_STOP_GRACE_SECONDS` | `owner-gate-trigger` | `30` | 整数 `[5, 120]` | OIDC 网关收到 `SIGTERM` 后的在途 worker 排空宽限 |
 | `AIMBA_OWNER_GATE_HTTP_MAX_WORKERS` | `owner-gate-trigger` | `4` | 整数 `[1, 16]` | OIDC 网关本地工作线程数 |
 | `AIMBA_OWNER_GATE_HTTP_MAX_QUEUE` | `owner-gate-trigger` | `64` | 整数 `[4, 256]` | OIDC 网关内存队列上限（满返回 `429`） |
 | `AIMBA_OWNER_GATE_MAX_PRS_PER_CYCLE` | 列车/单 PR 模式 | `2`（高吞吐仓 `10`） | 整数 `[1, 50]` | 单周期最多处理的候选 PR 数 |
 | `AIMBA_BASELINE_MAX_AGE_SECONDS` | `eval_dispatch` / `turbo` | `3600` | 整数 `[60, 86400]` | 基线摘要最大新鲜度（超龄 Fail-Closed） |
-| `AIMBA_CHILD_TERMINATE_GRACE_SECONDS` | `signal_guard` | `3` | 浮点 `[0.5, 30.0]` | 子进程组 `SIGTERM` 到 `SIGKILL` 升级宽限 |
+| `AIMBA_CHILD_TERMINATE_GRACE_SECONDS` | `signal_guard` | `3` | 浮点 `[0.5, 30.0]` | 同 UID 子进程组（`PGID`）`SIGTERM` 到 `SIGKILL` 升级宽限（跨 UID / `setsid()` 生产常驻树由 systemd `KillMode=control-group` 兜底） |
 | `SVC_DEPLOY_CGROUP_DRAIN_TIMEOUT_SECONDS` | `vm43-ops:svc-deploy` | `60` | 整数 `[10, 300]` | 忙态重启等待旧进程 cgroup 清零上限 |
 | `SVC_DEPLOY_CYCLE_PROBE_TIMEOUT_SECONDS` | `vm43-ops:svc-deploy` | `180` | 整数 `[15, 600]` | 重启后等待真实 `[aimba-health-v1]` 周期日志上限 |
 
@@ -252,7 +252,7 @@ flowchart TD
 
 ### 7.1 直说剩余盲区（必须显式跟踪，不可静默忽略）
 1. **GitHub Admin Token 权限盲区**：本机当前 `oahcom0831-design` Token 无 `oahcom/*` 仓库 Admin 权限，既无法读取现有各仓分支保护实际配置，也无法访问私有仓 `oahcom/rmc-sandbox-connector`；落地批量分支保护与核验 `rmc-sandbox-connector` 必须由 `oahcom` 主账号授权最小权限 Token 执行。
-2. **10 仓并发实机资源与 LLM 额度曲线盲区**：当前尚未在 `vm-43-ubuntu` 实测 10 仓并行下的内存峰值与 Gemini/ChatGPT 5h/周额度消耗速率；必须采用“3 样板仓 → 分批 2–3 仓”灰度放量，并依据实测调整 `AIMBA_GLOBAL_EVAL_MAX_CONCURRENCY`。
+2. **10 仓并发实机资源与 LLM 额度曲线盲区**：当前尚未在 `vm-43-ubuntu` 实测 10 仓并行下的内存峰值与 Gemini/ChatGPT 5h/周额度消耗速率；必须采用“4 样板仓（2 `daily_batch_ff` + 2 `single_pr_squash`）→ 分批 2–3 仓”灰度放量，并依据实测调整 `AIMBA_GLOBAL_EVAL_MAX_CONCURRENCY`。
 3. **目标仓历史在途 PR 与多分支漂移**：`chatgpt-session-ops`（15 open PR）、`auto-swicth-ip`（`main` vs `stable/20261130` vs `vm43/specialized-asip-20261201`）、`9router`（`main` vs `master-oa`/`stable/20261130`）存在历史分支与在途 PR 债，需在单仓纳管前单独清理收敛。
 4. **Reusable Workflow 跨仓 OIDC JWT 实测抓包**：GitHub Actions 在公开/私有仓 `pull_request` 事件下调用外部公开仓 Reusable Workflow 时，`workflow_ref` 与 `job_workflow_ref` 的精确运行时值必须在阶段 2 首个样板仓用真实 GitHub Actions Run 抓包实证一次，不得仅靠本地单测 mock JWT 宣称闭环。
 
@@ -261,7 +261,7 @@ flowchart TD
 ## 8. 强制自动化门禁契约（CI 必跑单测 + 部署后自动断言）
 
 ### 8.1 CI 必跑单测规范（禁纯 mock，不通过禁止合入）
-1. **真实子进程/孙进程树 `SIGTERM` 回收单测**：真实 `subprocess.Popen` 启动 `owner_gate_http_trigger` / 多仓调度进程并派生睡眠孙进程，发送真实 `SIGTERM`，断言主进程与全部孙进程（PGID）在宽限内彻底退出、无僵尸进程、尝试状态占位与全局 `flock` 并发槽完整释放。
+1. **同 UID 真实子进程/孙进程树 `SIGTERM` 回收与 SQLite 租约槽位释放单测**：真实 `subprocess.Popen` 启动 `owner_gate_http_trigger` / 多仓调度进程并派生同 UID 睡眠孙进程，发送真实 `SIGTERM`，断言主进程与全部同 UID 孙进程（`PGID`）在宽限内彻底退出、无僵尸进程、尝试状态占位与 SQLite 租约并发槽（`eval_slots.sqlite3`）完整释放（注：生产跨 UID 降权或 `setsid()` 进程树不依赖非 root `-pgid`，统一由 systemd `KillMode=control-group` 内核原子清零并由 §8.2 `svc-deploy` cgroup PID 归零断言验收）。
 2. **忙态中断重启续跑单测**：在持锁/处理中注入 `SIGTERM` 后重启新进程，断言 Phase 2 检查点恢复或尝试状态幂等续跑成功且无重复派发。
 3. **多仓并发 `run_from_main.sh` 快照隔离单测**：并发起 4 个真实子进程同时同步并执行不同 `--repo`，断言快照目录完整无损坏、锁文件零串扰。
 4. **跨仓安全负例单测**：① 同 `release_sha` 不同 `repo` 的 HMAC v2 跨仓重放必须被拒；② OIDC Token `repository != payload.repo` 或 `workflow_ref` 篡改 PR 号或非固定 SHA 的 `job_workflow_ref` 必须返回 `403 OIDC_CLAIM_MISMATCH`；③ `load_required_checks` 在 `repo_origin_main_file` 缺失时必须 Fail-Closed 禁止回退到 AMBA 本地配置；④ `oahcom/vm43-ops` 开启 `enabled: true` 或 `watchdog_enabled: true` 或 `auto_squash_merge: true` 必须全部被拒。
@@ -297,25 +297,27 @@ flowchart TD
 
 ## 10. 分阶段实施拆解与 PR 切分顺序
 
-- **与在途 PR 依赖协调**：先放行 `aimba-release-train` 现存在途 PR（`#491` 证据工具链、`#493` main_sync 合规、`#494` owner-gate 反饥饿）与 `vm43-ops` 在途 PR（`#201` deploy-gates 有界超时），再基于最新 `main` 切出本需求的 Phase 1 PR，避免大规模冲突。
-- **Phase 1（控制面底座，预计 4–5 个原子 PR）**：
-  - PR 1A：`repo_profile` Schema v2 + `owner_scope_roster` Schema v3 + 修复 `load_required_checks` 跨仓回退；
-  - PR 1B：`_owner_approval_hmac` v2（表增 `repo` 列 + 域分离）+ `owner_verdict` / `_owner_approval_stage` / `receipt_ledger` 去 `A–K` 与 AMBA 噪音外置；
-  - PR 1C：`_single_pr_owner_gate.py` + `release_train_single_pr.py` 接入完整 Owner Gate + `_eval_concurrency_pool.py` 全局 `flock` 并发槽 + 多仓 `repo_baseline` 摘要适配；
-  - PR 1D：`owner_gate_http_trigger.py` 多仓 OIDC 双 claim 校验 + `SIGTERM` 真实子进程回收单测 + `--ensure-locks-all`；
-  - PR 1E：跨仓可复用 CI 脚本与 3 个 GitHub Reusable Workflows。
-- **Phase 2（宿主机运行面 + 3 样板仓，联动 `oahcom/vm43-ops#205`）**：
-  - `vm43-ops` 落地多仓 `provenance-verifier`、独立 `aimba-owner-gate-trigger.service`、模板化 systemd 单元、`aimba-pr-preflight-stamp` 多仓化、`svc-deploy` 忙态重启 cgroup 清零 + 周期产出自动断言；
+- **与在途 PR 依赖协调**：先放行 `aimba-release-train` 现存在途 PR（`#491` 证据工具链、`#493` main_sync 合规、`#494` owner-gate 反饥饿、`#498` 跨日改基解除阻断）与 `vm43-ops` 在途 PR（`#201` deploy-gates 有界超时），再基于最新 `main` 切出本需求的 Phase 1 PR，避免大规模冲突。
+- **Phase 1（控制面底座，预计 5 个原子 PR）**：
+  - PR 1A：`repo_profile` Schema v2 + `owner_scope_roster` Schema v3 + 修复 `load_required_checks` 跨仓回退 + 附带修复既有测试卫生问题 `scripts/ci/test_release_train_split_compat.py:26-31`（成因：commit `51ddf70` / PR `#350` 在 `pr_owner_gate.py` 超 600 行后静默插入 `if name == "pr_owner_gate.py": continue` 导致名实不符，拆分为 5 模块 `<600` 行 + `pr_owner_gate.py` 明确行预算断言，杜绝静默跳过）；
+  - PR 1B：`_owner_approval_hmac` v2（建新表迁移含 `repo` 复合唯一键 + `hmac_version` 域分离）+ `owner_verdict` / `_owner_approval_stage` / `receipt_ledger` 去 `A–K` 与 AMBA 噪音外置；
+  - PR 1C：`_single_pr_owner_gate.py` + `release_train_single_pr.py` 接入完整 Owner Gate + `_eval_concurrency_pool.py` SQLite 租约并发槽位表（`eval_slots.sqlite3`）+ 多仓 `repo_baseline` 摘要适配；
+  - PR 1D：`owner_gate_http_trigger.py` 多仓 OIDC 强绑定校验 + 同 UID `SIGTERM` 真实子进程回收单测 + `--ensure-locks-all` + `--run-all-single-pr`；
+  - PR 1E：跨仓可复用 CI 脚本与 3 个 GitHub Reusable Workflows（40 位 SHA 固定，全部参数从 `github.*` 自取）。
+- **Phase 2（宿主机运行面 + 4 样板仓，联动 `oahcom/vm43-ops#205`）**：
+  - `vm43-ops` 落地多仓 `provenance-verifier`、独立 `aimba-owner-gate-trigger.service`、`aimba-release-train-turbo@.service`（仅 2 大仓）+ 1 套统一 `aimba-release-train-single-pr.service/.timer`（覆盖全部 7 单 PR 仓）+ `aimba-lock-watchdog.service`（`--ensure-locks-all`）、`aimba-pr-preflight-stamp` 多仓化、`svc-deploy` 忙态重启 cgroup 清零 + 周期产出自动断言；
   - `chatgpt-session-ops` 升级 `sync_repo_baselines.py` 产出每仓 `baseline_digest.json`；
-  - 样板仓上线并实测：`AiMemoryBrainArchitecture`（切 v2）、`aimba-release-train`（单 PR + Owner Gate + 自举验证）、`chatgpt-session-ops`（单 PR + Owner Gate + 部署熔断）、`AiMemoryBrain`（第 2 个 `daily_batch_ff` Turbo 仓）。
-- **Phase 3（剩余 6 业务仓 + `vm43-ops` 只读预审分批下放）**：
+  - 4 样板仓上线并实测（双轨验证）：`AiMemoryBrainArchitecture`（切 v2，`daily_batch_ff`）、`aimba-release-train`（`single_pr_squash` + Owner Gate + 自举验证）、`chatgpt-session-ops`（`single_pr_squash` + Owner Gate + 部署熔断）、`AiMemoryBrain`（第 2 个 `daily_batch_ff` Turbo 仓）。
+- **Phase 3（剩余 6 核心活跃仓：5 业务仓 + `vm43-ops` 只读预审，合计 4 + 6 = 10 核心活跃仓）**：
   - 批次 1（已有 CI）：`ai-memory-adapter`、`vm43-ops`（`pre_review_only: true`）；
   - 批次 2（补 CI + 上线）：`auto-swicth-ip`、`9router`、`mc-decision-knowledge`、`opencode-supervisor`；
   - 统一更新 `docs/RELEASE_TRAIN_MANUAL.{zh-CN,en}.md` 与 `vm43-ops/docs/OPS_GUIDE.md`。
 
 ---
 
-## 11. 本地 Gemini 独立对抗审稿记录与修订追踪
+## 11. 独立对抗审稿记录与 v1.2 一致性闭环复盘
+
+### 11.1 本地 Gemini 独立对抗审稿记录与修订追踪
 
 - **审稿通道与账号**：本地电脑 Gemini Bridge（`127.0.0.1:3399`，`account=mo85500628@gmail.com`，`host=local`，`model=Neon`，`mode=task`，未占用 `nhong`/108 账号，会话 URL：`https://gemini.google.com/app/dd2c3801c7cc47b8`）。
 - **初始裁决**：`REVISE_BEFORE_IMPL`（共提出 5 项 P0、3 项 P1、3 项 P2）。
@@ -327,4 +329,9 @@ flowchart TD
   5. **P0-5（目标仓 `release-owners.json` / `required_ci` 单 PR 自削弱门禁）**：**完全吸收**——增加不可绕过的 `protected_governance_paths` 自动合入拦截器（含控制面自身核心调度脚本），必须人工 Approve + `CODEOWNERS` 硬锁。
   6. **P1-1 & P2-1（23+ systemd 单元过度设计 & `svc-deploy` 级联超时）**：**完全吸收**——7 个单 PR 仓裁掉独立常驻守护进程与独立 timer，合并为 1 套统一 `aimba-release-train-single-pr.timer` + 事件驱动 OIDC 网关；`svc-deploy` 周期断言仅针对当前部署目标单元且不抢占 LLM 槽位。
   7. **P1-2（公开仓可见性与 `repo-baselines` 目录边界说明）**：**明确技术裁定**——`aimba-release-train` 当前线上已是公开仓，各私有仓（`vm43-ops`、`opencode-supervisor`）的定制提示词与拓扑存于各自私有仓 `origin/main` 不会经控制面泄露；`/var/lib/so-mcp/repo-baselines` 为既有 `vm43-ops` 线上只读同步目录（零业务控制面 SQLite 表，已通过 `ReadOnlyPaths` 隔离），沿用只读复用而非重复建第二套同步目录，避免违反 `#353` 反重复造轮子原则。
+
+### 11.2 独立冷启动子代理审查与 v1.2 一致性闭环复盘
+
+- **审查发现**：第一轮独立冷启动审查子代理实测查出 6 项 v1.1 文档内部及跨 Issue（`#496` / `vm43-ops#205`）未同步修订矛盾（残留 `flock` 并发槽、未分层 `PGID` 与 `KillMode=control-group`、`vm43-ops#205` 残留已废弃模板单元、`RepoProfile` v2 `baseline` 嵌套与平铺冲突及 `owner_gate_and_review_evidence` 旧字段残留、`chatgpt-session-ops` 熔断路径由历史 `_2f` 漂移为 `__`、样板仓 3/4 及剩余仓计数与在途 PR `#498` 遗漏）+ 2 处失实源码行号（`opt/provenance-verifier/config.py:14,41-42` 与 `bin/aimba-pr-preflight-stamp:65,68,75,103,604`）+ 1 项全库既有测试弱化（`test_release_train_split_compat.py:26-31` 于 commit `51ddf70` 静默跳过 `pr_owner_gate.py`）。
+- **根因复盘与制度闭环**：上述矛盾源于 v1.1 吸收 Gemini 审稿修订时仅更新了核心设计章节，未执行“全文关键词回扫 + 跨仓联动 Issue 同步 + 现网 Profile 原路径核验”。v1.2 已一次性闭环全部 6 项一致性缺陷与 2 处行号、将 `test_release_train_split_compat.py` 纳入 Phase 1A 必做测试卫生治理项、同步修订 `#496` 与 `vm43-ops#205` 并 rebase 至最新 `origin/main`，后续所有文档修订均强制执行“全文 + 跨 Issue 关键词一致性自动化扫描”后再提交。
 
