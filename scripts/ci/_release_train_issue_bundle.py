@@ -14,18 +14,10 @@ if _CI_DIR not in sys.path:
 sys.modules.setdefault("_release_train_issue_bundle", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci._release_train_issue_bundle", sys.modules[__name__])
 
-from _release_train_combine_commit import is_supersedes_disallowed
-from release_train_common import PR_SUBJECT_SUFFIX_RE, is_positive_int, read_local_commit_messages
-from release_train_issue_binding import (
-    _FENCE_OPEN_RE,
-    _INLINE_CODE_RE,
-    _UNCLOSED_INLINE_CODE_RE,
-    _extract_repo_full_name,
-    _has_issue_exemption_label,
-    _strip_markdown_non_prose,
-    _url_matches_target_repo,
-    extract_linked_issue_numbers,
-)
+from _release_train_combine_commit import extract_combine_with_commit_refs, is_supersedes_disallowed
+from _release_train_conflict_reconciliation import _evidence_matches_item, _has_verifiable_non_retroactive_evidence
+from release_train_common import PR_SUBJECT_SUFFIX_RE, is_hex40, is_positive_int, read_local_commit_messages
+from release_train_issue_binding import (_FENCE_OPEN_RE, _INLINE_CODE_RE, _UNCLOSED_INLINE_CODE_RE, _extract_repo_full_name, _has_issue_exemption_label, _strip_markdown_non_prose, _url_matches_target_repo, extract_linked_issue_numbers)
 
 _ATTESTATION_MARKER_RE = re.compile(r"<!--\s*aimba-retroactive-attestation\s*:[\s\S]*?-->", re.IGNORECASE)
 _ATTESTATION_OPEN_RE = re.compile(
@@ -534,6 +526,19 @@ def _union_scoped_issues(nodes: Sequence[Mapping[str, Any]], node_issues: List[T
         for issue_num in keys:
             union(idx, issue_hub[issue_num]) if issue_num in issue_hub else issue_hub.__setitem__(issue_num, idx)
 
+def _union_combine_with_commit_edges(nodes: Sequence[Mapping[str, Any]], n_active: int, union: Callable[[int, int], None]) -> None:
+    sha_hub: Dict[str, int] = {}
+    for idx, node in enumerate(nodes):
+        sha = _item_sha(node)
+        if is_hex40(sha):
+            union(idx, sha_hub[sha]) if sha in sha_hub else sha_hub.__setitem__(sha, idx)
+    for idx in range(n_active):
+        for target_sha in extract_combine_with_commit_refs(
+            nodes[idx], has_verified_evidence_fn=_has_verifiable_non_retroactive_evidence, evidence_matches_fn=_evidence_matches_item,
+        ):
+            if target_sha in sha_hub:
+                union(idx, sha_hub[target_sha])
+
 def build_unified_atomic_units(active_verified: Sequence[Mapping[str, Any]], blocking_pool: Sequence[Any], repo_name: str, *, blocked_issues: Collection[int] = (), get_pr_meta: Optional[Callable[[int], Any]] = None) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Single Union-Find over attestation and same-issue edges; defer poisoned components."""
     active = [dict(item) for item in active_verified]
@@ -563,7 +568,6 @@ def build_unified_atomic_units(active_verified: Sequence[Mapping[str, Any]], blo
     node_issues: List[Tuple[int, ...]] = [()] * len(nodes)
     node_poisoned: List[bool] = [i >= n_active for i in range(len(nodes))]
     pr_hub: Dict[int, int] = {}
-    issue_hub: Dict[int, int] = {}
     has_indeterminate_blocker = False
 
     for idx, node in enumerate(nodes):
@@ -599,6 +603,7 @@ def build_unified_atomic_units(active_verified: Sequence[Mapping[str, Any]], blo
                 union(idx, pr_hub[att_int])
             else:
                 pr_hub[att_int] = idx
+    _union_combine_with_commit_edges(nodes, n_active, union)
 
     comps: Dict[int, List[int]] = {}
     for idx in range(len(nodes)):
