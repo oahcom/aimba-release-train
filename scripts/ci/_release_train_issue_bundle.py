@@ -502,14 +502,32 @@ def resolve_missing_tail_attestors(
     return audit_targets, rem_tail
 
 
-def build_unified_atomic_units(
-    active_verified: Sequence[Mapping[str, Any]],
-    blocking_pool: Sequence[Any],
-    repo_name: str,
-    *,
-    blocked_issues: Collection[int] = (),
-    get_pr_meta: Optional[Callable[[int], Any]] = None,
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+def _is_pr_backed_attestor(node: Mapping[str, Any], pr_int: int, targets: Mapping[int, Sequence[int]]) -> bool:
+    if pr_int not in targets:
+        return False
+    meta, commit = node.get("pr_meta"), node.get("commit")
+    body = str(meta.get("body") or "") if isinstance(meta, Mapping) else ""
+    msg = str(commit.get("message") or "") if isinstance(commit, Mapping) else ""
+    return bool(_ATTESTATION_MARKER_RE.search(body) or _ATTESTATION_MARKER_RE.search(msg))
+
+def _union_scoped_issues(nodes: Sequence[Mapping[str, Any]], node_issues: List[Tuple[int, ...]], node_poisoned: List[bool], blocked_issue_set: set[int], union: Callable[[int, int], None]) -> None:
+    pr_targets: Dict[int, List[int]] = {}
+    for idx, node in enumerate(nodes):
+        att = node.get("attested_by_pr")
+        if is_positive_int(att) and is_positive_int(node.get("pr_number")):
+            pr_targets.setdefault(int(att), []).append(idx)
+    issue_hub: Dict[int, int] = {}
+    for idx, node in enumerate(nodes):
+        pr_num, keys = node.get("pr_number"), node_issues[idx]
+        if is_positive_int(pr_num) and _is_pr_backed_attestor(node, int(pr_num), pr_targets):
+            t_iss = {k for t in pr_targets[int(pr_num)] for k in node_issues[t]}
+            keys = node_issues[idx] = tuple(k for k in keys if k in t_iss)
+        if any(k in blocked_issue_set for k in keys):
+            node_poisoned[idx] = True
+        for issue_num in keys:
+            union(idx, issue_hub[issue_num]) if issue_num in issue_hub else issue_hub.__setitem__(issue_num, idx)
+
+def build_unified_atomic_units(active_verified: Sequence[Mapping[str, Any]], blocking_pool: Sequence[Any], repo_name: str, *, blocked_issues: Collection[int] = (), get_pr_meta: Optional[Callable[[int], Any]] = None) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Single Union-Find over attestation and same-issue edges; defer poisoned components."""
     active = [dict(item) for item in active_verified]
     if not active:
@@ -565,14 +583,7 @@ def build_unified_atomic_units(
             has_indeterminate_blocker = True
             continue
         node_issues[idx] = keys
-        if any(k in blocked_issue_set for k in keys):
-            node_poisoned[idx] = True
-        for issue_num in keys:
-            if issue_num in issue_hub:
-                union(idx, issue_hub[issue_num])
-            else:
-                issue_hub[issue_num] = idx
-
+    _union_scoped_issues(nodes, node_issues, node_poisoned, blocked_issue_set, union)
     for idx, node in enumerate(nodes):
         attestor = node.get("attested_by_pr")
         if is_positive_int(attestor):
@@ -821,12 +832,7 @@ def _first_tree_oid(proc: Any) -> Optional[str]:
     return lines[0] if lines else None
 
 
-def _build_combined_bundle_tree(
-    base_parent: str,
-    first_sha: str,
-    member_shas: Sequence[str],
-    run_git: Callable[[Sequence[str]], Any],
-) -> Optional[str]:
+def _build_combined_bundle_tree(base_parent: str, first_sha: str, member_shas: Sequence[str], run_git: Callable[[Sequence[str]], Any]) -> Optional[str]:
     """Build a synthetic tree containing strictly first_sha + member_shas (no interleaved commits)."""
     cur_tree_proc = run_git(["rev-parse", "--verify", f"{first_sha}^{{tree}}"])
     cur_tree = _first_tree_oid(cur_tree_proc)
@@ -859,19 +865,8 @@ def _build_combined_bundle_tree(
     return cur_tree
 
 
-def try_combine_same_issue_bundle_replay(
-    current_item: Mapping[str, Any],
-    later_items: Sequence[Mapping[str, Any]],
-    run_git: Callable[[Sequence[str]], Any],
-    *,
-    has_verified_evidence_fn: Callable[[Mapping[str, Any], str], bool],
-) -> Optional[List[Mapping[str, Any]]]:
-    """Combine same-Issue bundle commits (A + B...) into one net-diff commit against HEAD (Fail-Closed).
-
-    Never drops A's conflicting hunk via "ours". Instead computes the exact net diff of A + B...
-    and 3-way merges that combined tree onto HEAD. Any remaining conflict fails closed (returns None).
-    Returns the list of later member items folded into the commit on success.
-    """
+def try_combine_same_issue_bundle_replay(current_item: Mapping[str, Any], later_items: Sequence[Mapping[str, Any]], run_git: Callable[[Sequence[str]], Any], *, has_verified_evidence_fn: Callable[[Mapping[str, Any], str], bool]) -> Optional[List[Mapping[str, Any]]]:
+    """Combine same-Issue bundle commits (A + B...) into one net-diff commit against HEAD (Fail-Closed)."""
     if not isinstance(current_item, Mapping) or not later_items:
         return None
     a_sha = _item_sha(current_item)
