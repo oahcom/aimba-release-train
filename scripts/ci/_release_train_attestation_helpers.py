@@ -11,16 +11,14 @@ sys.modules.setdefault("_release_train_attestation_helpers", sys.modules[__name_
 sys.modules.setdefault("scripts.ci._release_train_attestation_helpers", sys.modules[__name__])
 
 try:
-    from scripts.ci.release_train_common import extract_pr_label_names as _extract_pr_label_names, is_hex40, is_positive_int, owner_reject_isolation_comment_state as _owner_reject_isolation_comment_state
+    from scripts.ci.release_train_common import _FENCED_CODE_RE, _INLINE_CODE_RE, extract_pr_label_names as _extract_pr_label_names, is_hex40, is_positive_int, owner_reject_isolation_comment_state as _owner_reject_isolation_comment_state
     from scripts.ci.release_train_convergence import HARD_NON_CONVERGEABLE_LABELS as _HARD_NON_CONVERGEABLE_LABELS
     from scripts.ci._release_train_combine_commit import parse_combine_with_commit_refs
 except ImportError:  # pragma: no cover
-    from release_train_common import extract_pr_label_names as _extract_pr_label_names, is_hex40, is_positive_int, owner_reject_isolation_comment_state as _owner_reject_isolation_comment_state  # type: ignore[no-redef]
+    from release_train_common import _FENCED_CODE_RE, _INLINE_CODE_RE, extract_pr_label_names as _extract_pr_label_names, is_hex40, is_positive_int, owner_reject_isolation_comment_state as _owner_reject_isolation_comment_state  # type: ignore[no-redef]
     from release_train_convergence import HARD_NON_CONVERGEABLE_LABELS as _HARD_NON_CONVERGEABLE_LABELS  # type: ignore[no-redef]
     from _release_train_combine_commit import parse_combine_with_commit_refs  # type: ignore[no-redef]
 
-_FENCED_CODE_RE = re.compile(r"(?ms)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?^[ \t]*\1[ \t]*$")
-_INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
 _RETROACTIVE_ATTESTATION_MARKER_RE = re.compile(r"<!--\s*aimba-retroactive-attestation\b|aimba-retroactive-attestation\s*:", re.IGNORECASE)
 _RETROACTIVE_ATTESTATION_RE = re.compile(r"<!--\s*aimba-retroactive-attestation\s*:\s*(\{.*?\})\s*-->", re.DOTALL)
 _ALLOWED_ATTESTATION_KEYS = frozenset({"version", "attested_commits", "reason"})

@@ -216,6 +216,30 @@ class InterceptionHardeningTests(unittest.TestCase):
         self.assertIsNone(owner_reject_isolation_comment_state("not-a-mapping"))
         self.assertIsNone(owner_reject_isolation_comment_state({"comments": "bad"}))
         self.assertIsNone(owner_reject_isolation_comment_state({"comments": [{"body": 123}]}))
+        # 7. Inline-backticked HTML marker & CRLF fenced block -> False
+        self.assertIs(
+            owner_reject_isolation_comment_state(
+                {"comments": [{"body": "Do not emit `<!-- aimba-owner-reject-isolation -->` in prose."}]}
+            ),
+            False,
+        )
+        self.assertIs(
+            owner_reject_isolation_comment_state(
+                {"comments": [{"body": "Example:\r\n```html\r\n<!-- aimba-owner-reject-isolation: pr=#1 -->\r\n```"}]}
+            ),
+            False,
+        )
+        # 8. Cross-comment isolation: unclosed fence/backtick in comment 1 cannot hide real marker in comment 2
+        self.assertIs(
+            owner_reject_isolation_comment_state(
+                {"comments": [
+                    {"body": "```\nunclosed fence with `unclosed backtick"},
+                    {"body": "<!-- aimba-owner-reject-isolation: pr=#123 owner=A -->\nrejected"},
+                ]}
+            ),
+            True,
+        )
+
 
 
 if __name__ == "__main__":
