@@ -70,7 +70,9 @@
 - **`main` 反向同步（`main_sync`）**：
   - `release_train_main_sync.sync_main_to_active_release` 检测 `main` 是否有尚未回流到当日 `release/YYYY-MM-DD` 的提交，通过 `sync/main-to-release-YYYY-MM-DD` 分支与 `sync-main-to-release` 标签创建或复用可信反向同步 PR（`is_trusted_sync_pr_for_main` 校验提交作者可信性）。遇到合并冲突时可调用 `default_ai_conflict_resolver` 生成受路径白名单校验的解冲突提交；冲突无法自动消解则上报 `blocker_kind=main_sync_blocked`。
 - **跨 CST 零点自动改基（`rollover_retarget`）**：
-  - `_release_train_turbo_lifecycle.current_cst_date` 按中国标准时间（CST）确定当日分支；跨零点切换新一天 `release/YYYY-MM-DD` 后，`_release_train_integration_sync.retarget_rollover_open_prs` 自动扫描旧日期 `release/*` 分支（`_discover_older_release_bases`）上尚未合入的开放 PR，将其 `base` 安全改基到新一天分支，并输出结构化 `rollover_retarget`（或拒改时的 `rollover_retarget_refused`）审计日志。
+  - `_release_train_turbo_lifecycle.current_cst_date` 按中国标准时间（CST）确定当日分支；跨零点切换新一天 `release/YYYY-MM-DD` 后，即使 `main_sync` 处于回流 PR 等待态（`main_sync_wait_mode=waiting`），`_release_train_turbo_helpers.run_pre_cycle_governance_hooks` 仍会触发 `_release_train_integration_sync.retarget_rollover_open_prs`（仅在 `main_sync` 永久阻断时跳过，且不提前放行 `owner_gate`）。
+  - 扫描逻辑通过 `_discover_older_release_bases`（基于 `list_open_prs_for_diagnostics`）**按需筛选真正存在开放 PR 的旧日期 `release/*` 分支**，不再全量扫描无开放 PR 的历史分支；若无在途 PR 则快速返回 `status=no_open_prs checked_bases=0`。仅当旧分支相对今日分支满足 `ahead_by == 0` 且 `compare_status in {"identical", "behind"}` 时执行改基；否则 Fail-Closed 拒改并打印含 `open_pr_numbers` 的 `rollover_retarget_refused` 告警事件。
+  - 受 `AIMBA_ROLLOVER_RETARGET_ENABLED`（默认 `1`，设为 `0` 跳过并记录 `status=disabled_by_env`）、`AIMBA_ROLLOVER_RETARGET_MAX_PRS`（默认 `20`，合法范围 `[1, 100]`，超限留待下轮并记录 `truncated_count`）与 `AIMBA_ROLLOVER_RETARGET_COMMENT_ENABLED`（默认 `1`）控制；启用评论时会在改基成功的 PR 上写入带幂等标记 `<!-- aimba-rollover-retarget: old_base=<old> new_base=<new> -->` 的审计评论（评论失败仅告警记录 `comment_failed`，不影响改基成功状态），改基后原有 `head_sha`、Owner Gate 回执与 `AIMBA_REVIEW_EVIDENCE` 均保持有效、无需重审。
 - **发布分支保护对齐与 `main` 锁保护看门狗**：
   - `_release_train_turbo_helpers.run_pre_cycle_governance_hooks` 在每轮周期前根据 Profile 的 `reconcile_daily_release_branches` 自动对齐当日 `release/*` 分支保护规则并打印 `release_protection_reconciled` 事件。
   - `release_train.ensure_branch_locks` → `release_train_locking._ensure_branch_locks_impl` 联合 `release_train_github.GitHubCLI.get_branch_protection` 检查 `repo-profiles/*.json` 中的 `watchdog_enabled` 与 `lock_main`：若 `watchdog_enabled` 为 `false` 则 Fail-Closed 拒绝执行；启用时自动确保 `main` 处于锁定与受保护状态，并受 `recover_phase2_checkpoint` 约束，避免在合法 Phase 2 事务窗口内误锁。
@@ -211,6 +213,9 @@ journalctl -u aimba-release-train-cso.service -n 50 --no-pager
 | `AIMBA_DEFER_PHASE0_CI` | 线上 `1` | 延迟部分 Phase0 校验以加快批次筛选与重放反馈。 |
 | `AIMBA_OWNER_GATE_MAX_PRS_PER_CYCLE` | 源码默认 `2`（上限 `50`），线上 systemd 配置为 `10` | 每轮 `owner_gate` 最多扫描处理的候选 PR 数量（`owner_gate_state.py`），控制 GitHub API 速率和单轮耗时。 |
 | `AIMBA_EVAL_PROVIDER` | 线上 `gemini_with_chatgpt_fallback` | Owner 评审执行引擎；优先走本地 Gemini Bridge（`127.0.0.1:3394,3393`），不可用时降级回退 ChatGPT。 |
+| `AIMBA_ROLLOVER_RETARGET_ENABLED` | 源码默认 `1`（关闭开关：`0`/`false`） | 控制跨 CST 午夜自动改基（`retarget_rollover_open_prs`）总开关；设为 `0` 时跳过扫描并输出 `status=disabled_by_env`，非法值按 Fail-Closed 视为关闭。 |
+| `AIMBA_ROLLOVER_RETARGET_MAX_PRS` | 源码默认 `20`（合法范围 `[1, 100]`） | 单次 `rollover_retarget` 最多迁移的开放 PR 上限，防止突发大量改基冲击 GitHub Actions 队列；超出上限的 PR 留待下一轮继续迁移并在日志中记录 `truncated_count`，越界或非法值 Fail-Closed。 |
+| `AIMBA_ROLLOVER_RETARGET_COMMENT_ENABLED` | 源码默认 `1`（关闭开关：`0`/`false`） | 控制是否在成功自动改基的 PR 上写入含 `<!-- aimba-rollover-retarget: ... -->` 标记的审计评论；评论 API 失败仅记入 `comment_failed` 告警，不将已完成的改基误判为失败。 |
 
 ---
 
@@ -225,6 +230,7 @@ journalctl -u aimba-release-train-cso.service -n 50 --no-pager
 | `action=wait_blocked:owner_rejected` | Owner 终审明确打回当前批次 | 在日志中查对应的 Owner 拒绝原因（如缺证据、架构红线、测试未覆盖），针对性补 PR 或证据后等下一轮重审，不要硬重启绕过。 |
 | `action=backoff_transient:batch_underfilled_waiting` | 批次净有效 Issue 数未达到 `AIMBA_MIN_ISSUES_PER_BATCH` 门槛，且尚未满足尾流静默窗口（`tail_drain`）或仍存在未扫描的截断提交（未合入 `release/*` 的开放 PR 不再抑制放行） | 核对 `batch_floor_decision` 中的 `net_issues` / `min` 与 `quiet_elapsed_seconds`；等待凑满阈值或经过 `AIMBA_BATCH_TAIL_DRAIN_SECONDS` 静默窗口后自动放行。 |
 | `blocker_kind=main_sync_blocked` | `main` 同步回当日 `release/*` 的 `sync/main-to-release-*` PR 被阻断，需区分两类根因：<br>1. **真实 git 合并冲突**<br>2. **0 文件改动触发 AMBA CI 门禁**（`scripts/check_bilingual_docs.py` 禁止 0 变更路径 + `scripts/ci/pr_issue_lifecycle.py` 缺豁免标签） | 1. **真实冲突**：拉取最新 `main` 与当日 `release/YYYY-MM-DD`，完成语义解冲突并合入发布分支。<br>2. **0 改动门禁**：为同步 PR 贴 `no-issue-required` 标签，正文补齐 `BILINGUAL-MANIFEST: COMPLETE` 与 `Related issue(s): NONE`（且不含任何 `#NNN` Issue 引用），补充三语纯 LF 同步审计文档使变更路径非空，CI 全绿后交由 `turbo` 自动合入（**严禁 `--admin` 强合**）。 |
+| `rollover_retarget_refused` | 存在开放 PR 的旧 `release/YYYY-MM-DD` 分支相对今日分支存在未合入提交（`ahead_by > 0` 或 `compare_status` 异常），列车 Fail-Closed 拒绝自动改基 | 核对日志中的 `old_base`、`new_base`、`ahead_by` 与 `open_pr_numbers`：先确认旧分支独有提交是否应进入今日分支或 `main`；合入/同步对齐后再交由列车自动改基，严禁跳过祖先校验强行改基。 |
 | `ALERT [STALL_CIRCUIT_OPEN]` | 相同拓扑指纹连续多轮阻塞，触发停滞熔断告警 | 列车已确认单纯重试无法自愈；必须先按上述阻塞日志定位根因，解决并推进分支 SHA 后熔断自动解除。 |
 | `circuit-open-*.json` 存在（`cso` 仓） | 合入后自动部署 `so-mcp` 失败，单 PR 列车已熔断停发 | 检查 `so-mcp` 服务日志与健康检查，修复线上故障确认恢复正常后，按 `vm43-ops` 流程清理熔断状态。 |
 

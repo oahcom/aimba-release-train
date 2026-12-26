@@ -7,9 +7,173 @@ import os
 import posixpath
 import re
 import subprocess
+import sys
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+import inspect
 
 _RELEASE_BRANCH_DATE_RE = re.compile(r"release/([0-9]{4}-[0-9]{2}-[0-9]{2})")
+ROLLOVER_RETARGET_ENABLED_ENV = "AIMBA_ROLLOVER_RETARGET_ENABLED"
+ROLLOVER_RETARGET_MAX_PRS_ENV = "AIMBA_ROLLOVER_RETARGET_MAX_PRS"
+ROLLOVER_RETARGET_COMMENT_ENABLED_ENV = "AIMBA_ROLLOVER_RETARGET_COMMENT_ENABLED"
+DEFAULT_ROLLOVER_RETARGET_MAX_PRS = 20
+MIN_ROLLOVER_RETARGET_MAX_PRS = 1
+MAX_ROLLOVER_RETARGET_MAX_PRS = 100
+_BOOL_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_BOOL_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def parse_rollover_bool_env(
+    env_name: str, *, default: bool = True, env: Optional[Mapping[str, str]] = None
+) -> bool:
+    """Parse a rollover boolean env toggle (Fail-Closed to False on invalid values)."""
+    raw = str((os.environ if env is None else env).get(env_name) or "").strip().lower()
+    if not raw:
+        return bool(default)
+    if raw in _BOOL_TRUE_VALUES:
+        return True
+    if raw in _BOOL_FALSE_VALUES:
+        return False
+    print(f"[release-train] WARNING: invalid {env_name}={raw!r}; failing closed to False", file=sys.stderr)
+    return False
+
+
+def resolve_rollover_retarget_max_prs(env: Optional[Mapping[str, str]] = None) -> int:
+    """Resolve bounded AIMBA_ROLLOVER_RETARGET_MAX_PRS in [1, 100] (Fail-Closed)."""
+    try:
+        from scripts.ci._release_train_turbo_runtime import parse_bounded_int_env
+    except ImportError:  # pragma: no cover
+        from _release_train_turbo_runtime import parse_bounded_int_env  # type: ignore[no-redef]
+    return parse_bounded_int_env(
+        ROLLOVER_RETARGET_MAX_PRS_ENV,
+        DEFAULT_ROLLOVER_RETARGET_MAX_PRS,
+        min_value=MIN_ROLLOVER_RETARGET_MAX_PRS,
+        max_value=MAX_ROLLOVER_RETARGET_MAX_PRS,
+        env=env,
+    )
+
+
+def build_rollover_retarget_comment(old_base: str, new_base: str, *, compare_status: str) -> str:
+    """Build idempotent audit comment for automatic rollover base retargeting."""
+    return (
+        f"<!-- aimba-rollover-retarget: old_base={old_base} new_base={new_base} -->\n"
+        f"**[Release Train Rollover Retarget]** Automatically retargeted PR base from `{old_base}` to `{new_base}` "
+        f"after CST midnight rollover (`compare_status={compare_status}`, `ahead_by=0` verified).\n\n"
+        "Existing `head_sha`, Owner Gate receipts, and `AIMBA_REVIEW_EVIDENCE` remain valid — no re-review is required."
+    )
+
+
+def post_rollover_audit_comment(
+    gh: Any, pr_number: int, old_base: str, new_base: str,
+    *, compare_status: str, comment_failures: Optional[List[Dict[str, Any]]] = None,
+) -> None:
+    comment_fn = getattr(gh, "comment_pr", None)
+    if not callable(comment_fn):
+        return
+    try:
+        from scripts.ci.release_train_signal_guard import RunCancelledError
+        from scripts.ci._release_train_turbo_runtime import UnreapedChildProcessError
+    except ImportError:  # pragma: no cover
+        from release_train_signal_guard import RunCancelledError  # type: ignore[no-redef]
+        from _release_train_turbo_runtime import UnreapedChildProcessError  # type: ignore[no-redef]
+    body = build_rollover_retarget_comment(old_base, new_base, compare_status=compare_status)
+    try:
+        comment_fn(pr_number, body)
+    except (InterruptedError, RunCancelledError, UnreapedChildProcessError):
+        raise
+    except Exception as exc:
+        err = f"{type(exc).__name__}: {exc}"
+        print(f"[release-train] WARNING: rollover_retarget comment failed for PR #{pr_number}: {err}", file=sys.stderr)
+        if comment_failures is not None:
+            comment_failures.append({"number": pr_number, "old_base": old_base, "error": err})
+
+
+def discover_older_release_bases_with_prs(
+    gh: Any, today_date: Any, yesterday_branch: str
+) -> Tuple[List[str], Dict[str, List[int]], bool]:
+    list_diag = getattr(gh, "list_open_prs_for_diagnostics", None)
+    if not callable(list_diag):
+        return [yesterday_branch], {}, False
+    candidates: Dict[Any, str] = {}
+    prs_by_base: Dict[str, List[int]] = {}
+    for pr in list_diag() or ():
+        if not isinstance(pr, Mapping):
+            continue
+        base = str(pr.get("baseRefName") or "").strip()
+        parsed = _parse_release_branch_date(base)
+        if parsed is None or parsed >= today_date:
+            continue
+        candidates[parsed] = base
+        num = pr.get("number")
+        if isinstance(num, int) and not isinstance(num, bool) and num > 0:
+            prs_by_base.setdefault(base, []).append(num)
+    for base in prs_by_base:
+        prs_by_base[base] = sorted(set(prs_by_base[base]))
+    return [candidates[d] for d in sorted(candidates)], prs_by_base, True
+
+
+def verify_rollover_bases(
+    gh: Any, existing_bases: Sequence[str], today_branch: str, prs_by_base: Mapping[str, List[int]]
+) -> Tuple[List[Tuple[str, str]], List[Dict[str, Any]]]:
+    eligible_bases: List[Tuple[str, str]] = []
+    refused_bases: List[Dict[str, Any]] = []
+    for old_base in existing_bases:
+        cmp = gh.compare_branches(today_branch, old_base)
+        ahead_by = cmp.get("ahead_by") if isinstance(cmp, Mapping) else None
+        cmp_status = str(cmp.get("status") or "").strip().lower() if isinstance(cmp, Mapping) else ""
+        if isinstance(ahead_by, bool) or not isinstance(ahead_by, int) or ahead_by < 0:
+            raise RuntimeError(
+                f"Fail-Closed: compare_branches({today_branch!r}, {old_base!r}) returned invalid ahead_by={ahead_by!r}"
+            )
+        if ahead_by > 0 or (cmp_status and cmp_status not in ("identical", "behind")):
+            open_pr_nums = list(prs_by_base.get(old_base, ()))
+            print(
+                f"[release-train] rollover_retarget_refused old_base={old_base} new_base={today_branch} "
+                f"compare_status={cmp_status or 'unknown'} ahead_by={ahead_by} open_pr_numbers={open_pr_nums}",
+                file=sys.stderr,
+            )
+            refused_bases.append({
+                "old_base": old_base, "ahead_by": ahead_by,
+                "compare_status": cmp_status or "unknown", "open_pr_numbers": open_pr_nums,
+            })
+            continue
+        eligible_bases.append((old_base, cmp_status or "ancestor"))
+    return eligible_bases, refused_bases
+
+
+def execute_rollover_retargets(
+    gh: Any, eligible_bases: Sequence[Tuple[str, str]], today_branch: str,
+    prs_by_base: Mapping[str, List[int]], *, max_prs: int, comment_enabled: bool,
+    retarget_fn: Callable[..., List[int]],
+) -> Tuple[List[int], List[Dict[str, Any]], List[Dict[str, Any]], int]:
+    retargeted: List[int] = []
+    seen: set[int] = set()
+    failures: List[Dict[str, Any]] = []
+    comment_failures: List[Dict[str, Any]] = []
+    remaining, truncated_count = max_prs, 0
+    params = inspect.signature(retarget_fn).parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    for old_base, cmp_status in eligible_bases:
+        if remaining <= 0:
+            known = prs_by_base.get(old_base)
+            truncated_count += len(known) if known is not None else len(list(gh.list_open_prs_by_base(old_base) or ()))
+            continue
+        base_failures: List[Dict[str, Any]] = []
+        base_truncated: List[int] = []
+        opt_kw: Dict[str, Any] = {
+            "failures": base_failures, "max_prs": remaining, "truncated_out": base_truncated,
+            "comment_enabled": comment_enabled, "compare_status": cmp_status, "comment_failures": comment_failures,
+        }
+        call_kw = opt_kw if has_var_kw else {k: v for k, v in opt_kw.items() if k in params}
+        base_retargeted = list(retarget_fn(gh, old_base, today_branch, **call_kw))
+        for num in base_retargeted:
+            if num not in seen:
+                seen.add(num)
+                retargeted.append(num)
+        for item in base_failures:
+            failures.append({"old_base": old_base, **dict(item)})
+        remaining = max(0, remaining - (len(base_retargeted) + len(base_failures)))
+        truncated_count += sum(base_truncated)
+    return retargeted, failures, comment_failures, truncated_count
 try:
     from scripts.ci.release_train_common import _LOWER_HEX40_RE, _OWNER_REJECT_ISOLATION_MARKER, extract_pr_label_names as _extract_pr_label_names, extract_pr_metadata_entries, is_positive_int, owner_reject_isolation_comment_state as _owner_reject_isolation_comment_state
     from scripts.ci._release_train_attestation_helpers import _ALLOWED_ATTESTATION_KEYS, _FENCED_CODE_RE, _HARD_NON_CONVERGEABLE_LABELS, _INLINE_CODE_RE, _RETROACTIVE_ATTESTATION_MARKER_RE, _RETROACTIVE_ATTESTATION_RE, _collect_verified_attestors, _has_hard_non_convergeable_label, _is_retroactively_promoted, _is_strict_git_ancestor, _match_verified_attestor, _promote_attested_blocked_records, _read_git_commit_message, apply_retroactive_pr_attestations, parse_retroactive_attestation_commits, promote_pr_records_attested_on_main, skip_bare_commits_superseded_on_main
