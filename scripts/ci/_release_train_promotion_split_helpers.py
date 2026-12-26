@@ -730,6 +730,25 @@ def classify_candidate_idempotency(
     return "remaining", None
 
 
+def _verify_promoted_main_attestor(cand: Any, src_sha: str, repo_dir: str, run_git_fn: Callable[..., Any]) -> bool:
+    if cand.is_open_pr or getattr(cand, "attested_by_promoted_main_pr", False) is not True:
+        return False
+    att_pr = getattr(cand, "attested_by_pr", None)
+    m_sha = str(getattr(cand, "attested_by_promoted_main_sha", "") or "").strip().lower()
+    if not (isinstance(att_pr, int) and not isinstance(att_pr, bool) and att_pr > 0) or not _HEX40_RE.fullmatch(m_sha):
+        return False
+    if run_git_fn(repo_dir, ["rev-parse", "--verify", f"{m_sha}^{{commit}}"]).returncode != 0:
+        return False
+    m_msg = run_git_fn(repo_dir, ["show", "-s", "--format=%B", m_sha])
+    if m_msg.returncode != 0:
+        return False
+    try:
+        from scripts.ci._release_train_attestation_helpers import parse_retroactive_attestation_commits
+    except ImportError:
+        from _release_train_attestation_helpers import parse_retroactive_attestation_commits
+    return src_sha in parse_retroactive_attestation_commits(m_msg.stdout or "")
+
+
 def verify_single_candidate_evidence(
     cand: Any,
     *,
@@ -751,16 +770,15 @@ def verify_single_candidate_evidence(
         return ok, reason
     msg_proc = run_git_fn(repo_dir, ["show", "-s", "--format=%B", cand.sha])
     match = cherry_pick_footer_re.search(msg_proc.stdout or "") if msg_proc.returncode == 0 else None
-    if not match:
-        return ok, reason
-    src_sha = match.group(1).lower()
-    if run_git_fn(repo_dir, ["rev-parse", "--verify", f"{src_sha}^{{commit}}"]).returncode != 0:
-        return ok, reason
-    ok, reason, _verified_via = verify_evidence_fn(
-        cand.comments, cand.head_sha, src_sha,
-        review_verifier=review_verifier, session_verifier=session_verifier,
-        pr_number=cand.pr_number, repo=repo, repo_dir=repo_dir, fetch_commit=fetch_commit,
-    )
+    src_sha = match.group(1).lower() if match else str(cand.sha or "").strip().lower()
+    if match and run_git_fn(repo_dir, ["rev-parse", "--verify", f"{src_sha}^{{commit}}"]).returncode == 0:
+        ok, reason, _verified_via = verify_evidence_fn(
+            cand.comments, cand.head_sha, src_sha,
+            review_verifier=review_verifier, session_verifier=session_verifier,
+            pr_number=cand.pr_number, repo=repo, repo_dir=repo_dir, fetch_commit=fetch_commit,
+        )
+    if not ok and _verify_promoted_main_attestor(cand, src_sha, repo_dir, run_git_fn):
+        return True, "retroactive_pr_attestation_promoted_on_main"
     return ok, reason
 
 

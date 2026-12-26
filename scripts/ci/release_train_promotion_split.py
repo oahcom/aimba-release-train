@@ -25,30 +25,13 @@ from release_train_git_utils import _HEX40_RE, _require_hex40, _run_git, resolve
 from release_train_integration import replay_verified_commits
 from release_train_evidence import _patch_id, verify_rebased_review_evidence
 from release_train_locking import _clear_tx_checkpoint, _load_tx_checkpoint, _write_tx_checkpoint
-from owner_rejection import (
-    DEFAULT_MAX_OWNER_REJECT_ROUNDS,
-    ReplayConflictError,
-    extract_owner_rejection_metadata,
-    isolate_and_replay_remaining_prs,
-    validate_rejection_decision,
-)
+from owner_rejection import DEFAULT_MAX_OWNER_REJECT_ROUNDS, ReplayConflictError, extract_owner_rejection_metadata, isolate_and_replay_remaining_prs, validate_rejection_decision
 from release_train_phase2 import assert_not_future_release_branch, run_phase2_promotion
 from release_train_promotion_isolation import (
-    CIQueueTimeoutError,
-    SubsetProbeCache,
-    _can_fast_forward_prefix,
-    _checkout_reset_staging,
-    _is_ci_queue_timeout,
-    _is_empty_commit,
-    _record_owner_rejections,
-    _replay_after_owner_reject,
-    _resolve_playable_atomic_units,
-    _restore_checkout_and_delete_staging,
-    _rollback_staging_on_error,
-    _run_chunk_bisect_and_verify,
-    _run_owner_approval_isolation_loop,
-    _validate_and_snapshot_staging_state,
-    run_bisect_probe,
+    CIQueueTimeoutError, SubsetProbeCache, _can_fast_forward_prefix, _checkout_reset_staging, _is_ci_queue_timeout,
+    _is_empty_commit, _record_owner_rejections, _replay_after_owner_reject, _resolve_playable_atomic_units,
+    _restore_checkout_and_delete_staging, _rollback_staging_on_error, _run_chunk_bisect_and_verify,
+    _run_owner_approval_isolation_loop, _validate_and_snapshot_staging_state, run_bisect_probe,
 )
 from release_train_selection import bisect_batch, format_release_notes
 
@@ -67,6 +50,9 @@ class PromotionCandidate:
     comments: Sequence[Any] = ()
     subject: str = ""
     is_open_pr: bool = True
+    attested_by_pr: Optional[int] = None
+    attested_by_promoted_main_pr: bool = False
+    attested_by_promoted_main_sha: str = ""
 
 
 @dataclass(frozen=True)

@@ -123,6 +123,8 @@ class CandidatePR:
     closing_issues: List[int] = field(default_factory=list)
     attested_by_pr: Optional[int] = None
     atomic_unit_id: str = ""
+    attested_by_promoted_main_pr: bool = False
+    attested_by_promoted_main_sha: str = ""
 
 
 def evaluate_checks(check_runs: Sequence[Dict[str, Any]], required: Sequence[str] = REQUIRED_CHECKS) -> Tuple[str, List[str]]:

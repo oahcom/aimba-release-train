@@ -531,20 +531,19 @@ def _build_replayed_candidate_prs(
         if commit_sha and integrated_commit_shas_out is not None:
             integrated_commit_shas_out[pr_num] = commit_sha
         cand = candidate_cls(
-            number=pr_num,
-            title=str(meta.get("title") or ""),
-            head_sha=str(meta.get("headRefOid") or ""),
-            created_at=str(meta.get("createdAt") or ""),
-            is_draft=False,
+            number=pr_num, title=str(meta.get("title") or ""),
+            head_sha=str(meta.get("headRefOid") or ""), created_at=str(meta.get("createdAt") or ""), is_draft=False,
             labels=[str(label.get("name") or "") for label in (meta.get("labels") or [])],
-            checks=_extract_rollup_checks(meta.get("statusCheckRollup") or []),
-            comments=extract_pr_comment_bodies(meta),
-            base_branch=today_branch,
-            body=str(meta.get("body") or ""),
+            checks=_extract_rollup_checks(meta.get("statusCheckRollup") or []), comments=extract_pr_comment_bodies(meta),
+            base_branch=today_branch, body=str(meta.get("body") or ""),
             closing_issues=_parse_closing_issue_refs(meta.get("closingIssuesReferences"), repo_name),
         )
         if is_positive_int(item.get("attested_by_pr")):
             cand.attested_by_pr = int(item["attested_by_pr"])
+        if item.get("attested_by_promoted_main_pr") is True:
+            cand.attested_by_promoted_main_pr = True
+        if (m_sha := str(item.get("attested_by_promoted_main_sha") or "").strip()):
+            cand.attested_by_promoted_main_sha = m_sha
         if (uid := str(item.get("atomic_unit_id") or "").strip()):
             cand.atomic_unit_id = uid
         integrated_prs.append(cand)
