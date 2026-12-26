@@ -104,7 +104,7 @@ def run_gh_with_retry(
 
 def fetch_pr_snapshot_via_gh(repo: str, pr_number: int, *, cfg: Mapping[str, Any]) -> dict[str, Any]:
     raw = run_gh_with_retry(
-        ["gh", "pr", "view", str(pr_number), "-R", repo, "--json", "body,headRefOid,comments,labels"],
+        ["gh", "pr", "view", str(pr_number), "-R", repo, "--json", "title,body,headRefOid,comments,labels"],
         max_retries=int(cfg["gh_max_retries"]), timeout=float(cfg["subprocess_timeout_s"]),
     )
     try:
@@ -195,13 +195,15 @@ def run_target_boarding_preflight_check(repo_dir: str, payload: Mapping[str, Any
     return (True, "ok") if res.get("ok") else (False, f"target boarding preflight rejected payload: {res.get('error')}")
 
 
-def resolve_cli_head_sha(head_sha: str | None, repo_dir: str, pr_snap: Mapping[str, Any] | None, timeout: float) -> str:
+def resolve_cli_head_sha(
+    head_sha: str | None, repo_dir: str, pr_snap: Mapping[str, Any] | None, timeout: float, *, field_name: str = "head_sha",
+) -> str:
     cand = (head_sha or "").strip().lower() or str((pr_snap or {}).get("headRefOid") or "").strip().lower()
-    if not cand:
+    if not cand and field_name == "head_sha":
         proc = run_evidence_subprocess(["git", "rev-parse", "--verify", "HEAD"], cwd=repo_dir, timeout=timeout)
         cand = proc.stdout.strip().lower() if proc.returncode == 0 else ""
     if not _HEX_SHA_RE.fullmatch(cand):
-        raise EvidenceCliError(f"head_sha must be a 40-char hex SHA, got {cand!r}")
+        raise EvidenceCliError(f"{field_name} must be a 40-char hex SHA, got {cand!r}")
     return cand
 
 
@@ -321,11 +323,41 @@ def render_submit_comment(payload: Mapping[str, Any], repo: str, pr_number: int,
     return comment_body
 
 
+def _norm_sha_list(raw: Any) -> tuple[str, ...]:
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
+        return ()
+    return tuple(sorted({str(x).strip().lower() for x in raw if str(x or "").strip()}))
+
+
+def evidence_payload_fingerprint(obj: Mapping[str, Any]) -> tuple[Any, ...]:
+    """Canonical fingerprint across all critical review-evidence fields for strict idempotency."""
+    raw_sv = obj.get("schema_version")
+    try:
+        sv: Any = int(raw_sv) if raw_sv is not None and not isinstance(raw_sv, bool) else raw_sv
+    except (TypeError, ValueError):
+        sv = str(raw_sv or "").strip()
+    return (
+        sv,
+        str(obj.get("head_sha") or "").strip().lower(),
+        str(obj.get("verified_pr_body_sha256") or "").strip().lower(),
+        str(obj.get("worker_session") or "").strip(),
+        str(obj.get("reviewer_1") or "").strip(),
+        str(obj.get("reviewer_2") or "").strip(),
+        str(obj.get("reviewer_1_prompt_sha256") or "").strip().lower(),
+        str(obj.get("reviewer_1_reply_sha256") or "").strip().lower(),
+        str(obj.get("reviewer_2_prompt_sha256") or "").strip().lower(),
+        str(obj.get("reviewer_2_reply_sha256") or "").strip().lower(),
+        str(obj.get("integration_commit_sha") or "").strip().lower(),
+        _norm_sha_list(obj.get("combine_with_commits")),
+        _norm_sha_list(obj.get("attests_commits")),
+    )
+
+
 def publish_submit_to_github(
-    *, repo: str, pr_number: int, head_sha: str, comment_body: str, pr_snap: Mapping[str, Any] | None,
-    force_repost: bool, add_ready_label: bool, cfg: Mapping[str, Any], find_existing_fn: Callable[[Sequence[Any], str, int, str], str | None],
+    *, repo: str, pr_number: int, head_sha: str, payload: Mapping[str, Any], comment_body: str, pr_snap: Mapping[str, Any] | None,
+    force_repost: bool, add_ready_label: bool, cfg: Mapping[str, Any], find_existing_fn: Callable[[Sequence[Any], str, int, str, Mapping[str, Any]], str | None],
 ) -> tuple[str, bool, bool]:
-    existing = None if force_repost else find_existing_fn((pr_snap or {}).get("comments") or (), head_sha, pr_number, repo)
+    existing = None if force_repost else find_existing_fn((pr_snap or {}).get("comments") or (), head_sha, pr_number, repo, payload)
     if existing:
         comment_url, skipped_idem = existing, True
     else:
@@ -354,8 +386,33 @@ def read_optional_commit_message(
     return None, "unavailable"
 
 
+def _check_trailer_subject(label: str, subject: str, comb_mod: Any, common_mod: Any, errors: list[str]) -> None:
+    if comb_mod.has_combine_with_commit_marker(subject) or re.search(r"aimba-combine-with-commit\s*:", subject, re.I):
+        errors.append(f"{label} must not contain Aimba-Combine-With-Commit marker")
+    if common_mod.parse_attests_commit_refs(subject) or re.search(r"aimba-attests-commit\s*:", subject, re.I):
+        errors.append(f"{label} must not contain Aimba-Attests-Commit marker")
+
+
+def _check_branch_commit_trailers(
+    commit_msg: str, pr_comb: frozenset[str], pr_att: frozenset[str], comb_mod: Any, common_mod: Any, errors: list[str],
+) -> None:
+    _check_trailer_subject("commit subject", (commit_msg.splitlines() or [""])[0], comb_mod, common_mod, errors)
+    if comb_mod.has_combine_with_commit_marker(commit_msg):
+        cm_comb = comb_mod.parse_combine_with_commit_refs(commit_msg)
+        if not cm_comb:
+            errors.append("commit %B contains malformed Aimba-Combine-With-Commit marker")
+        elif cm_comb != pr_comb:
+            errors.append(f"commit %B Aimba-Combine-With-Commit mismatch with PR body (pr={sorted(pr_comb)}, commit={sorted(cm_comb)})")
+    cm_att = common_mod.parse_attests_commit_refs(commit_msg)
+    if cm_att or re.search(r"aimba-attests-commit\s*:", commit_msg, re.I):
+        if not cm_att:
+            errors.append("commit %B contains malformed Aimba-Attests-Commit marker")
+        elif cm_att != pr_att:
+            errors.append(f"commit %B Aimba-Attests-Commit mismatch with PR body (pr={sorted(pr_att)}, commit={sorted(cm_att)})")
+
+
 def validate_pr_body_and_commit_trailers(
-    pr_body: str, commit_msg: str | None, *, repo_dir: str, cfg: Mapping[str, Any],
+    pr_body: str, commit_msg: str | None, *, pr_title: str = "", repo_dir: str, cfg: Mapping[str, Any],
 ) -> tuple[tuple[str, ...], tuple[str, ...], list[str]]:
     """Extract and validate Combine/Attests trailers, static body hazards, and optional target preflight."""
     comb_mod = _load_ci("_release_train_combine_commit")
@@ -368,24 +425,18 @@ def validate_pr_body_and_commit_trailers(
     if len(pr_comb) > comb_mod.MAX_COMBINE_UNIT_COMMITS - 1:
         errors.append(f"Aimba-Combine-With-Commit count {len(pr_comb)} exceeds limit {comb_mod.MAX_COMBINE_UNIT_COMMITS - 1}")
     pr_att = common_mod.parse_attests_commit_refs(pr_body)
+    # Align with owner_gate pre-merge squash %B = f"{pr_title}\n\n{pr_body}".
+    if pr_title:
+        _check_trailer_subject("PR title", pr_title, comb_mod, common_mod, errors)
+    squash_msg = f"{pr_title}\n\n{pr_body}"
+    sq_comb = comb_mod.parse_combine_with_commit_refs(squash_msg) if comb_mod.has_combine_with_commit_marker(squash_msg) else frozenset()
+    if sq_comb != pr_comb:
+        errors.append(f"pre-merge squash %B Aimba-Combine-With-Commit mismatch with PR body (pr={sorted(pr_comb)}, squash={sorted(sq_comb)})")
+    sq_att = common_mod.parse_attests_commit_refs(squash_msg)
+    if (pr_att or sq_att) and sq_att != pr_att:
+        errors.append(f"pre-merge squash %B Aimba-Attests-Commit mismatch with PR body (pr={sorted(pr_att)}, squash={sorted(sq_att)})")
     if commit_msg is not None:
-        subject = (commit_msg.splitlines() or [""])[0]
-        if comb_mod.has_combine_with_commit_marker(subject) or re.search(r"aimba-combine-with-commit\s*:", subject, re.I):
-            errors.append("commit subject must not contain Aimba-Combine-With-Commit marker")
-        if common_mod.parse_attests_commit_refs(subject) or re.search(r"aimba-attests-commit\s*:", subject, re.I):
-            errors.append("commit subject must not contain Aimba-Attests-Commit marker")
-        cm_has_comb = comb_mod.has_combine_with_commit_marker(commit_msg)
-        cm_comb = comb_mod.parse_combine_with_commit_refs(commit_msg) if cm_has_comb else frozenset()
-        if cm_has_comb and not cm_comb:
-            errors.append("commit %B contains malformed Aimba-Combine-With-Commit marker")
-        elif cm_comb != pr_comb:
-            errors.append(
-                f"commit %B Aimba-Combine-With-Commit mismatch with PR body "
-                f"(pr={sorted(pr_comb)}, commit={sorted(cm_comb)})"
-            )
-        cm_att = common_mod.parse_attests_commit_refs(commit_msg)
-        if (pr_att or cm_att) and cm_att != pr_att:
-            errors.append(f"commit %B Aimba-Attests-Commit mismatch with PR body (pr={sorted(pr_att)}, commit={sorted(cm_att)})")
+        _check_branch_commit_trailers(commit_msg, pr_comb, pr_att, comb_mod, common_mod, errors)
     if cfg.get("enable_target_preflight"):
         ok_t, t_err = run_target_pr_body_claims_check(repo_dir, pr_body, timeout=float(cfg["subprocess_timeout_s"]))
         if not ok_t:

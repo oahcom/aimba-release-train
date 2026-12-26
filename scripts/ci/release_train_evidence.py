@@ -163,8 +163,6 @@ def iter_review_evidence_markers(body: str, *, pattern: re.Pattern[str] = REVIEW
             continue
         if isinstance(obj, dict):
             yield match.group(0), obj
-def format_review_evidence_marker(payload: Mapping[str, Any]) -> str:
-    return f"<!-- AIMBA_REVIEW_EVIDENCE: {json.dumps(dict(payload), ensure_ascii=False)} -->"
 def render_review_evidence_marker(payload: Mapping[str, Any]) -> str:
     encoded = json.dumps(dict(payload), ensure_ascii=False, separators=(",", ":")).replace("-->", "--\\u003e")
     return f"<!-- AIMBA_REVIEW_EVIDENCE: {encoded} -->"
@@ -497,7 +495,7 @@ def run_evidence_prompt_check(
     pr_body = pr_body_text if pr_body_text is not None else str((pr_snap or {}).get("body") or "")
     clean_sha = pf.resolve_cli_head_sha(head_sha, repo_dir, pr_snap, float(cfg["subprocess_timeout_s"]))
     cm_text, cm_src = pf.read_optional_commit_message(repo_dir, clean_sha, commit_message_file, timeout=float(cfg["subprocess_timeout_s"]))
-    pr_comb, pr_att, errors = pf.validate_pr_body_and_commit_trailers(pr_body, cm_text, repo_dir=repo_dir, cfg=cfg)
+    pr_comb, pr_att, errors = pf.validate_pr_body_and_commit_trailers(pr_body, cm_text, pr_title=str((pr_snap or {}).get("title") or ""), repo_dir=repo_dir, cfg=cfg)
     prompt_items = [(f"prompt_{i + 1}", f"slot-{i + 1}", p) for i, p in enumerate(prompts)]
     _check_prompts_bindings(prompt_items, clean_sha, pr_number, clean_repo, pr_comb, errors)
     if worker_session is not None:
@@ -513,10 +511,12 @@ def run_evidence_prompt_check(
                 if not ok_ids: errors.append(id_err)
     return {"ok": not errors, "repo": clean_repo, "pr_number": pr_number, "head_sha": clean_sha, "commit_message_source": cm_src, "combine_with_commits": list(pr_comb), "attests_commits": list(pr_att), "verified_pr_body_sha256": sha256_text(pr_body), "prompts_checked": len(prompts), "errors": errors}
 
-def _find_existing_valid_evidence_url(comments: Sequence[Any], head_sha: str, pr_number: int, repo: str) -> Optional[str]:
+def _find_existing_valid_evidence_url(comments: Sequence[Any], head_sha: str, pr_number: int, repo: str, expected_payload: Mapping[str, Any]) -> Optional[str]:
+    fp_fn = _pf().evidence_payload_fingerprint
+    target_fp, int_sha = fp_fn(expected_payload), (str(expected_payload.get("integration_commit_sha") or "").strip() or None)
     for item in reversed(comments or ()):
-        body = _comment_body(item)
-        if body and verify_review_evidence([body], head_sha, pr_number=pr_number, repo=repo, min_schema_version=LATEST_EVIDENCE_SCHEMA_VERSION)[0]:
+        body, matched = _comment_body(item), {}
+        if body and verify_review_evidence([body], head_sha, pr_number=pr_number, repo=repo, integration_commit_sha=int_sha, min_schema_version=LATEST_EVIDENCE_SCHEMA_VERSION, verified_marker_out=matched)[0] and fp_fn(matched) == target_fp:
             return str(item.get("url") or "existing_comment") if isinstance(item, Mapping) else "existing_comment"
     return None
 
@@ -570,9 +570,9 @@ def run_evidence_submit(
     pr_snap = pf.fetch_pr_snapshot_via_gh(clean_repo, pr_number, cfg=cfg) if (pr_body_text is None or apply) else None
     pr_body = pf.verify_pr_body_matches_remote(pr_body_text, pr_snap, apply=apply, sha256_fn=sha256_text)
     clean_sha = pf.resolve_cli_head_sha(head_sha, repo_dir, pr_snap, float(cfg["subprocess_timeout_s"]))
-    clean_int = pf.resolve_cli_head_sha(integration_commit_sha, repo_dir, None, float(cfg["subprocess_timeout_s"])) if (integration_commit_sha and integration_commit_sha.strip()) else None
+    clean_int = pf.resolve_cli_head_sha(integration_commit_sha, repo_dir, None, float(cfg["subprocess_timeout_s"]), field_name="integration_commit_sha") if (integration_commit_sha and integration_commit_sha.strip()) else None
     cm_text, _ = pf.read_optional_commit_message(repo_dir, clean_sha, commit_message_file, timeout=float(cfg["subprocess_timeout_s"]))
-    pr_comb, _, body_errs = pf.validate_pr_body_and_commit_trailers(pr_body, cm_text, repo_dir=repo_dir, cfg=cfg)
+    pr_comb, _, body_errs = pf.validate_pr_body_and_commit_trailers(pr_body, cm_text, pr_title=str((pr_snap or {}).get("title") or ""), repo_dir=repo_dir, cfg=cfg)
     all_comb = pf.merge_and_validate_combine_commits(pr_comb, combine_with_commits)
     slots = pf.build_validated_submit_slots(reviewer_1, p1, reviewer_1_prompt, reviewer_1_reply, reviewer_2, p2, reviewer_2_prompt, reviewer_2_reply)
     _validate_submit_slots(pf, slots=slots, clean_sha=clean_sha, clean_int=clean_int, pr_number=pr_number, clean_repo=clean_repo, all_comb=all_comb, body_errs=body_errs)
@@ -591,5 +591,5 @@ def run_evidence_submit(
     if cfg["enable_target_preflight"]:
         ok_tb, tb_err = pf.run_target_boarding_preflight_check(repo_dir, payload, timeout=float(cfg["subprocess_timeout_s"]))
         if not ok_tb: raise pf.EvidenceCliError(tb_err)
-    comment_url, skipped_idem, label_added = pf.publish_submit_to_github(repo=clean_repo, pr_number=pr_number, head_sha=clean_sha, comment_body=comment_body, pr_snap=pr_snap, force_repost=force_repost, add_ready_label=add_ready_label, cfg=cfg, find_existing_fn=_find_existing_valid_evidence_url) if apply else ("", False, False)
+    comment_url, skipped_idem, label_added = pf.publish_submit_to_github(repo=clean_repo, pr_number=pr_number, head_sha=clean_sha, payload=payload, comment_body=comment_body, pr_snap=pr_snap, force_repost=force_repost, add_ready_label=add_ready_label, cfg=cfg, find_existing_fn=_find_existing_valid_evidence_url) if apply else ("", False, False)
     return {"ok": True, "dry_run": not apply, "published": apply, "comment_skipped_idempotent": skipped_idem, "label_added": label_added, "receipt_state": receipt_state, "repo": clean_repo, "pr_number": pr_number, "head_sha": clean_sha, "comment_url": comment_url, "payload": payload, "comment_body": comment_body}

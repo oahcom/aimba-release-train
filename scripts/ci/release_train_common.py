@@ -766,8 +766,13 @@ _ATTESTS_HTML_RE = re.compile(r"<!--\s*aimba-retroactive-attestation\b[^>]*?-->"
 
 
 def _is_verdict_relax_hyphen_tech_terms_enabled() -> bool:
-    raw = (os.environ.get(VERDICT_RELAX_HYPHEN_TECH_TERMS_ENV) or "1").strip().lower()
-    return raw not in ("0", "false", "off", "no")
+    raw = os.environ.get(VERDICT_RELAX_HYPHEN_TECH_TERMS_ENV)
+    if raw is None or not raw.strip():
+        return True
+    val = raw.strip()
+    if val not in ("0", "1"):
+        raise ValueError(f"{VERDICT_RELAX_HYPHEN_TECH_TERMS_ENV} must be '0' or '1', got {raw!r}")
+    return val == "1"
 
 
 def _is_hyphen_tech_reject_term(verdict_block: str, match: re.Match[str], prefix: str) -> bool:

@@ -202,7 +202,21 @@ if sub == "record-pr-review":
         if rc != 0:
             sys.exit(rc)
 elif sub == "verify":
-    print(json.dumps({{"ok": True}}))
+    rec, reason = gr.verify_gemini_pr_review_receipt(
+        db_path=Path({str(ctx["db_path"])!r}),
+        role=req["reviewer_slot"],
+        sid=req["review_id"],
+        head_sha=req["head_sha"],
+        pr_number=int(req["pr_number"]),
+        repo=req["repo"],
+        expected_prompt_sha256=req["expected_prompt_sha256"],
+        expected_reply_sha256=req.get("expected_reply_sha256", ""),
+        inline_reply=req["inline_reply"],
+    )
+    if rec is None:
+        print(json.dumps({{"ok": False, "error": reason}}), file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps({{"ok": True, "verified": req["review_id"], "prompt_sha256": rec["prompt_sha256"], "reply_sha256": rec["reply_sha256"]}}))
 else:
     sys.exit(2)
 """,

@@ -716,6 +716,205 @@ print(json.dumps({{"body": "LIVE DIFFERENT REMOTE PR BODY\\n", "headRefOid": {sh
             self.assertNotEqual(res_mismatch.returncode, 0)
             self.assertIn("does not match live GitHub PR body SHA256", res_mismatch.stderr)
 
+    def test_prompt_check_combine_trailer_branch_commit_without_trailer_passes_and_conflict_fails(self) -> None:
+        comb_a = "a" * 40
+        comb_b = "b" * 40
+        with tempfile.TemporaryDirectory(prefix="art_r3_comb_") as td:
+            root = Path(td)
+            # Realistic feature branch head commit (like AMBA #4858): empty body, no Aimba-Combine-With-Commit in %B
+            repo_plain = root / "repo_plain"; repo_plain.mkdir()
+            sha_plain = _init_git_repo(repo_plain, "fix(ci): combine replay (#4858)")
+            pr_body = root / "pr_body.md"
+            pr_body.write_text(
+                f"Summary for PR #4858.\n\nAimba-Combine-With-Commit: {comb_a}\nAimba-Combine-With-Commit: {comb_b}\n",
+                encoding="utf-8",
+            )
+            prompt = root / "prompt.txt"
+            prompt.write_text(
+                f"Review oahcom/AiMemoryBrainArchitecture PR #4858 at {sha_plain}.\n"
+                f"Combine with {comb_a} and {comb_b}.\n",
+                encoding="utf-8",
+            )
+            res_ok = self._run_cli([
+                "prompt-check", "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4858",
+                "--repo-dir", str(repo_plain), "--pr-body-file", str(pr_body),
+                "--prompt-file", str(prompt), "--json",
+            ])
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr + res_ok.stdout)
+            out_ok = json.loads(res_ok.stdout)
+            self.assertTrue(out_ok["ok"])
+            self.assertEqual(out_ok["commit_message_source"], "git")
+            self.assertEqual(out_ok["combine_with_commits"], [comb_a, comb_b])
+
+            # Branch commit explicitly carrying malformed or conflicting Aimba-Combine-With-Commit must still fail closed
+            repo_bad = root / "repo_bad"; repo_bad.mkdir()
+            _init_git_repo(repo_bad, "fix(ci): bad trailer\n\nAimba-Combine-With-Commit: not-a-sha\n")
+            res_mal = self._run_cli([
+                "prompt-check", "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4858",
+                "--repo-dir", str(repo_bad), "--pr-body-file", str(pr_body), "--json",
+            ])
+            self.assertNotEqual(res_mal.returncode, 0)
+            self.assertIn("malformed Aimba-Combine-With-Commit", res_mal.stdout)
+
+            repo_conflict = root / "repo_conflict"; repo_conflict.mkdir()
+            _init_git_repo(repo_conflict, f"fix(ci): conflict\n\nAimba-Combine-With-Commit: {comb_a}\n")
+            res_conf = self._run_cli([
+                "prompt-check", "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4858",
+                "--repo-dir", str(repo_conflict), "--pr-body-file", str(pr_body), "--json",
+            ])
+            self.assertNotEqual(res_conf.returncode, 0)
+            self.assertIn("mismatch with PR body", res_conf.stdout)
+
+    def test_submit_strict_idempotency_repost_on_new_reviewers_or_pr_body_and_invalid_integration_sha(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art_r3_idem_") as td:
+            root = Path(td)
+            repo_dir = root / "repo"; repo_dir.mkdir()
+            sha = _init_git_repo(repo_dir, "feat: strict idempotency test")
+            pr_body_v1 = root / "pr_v1.md"
+            pr_body_v1.write_text("PR body v1\n", encoding="utf-8")
+            pr_body_v2 = root / "pr_v2.md"
+            pr_body_v2.write_text("PR body v2 updated\n", encoding="utf-8")
+
+            p1, r1, p2, r2 = root / "p1.txt", root / "r1.txt", root / "p2.txt", root / "r2.txt"
+            p1.write_text(f"Review oahcom/AiMemoryBrainArchitecture PR #4860 head {sha} slot 1.\n", encoding="utf-8")
+            r1.write_text("R1 round 1 review.\nFINAL_VERDICT: APPROVE\n", encoding="utf-8")
+            p2.write_text(f"Review oahcom/AiMemoryBrainArchitecture PR #4860 head {sha} slot 2.\n", encoding="utf-8")
+            r2.write_text("R2 round 1 review.\nFINAL_VERDICT: APPROVE\n", encoding="utf-8")
+
+            # Invalid --integration-commit-sha must report integration_commit_sha, not head_sha
+            res_bad_int = self._run_cli([
+                "submit", "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4860",
+                "--repo-dir", str(repo_dir), "--pr-body-file", str(pr_body_v1),
+                "--integration-commit-sha", "not-a-valid-sha",
+                "--worker-session", "gemini-flash-r3",
+                "--reviewer-1", "gemini-r1-round1", "--reviewer-2", "gemini-r2-round1",
+                "--reviewer-1-account", "acct-a", "--reviewer-2-account", "acct-b",
+                "--review-provider", "gemini",
+                "--reviewer-1-prompt-file", str(p1), "--reviewer-1-reply-file", str(r1),
+                "--reviewer-2-prompt-file", str(p2), "--reviewer-2-reply-file", str(r2),
+                "--json",
+            ])
+            self.assertNotEqual(res_bad_int.returncode, 0)
+            self.assertIn("integration_commit_sha must be a 40-char hex SHA", res_bad_int.stderr)
+
+            db_path = root / "receipts.sqlite3"
+            sqlite3.connect(db_path).close()
+            key_file = root / "hmac.key"
+            key_file.write_text("r3-strict-idem-hmac-key-0123456789abcdef\n", encoding="utf-8")
+            os.chmod(key_file, 0o600)
+            state_file = root / "gh_state.json"
+            state_file.write_text(json.dumps({
+                "title": "feat: strict idempotency test",
+                "body": pr_body_v1.read_text(encoding="utf-8"),
+                "headRefOid": sha, "comments": [], "labels": [],
+            }), encoding="utf-8")
+
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            _write_exec(
+                fake_bin / "gh",
+                f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+st_p = Path({str(state_file)!r})
+st = json.loads(st_p.read_text(encoding="utf-8"))
+if sys.argv[1:3] == ["pr", "view"]:
+    print(json.dumps(st))
+elif sys.argv[1:3] == ["pr", "comment"]:
+    body = sys.stdin.read()
+    url = f"https://github.com/oahcom/AiMemoryBrainArchitecture/pull/4860#issuecomment-{{len(st['comments']) + 1}}"
+    st["comments"].append({{"url": url, "body": body}})
+    st_p.write_text(json.dumps(st), encoding="utf-8")
+    print(url)
+else:
+    sys.exit(2)
+""",
+            )
+            fake_rcpt = _write_exec(
+                fake_bin / "svc-gemini-receipts",
+                f"""#!{sys.executable}
+import json, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, {str(CI_DIR)!r})
+import release_train_receipt_ledger as gr
+sub, req = sys.argv[1], json.loads(sys.stdin.read())
+with tempfile.TemporaryDirectory() as td:
+    if sub == "record-pr-review":
+        pf, rf = Path(td) / "p.txt", Path(td) / "r.txt"
+        pf.write_text(req["prompt"], encoding="utf-8")
+        rf.write_text(req["reply"], encoding="utf-8")
+        rc = gr.main([
+            "record-pr-review", "--session-db", {str(db_path)!r},
+            "--review-id", req["review_id"], "--repo", req["repo"],
+            "--pr", str(req["pr_number"]), "--head-sha", req["head_sha"],
+            "--reviewer-slot", req["reviewer_slot"],
+            "--prompt-file", str(pf), "--reply-file", str(rf),
+        ])
+        if rc != 0:
+            sys.exit(rc)
+    elif sub == "verify":
+        rec, reason = gr.verify_gemini_pr_review_receipt(
+            db_path=Path({str(db_path)!r}), role=req["reviewer_slot"], sid=req["review_id"],
+            head_sha=req["head_sha"], pr_number=int(req["pr_number"]), repo=req["repo"],
+            expected_prompt_sha256=req["expected_prompt_sha256"],
+            expected_reply_sha256=req.get("expected_reply_sha256", ""), inline_reply=req["inline_reply"],
+        )
+        if rec is None:
+            print(json.dumps({{"ok": False, "error": reason}}), file=sys.stderr)
+            sys.exit(1)
+        print(json.dumps({{"ok": True, "verified": req["review_id"]}}))
+    else:
+        sys.exit(2)
+""",
+            )
+            env = {
+                "AIMBA_GEMINI_RECEIPT_HMAC_KEY_FILE": str(key_file),
+                "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+                "AIMBA_EVIDENCE_CLI_RECEIPT_CMD": str(fake_rcpt),
+                "AIMBA_EVIDENCE_CLI_USE_SUDO": "0",
+                "AIMBA_EVIDENCE_CLI_GH_MAX_RETRIES": "1",
+            }
+
+            def _run_apply(r1_id: str, r2_id: str, body_file: Path, *, skip_rec: bool = False) -> dict:
+                args = [
+                    "submit", "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4860",
+                    "--repo-dir", str(repo_dir), "--pr-body-file", str(body_file),
+                    "--worker-session", "gemini-flash-r3",
+                    "--reviewer-1", r1_id, "--reviewer-2", r2_id,
+                    "--reviewer-1-account", "acct-a", "--reviewer-2-account", "acct-b",
+                    "--review-provider", "gemini",
+                    "--reviewer-1-prompt-file", str(p1), "--reviewer-1-reply-file", str(r1),
+                    "--reviewer-2-prompt-file", str(p2), "--reviewer-2-reply-file", str(r2),
+                    "--session-db", str(db_path), "--apply", "--json",
+                ]
+                if skip_rec:
+                    args.append("--skip-record-receipt")
+                res = self._run_cli(args, env_extra=env)
+                self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+                return json.loads(res.stdout)
+
+            # (a) First publish posts comment #1; exact same retry skips idempotently
+            out1 = _run_apply("gemini-r1-round1", "gemini-r2-round1", pr_body_v1)
+            self.assertFalse(out1["comment_skipped_idempotent"])
+            self.assertEqual(len(json.loads(state_file.read_text(encoding="utf-8"))["comments"]), 1)
+
+            out1_retry = _run_apply("gemini-r1-round1", "gemini-r2-round1", pr_body_v1, skip_rec=True)
+            self.assertTrue(out1_retry["comment_skipped_idempotent"])
+            self.assertEqual(len(json.loads(state_file.read_text(encoding="utf-8"))["comments"]), 1)
+
+            # (b) Same head_sha with brand-new R1/R2 sessions MUST NOT silently skip; posts comment #2
+            out2 = _run_apply("gemini-r1-round2", "gemini-r2-round2", pr_body_v1)
+            self.assertFalse(out2["comment_skipped_idempotent"])
+            self.assertEqual(len(json.loads(state_file.read_text(encoding="utf-8"))["comments"]), 2)
+
+            # (c) Same head_sha and reviewers but updated verified_pr_body_sha256 MUST NOT skip; posts comment #3
+            st = json.loads(state_file.read_text(encoding="utf-8"))
+            st["body"] = pr_body_v2.read_text(encoding="utf-8")
+            state_file.write_text(json.dumps(st), encoding="utf-8")
+            out3 = _run_apply("gemini-r1-round2", "gemini-r2-round2", pr_body_v2, skip_rec=True)
+            self.assertFalse(out3["comment_skipped_idempotent"])
+            self.assertEqual(len(json.loads(state_file.read_text(encoding="utf-8"))["comments"]), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

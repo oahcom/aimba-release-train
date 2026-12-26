@@ -235,5 +235,11 @@ class ReleaseTrainVerdictParserTests(unittest.TestCase):
             self.assertFalse(ok_rb, f"Expected rollback flag=0 to fail-closed, got {reason_rb}")
             self.assertIn("global negative", reason_rb)
 
+        # Invalid AIMBA_VERDICT_RELAX_HYPHEN_TECH_TERMS values must fail-closed with ValueError.
+        for bad_env in ("abc", "2", "-1", "false", "true"):
+            with mock.patch.dict(os.environ, {"AIMBA_VERDICT_RELAX_HYPHEN_TECH_TERMS": bad_env}):
+                with self.assertRaises(ValueError):
+                    parse_strict_final_verdict(pr_4860_reply)
+
 if __name__ == "__main__":
     unittest.main()
