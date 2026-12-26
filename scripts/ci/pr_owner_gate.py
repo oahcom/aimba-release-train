@@ -44,6 +44,9 @@ from scripts.ci import pr_preflight_cli
 from scripts.ci._release_train_auto_merge import (
     apply_auto_squash_merge_for_action, is_auto_squash_merge_enabled, resolve_max_auto_merges_per_cycle,
 )
+from scripts.ci._release_train_auto_merge_helpers import (
+    compute_evidence_anchor_ts, resolve_latest_valid_review_evidence_created_at,
+)
 from scripts.ci._release_train_diff_fingerprint import (
     MAX_OWNER_GATE_RUNS, RECEIPT_RE as _RECEIPT_RE, build_owner_gate_receipt_comment as _build_receipt_comment,
     evaluate_passed_receipt_inheritance, handle_stale_passed_or_bypassed_receipt, parse_trusted_receipts,
@@ -197,6 +200,7 @@ def evaluate_pr_owner_gate(
     rerun_pr_gate_fn: Callable[..., int] = _default_rerun_failed_pr_gate,
     remove_retry_label_fn: Callable[[str, int], None] = _default_remove_retry_label,
     stop_requested_fn: Callable[[], bool] | None = None, session_db: Path | str | None = None,
+    session_verifier: Callable[[dict[str, str], str], tuple[bool, str]] | None = None,
     dispatch_semaphore: Any = None, submit_stagger_fn: Callable[[], None] | None = None,
     cycle_deadline: float | None = None, min_dispatch_budget_seconds: float | None = None,
     clock_fn: Callable[[], float] | None = None, shutdown_deadline_fn: Callable[[], float | None] | None = None,
@@ -216,7 +220,7 @@ def evaluate_pr_owner_gate(
             eval_cmd=eval_cmd, repo_root=repo_root, attempt_state_path=attempt_state_path,
             run_owner_review_fn=run_owner_review_fn, post_comment_fn=post_comment_fn,
             rerun_pr_gate_fn=rerun_pr_gate_fn, remove_retry_label_fn=remove_retry_label_fn,
-            stop_requested_fn=stop_requested_fn, session_db=session_db,
+            stop_requested_fn=stop_requested_fn, session_db=session_db, session_verifier=session_verifier,
             dispatch_semaphore=dispatch_semaphore, submit_stagger_fn=submit_stagger_fn,
             cycle_deadline=cycle_deadline, min_dispatch_budget_seconds=min_dispatch_budget_seconds,
             clock_fn=clock_fn, shutdown_deadline_fn=shutdown_deadline_fn,
@@ -224,6 +228,33 @@ def evaluate_pr_owner_gate(
         )
     finally:
         _release_owner_gate_inflight(repo, pr_number, head_sha)
+
+
+def _maybe_rerun_stale_pr_gate_for_receipt(
+    rerun_pr_gate_fn: Callable[..., int], repo: str, pr: Mapping[str, Any], *,
+    comments: Sequence[Mapping[str, Any]], head_sha: str, pr_number: int,
+    receipt_created_at: str | None, repo_root: Path, attempt_state_path: Path | None,
+    session_verifier: Callable[[dict[str, str], str], tuple[bool, str]] | None = None,
+    session_db: Path | str | None = None,
+) -> int:
+    base_sha = str(pr.get("baseRefOid") or "").strip().lower() or None
+    latest_ev_ts = resolve_latest_valid_review_evidence_created_at(
+        comments, head_sha, repo=repo, pr_number=pr_number, repo_root=repo_root,
+        base_sha=base_sha, session_verifier=session_verifier, session_db=session_db,
+    )
+    anchor_ts = compute_evidence_anchor_ts(receipt_created_at, latest_ev_ts)
+    if not anchor_ts:
+        return 0
+    return _safe_rerun_pr_gate(
+        rerun_pr_gate_fn, repo, head_sha, pr_number,
+        only_before_created_at=anchor_ts, attempt_state_path=attempt_state_path,
+    )
+
+
+def _preserve_stale_reruns(res: PRGateAction, original: PRGateAction) -> PRGateAction:
+    if original.stale_reruns and not getattr(res, "stale_reruns", 0):
+        return dataclasses.replace(res, stale_reruns=original.stale_reruns)
+    return res
 
 
 def _evaluate_pr_owner_gate_locked(
@@ -234,6 +265,7 @@ def _evaluate_pr_owner_gate_locked(
     rerun_pr_gate_fn: Callable[..., int] = _default_rerun_failed_pr_gate,
     remove_retry_label_fn: Callable[[str, int], None] = _default_remove_retry_label,
     stop_requested_fn: Callable[[], bool] | None = None, session_db: Path | str | None = None,
+    session_verifier: Callable[[dict[str, str], str], tuple[bool, str]] | None = None,
     dispatch_semaphore: Any = None, submit_stagger_fn: Callable[[], None] | None = None,
     cycle_deadline: float | None = None, min_dispatch_budget_seconds: float | None = None,
     clock_fn: Callable[[], float] | None = None, shutdown_deadline_fn: Callable[[], float | None] | None = None,
@@ -313,12 +345,14 @@ def _evaluate_pr_owner_gate_locked(
             attempt_state_path, repo, pr_number, run_no, head_sha,
             outcome_status="completed", stamp_status=outcome.status, diff_fingerprint=receipt_fp,
         )
-        if outcome.status == "passed":
-            _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number)
+        reruns = (
+            _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number, attempt_state_path=attempt_state_path)
+            if outcome.status == "passed" else 0
+        )
         return False, PRGateAction(
             pr_number=pr_number, head_sha=head_sha, action=f"reviewed_run{run_no}", run_number=run_no,
             status=outcome.status, verdict=outcome.verdict,
-            verdict_classification=outcome.verdict_classification, is_bug=False,
+            verdict_classification=outcome.verdict_classification, is_bug=False, stale_reruns=reruns,
         )
 
     if run_count == 0:
@@ -333,10 +367,13 @@ def _evaluate_pr_owner_gate_locked(
     assert latest is not None
     if latest.status == "passed" or (latest.status == "auto_bypassed" and not isinstance(latest.run, bool) and latest.run == MAX_OWNER_GATE_RUNS and getattr(latest, "max_runs", None) in (None, MAX_OWNER_GATE_RUNS)):
         if (latest.head or "").strip().lower() == head_sha.strip().lower():
-            if latest.created_at:
-                _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number, only_before_created_at=latest.created_at)
+            reruns = _maybe_rerun_stale_pr_gate_for_receipt(
+                rerun_pr_gate_fn, repo, pr, comments=comments, head_sha=head_sha, pr_number=pr_number,
+                receipt_created_at=latest.created_at, repo_root=repo_root,
+                attempt_state_path=attempt_state_path, session_verifier=session_verifier, session_db=session_db,
+            )
             act_name = "already_bypassed" if latest.status == "auto_bypassed" else "already_passed"
-            return PRGateAction(pr_number=pr_number, head_sha=head_sha, action=act_name, run_number=run_count, status=latest.status)
+            return PRGateAction(pr_number=pr_number, head_sha=head_sha, action=act_name, run_number=run_count, status=latest.status, stale_reruns=reruns)
         if latest.status == "passed":
             passed_matches, unknown_action = evaluate_passed_receipt_inheritance(
                 repo_root, pr, head_sha=head_sha, latest=latest, run_count=run_count,
@@ -344,9 +381,12 @@ def _evaluate_pr_owner_gate_locked(
             if unknown_action is not None:
                 return unknown_action
             if passed_matches:
-                if latest.created_at:
-                    _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number, only_before_created_at=latest.created_at)
-                return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="already_passed", run_number=run_count, status=latest.status)
+                reruns = _maybe_rerun_stale_pr_gate_for_receipt(
+                    rerun_pr_gate_fn, repo, pr, comments=comments, head_sha=head_sha, pr_number=pr_number,
+                    receipt_created_at=latest.created_at, repo_root=repo_root,
+                    attempt_state_path=attempt_state_path, session_verifier=session_verifier, session_db=session_db,
+                )
+                return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="already_passed", run_number=run_count, status=latest.status, stale_reruns=reruns)
 
         def _reissue_auto_bypass() -> PRGateAction:
             reissue_fp = resolve_pr_diff_fingerprint(repo_root, pr, head_sha=head_sha)
@@ -507,7 +547,7 @@ def scan_release_prs_for_owner_gate(
         common_eval_kw: dict[str, Any] = {
             "trusted_logins": trusted, "eval_cmd": eval_cmd, "repo_root": repo_root,
             "attempt_state_path": effective_attempt_state_path, "stop_requested_fn": _effective_stop_requested,
-            "session_db": session_db, "dispatch_semaphore": dispatch_semaphore,
+            "session_db": session_db, "session_verifier": session_verifier, "dispatch_semaphore": dispatch_semaphore,
             "submit_stagger_fn": submit_stagger_fn,
             "cycle_deadline": cycle_deadline, "min_dispatch_budget_seconds": min_dispatch_budget,
             "clock_fn": clock_fn, "shutdown_deadline_fn": abort_ctrl.shutdown_deadline,
@@ -542,7 +582,7 @@ def scan_release_prs_for_owner_gate(
                     cycle_deadline=cycle_deadline, clock_fn=clock_fn,
                 )
                 consumed = getattr(res, "action", "") in ("auto_merged", "auto_merge_dry_run")
-                return res
+                return _preserve_stale_reruns(res, act)
             finally:
                 if not consumed:
                     with auto_merge_lock:

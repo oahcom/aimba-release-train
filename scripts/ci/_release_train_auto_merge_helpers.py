@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import math
 import inspect
+import json
 import os
 import sys
 import threading
 import time
-from typing import Any, Callable, Mapping
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
 
 AUTO_SQUASH_MERGE_ENV = "AIMBA_OWNER_GATE_AUTO_SQUASH_MERGE"
 MAX_AUTO_MERGES_PER_CYCLE_ENV = "AIMBA_OWNER_GATE_MAX_AUTO_MERGES_PER_CYCLE"
@@ -480,3 +482,252 @@ def _fetch_pr_with_locked_unknown_retry(
                 return None, abort_reason
             return fetched, None
     return fetched, None
+
+
+OWNER_GATE_STALE_RERUN_ENABLED_ENV = "AIMBA_OWNER_GATE_STALE_RERUN_ENABLED"
+OWNER_GATE_STALE_RERUN_MAX_PER_HEAD_ENV = "AIMBA_OWNER_GATE_STALE_RERUN_MAX_PER_HEAD"
+DEFAULT_STALE_RERUN_MAX_PER_HEAD = 2
+MIN_STALE_RERUN_MAX_PER_HEAD = 1
+MAX_STALE_RERUN_MAX_PER_HEAD = 5
+STALE_RERUNS_STATE_KEY = "_stale_reruns"
+
+
+def is_stale_rerun_enabled(*, env: Mapping[str, str] | None = None) -> bool:
+    """Return True unless AIMBA_OWNER_GATE_STALE_RERUN_ENABLED is explicitly disabled."""
+    raw = (os.environ if env is None else env).get(OWNER_GATE_STALE_RERUN_ENABLED_ENV)
+    if raw is None or not str(raw).strip():
+        return True
+    return str(raw).strip().lower() not in {"0", "false", "no", "off"}
+
+
+def resolve_stale_rerun_max_per_head(
+    explicit: int | None = None, *, env: Mapping[str, str] | None = None,
+) -> int:
+    from scripts.ci._release_train_turbo_runtime import parse_bounded_int_env
+
+    return parse_bounded_int_env(
+        OWNER_GATE_STALE_RERUN_MAX_PER_HEAD_ENV,
+        DEFAULT_STALE_RERUN_MAX_PER_HEAD,
+        min_value=MIN_STALE_RERUN_MAX_PER_HEAD,
+        max_value=MAX_STALE_RERUN_MAX_PER_HEAD,
+        explicit=explicit,
+        env=env,
+    )
+
+
+def resolve_latest_valid_review_evidence_created_at(
+    comments: Sequence[Mapping[str, Any]],
+    head_sha: str,
+    *,
+    repo: str,
+    pr_number: int,
+    repo_root: Path | None = None,
+    base_sha: str | None = None,
+    session_verifier: Callable[[dict[str, str], str], tuple[bool, str]] | None = None,
+    session_db: Path | str | None = None,
+) -> str | None:
+    """Return the latest createdAt among comments passing verify_review_evidence for head_sha."""
+    from scripts.ci.owner_gate_state import _parse_iso_utc
+    from scripts.ci.release_train_evidence import make_sqlite_session_verifier, verify_review_evidence
+
+    eff_verifier = session_verifier
+    if eff_verifier is None and session_db is not None:
+        eff_verifier = make_sqlite_session_verifier(Path(session_db), repo=repo)
+    best_dt = None
+    best_ts: str | None = None
+    for comment in comments or ():
+        if not isinstance(comment, Mapping):
+            continue
+        body = str(comment.get("body") or "")
+        if "AIMBA_REVIEW_EVIDENCE" not in body:
+            continue
+        raw_ts = str(comment.get("createdAt") or comment.get("created_at") or "").strip()
+        ts_dt = _parse_iso_utc(raw_ts)
+        if ts_dt is None:
+            continue
+        ok, _ = verify_review_evidence(
+            [body], head_sha, session_verifier=eff_verifier, pr_number=pr_number,
+            repo=repo, repo_root=repo_root, base_sha=base_sha,
+        )
+        if ok and (best_dt is None or ts_dt > best_dt):
+            best_dt, best_ts = ts_dt, raw_ts
+    return best_ts
+
+
+def compute_evidence_anchor_ts(
+    receipt_created_at: str | None,
+    latest_valid_evidence_created_at: str | None,
+) -> str | None:
+    """Return max(receipt_created_at, latest_valid_evidence_created_at) using UTC timestamps."""
+    from scripts.ci.owner_gate_state import _parse_iso_utc
+
+    r_ts = (receipt_created_at or "").strip() or None
+    e_ts = (latest_valid_evidence_created_at or "").strip() or None
+    r_dt = _parse_iso_utc(r_ts) if r_ts else None
+    e_dt = _parse_iso_utc(e_ts) if e_ts else None
+    if r_dt is not None and e_dt is not None:
+        return e_ts if e_dt > r_dt else r_ts
+    if e_dt is not None:
+        return e_ts
+    return r_ts if r_dt is not None else None
+
+
+def _stale_rerun_head_key(repo: str, pr_number: int, head_sha: str) -> str:
+    return f"{repo.strip().lower()}#{int(pr_number)}:{head_sha.strip().lower()}"
+
+
+def check_stale_rerun_eligibility_with_lock(
+    attempt_state_path: Path,
+    repo: str,
+    pr_number: int,
+    head_sha: str,
+    run_id: int | str,
+    anchor_ts: str,
+    *,
+    max_per_head: int,
+    lock_fn: Callable[..., Any],
+) -> tuple[bool, str, int]:
+    """Check idempotency and per-head cap for stale pr-gate reruns under file lock."""
+    from scripts.ci.owner_gate_state import _resolve_owner_gate_lock_timeout_seconds
+
+    head_key = _stale_rerun_head_key(repo, pr_number, head_sha)
+    try:
+        with lock_fn(attempt_state_path, timeout_seconds=_resolve_owner_gate_lock_timeout_seconds()):
+            if not attempt_state_path.exists():
+                return True, "ok", 0
+            raw = json.loads(attempt_state_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return False, "state_error", 0
+            sr_map = raw.get(STALE_RERUNS_STATE_KEY)
+            entry = sr_map.get(head_key) if isinstance(sr_map, Mapping) else None
+            if not isinstance(entry, Mapping):
+                return True, "ok", 0
+            count = int(entry.get("count") or 0)
+            runs = entry.get("runs") if isinstance(entry.get("runs"), Mapping) else {}
+            if str(runs.get(str(run_id)) or "") == str(anchor_ts or ""):
+                return False, "already_rerun", count
+            if count >= max_per_head:
+                return False, "cap_reached", count
+            return True, "ok", count
+    except (OSError, json.JSONDecodeError, TimeoutError, ValueError) as exc:
+        print(f"[owner-gate] WARNING: stale rerun state check failed for {head_key} (fail-closed): {exc}", file=sys.stderr)
+        return False, "state_error", 0
+
+
+def record_stale_rerun_success_with_lock(
+    attempt_state_path: Path,
+    repo: str,
+    pr_number: int,
+    head_sha: str,
+    run_id: int | str,
+    anchor_ts: str,
+    *,
+    lock_fn: Callable[..., Any],
+    now_fn: Callable[[], float] = time.time,
+) -> int:
+    """Atomically persist a successful stale pr-gate rerun under file lock."""
+    from scripts.ci.owner_gate_state import _resolve_owner_gate_lock_timeout_seconds, _save_attempt_state_atomic
+
+    head_key = _stale_rerun_head_key(repo, pr_number, head_sha)
+    with lock_fn(attempt_state_path, timeout_seconds=_resolve_owner_gate_lock_timeout_seconds()):
+        state: dict[str, Any] = {}
+        if attempt_state_path.exists():
+            raw = json.loads(attempt_state_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                state = raw
+        sr_map = dict(state.get(STALE_RERUNS_STATE_KEY)) if isinstance(state.get(STALE_RERUNS_STATE_KEY), dict) else {}
+        entry = dict(sr_map.get(head_key)) if isinstance(sr_map.get(head_key), Mapping) else {}
+        runs = dict(entry.get("runs")) if isinstance(entry.get("runs"), Mapping) else {}
+        new_count = int(entry.get("count") or 0) + 1
+        runs[str(run_id)] = str(anchor_ts or "")
+        entry.update(count=new_count, runs=runs, last_anchor_ts=str(anchor_ts or ""), last_run_id=int(run_id), updated_at=float(now_fn()))
+        sr_map[head_key] = entry
+        state[STALE_RERUNS_STATE_KEY] = sr_map
+        _save_attempt_state_atomic(attempt_state_path, state)
+        return new_count
+
+
+def _select_stale_failed_run_id(
+    data: Any,
+    *,
+    only_before_created_at: str | None,
+) -> int | None:
+    """Return latest failed completed pr-gate run_id older than only_before_created_at."""
+    from scripts.ci.owner_gate_state import _effective_run_dt, _parse_iso_utc
+
+    runs = [item for item in (data if isinstance(data, list) else ()) if isinstance(item, dict) and item.get("databaseId")]
+    if not runs:
+        return None
+    runs.sort(key=lambda r: (str(r.get("startedAt") or r.get("createdAt") or ""), int(r.get("databaseId") or 0)), reverse=True)
+    latest = runs[0]
+    if str(latest.get("conclusion") or "").lower() != "failure":
+        return None
+    raw_status = str(latest.get("status") or "").strip().lower()
+    if raw_status and raw_status != "completed":
+        return None
+    if only_before_created_at is not None:
+        run_dt, receipt_dt = _effective_run_dt(latest), _parse_iso_utc(only_before_created_at)
+        if run_dt is None or receipt_dt is None or run_dt >= receipt_dt:
+            return None
+    return int(latest["databaseId"])
+
+
+def run_stale_pr_gate_rerun(
+    repo: str,
+    head_sha: str,
+    *,
+    workflow_name: str,
+    gh_json_fn: Callable[..., Any],
+    write_fn: Callable[..., Any],
+    run_fn: Callable[..., Any],
+    lock_fn: Callable[..., Any],
+    only_before_created_at: str | None = None,
+    abort_event: threading.Event | None = None,
+    pr_number: int | None = None,
+    attempt_state_path: Path | None = None,
+    max_per_head: int | None = None,
+) -> int:
+    """Idempotently rerun a stale failed pr-gate workflow run with persistent per-head cap."""
+    if not is_stale_rerun_enabled():
+        return 0
+    data = gh_json_fn([
+        "run", "list", "--repo", repo, "--workflow", workflow_name,
+        "--commit", head_sha, "--json", "databaseId,conclusion,status,createdAt,startedAt",
+    ])
+    run_id = _select_stale_failed_run_id(data, only_before_created_at=only_before_created_at)
+    if run_id is None:
+        return 0
+    anchor_label = str(only_before_created_at or "immediate")
+    eff_max = resolve_stale_rerun_max_per_head(max_per_head)
+    track_state = attempt_state_path is not None and pr_number is not None
+    if track_state:
+        assert attempt_state_path is not None and pr_number is not None
+        allowed, reason, cur_count = check_stale_rerun_eligibility_with_lock(
+            attempt_state_path, repo, pr_number, head_sha, run_id, anchor_label,
+            max_per_head=eff_max, lock_fn=lock_fn,
+        )
+        if not allowed:
+            if reason == "cap_reached":
+                print(
+                    f"[owner-gate] event=stale_check_rerun_cap_reached pr=#{pr_number} head={head_sha[:12]} "
+                    f"run_id={run_id} anchor_ts={anchor_label} count={cur_count}/{eff_max}",
+                    file=sys.stderr,
+                )
+            return 0
+    proc = write_fn(
+        ["gh", "run", "rerun", str(run_id), "--repo", repo, "--failed"],
+        timeout=30, run_fn=run_fn, abort_event=abort_event,
+    )
+    if proc.returncode != 0:
+        return 0
+    if track_state:
+        assert attempt_state_path is not None and pr_number is not None
+        new_count = record_stale_rerun_success_with_lock(
+            attempt_state_path, repo, pr_number, head_sha, run_id, anchor_label, lock_fn=lock_fn,
+        )
+        print(
+            f"[owner-gate] event=stale_check_rerun pr=#{pr_number} head={head_sha[:12]} "
+            f"run_id={run_id} anchor_ts={anchor_label} attempt={new_count}/{eff_max}",
+            file=sys.stderr,
+        )
+    return 1

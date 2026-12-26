@@ -62,6 +62,8 @@
   - `_owner_gate_receipt_reuse.py` 以只读方式扫描 Gemini 回执表与 ChatGPT `chatgpt_jobs` 双库（`find_reusable_owner_approval_in_receipts`、`find_per_pr_owner_scope_approval_in_receipts`），在默认 `DEFAULT_DOMAIN_SCOPE_MAX_AGE_SECONDS`（`86400.0` 秒）窗口内复用同提示词或同域指纹的有效批准；若存在未解除的较新拒绝记录则自动阻断复用。
 - **自动 Squash 合入、打回与防重复派发**：
   - 审核通过后由 `_release_train_auto_merge.maybe_auto_squash_merge` / `apply_auto_squash_merge_for_action`（受 `AIMBA_OWNER_GATE_AUTO_SQUASH_MERGE` 控制，默认开启）实时复核 PR 状态与评论证据，使用 `--squash --match-head-commit <head_sha>` 锁定头部并完整保留 `%B` 提交说明合入当日 `release/YYYY-MM-DD`。
+  - **长周期 `owner-gate-bg` 保活反饥饿（Issue #487）**：当主周期 `release_train.py` 进入长耗时扫描/终审/二分阶段时，`_release_train_turbo_lifecycle.run_owner_gate_bg_loop` 在后台线程按 `AIMBA_OWNER_GATE_BG_INTERVAL_SECONDS`（默认 `90.0s`，通过 `threading.Event.wait` 可立即响应停止信号）周期性执行单飞不重入的 `owner_gate` 巡检（受 `AIMBA_OWNER_GATE_BG_LOOP_ENABLED` 与 `AIMBA_OWNER_GATE_BG_MAX_RUNS_PER_CYCLE` 控制），每拍输出 `[turbo] event=owner_gate_bg_tick` 结构化日志，避免已就绪 PR 在长周期内被饿死；当 `main_sync` 处于非冲突 CI 等待态（`main_sync_wait_mode=waiting`）时允许只读巡检（`auto_squash_merge=False`），真冲突时仍保持 Fail-Closed 不合入。
+  - **陈旧失败 `pr-gate.yml` 幂等自动重跑（Issue #487）**：当 Owner 回执或经 `verify_review_evidence` 校验通过的 2/2 Review Evidence 评论晚于失败的 `pr-gate.yml` 运行时间（`evidence_anchor_ts = max(receipt.created_at, latest_valid_review_evidence_created_at)`）时，`_release_train_auto_merge_helpers.run_stale_pr_gate_rerun` 会幂等触发 `gh run rerun <run_id> --failed` 并在 `pr_owner_gate_attempts.json` 中按 `(repo, pr_number, head_sha, workflow_run_id)` 持久化计数与锚点时间戳（受 `AIMBA_OWNER_GATE_STALE_RERUN_ENABLED` 与 `AIMBA_OWNER_GATE_STALE_RERUN_MAX_PER_HEAD` 控制；瞬态 API 错误不消耗配额，伪造评论不推进锚点）。
   - 打回时由 `owner_rejection.py`（`parse_rejection_scope`、`isolate_and_replay_remaining_prs`、`notify_rejected_integrated_prs`，默认 `DEFAULT_MAX_OWNER_REJECT_ROUNDS = 3`）解析被拒 PR 范围、隔离并重放剩余提交、向原 PR 写可追溯退回评论。
   - `owner_gate_state.py` 通过 `pr_owner_gate_attempts.json` 与文件锁（`try_reserve_attempt_with_lock`、`mark_attempt_outcome_with_lock`、`release_reserved_attempt_on_transient_error_with_lock`）实现按 `(PR, head_sha)` 尝试去重与并发限流（`AIMBA_OWNER_GATE_MAX_CONCURRENT_PRS`、`AIMBA_OWNER_GATE_MAX_IN_FLIGHT_DISPATCHES`、`AIMBA_OWNER_GATE_STALE_ATTEMPT_TTL_SECONDS`），防止同一提交重复派发；瞬态失败会释放占位，支持人工评论或重试标签重新触发。
 
@@ -210,6 +212,11 @@ journalctl -u aimba-release-train-cso.service -n 50 --no-pager
 | `AIMBA_ISOLATE_UNVERIFIED_INTEGRATED` | 线上 `1` | 开启后遇到未通过验签的已合入提交会将其隔离跳过，不让单颗坏提交卡死整条发布分支。 |
 | `AIMBA_DEFER_PHASE0_CI` | 线上 `1` | 延迟部分 Phase0 校验以加快批次筛选与重放反馈。 |
 | `AIMBA_OWNER_GATE_MAX_PRS_PER_CYCLE` | 源码默认 `2`（上限 `50`），线上 systemd 配置为 `10` | 每轮 `owner_gate` 最多扫描处理的候选 PR 数量（`owner_gate_state.py`），控制 GitHub API 速率和单轮耗时。 |
+| `AIMBA_OWNER_GATE_BG_LOOP_ENABLED` | 默认 `1`（设 `0` 关闭） | 控制长周期期间 `owner-gate-bg` 是否周期性保活巡检（`_release_train_turbo_lifecycle.py`）；设 `0` 退回旧版每周期仅执行 1 次。 |
+| `AIMBA_OWNER_GATE_BG_INTERVAL_SECONDS` | 默认 `90.0`（范围 `[15.0, 1800.0]`） | `owner-gate-bg` 保活线程两拍之间的 `Event.wait` 间隔秒数；收到停止/周期结束信号时立即唤醒退出。 |
+| `AIMBA_OWNER_GATE_BG_MAX_RUNS_PER_CYCLE` | 默认 `40`（范围 `[1, 200]`） | 单个长周期内 `owner-gate-bg` 保活巡检的最大轮次上限，防止极端长周期无限刷 API。 |
+| `AIMBA_OWNER_GATE_STALE_RERUN_ENABLED` | 默认 `1`（设 `0` 关闭） | 控制是否对早于最新合法回执/2/2 Review Evidence 的失败 `pr-gate.yml` 检查执行幂等自动重跑（`_release_train_auto_merge_helpers.py`）。 |
+| `AIMBA_OWNER_GATE_STALE_RERUN_MAX_PER_HEAD` | 默认 `2`（范围 `[1, 5]`） | 单个 `(repo, pr_number, head_sha)` 允许自动重跑陈旧失败检查的最大次数；达上限后输出 `stale_check_rerun_cap_reached` 停止重跑。 |
 | `AIMBA_EVAL_PROVIDER` | 线上 `gemini_with_chatgpt_fallback` | Owner 评审执行引擎；优先走本地 Gemini Bridge（`127.0.0.1:3394,3393`），不可用时降级回退 ChatGPT。 |
 
 ---
@@ -226,6 +233,8 @@ journalctl -u aimba-release-train-cso.service -n 50 --no-pager
 | `action=backoff_transient:batch_underfilled_waiting` | 批次净有效 Issue 数未达到 `AIMBA_MIN_ISSUES_PER_BATCH` 门槛，且尚未满足尾流静默窗口（`tail_drain`）或仍存在未扫描的截断提交（未合入 `release/*` 的开放 PR 不再抑制放行） | 核对 `batch_floor_decision` 中的 `net_issues` / `min` 与 `quiet_elapsed_seconds`；等待凑满阈值或经过 `AIMBA_BATCH_TAIL_DRAIN_SECONDS` 静默窗口后自动放行。 |
 | `blocker_kind=main_sync_blocked` | `main` 同步回当日 `release/*` 的 `sync/main-to-release-*` PR 被阻断，需区分两类根因：<br>1. **真实 git 合并冲突**<br>2. **0 文件改动触发 AMBA CI 门禁**（`scripts/check_bilingual_docs.py` 禁止 0 变更路径 + `scripts/ci/pr_issue_lifecycle.py` 缺豁免标签） | 1. **真实冲突**：拉取最新 `main` 与当日 `release/YYYY-MM-DD`，完成语义解冲突并合入发布分支。<br>2. **0 改动门禁**：为同步 PR 贴 `no-issue-required` 标签，正文补齐 `BILINGUAL-MANIFEST: COMPLETE` 与 `Related issue(s): NONE`（且不含任何 `#NNN` Issue 引用），补充三语纯 LF 同步审计文档使变更路径非空，CI 全绿后交由 `turbo` 自动合入（**严禁 `--admin` 强合**）。 |
 | `ALERT [STALL_CIRCUIT_OPEN]` | 相同拓扑指纹连续多轮阻塞，触发停滞熔断告警 | 列车已确认单纯重试无法自愈；必须先按上述阻塞日志定位根因，解决并推进分支 SHA 后熔断自动解除。 |
+| `[turbo] event=owner_gate_bg_tick` | 长周期运行期间后台 `owner-gate-bg` 保活巡检完成一拍，记录 `branch`、`tick_index`、`auto_merged` 与 `stale_reruns` | 正常反饥饿保活遥测；若长周期内连续多拍 `auto_merged=0` 且存在待合 PR，可排查目标 PR 的 CI 状态、收据签名或 `main_sync_wait_mode` 是否处于只读等待态。 |
+| `event=stale_check_rerun` / `event=stale_check_rerun_cap_reached` | 检测到失败的 `pr-gate.yml` 早于最新合法回执或 2/2 Review Evidence 并触发幂等重跑，或同一 `head_sha` 重跑次数达到 `AIMBA_OWNER_GATE_STALE_RERUN_MAX_PER_HEAD` 上限 | `stale_check_rerun` 属于正常自愈，等待重跑绿灯后下拍自动合入；若出现 `stale_check_rerun_cap_reached`，说明同一 `head_sha` 多次重跑仍失败，须检查 `pr-gate.yml` 真实报错而非继续自动重试。 |
 | `circuit-open-*.json` 存在（`cso` 仓） | 合入后自动部署 `so-mcp` 失败，单 PR 列车已熔断停发 | 检查 `so-mcp` 服务日志与健康检查，修复线上故障确认恢复正常后，按 `vm43-ops` 流程清理熔断状态。 |
 
 ### 历史老 PR 阻断处置铁律

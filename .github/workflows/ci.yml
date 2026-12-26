@@ -21,6 +21,7 @@ jobs:
         scripts/ci/test_release_train_turbo_real_sigterm_resume.py
         scripts/ci/test_release_train_signal_cleanup_real.py
         scripts/ci/test_release_train_l0_multiprocess_sigterm_resume.py
+        scripts/ci/test_release_train_owner_gate_bg_sigterm_resume.py
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -95,7 +96,7 @@ jobs:
           failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
           errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
           skipped_nodes = sum(1 for s in suites for tc in s.findall("testcase") if tc.find("skipped") is not None)
-          min_tests = 48
+          min_tests = 50
           print(f"SIGTERM hard gate: tests={total} (min={min_tests}) skipped={skipped} skipped_nodes={skipped_nodes} failures={failures} errors={errors}")
           if total < min_tests or skipped > 0 or skipped_nodes > 0 or failures > 0 or errors > 0:
               sys.exit(1)

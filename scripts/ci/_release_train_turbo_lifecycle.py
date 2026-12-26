@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import inspect
 import json
 import math
 import os
@@ -10,6 +11,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,6 +38,116 @@ DEFAULT_LOCK_FILE = "/var/lib/aimba-release-train/release-train.lock"
 DEFAULT_BASELINE_DIGEST_PATH = "/var/lib/aimba/baseline_digest.md"
 GH_QUERY_TIMEOUT_SECONDS_ENV = "AIMBA_TURBO_GH_QUERY_TIMEOUT_SECONDS"
 HTTP_TRIGGER_STOP_GRACE_ENV = "AIMBA_OWNER_GATE_HTTP_STOP_GRACE_SECONDS"
+OWNER_GATE_BG_LOOP_ENABLED_ENV = "AIMBA_OWNER_GATE_BG_LOOP_ENABLED"
+OWNER_GATE_BG_INTERVAL_SECONDS_ENV = "AIMBA_OWNER_GATE_BG_INTERVAL_SECONDS"
+OWNER_GATE_BG_MAX_RUNS_PER_CYCLE_ENV = "AIMBA_OWNER_GATE_BG_MAX_RUNS_PER_CYCLE"
+DEFAULT_OWNER_GATE_BG_INTERVAL_SECONDS = 90.0
+DEFAULT_OWNER_GATE_BG_MAX_RUNS_PER_CYCLE = 40
+
+
+def resolve_owner_gate_bg_loop_enabled(
+    explicit: Optional[bool] = None, *, env: Optional[Mapping[str, str]] = None,
+) -> bool:
+    if explicit is not None:
+        return bool(explicit)
+    raw = ((os.environ if env is None else env).get(OWNER_GATE_BG_LOOP_ENABLED_ENV) or "").strip().lower()
+    if not raw:
+        return True
+    return raw not in {"0", "false", "no", "off"}
+
+
+def resolve_owner_gate_bg_interval_seconds(
+    explicit: Optional[float] = None, *, env: Optional[Mapping[str, str]] = None,
+) -> float:
+    if explicit is not None:
+        return _turbo_helpers.parse_bounded_float_env(
+            OWNER_GATE_BG_INTERVAL_SECONDS_ENV, DEFAULT_OWNER_GATE_BG_INTERVAL_SECONDS,
+            min_value=0.0, max_value=1800.0, strict_min=True, explicit=explicit, env=env,
+        )
+    return _turbo_helpers.parse_bounded_float_env(
+        OWNER_GATE_BG_INTERVAL_SECONDS_ENV, DEFAULT_OWNER_GATE_BG_INTERVAL_SECONDS,
+        min_value=15.0, max_value=1800.0, strict_min=False, env=env,
+    )
+
+
+def resolve_owner_gate_bg_max_runs_per_cycle(
+    explicit: Optional[int] = None, *, env: Optional[Mapping[str, str]] = None,
+) -> int:
+    return _turbo_helpers.parse_bounded_int_env(
+        OWNER_GATE_BG_MAX_RUNS_PER_CYCLE_ENV, DEFAULT_OWNER_GATE_BG_MAX_RUNS_PER_CYCLE,
+        min_value=1, max_value=200, explicit=explicit, env=env,
+    )
+
+
+def _invoke_owner_gate_bg_fn(
+    fn: Callable[..., Any], cst_date: str, *, active_branch: Optional[str], allow_auto_merge: Optional[bool],
+) -> Any:
+    params = inspect.signature(fn).parameters
+    has_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kw: dict[str, Any] = {}
+    if "active_branch" in params or has_kw:
+        kw["active_branch"] = active_branch
+    if allow_auto_merge is not None and ("auto_squash_merge" in params or has_kw):
+        kw["auto_squash_merge"] = allow_auto_merge
+    return fn(cst_date, **kw)
+
+
+def _extract_owner_gate_tick_metrics(result: Any, default_branch: str) -> tuple[str, int, int]:
+    branch = default_branch
+    auto_merged = stale_reruns = 0
+    if isinstance(result, Mapping):
+        branch = str(result.get("active_release_branch") or default_branch).strip() or default_branch
+        stats = result.get("owner_gate_stats")
+        if isinstance(stats, Mapping):
+            auto_merged = int(stats.get("auto_merged") or 0)
+            stale_reruns = int(stats.get("stale_reruns") or 0)
+        elif isinstance(result.get("owner_gate"), list):
+            auto_merged = sum(1 for x in result["owner_gate"] if isinstance(x, Mapping) and x.get("action") == "auto_merged")
+    return branch, auto_merged, stale_reruns
+
+
+def run_owner_gate_bg_loop(
+    fn: Callable[..., Any],
+    cst_date: str,
+    *,
+    active_branch: Optional[str],
+    lock_file: str,
+    wake_event: threading.Event,
+    stop_requested_fn: Callable[[], bool],
+    loop_enabled: bool,
+    interval_seconds: float,
+    max_runs_per_cycle: int,
+    allow_auto_merge: Optional[bool] = None,
+) -> None:
+    """Run bounded periodic owner_gate keep-alive ticks with Event.wait wakeup (no bare time.sleep)."""
+    default_branch = active_branch or f"release/{cst_date}"
+    max_ticks = max(1, int(max_runs_per_cycle)) if loop_enabled else 1
+    for tick_index in range(1, max_ticks + 1):
+        if stop_requested_fn() or (tick_index > 1 and wake_event.is_set()):
+            return
+        if tick_index > 1 and has_pending_tx_checkpoint(lock_file):
+            if wake_event.wait(interval_seconds) or stop_requested_fn():
+                return
+            continue
+        try:
+            res = _invoke_owner_gate_bg_fn(
+                fn, cst_date, active_branch=active_branch, allow_auto_merge=allow_auto_merge,
+            )
+            branch, auto_merged, stale_reruns = _extract_owner_gate_tick_metrics(res, default_branch)
+            _turbo_helpers.log_turbo_event(
+                "owner_gate_bg_tick",
+                branch=branch,
+                tick_index=tick_index,
+                auto_merged=auto_merged,
+                stale_reruns=stale_reruns,
+            )
+        except Exception as exc:
+            _turbo_helpers.log_turbo_event("owner_gate_bg_error", cst_date=cst_date, error=type(exc).__name__)
+            print(f"[turbo] WARNING: background owner_gate failed: {exc}", file=sys.stderr)
+        if not loop_enabled or tick_index >= max_ticks or stop_requested_fn():
+            return
+        if wake_event.wait(interval_seconds) or stop_requested_fn():
+            return
 
 def classify_retry_outcome(
     *,
@@ -445,7 +557,7 @@ def run_turbo_cli(
             gh_cli_factory=lambda repo, dry_run=False: sup._build_interruptible_gh_cli(dry_run=dry_run),
             gh_run_fn=lambda argv_gh, timeout=30: sup._run_interruptible_gh(argv_gh, timeout_seconds=timeout),
         ),
-        owner_gate_bg_fn=lambda d, active_branch=None: _turbo_helpers.run_pre_cycle_governance_hooks(
+        owner_gate_bg_fn=lambda d, active_branch=None, auto_squash_merge=None: _turbo_helpers.run_pre_cycle_governance_hooks(
             repo=args.repo,
             cst_date=d,
             eval_cmd=args.chatgpt_eval_cmd,
@@ -453,6 +565,7 @@ def run_turbo_cli(
             run_main_sync=False,
             allow_rollover_retarget=False,
             active_release_branch=active_branch,
+            auto_squash_merge=auto_squash_merge,
             stop_requested_fn=lambda: sup._stop_requested,
             gh_cli_factory=lambda repo, dry_run=False: sup._build_interruptible_gh_cli(dry_run=dry_run),
             gh_run_fn=lambda argv_gh, timeout=30: sup._run_interruptible_gh(argv_gh, timeout_seconds=timeout),

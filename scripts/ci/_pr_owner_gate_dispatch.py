@@ -454,27 +454,19 @@ def _default_remove_retry_label(repo: str, pr_number: int, *, abort_event: threa
 def _default_rerun_failed_pr_gate(
     repo: str, head_sha: str, *, only_before_created_at: str | None = None,
     abort_event: threading.Event | None = None,
+    pr_number: int | None = None, attempt_state_path: Path | None = None,
+    max_per_head: int | None = None,
 ) -> int:
-    data = _facade_attr('_gh_json', _gh_json)([
-        "run", "list", "--repo", repo, "--workflow", PR_GATE_WORKFLOW_NAME,
-        "--commit", head_sha, "--json", "databaseId,conclusion,status,createdAt,startedAt",
-    ])
-    runs = [item for item in (data if isinstance(data, list) else ()) if isinstance(item, dict) and item.get("databaseId")]
-    if not runs:
-        return 0
-    runs.sort(key=lambda r: (str(r.get("startedAt") or r.get("createdAt") or ""), int(r.get("databaseId") or 0)), reverse=True)
-    latest = runs[0]
-    if str(latest.get("conclusion") or "").lower() != "failure":
-        return 0
-    if only_before_created_at is not None:
-        run_dt, receipt_dt = _effective_run_dt(latest), _parse_iso_utc(only_before_created_at)
-        if run_dt is None or receipt_dt is None or run_dt >= receipt_dt:
-            return 0
-    proc = _run_github_write_with_retry(
-        ["gh", "run", "rerun", str(latest["databaseId"]), "--repo", repo, "--failed"],
-        timeout=30, run_fn=subprocess.run, abort_event=abort_event,
+    from scripts.ci._release_train_auto_merge_helpers import run_stale_pr_gate_rerun
+
+    return run_stale_pr_gate_rerun(
+        repo, head_sha, workflow_name=PR_GATE_WORKFLOW_NAME,
+        gh_json_fn=_facade_attr("_gh_json", _gh_json),
+        write_fn=_run_github_write_with_retry, run_fn=subprocess.run,
+        lock_fn=managed_repo_lock, only_before_created_at=only_before_created_at,
+        abort_event=abort_event, pr_number=pr_number,
+        attempt_state_path=attempt_state_path, max_per_head=max_per_head,
     )
-    return 1 if proc.returncode == 0 else 0
 
 def _default_run_owner_review(
     repo: str, pr: Mapping[str, Any], *, eval_cmd: str, repo_root: Path,

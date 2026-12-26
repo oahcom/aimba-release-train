@@ -71,52 +71,26 @@ except ImportError:  # pragma: no cover
 
 try:
     from scripts.ci._release_train_turbo_lifecycle import (
-        CST_TZ,
-        DEFAULT_BASELINE_DIGEST_PATH,
-        DEFAULT_LOCK_FILE,
-        GH_QUERY_TIMEOUT_SECONDS_ENV,
-        HTTP_TRIGGER_STOP_GRACE_ENV,
-        VALID_RETRY_CLASSES,
-        CycleOutcome,
-        WorkIdentity,
-        WorkIdentityFetchError,
-        _HEX_SHA_RE,
-        build_interruptible_gh_cli,
-        build_release_train_cmd,
-        classify_retry_outcome,
-        compute_work_identity,
-        current_cst_date,
-        fetch_work_identity,
-        has_pending_tx_checkpoint,
-        parse_cycle_outcome,
-        run_interruptible_gh,
-        run_turbo_cli,
-        should_retry_immediately,
+        CST_TZ, DEFAULT_BASELINE_DIGEST_PATH, DEFAULT_LOCK_FILE, GH_QUERY_TIMEOUT_SECONDS_ENV,
+        HTTP_TRIGGER_STOP_GRACE_ENV, OWNER_GATE_BG_INTERVAL_SECONDS_ENV, OWNER_GATE_BG_LOOP_ENABLED_ENV,
+        OWNER_GATE_BG_MAX_RUNS_PER_CYCLE_ENV, VALID_RETRY_CLASSES, CycleOutcome, WorkIdentity,
+        WorkIdentityFetchError, _HEX_SHA_RE, build_interruptible_gh_cli, build_release_train_cmd,
+        classify_retry_outcome, compute_work_identity, current_cst_date, fetch_work_identity,
+        has_pending_tx_checkpoint, parse_cycle_outcome, resolve_owner_gate_bg_interval_seconds,
+        resolve_owner_gate_bg_loop_enabled, resolve_owner_gate_bg_max_runs_per_cycle,
+        run_interruptible_gh, run_owner_gate_bg_loop, run_turbo_cli, should_retry_immediately,
         start_embedded_http_trigger,
     )
 except ImportError:  # pragma: no cover
     from _release_train_turbo_lifecycle import (  # type: ignore[no-redef]
-        CST_TZ,
-        DEFAULT_BASELINE_DIGEST_PATH,
-        DEFAULT_LOCK_FILE,
-        GH_QUERY_TIMEOUT_SECONDS_ENV,
-        HTTP_TRIGGER_STOP_GRACE_ENV,
-        VALID_RETRY_CLASSES,
-        CycleOutcome,
-        WorkIdentity,
-        WorkIdentityFetchError,
-        _HEX_SHA_RE,
-        build_interruptible_gh_cli,
-        build_release_train_cmd,
-        classify_retry_outcome,
-        compute_work_identity,
-        current_cst_date,
-        fetch_work_identity,
-        has_pending_tx_checkpoint,
-        parse_cycle_outcome,
-        run_interruptible_gh,
-        run_turbo_cli,
-        should_retry_immediately,
+        CST_TZ, DEFAULT_BASELINE_DIGEST_PATH, DEFAULT_LOCK_FILE, GH_QUERY_TIMEOUT_SECONDS_ENV,
+        HTTP_TRIGGER_STOP_GRACE_ENV, OWNER_GATE_BG_INTERVAL_SECONDS_ENV, OWNER_GATE_BG_LOOP_ENABLED_ENV,
+        OWNER_GATE_BG_MAX_RUNS_PER_CYCLE_ENV, VALID_RETRY_CLASSES, CycleOutcome, WorkIdentity,
+        WorkIdentityFetchError, _HEX_SHA_RE, build_interruptible_gh_cli, build_release_train_cmd,
+        classify_retry_outcome, compute_work_identity, current_cst_date, fetch_work_identity,
+        has_pending_tx_checkpoint, parse_cycle_outcome, resolve_owner_gate_bg_interval_seconds,
+        resolve_owner_gate_bg_loop_enabled, resolve_owner_gate_bg_max_runs_per_cycle,
+        run_interruptible_gh, run_owner_gate_bg_loop, run_turbo_cli, should_retry_immediately,
         start_embedded_http_trigger,
     )
 
@@ -185,6 +159,9 @@ class TurboSupervisor:
         pre_cycle_hooks_fn: Optional[Callable[[str], Any]] = None,
         owner_gate_bg_fn: Optional[Callable[[str], Any]] = None,
         convergence_hook_fn: Optional[Callable[[CycleOutcome, WorkIdentity], Any]] = None,
+        owner_gate_bg_loop_enabled: Optional[bool] = None,
+        owner_gate_bg_interval_seconds: Optional[float] = None,
+        owner_gate_bg_max_runs_per_cycle: Optional[int] = None,
     ) -> None:
         self.repo = repo
         self.release_train_cmd = tuple(release_train_cmd)
@@ -223,6 +200,9 @@ class TurboSupervisor:
         self.cycle_timeout_seconds = _turbo_helpers.resolve_cycle_timeout_seconds(cycle_timeout_seconds)
         self.max_captured_stdout_bytes = _turbo_helpers.resolve_max_captured_stdout_bytes(max_captured_stdout_bytes)
         self.bg_join_timeout_seconds = _turbo_helpers.resolve_bg_join_timeout_seconds(bg_join_timeout_seconds)
+        self.owner_gate_bg_loop_enabled = resolve_owner_gate_bg_loop_enabled(owner_gate_bg_loop_enabled)
+        self.owner_gate_bg_interval_seconds = resolve_owner_gate_bg_interval_seconds(owner_gate_bg_interval_seconds)
+        self.owner_gate_bg_max_runs_per_cycle = resolve_owner_gate_bg_max_runs_per_cycle(owner_gate_bg_max_runs_per_cycle)
         self.sigkill_reap_timeout_seconds = _turbo_helpers.resolve_sigkill_reap_timeout_seconds(
             sigkill_reap_timeout_seconds
         )
@@ -285,6 +265,7 @@ class TurboSupervisor:
                 pass
         self._active_proc: Optional[subprocess.Popen[str]] = None
         self._owner_gate_thread: Optional[threading.Thread] = None
+        self._active_bg_wake_event: Optional[threading.Event] = None
         self._transient_streak = 0
         self._recovery_streak = 0
         self._stall_breaker = SameStateStallBreaker()
@@ -323,6 +304,9 @@ class TurboSupervisor:
                 os.write(wfd, b"\x01")
             except (BlockingIOError, OSError):
                 pass
+        bg_ev = self._active_bg_wake_event
+        if bg_ev is not None:
+            bg_ev.set()
 
     @staticmethod
     def _drain_wakeup_pipe(rfd: int) -> None:
@@ -575,6 +559,24 @@ class TurboSupervisor:
         self._last_idle_identity = post_identity
         return "wait_idle", self.idle_poll_seconds
 
+    def _handle_main_sync_blocked(
+        self, cst_date: str, hook_res: Mapping[str, Any], resolved_hook_branch: Optional[str],
+    ) -> tuple[str, float]:
+        is_wait = hook_res.get("main_sync_wait_mode") == "waiting"
+        if is_wait:
+            self._maybe_start_owner_gate_bg(
+                cst_date, active_branch=resolved_hook_branch, allow_auto_merge=False, loop_enabled=False,
+            )
+        act = "wait_main_sync_pending" if is_wait else "wait_blocked:main_sync_blocked"
+        delay = self.idle_poll_seconds if is_wait else self.permanent_poll_seconds
+        _turbo_helpers.log_turbo_event(
+            "cycle_end", cst_date=cst_date, action=act,
+            retry_class="blocked_transient" if is_wait else "blocked_permanent",
+            blocker_kind="main_sync_pending" if is_wait else "main_sync_blocked",
+            sleep_seconds=delay, exit_code="none",
+        )
+        return act, delay
+
     def run_once(self) -> tuple[str, float]:
         """Execute one supervisor decision step. Returns (action, sleep_seconds)."""
         cst_date = current_cst_date(self._now_utc_fn())
@@ -599,15 +601,12 @@ class TurboSupervisor:
                 _turbo_helpers.log_turbo_event("cycle_end", cst_date=cst_date, action="stop_requested", retry_class="none", blocker_kind="none", sleep_seconds=0.0, exit_code="none")
                 return "stop_requested", 0.0
             if isinstance(hook_res, Mapping) and hook_res.get("main_sync_blocked"):
-                is_wait = hook_res.get("main_sync_wait_mode") == "waiting"
-                act = "wait_main_sync_pending" if is_wait else "wait_blocked:main_sync_blocked"
-                delay = self.idle_poll_seconds if is_wait else self.permanent_poll_seconds
-                _turbo_helpers.log_turbo_event("cycle_end", cst_date=cst_date, action=act, retry_class="blocked_transient" if is_wait else "blocked_permanent", blocker_kind="main_sync_pending" if is_wait else "main_sync_blocked", sleep_seconds=delay, exit_code="none")
-                return act, delay
+                return self._handle_main_sync_blocked(cst_date, hook_res, resolved_hook_branch)
         if not has_tx:
             self._maybe_start_owner_gate_bg(cst_date, active_branch=resolved_hook_branch)
         identity, pre_result = self._prepare_cycle_identity(cst_date, has_tx)
         if pre_result is not None or identity is None:
+            self._finish_owner_gate_bg_cycle()
             action, sleep_seconds = pre_result or ("work_identity_error", self._next_transient_delay())
             _turbo_helpers.log_turbo_event(
                 "cycle_end", cst_date=cst_date, action=action, retry_class="none",
@@ -615,6 +614,7 @@ class TurboSupervisor:
             )
             return action, sleep_seconds
         if self._stop_requested:
+            self._finish_owner_gate_bg_cycle()
             _turbo_helpers.log_turbo_event(
                 "cycle_end", cst_date=cst_date, action="stop_requested", retry_class="none",
                 blocker_kind="cancelled", sleep_seconds=0.0, exit_code="none",
@@ -628,7 +628,10 @@ class TurboSupervisor:
             invocation_id=_turbo_helpers.current_invocation_id(),
             scripts_sha=_turbo_helpers.resolve_scripts_sha(),
         )
-        exit_code, stdout, _stderr = self._run_cycle_fn(self.release_train_cmd, cst_date)
+        try:
+            exit_code, stdout, _stderr = self._run_cycle_fn(self.release_train_cmd, cst_date)
+        finally:
+            self._finish_owner_gate_bg_cycle()
         post_tx = has_pending_tx_checkpoint(self.lock_file)
         if self._stop_requested:
             _turbo_helpers.log_turbo_event(
@@ -664,24 +667,34 @@ class TurboSupervisor:
         )
         return action, sleep_seconds
 
-    def _maybe_start_owner_gate_bg(self, cst_date: str, *, active_branch: Optional[str] = None) -> None:
+    def _finish_owner_gate_bg_cycle(self) -> None:
+        ev = self._active_bg_wake_event
+        if ev is not None:
+            ev.set()
+
+    def _maybe_start_owner_gate_bg(
+        self, cst_date: str, *, active_branch: Optional[str] = None,
+        allow_auto_merge: Optional[bool] = None, loop_enabled: Optional[bool] = None,
+    ) -> None:
         if self._owner_gate_bg_fn is None or self._stop_requested:
             return
         if self._owner_gate_thread is not None and self._owner_gate_thread.is_alive():
             return
-        def _worker() -> None:
-            try:
-                sig = inspect.signature(self._owner_gate_bg_fn)
-                if "active_branch" in sig.parameters or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                ):
-                    self._owner_gate_bg_fn(cst_date, active_branch=active_branch)
-                else:
-                    self._owner_gate_bg_fn(cst_date)
-            except Exception as exc:
-                _turbo_helpers.log_turbo_event("owner_gate_bg_error", cst_date=cst_date, error=type(exc).__name__)
-                print(f"[turbo] WARNING: background owner_gate failed: {exc}", file=sys.stderr)
-        self._owner_gate_thread = threading.Thread(target=_worker, name="owner-gate-bg", daemon=True)
+        wake_ev = threading.Event()
+        self._active_bg_wake_event = wake_ev
+        eff_loop = self.owner_gate_bg_loop_enabled if loop_enabled is None else bool(loop_enabled)
+        self._owner_gate_thread = threading.Thread(
+            target=run_owner_gate_bg_loop,
+            args=(self._owner_gate_bg_fn, cst_date),
+            kwargs={
+                "active_branch": active_branch, "lock_file": self.lock_file, "wake_event": wake_ev,
+                "stop_requested_fn": lambda: self._stop_requested, "loop_enabled": eff_loop,
+                "interval_seconds": self.owner_gate_bg_interval_seconds,
+                "max_runs_per_cycle": self.owner_gate_bg_max_runs_per_cycle,
+                "allow_auto_merge": allow_auto_merge,
+            },
+            name="owner-gate-bg", daemon=True,
+        )
         self._owner_gate_thread.start()
 
     def run_forever(self, *, max_cycles: Optional[int] = None, close_on_exit: bool = True) -> int:
@@ -727,6 +740,7 @@ class TurboSupervisor:
             )
         finally:
             self._stop_requested = True
+            self._finish_owner_gate_bg_cycle()
             if self._owner_gate_thread is not None and self._owner_gate_thread.is_alive():
                 self._owner_gate_thread.join(timeout=self.bg_join_timeout_seconds)
                 if self._owner_gate_thread.is_alive():
