@@ -13,6 +13,9 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
+sys.modules.setdefault("release_train_integration", sys.modules[__name__])
+sys.modules.setdefault("scripts.ci.release_train_integration", sys.modules[__name__])
+
 try:
     from scripts.ci import _release_train_integration_helpers as _int_helpers
     from scripts.ci import _release_train_integration_sync as _int_sync
@@ -22,6 +25,12 @@ except ImportError:  # pragma: no cover
 
 from release_train_git_utils import merge_tree_conflicts as _merge_tree_conflicts, replay_verified_commits
 from release_train_common import is_positive_int
+from gh_transient_retry import (
+    RateLimitExceededError,
+    is_rate_limit_error,
+    is_transient_audit_record,
+    is_transient_error,
+)
 
 _is_strict_int = _int_helpers._is_strict_int
 _parse_release_branch_date = _int_helpers._parse_release_branch_date
@@ -128,6 +137,15 @@ class IntegrationAuditBlockedError(RuntimeError):
         ]
         details = "; ".join(item["label"] for item in self.unverified_commits)
         super().__init__(message or f"Fail-Closed integration-branch evidence audit failed: {details}")
+
+
+class TransientAuditError(IntegrationAuditBlockedError):
+    """Fail-Closed Phase 0 error raised on transient network/API/proxy outages."""
+
+    @classmethod
+    def from_cause(cls, cause: BaseException) -> "TransientAuditError":
+        detail = str(cause).strip() or type(cause).__name__
+        return cls([{"commit": {"sha": ""}, "pr_number": None, "reason": f"audit error: {detail}", "transient": True}])
 
 
 def _commit_subject(commit: Any) -> str:
@@ -398,11 +416,17 @@ def _record_audit_exception(
     record: Dict[str, Any],
     unverified: List[Dict[str, Any]],
 ) -> None:
-    if type(exc).__name__ == "UnsupportedGitVersionError":
+    if type(exc).__name__ == "UnsupportedGitVersionError" or isinstance(exc, RateLimitExceededError):
         raise exc
     record.pop("confirmed_bare_commit", None)
-    record["reason"] = f"audit error: {exc}"
+    detail = str(exc).strip()
+    exc_text = (
+        f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+    ) if (not detail or (is_transient_error(exc) and not is_transient_error(RuntimeError(detail)))) else detail
+    record["reason"] = f"audit error: {exc_text}"
     record["metadata_validation_error"] = record["reason"]
+    if is_transient_error(exc) or is_rate_limit_error(exc):
+        record["transient"] = True
     unverified.append(record)
 
 
@@ -596,6 +620,14 @@ def _audit_single_integrated_commit(
         _record_audit_exception(exc, record, unverified)
 
 
+def _valid_record_shas(records: Sequence[Mapping[str, Any]], *, skip_hard_blocked: bool = False) -> set[str]:
+    return {
+        sha for rec in records if isinstance(rec.get("commit"), Mapping)
+        and _HEX40_RE.fullmatch(sha := str(rec["commit"].get("sha") or "").strip().lower())
+        and (not skip_hard_blocked or not _int_helpers._has_hard_non_convergeable_label(rec))
+    }
+
+
 def audit_integrated_commits(
     commits: Sequence[Any],
     fetch_pr_meta: Callable[[int], Any],
@@ -630,9 +662,17 @@ def audit_integrated_commits(
     blocked_attestors: List[Dict[str, Any]] = []
     commit_order: Dict[str, int] = {}
 
-    for idx, commit in enumerate(commits):
+    def _audit_one(
+        cand: Any,
+        v_out: List[Dict[str, Any]],
+        u_out: List[Dict[str, Any]],
+        ba_out: List[Dict[str, Any]],
+        *,
+        idx: int = 0,
+        order_map: Optional[Dict[str, int]] = None,
+    ) -> None:
         _audit_single_integrated_commit(
-            commit,
+            cand,
             fetch_pr_meta,
             verify_evidence,
             repo_dir=repo_dir,
@@ -642,85 +682,54 @@ def audit_integrated_commits(
             verify_ancestor_release_base=verify_ancestor_release_base,
             main_sha=main_sha,
             list_earlier_release_bases=list_earlier_release_bases,
-            verified=verified,
-            unverified=unverified,
-            blocked_attestors=blocked_attestors,
-            commit_order=commit_order,
+            verified=v_out,
+            unverified=u_out,
+            blocked_attestors=ba_out,
+            commit_order=order_map,
             idx=idx,
         )
 
+    for idx, commit in enumerate(commits):
+        prev_u = len(unverified)
+        _audit_one(commit, verified, unverified, blocked_attestors, idx=idx, order_map=commit_order)
+        if any(is_transient_audit_record(u) for u in unverified[prev_u:]):
+            return verified, unverified
+
     verified, unverified = _int_helpers.apply_retroactive_pr_attestations(
-        verified,
-        unverified,
-        repo_dir=repo_dir,
-        commit_order=commit_order,
-        append_verified_via_fn=_append_verified_via,
-        blocked_attestors=blocked_attestors,
+        verified, unverified, repo_dir=repo_dir, commit_order=commit_order,
+        append_verified_via_fn=_append_verified_via, blocked_attestors=blocked_attestors,
     )
     tail_blocked: List[Dict[str, Any]] = []
     if (unverified or blocked_attestors) and tail_commit_shas and repo_dir:
-        verified_shas = {
-            sha for rec in verified if isinstance(rec.get("commit"), Mapping)
-            and _HEX40_RE.fullmatch(sha := str(rec["commit"].get("sha") or "").strip().lower())
-        }
-        unverified_shas = {
-            sha for rec in unverified if isinstance(rec.get("commit"), Mapping)
-            and _HEX40_RE.fullmatch(sha := str(rec["commit"].get("sha") or "").strip().lower())
-        } | {
-            sha for rec in blocked_attestors if isinstance(rec.get("commit"), Mapping)
-            and _HEX40_RE.fullmatch(sha := str(rec["commit"].get("sha") or "").strip().lower())
-            and sha not in verified_shas and not _int_helpers._has_hard_non_convergeable_label(rec)
-        }
+        verified_shas = _valid_record_shas(verified)
+        unverified_shas = _valid_record_shas(unverified) | (_valid_record_shas(blocked_attestors, skip_hard_blocked=True) - verified_shas)
         if unverified_shas:
             tail_verified: List[Dict[str, Any]] = []
             tail_unverified: List[Dict[str, Any]] = []
             for raw_tail_sha in tail_commit_shas:
                 tail_sha = str(raw_tail_sha or "").strip()
-                tail_sha_lower = tail_sha.lower()
-                if _HEX40_RE.fullmatch(tail_sha) is None or tail_sha_lower in commit_order:
+                if _HEX40_RE.fullmatch(tail_sha) is None or tail_sha.lower() in commit_order:
                     continue
                 tail_msg = _int_helpers._read_git_commit_message(repo_dir, tail_sha)
-                if not tail_msg:
+                if not tail_msg or not (parse_retroactive_attestation_commits(tail_msg) & unverified_shas):
                     continue
-                declared = parse_retroactive_attestation_commits(tail_msg)
-                if not (declared & unverified_shas):
-                    continue
-                tail_subject = tail_msg.splitlines()[0] if tail_msg else ""
-                _audit_single_integrated_commit(
-                    {"sha": tail_sha, "subject": tail_subject, "message": tail_msg},
-                    fetch_pr_meta,
-                    verify_evidence,
-                    repo_dir=repo_dir,
-                    fetch_prs_for_commit=fetch_prs_for_commit,
-                    resolve_pr_number=resolve_pr_number,
-                    integration_branch=integration_branch,
-                    verify_ancestor_release_base=verify_ancestor_release_base,
-                    main_sha=main_sha,
-                    list_earlier_release_bases=list_earlier_release_bases,
-                    verified=tail_verified,
-                    unverified=tail_unverified,
-                    blocked_attestors=tail_blocked,
-                )
+                _audit_one({"sha": tail_sha, "subject": tail_msg.splitlines()[0], "message": tail_msg}, tail_verified, tail_unverified, tail_blocked)
             if tail_verified:
-                # Tail-blocked rows are outside this batch. They are ledger-only (reported through
-                # ``tail_blocked_attestor_ledger``) and must never be promotion candidates: passing
-                # them as ``blocked_attestors`` let a later tail attestor promote a tail row into
-                # this batch's ``verified`` list, breaking the `verified + unverified <= commits`
-                # denominator. Only the batch's own blocked rows are eligible for promotion here.
                 verified, unverified = _int_helpers.apply_retroactive_pr_attestations(
-                    verified,
-                    unverified,
-                    repo_dir=repo_dir,
-                    commit_order=commit_order,
-                    append_verified_via_fn=_append_verified_via,
-                    blocked_attestors=blocked_attestors,
+                    verified, unverified, repo_dir=repo_dir, commit_order=commit_order,
+                    append_verified_via_fn=_append_verified_via, blocked_attestors=blocked_attestors,
                     extra_attestor_verified=tail_verified,
                 )
+
     def _audit_promoted_main_source(cand: Dict[str, Any]) -> List[Dict[str, Any]]:
         pv: List[Dict[str, Any]] = []
-        _audit_single_integrated_commit(cand, fetch_pr_meta, verify_evidence, repo_dir=repo_dir, fetch_prs_for_commit=fetch_prs_for_commit, resolve_pr_number=resolve_pr_number, integration_branch=integration_branch, verify_ancestor_release_base=verify_ancestor_release_base, main_sha=main_sha, list_earlier_release_bases=list_earlier_release_bases, verified=pv, unverified=[], blocked_attestors=[])
+        _audit_one(cand, pv, [], [])
         return pv
-    unverified = _int_helpers.skip_bare_commits_superseded_on_main(unverified, repo_dir=repo_dir, main_sha=main_sha, already_replayed_shas=already_replayed_shas, audit_commit_fn=_audit_promoted_main_source)
+
+    unverified = _int_helpers.skip_bare_commits_superseded_on_main(
+        unverified, repo_dir=repo_dir, main_sha=main_sha,
+        already_replayed_shas=already_replayed_shas, audit_commit_fn=_audit_promoted_main_source,
+    )
     # Only the audited batch's own blocked attestors belong in this batch's ledger. Tail-scan rows
     # describe commits outside ``commits``; counting them here would make
     # len(verified) + len(unverified) exceed the audited commit count.

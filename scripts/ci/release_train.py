@@ -321,8 +321,8 @@ def run_release_train(
                 floor_decision = evaluate_run_batch_floor(
                     gh, tmpdir, today_branch, today_branch_exists, effective_max_commits=effective_max_commits,
                     effective_min_commits=effective_min_commits, tail_drain_seconds=tail_drain_seconds,
-                    integrated_prs=integrated_prs, surviving_prs=surviving_prs, eligible=eligible,
-                    skipped=skipped, prefix_truncated=prefix_truncated, batch_state=batch_state, ejected=ejected,
+                    integrated_prs=integrated_prs, surviving_prs=surviving_prs,
+                    prefix_truncated=prefix_truncated, batch_state=batch_state, ejected=ejected,
                 )
                 if not floor_decision.allow_promotion:
                     accepted, approval_decision, approval_diagnostics, impacted_module_owners, chief_owner, release_tag, promoted = [], None, [], [], None, None, False
@@ -539,12 +539,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
     except IntegrationAuditBlockedError as exc:
         classify_retry_outcome = _load_classify_retry_outcome()
+        err_type = type(exc).__name__
         retry_class, retry_after_seconds, blocker_kind = classify_retry_outcome(
-            status="blocked", promoted=False, error_type="IntegrationAuditBlockedError", blocking_reason=str(exc),
+            status="blocked", promoted=False, error_type=err_type, blocking_reason=str(exc),
         )
         print(json.dumps({
             "mode": "execute", "repo": args.repo, "status": "blocked", "blocked": True,
-            "promoted": False, "blocking_reason": str(exc), "unverified_commits": exc.unverified_commits,
+            "promoted": False, "error_type": err_type,
+            "blocking_reason": str(exc), "unverified_commits": exc.unverified_commits,
             "retry_class": retry_class, "retry_after_seconds": retry_after_seconds, "blocker_kind": blocker_kind,
         }, ensure_ascii=False, indent=2))
         return BLOCKED_EXIT_CODE

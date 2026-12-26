@@ -265,6 +265,8 @@ def classify_retry_outcome_impl(
         return "blocked_transient", max(30, min(int(wait_seconds or 300), 3600)), "rate_limit"
     if error_type == "CIQueueTimeoutError":
         return "blocked_transient", 120, "ci_timeout"
+    if error_type == "TransientAuditError":
+        return "blocked_transient", 60, "audit_transient_error"
     if error_type == "IntegrationAuditBlockedError":
         return "blocked_permanent", 300, "audit_blocked"
     norm_status = str(status or "").strip().lower()
@@ -356,7 +358,7 @@ def compute_transient_backoff(streak: int, base_seconds: float, max_seconds: flo
 STALL_BREAKER_THRESHOLD_ENV = "AIMBA_STALL_BREAKER_THRESHOLD"
 DEFAULT_STALL_BREAKER_THRESHOLD = 2
 STALL_BREAKER_EXEMPT_BLOCKERS = frozenset({"ci_timeout", "rate_limit", "lock_contention"})
-STALL_BREAKER_BOUNDED_THRESHOLDS: dict[str, int] = {"batch_underfilled_waiting": 30}
+STALL_BREAKER_BOUNDED_THRESHOLDS: dict[str, int] = {"batch_underfilled_waiting": 30, "audit_transient_error": 10}
 
 
 def _safe_int(value: Any, default: int, lo: int, hi: int) -> int:
@@ -377,13 +379,14 @@ def resolve_stall_breaker_threshold(blocker_kind: str, *, poll_seconds: Any = 60
     poll = _safe_int(poll_seconds, 60, 1, 3600)
     cap = _safe_int(os.environ.get("AIMBA_STALL_BREAKER_BATCH_FLOOR_MAX_THRESHOLD"), 120, 10, 360)
     return min(cap, max(STALL_BREAKER_BOUNDED_THRESHOLDS[blocker_kind], math.ceil(resolve_tail_drain_seconds() / poll) + 3))
-_STALL_NOISE_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?|\bpid\s*[:=]?\s*\d+\b|\b\d{10,13}\b", re.IGNORECASE)
+_STALL_NOISE_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?|\bpid\s*[:=]?\s*\d+\b|(?:(?:\d{1,3}\.){3}\d{1,3}|\[[0-9a-fA-F:]+\]):\d+|\b\d{10,13}\b", re.IGNORECASE)
 
 
 def compute_stall_fingerprint(main_sha: str, branch_sha: str, blocker_kind: str, blocking_reason: str = "") -> str:
-    """Return 16-hex SHA-256 stall fingerprint with volatile timestamp/PID noise stripped."""
-    norm_reason = " ".join(_STALL_NOISE_RE.sub("", str(blocking_reason or "")).split()).lower()
-    raw = "|".join((str(main_sha or "").strip().lower(), str(branch_sha or "").strip().lower(), str(blocker_kind or "").strip().lower(), norm_reason))
+    """Return 16-hex SHA-256 stall fingerprint with volatile timestamp/PID/port noise stripped."""
+    kind = str(blocker_kind or "").strip().lower()
+    norm_reason = "" if kind == "audit_transient_error" else " ".join(_STALL_NOISE_RE.sub("", str(blocking_reason or "")).split()).lower()
+    raw = "|".join((str(main_sha or "").strip().lower(), str(branch_sha or "").strip().lower(), kind, norm_reason))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 

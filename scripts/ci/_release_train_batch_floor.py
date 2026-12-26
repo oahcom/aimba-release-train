@@ -15,9 +15,11 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 try:
+    from scripts.ci.gh_transient_retry import is_transient_audit_record
     from scripts.ci.release_train_common import is_positive_int
     from scripts.ci.release_train_issue_binding import extract_linked_issue_numbers
 except ImportError:  # pragma: no cover
+    from gh_transient_retry import is_transient_audit_record  # type: ignore[no-redef]
     from release_train_common import is_positive_int  # type: ignore[no-redef]
     from release_train_issue_binding import extract_linked_issue_numbers  # type: ignore[no-redef]
 
@@ -25,27 +27,14 @@ MIN_COMMITS_ENV_VAR = "AIMBA_MIN_COMMITS_PER_BATCH"
 MIN_ISSUES_ENV_VAR = "AIMBA_MIN_ISSUES_PER_BATCH"
 TAIL_DRAIN_SECONDS_ENV_VAR = "AIMBA_BATCH_TAIL_DRAIN_SECONDS"
 DEFAULT_TAIL_DRAIN_SECONDS, DEFAULT_WAIT_POLL_SECONDS = 300, 60
-DEFAULT_HOTFIX_LABEL, READY_FOR_RELEASE_LABEL = "priority:p0-hotfix", "ready-for-release"
+DEFAULT_HOTFIX_LABEL = "priority:p0-hotfix"
 BATCH_FLOOR_BLOCKER_KIND = REASON_UNDERFILLED_WAITING = "batch_underfilled_waiting"
-REASON_BATCH_FULL_30, REASON_BATCH_CAPACITY_PACKED = "batch_full_30", "batch_capacity_packed"
+REASON_BATCH_FULL_30, REASON_BATCH_FULL_50, REASON_BATCH_CAPACITY_PACKED = "batch_full_30", "batch_full_50", "batch_capacity_packed"
 REASON_FLOOR_DISABLED, REASON_EMPTY_BATCH = "floor_disabled", "empty_batch"
 REASON_PRIORITY_HOTFIX, REASON_TAIL_DRAIN = "priority_hotfix", "tail_drain"
 REASON_EXHAUSTED_WITH_BLOCKERS = "exhausted_with_blockers"
 
 _NON_EFFECTIVE_FLAGS = ("tree_equivalent_skip", "zero_diff", "empty_commit", "skipped")
-_PENDING_CHECKS_PREFIX = "pr head checks not all green:"
-_NON_READY_SKIP_PREFIXES = ("draft", "disallowed base branch:", "blocked by label:", "missing label ")
-_BLOCKED_SKIP_PREFIXES = (
-    "missing_linked_issue:", "linked_issue_not_found_or_is_pr:",
-    "invalid_issue_verifier_result", "malformed_api_response", "invalid_issue_number",
-    "schema v2 ", "invalid evidence schema_version", "evidence schema_version ", "reviewer_1 and reviewer_2 ",
-    "failed to resolve required evidence schema version", "head_sha review failed:",
-    "missing review", "missing aimba_review_evidence", "review evidence", "missing linked issue", "issue ",
-    "replay patch verification", "commit sha or merge sha is invalid", "commit object unavailable or invalid",
-    "root or merge commits are not eligible for patch replay", "reviewed or integrated commit object is unavailable",
-    "rebase tree verification failed", "rebase tree mismatch",
-    "conflict", "merge_conflict", "ejected", "blocking_label:", "invalid_head_sha", "already_promoted_patch_id",
-)
 _GITHUB_PR_URL_REPO_RE = re.compile(r"^https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/\d+(?:[/?#].*)?$", re.IGNORECASE)
 
 
@@ -366,33 +355,32 @@ def _resolve_quiet_elapsed(*, surviving_prs: Sequence[Any], latest_commit_timest
     return delta
 
 
-def _build_blocker_summary(blocked: Sequence[Any], isolated: Sequence[Any], ejected: Sequence[Any], skipped_blocked: Sequence[Any] = (), limit: int = 10) -> dict[str, Any]:
-    groups = (("blocked", blocked), ("isolated", isolated), ("ejected", ejected), ("skipped_blocked", skipped_blocked))
+def _build_blocker_summary(blocked: Sequence[Any], isolated: Sequence[Any], ejected: Sequence[Any], limit: int = 10) -> dict[str, Any]:
+    groups = (("blocked", blocked), ("isolated", isolated), ("ejected", ejected))
     return {"scan_exhausted": True, **{f"{k}_count": len(v) for k, v in groups}, **{f"{k}_sample": [_item_identifier(x) for x in v[:limit]] for k, v in groups}}
 
 
 def _check_bypass(
-    *, base_kw: dict[str, Any], has_queued: bool, open_pr_count: int | None, quiet: float | None,
+    *, base_kw: dict[str, Any], quiet: float | None,
     tail_drain_seconds: int, cap_deferred: bool, has_unscanned_commits: bool,
-    blocked: Sequence[Any], isolated: Sequence[Any], ejected: Sequence[Any], skipped_open_prs: Sequence[Any], has_new_staged: bool,
+    blocked: Sequence[Any], isolated: Sequence[Any], ejected: Sequence[Any], has_new_staged: bool,
 ) -> BatchFloorDecision | None:
     if cap_deferred:
         return BatchFloorDecision(allow_promotion=True, reason=REASON_BATCH_CAPACITY_PACKED, quiet_elapsed_seconds=quiet, **base_kw)
-    if any((has_unscanned_commits, has_queued, open_pr_count != 0)):
+    if has_unscanned_commits:
         return None
     drained, has_blockers = (quiet is not None and quiet >= tail_drain_seconds), any((blocked, isolated, ejected))
-    if any((has_blockers and not has_new_staged, drained and any((has_blockers, skipped_open_prs)))):
+    if has_blockers and (not has_new_staged or drained):
         return BatchFloorDecision(
             allow_promotion=True, reason=REASON_EXHAUSTED_WITH_BLOCKERS, quiet_elapsed_seconds=quiet,
-            blocker_summary=_build_blocker_summary(blocked, isolated, ejected, skipped_open_prs), **base_kw,
+            blocker_summary=_build_blocker_summary(blocked, isolated, ejected), **base_kw,
         )
     return BatchFloorDecision(allow_promotion=True, reason=REASON_TAIL_DRAIN, quiet_elapsed_seconds=quiet, **base_kw) if drained else None
 
 
 def evaluate_batch_floor(
     *, effective_max_commits: int, effective_min_commits: int, integrated_prs: Sequence[Any] = (), surviving_prs: Sequence[Any] = (),
-    remaining_eligible_prs: Sequence[Any] = (), skipped_open_prs: Sequence[Any] = (), pending_check_prs: Sequence[Any] = (),
-    open_pr_count_on_today_branch: int | None = None, latest_commit_timestamp: float | int | str | None = None,
+    latest_commit_timestamp: float | int | str | None = None,
     latest_surviving_timestamp: float | int | str | None = None, now_epoch: float | None = None,
     tail_drain_seconds: int = DEFAULT_TAIL_DRAIN_SECONDS, cap_deferred: bool = False, has_unscanned_commits: bool = False,
     blocked_commits: Sequence[Any] = (), isolated_commits: Sequence[Any] = (), ejected_commits: Sequence[Any] = (),
@@ -404,50 +392,29 @@ def evaluate_batch_floor(
     for cond, reason in (
         (effective_min_commits <= 1, REASON_FLOOR_DISABLED),
         (net == 0, REASON_EMPTY_BATCH),
-        (net_issues >= effective_min_commits, REASON_BATCH_FULL_30 if effective_min_commits == 30 else f"batch_full_{effective_min_commits}"),
+        (net_issues >= effective_min_commits, f"batch_full_{effective_min_commits}"),
         (any(hotfix in _extract_labels(x) for x in (*integrated_prs, *surviving_prs)), REASON_PRIORITY_HOTFIX),
     ):
         if cond:
             return BatchFloorDecision(allow_promotion=True, reason=reason, **base_kw)
     quiet = _resolve_quiet_elapsed(surviving_prs=surviving_prs, latest_commit_timestamp=latest_commit_timestamp, latest_surviving_timestamp=latest_surviving_timestamp, now_epoch=now_epoch)
-    has_queued = any((remaining_eligible_prs, pending_check_prs, any(READY_FOR_RELEASE_LABEL in _extract_labels(pr) for pr in skipped_open_prs)))
-    if (bypass := _check_bypass(base_kw=base_kw, has_queued=has_queued, open_pr_count=open_pr_count_on_today_branch, quiet=quiet, tail_drain_seconds=tail_drain_seconds, cap_deferred=cap_deferred, has_unscanned_commits=has_unscanned_commits, blocked=blocked_commits, isolated=isolated_commits, ejected=ejected_commits, skipped_open_prs=skipped_open_prs, has_new_staged=bool(surviving_prs))) is not None:
+    if (bypass := _check_bypass(base_kw=base_kw, quiet=quiet, tail_drain_seconds=tail_drain_seconds, cap_deferred=cap_deferred, has_unscanned_commits=has_unscanned_commits, blocked=blocked_commits, isolated=isolated_commits, ejected=ejected_commits, has_new_staged=bool(surviving_prs))) is not None:
         return bypass
-    retry = max(1, min(default_wait_poll_seconds, math.ceil(tail_drain_seconds - quiet))) if (not has_queued and quiet is not None and quiet < tail_drain_seconds) else default_wait_poll_seconds
+    retry = max(1, min(default_wait_poll_seconds, math.ceil(tail_drain_seconds - quiet))) if (quiet is not None and quiet < tail_drain_seconds) else default_wait_poll_seconds
     return BatchFloorDecision(allow_promotion=False, reason=REASON_UNDERFILLED_WAITING, retry_after_seconds=retry, blocker_kind=BATCH_FLOOR_BLOCKER_KIND, quiet_elapsed_seconds=quiet, **base_kw)
-
-
-def _classify_skipped_prs(skipped: Sequence[Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    pending_ready, skipped_blocked = [], []
-    for n, r in skipped:
-        text, low = (s := str(r).strip()), s.lower()
-        if low.startswith(_NON_READY_SKIP_PREFIXES):
-            continue
-        if low.startswith(_PENDING_CHECKS_PREFIX):
-            pending_ready.append({"number": n, "reason": text, "labels": [READY_FOR_RELEASE_LABEL]})
-        elif low.startswith(_BLOCKED_SKIP_PREFIXES):
-            skipped_blocked.append({"number": n, "reason": text})
-        else:
-            print(f"[release-train] event=batch_floor_unknown_skip_reason pr={n} reason={text!r}", file=sys.stderr, flush=True)
-            pending_ready.append({"number": n, "reason": text})
-    return pending_ready, skipped_blocked
 
 
 def evaluate_run_batch_floor(
     gh: Any, tmpdir: str, today_branch: str, today_branch_exists: bool, *,
     effective_max_commits: int, effective_min_commits: int, tail_drain_seconds: int,
-    integrated_prs: Sequence[Any], surviving_prs: Sequence[Any], eligible: Sequence[Any],
-    skipped: Sequence[Any], prefix_truncated: bool, batch_state: Mapping[str, Any], ejected: Sequence[Any],
+    integrated_prs: Sequence[Any], surviving_prs: Sequence[Any],
+    prefix_truncated: bool, batch_state: Mapping[str, Any], ejected: Sequence[Any],
 ) -> BatchFloorDecision:
     net_issues = count_net_effective_issues(integrated_prs, surviving_prs)
     need_ts = today_branch_exists and effective_min_commits > 1 and 0 < net_issues < effective_min_commits
     latest_ts = _git_commit_epoch(gh, tmpdir, f"refs/remotes/origin/{today_branch}", event_name="batch_floor_git_log", label=f"branch={today_branch}") if need_ts else None
-    seen = {_item_identifier(p) for p in (*integrated_prs, *surviving_prs, *ejected)}
-    rem_elig = [p for p in eligible if _item_identifier(p) not in seen]
-    pending_ready, skipped_blocked = _classify_skipped_prs(skipped)
     dec = evaluate_batch_floor(
         effective_max_commits=effective_max_commits, effective_min_commits=effective_min_commits, integrated_prs=integrated_prs, surviving_prs=surviving_prs,
-        remaining_eligible_prs=rem_elig, skipped_open_prs=skipped_blocked, pending_check_prs=pending_ready, open_pr_count_on_today_branch=len(rem_elig) + len(pending_ready),
         latest_commit_timestamp=latest_ts, latest_surviving_timestamp=_latest_timestamp(surviving_prs, gh, tmpdir) if need_ts else None, tail_drain_seconds=tail_drain_seconds,
         cap_deferred=bool(batch_state.get("cap_deferred_commits")), has_unscanned_commits=bool(prefix_truncated or batch_state.get("prefix_truncated")),
         blocked_commits=(*(batch_state.get("deferred_issue_bundle_commits") or ()), *(batch_state.get("deferred_attested_commits") or ())),
@@ -651,9 +618,18 @@ def eval_isolation_scan_start(
     only_excluded = bool(unverified) and all(isinstance(u, dict) and (u.get("structural_skip") or u.get("blocked_attestor")) for u in unverified)
     do_scan = (
         partial_batch and effective_max > 0 and verified_quota < effective_max and len(verified) < hard_cap
+        and not any(is_transient_audit_record(u) for u in unverified)
         and (not unverified or isolate_unverified or only_excluded or skipped_in_audit)
     )
     return verified_quota, hard_cap, do_scan
+
+
+def should_stop_isolation_scan(unverified: Sequence[Any], *, isolate_unverified: bool) -> bool:
+    if any(is_transient_audit_record(u) for u in unverified):
+        return True
+    return not isolate_unverified and not all(
+        isinstance(u, dict) and (u.get("structural_skip") or u.get("blocked_attestor")) for u in unverified
+    )
 
 
 def pack_stream_atomic_units(

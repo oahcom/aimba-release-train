@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from datetime import datetime as _datetime, timezone as _timezone
 from email.utils import parsedate_to_datetime as _parsedate_to_datetime
-import inspect as _inspect, json, math, os as _os, random, re, shutil, subprocess, sys, tempfile as _tempfile, time
+import contextlib, inspect as _inspect, json, math, os as _os, random, re, shutil, subprocess, sys, tempfile as _tempfile, threading, time
 from pathlib import Path as _Path
-from typing import Any, Callable, Dict, Sequence, TypeVar
+from typing import Any, Callable, Dict, Mapping, Sequence, TypeVar
 
 _gh_mod = sys.modules.setdefault("gh_transient_retry", sys.modules[__name__])
 try:
@@ -31,12 +31,15 @@ _CLONE_FLAGS_WITH_VALUE = frozenset({
     "--jobs", "-j", "--reference", "--reference-if-able", "--separate-git-dir", "--template", "-u", "--upload-pack",
 })
 _TRANSIENT_PATTERNS = tuple(re.compile(p, re.IGNORECASE) for p in (
-    r"\bhttp\s*(?:502|503|504)\b", r"\b502\s+bad\s+gateway\b", r"\b503\s+service\s+unavailable\b",
-    r"\b504\s+gateway\s+timeout\b", r"(?:^|[\s:\"'`])(?:unexpected\s+)?eof(?:\s|$|[\"',.])",
-    r"\b(?:connection\s+reset(?:\s+by\s+peer)?|connection\s+refused|broken\s+pipe)\b",
+    r"\bhttp\s*(?:500|502|503|504|520|522|524)\b", r"\b500\s+internal\s+server\s+error\b",
+    r"\b502\s+bad\s+gateway\b", r"\b503\s+service\s+unavailable\b",
+    r"\b504\s+gateway\s+timeout\b", r"(?:^|[\s:\"'`])(?:unexpected\s+)?eof(?:\s|$|[\"',.;)])",
+    r"\b(?:connection\s+(?:reset(?:\s+by\s+peer)?|refused|gone)|broken\s+pipe)\b",
     r"\b(?:i/o\s+timeout|request\s+timeout|client\.timeout\s+exceeded|context\s+deadline\s+exceeded|timed\s+out)\b",
     r"\b(?:stream\s+error|http2:\s*client\s+connection\s+lost|(?:server\s+sent\s+)?goaway)\b",
     r"\b(?:gnutls|tls\s+handshake\s+timeout|tls\s+connection\b|remote\s+error:\s*tls:|bad\s+record\s+mac|could\s+not\s+resolve\s+host)\b",
+    r"\b(?:no\s+such\s+host|temporary\s+failure\s+in\s+name\s+resolution|proxyconnect\s+tcp|network\s+is\s+unreachable|no\s+route\s+to\s+host)\b",
+    r"\b(?:remotedisconnected|connectionabortederror|connectionrefusederror|connectionreseterror|connectionerror|proxyerror|timeouterror|timeoutexpired|brokenpipeerror)\b",
     r"\bunexpected\s+end\s+of\s+(?:json\s+input|stream)\b",
 ))
 _RATE_LIMIT_PATTERNS = tuple(re.compile(p, re.IGNORECASE) for p in (
@@ -52,11 +55,11 @@ _REMAINING_RE = re.compile(r"\bx-ratelimit-remaining\s*[:=]\s*([^\s,;]+)", re.IG
 _NON_TRANSIENT_CERT_ERROR = re.compile(r"\b(?:x509|certificate|verification\s+failed|verify\s+failed|untrusted|self[- ]signed|unknown\s+authority)\b", re.IGNORECASE)
 _NON_TRANSIENT_AUTH_OR_VALIDATION = re.compile(
     r"\b(?:http\s*(?:400|401|404|422)|401\s+unauthorized|422\s+unprocessable"
-    r"|returned\s+error:\s*403|permission\s+to|non-fast-forward|stale\s+info|protected\s+branch)\b", re.IGNORECASE,
+    r"|permission\s+to|non-fast-forward|stale\s+info|protected\s+branch)\b", re.IGNORECASE,
 )
 _NON_404_HTTP_STATUS = re.compile(r"\bhttp\s*(?!404\b)[45]\d{2}\b", re.IGNORECASE)
 _NOT_FOUND_PATTERNS = tuple(re.compile(p, re.IGNORECASE) for p in (r"\bhttp\s*404\b", r"\b404\s+not\s+found\b", r"\bnot\s+found\b"))
-_HTTP_403_RE = re.compile(r"\bhttp\s*403\b", re.IGNORECASE)
+_HTTP_403_RE = re.compile(r"\b(?:http\s*403|returned\s+error:\s*403)\b", re.IGNORECASE)
 _HEX40_RE, _REPO_RE = re.compile(r"^[0-9a-fA-F]{40}$"), re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _COMMIT_PR_CACHE: Dict[tuple[str, str], int | None] = {}
 _COMMIT_PR_CACHE_STATS: Dict[str, int] = {"hits": 0, "misses": 0}
@@ -78,21 +81,18 @@ def _env_float(name: str, default: float) -> float:
         return v if math.isfinite(v) and v >= 0.0 else default
     except ValueError:
         return default
-
 def _env_int(name: str, default: int) -> int:
     try:
         v = int(_os.environ.get(name, "").strip())
         return v if v >= 0 else default
     except ValueError:
         return default
-
 def _finite_non_negative(val: Any, default: float) -> float:
     try:
         v = -1.0 if isinstance(val, bool) else float(val)
     except (TypeError, ValueError, OverflowError):
         return default
     return v if math.isfinite(v) and v >= 0.0 else default
-
 def _parse_uint20(raw: str) -> int | None:
     return int(raw) if raw.isascii() and raw.isdigit() and len(raw) <= 20 else None
 
@@ -144,29 +144,75 @@ def _format_reset_utc(ep: int | None) -> str:
 
 def _default_log(msg: str) -> None:
     print(msg, file=sys.stderr)
-
 def clear_commit_pr_cache() -> None:
     _COMMIT_PR_CACHE.clear()
     _COMMIT_PR_CACHE_STATS["hits"] = _COMMIT_PR_CACHE_STATS["misses"] = 0
-
 def get_commit_pr_cache_stats() -> Dict[str, int]:
     return {"hits": _COMMIT_PR_CACHE_STATS["hits"], "misses": _COMMIT_PR_CACHE_STATS["misses"], "size": len(_COMMIT_PR_CACHE)}
-
 def is_rate_limit_error(exc: BaseException) -> bool:
     if isinstance(exc, RateLimitExceededError):
         return True
     msg = str(exc)
     return not (_NON_TRANSIENT_CERT_ERROR.search(msg) or _NON_TRANSIENT_AUTH_OR_VALIDATION.search(msg)) and any(p.search(msg) for p in _RATE_LIMIT_PATTERNS)
 
+_TRANSIENT_EXCEPTION_TYPES = (TimeoutError, subprocess.TimeoutExpired, ConnectionError)
+_PHASE0_ABORT_TLS = threading.local()
+def _is_permanent_http_or_cert_error(text: str) -> bool:
+    return bool(_NON_TRANSIENT_CERT_ERROR.search(text) or _NON_TRANSIENT_AUTH_OR_VALIDATION.search(text) or _HTTP_403_RE.search(text))
 def is_transient_error(exc: BaseException) -> bool:
-    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+    if isinstance(exc, _TRANSIENT_EXCEPTION_TYPES):
         return True
     if is_rate_limit_error(exc):
         return False
     msg = str(exc)
-    if _NON_TRANSIENT_CERT_ERROR.search(msg) or _NON_TRANSIENT_AUTH_OR_VALIDATION.search(msg) or _HTTP_403_RE.search(msg):
+    if _is_permanent_http_or_cert_error(msg):
         return False
     return any(p.search(msg) for p in _TRANSIENT_PATTERNS)
+
+class _TransientPhase0Abort(BaseException):
+    """Internal BaseException escaping nested except-Exception blocks during Phase 0 audit."""
+    def __init__(self, cause: BaseException) -> None:
+        self.cause = cause
+def _is_phase0_abort_active() -> bool:
+    return getattr(_PHASE0_ABORT_TLS, "depth", 0) > 0 and not getattr(_PHASE0_ABORT_TLS, "paused", 0)
+def _raise_or_escape_transient(exc: BaseException) -> Any:
+    if _is_phase0_abort_active() and (isinstance(exc, RateLimitExceededError) or is_rate_limit_error(exc) or is_transient_error(exc)):
+        raise _TransientPhase0Abort(exc) from exc
+    raise exc
+
+@contextlib.contextmanager
+def fail_closed_on_transient_errors(translate_fn: Callable[[BaseException], BaseException] | None = None):
+    """Abort Phase 0 O(1) on exhausted transient/rate-limit transport errors."""
+    _PHASE0_ABORT_TLS.depth = getattr(_PHASE0_ABORT_TLS, "depth", 0) + 1
+    try:
+        yield
+    except _TransientPhase0Abort as abort:
+        cause = abort.cause
+        if isinstance(cause, RateLimitExceededError):
+            raise cause from None
+        raise (translate_fn(cause) if translate_fn is not None else cause) from cause
+    finally:
+        _PHASE0_ABORT_TLS.depth = max(0, getattr(_PHASE0_ABORT_TLS, "depth", 1) - 1)
+
+@contextlib.contextmanager
+def pause_transient_fail_closed():
+    """Temporarily suspend Phase 0 abort for best-effort diagnostics or REST fallbacks."""
+    _PHASE0_ABORT_TLS.paused = getattr(_PHASE0_ABORT_TLS, "paused", 0) + 1
+    try:
+        yield
+    finally:
+        _PHASE0_ABORT_TLS.paused = max(0, getattr(_PHASE0_ABORT_TLS, "paused", 1) - 1)
+
+def is_transient_audit_record(item: Any) -> bool:
+    if not isinstance(item, Mapping) or item.get("structural_skip") or item.get("blocked_attestor"):
+        return False
+    mve, reason = str(item.get("metadata_validation_error") or "").strip(), str(item.get("reason") or "").strip()
+    texts = tuple(t for t in (mve, reason if reason.lower().startswith("audit error:") else "") if t)
+    if not texts:
+        return False
+    if item.get("transient") is True:
+        return not any(_is_permanent_http_or_cert_error(t) and not is_rate_limit_error(RuntimeError(t)) for t in texts)
+    return any(is_rate_limit_error(RuntimeError(t)) or is_transient_error(RuntimeError(t)) for t in texts)
 
 def is_not_found_error(message: str) -> bool:
     text = (message or "").strip()
@@ -239,11 +285,13 @@ def _extract_reset_from_payload(payload: Any, preferred: str, clock_fn: Callable
 def _raise_rl(msg: str, info: Dict[str, Any], ws: float | None, mw: float, exc: BaseException, emit: Callable[[str], None] | None = None, sec: bool | None = None, rst: Any = ...) -> None:
     if emit is not None:
         emit(f"[rate-limit] {msg} (decision=fail_fast)")
-    raise RateLimitExceededError(
+    err = RateLimitExceededError(
         msg, resource=info["resource"], remaining=info["remaining"],
         reset_epoch=info["reset_epoch"] if rst is ... else rst, wait_seconds=ws, max_wait_seconds=mw,
         is_secondary=info["is_secondary"] if sec is None else sec,
-    ) from exc
+    )
+    err.__cause__ = exc
+    _raise_or_escape_transient(err)
 
 def check_github_rate_limit_budget(
     run_fn: Callable[[Sequence[str]], str], *, min_core_remaining: int | None = None,
@@ -321,7 +369,7 @@ def run_with_transient_retry(
         except Exception as exc:
             if is_rate_limit_error(exc):
                 if isinstance(exc, RateLimitExceededError):
-                    raise exc
+                    _raise_or_escape_transient(exc)
                 info = parse_rate_limit_info(exc, clock_fn=clock_fn, reset_buffer_seconds=reset_buf)
                 if info["wait_seconds"] is None and info["is_primary"] and rate_limit_query_fn is not None:
                     try:
@@ -343,7 +391,7 @@ def run_with_transient_retry(
                 if info["is_primary"]:
                     _raise_rl(f"GitHub API primary rate limit exhausted ({res}, remaining={rem}, reset=unknown); failing fast instead of blind short retry: {exc}", info, None, max_rl, exc, emit, False, None)
                 if attempt + 1 >= attempts:
-                    raise exc
+                    _raise_or_escape_transient(exc)
                 delay = _compute_backoff_delay(sec_bo, attempt, jitter_r, rand_fn, cap_seconds=max(max_rl + 1.0, DEFAULT_MAX_TRANSIENT_BACKOFF_SECONDS))
                 if total_rl_wait + delay > max_rl:
                     _raise_rl(f"GitHub API secondary rate limit backoff {delay:.1f}s (cumulative={total_rl_wait + delay:.1f}s) > max_wait={max_rl:.1f}s: {exc}", info, total_rl_wait + delay, max_rl, exc, sec=True)
@@ -352,7 +400,7 @@ def run_with_transient_retry(
                 sleep_fn(delay)
                 continue
             if not is_transient_error(exc) or attempt + 1 >= attempts:
-                raise
+                _raise_or_escape_transient(exc)
             sleep_fn(_compute_backoff_delay(backoff, attempt, jitter_r, rand_fn, cap_seconds=DEFAULT_MAX_TRANSIENT_BACKOFF_SECONDS))
     raise AssertionError("unreachable retry loop")
 
@@ -419,14 +467,17 @@ def enrich_pr_via_rest(repo: str, pr_number: int, run_fn: Callable[[Sequence[str
 
 def enrich_pr_with_rest_fallback(graphql_fn: Callable[[], str], rest_fallback_fn: Callable[[], Dict[str, Any]]) -> Any:
     try:
-        return json.loads(graphql_fn())
+        with pause_transient_fail_closed():
+            return json.loads(graphql_fn())
     except Exception as original_exc:
         if is_rate_limit_error(original_exc) or not is_transient_error(original_exc):
-            raise
+            _raise_or_escape_transient(original_exc)
         try:
             return rest_fallback_fn()
-        except Exception:
-            raise original_exc
+        except Exception as rest_exc:
+            if isinstance(rest_exc, RuntimeError) and _is_permanent_http_or_cert_error(str(rest_exc)) and not is_rate_limit_error(rest_exc):
+                raise
+            _raise_or_escape_transient(original_exc)
 
 def resolve_pr_number_by_commit_sha(
     repo: str, commit_sha: str, run_fn: Callable[[Sequence[str]], str], *, attempts: int = 3,

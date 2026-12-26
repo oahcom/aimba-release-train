@@ -202,7 +202,6 @@ class TestIssue477PlanZRegressions(unittest.TestCase):
                 effective_max_commits=30,
                 effective_min_commits=30,
                 integrated_prs=replayed,
-                open_pr_count_on_today_branch=0,
                 has_unscanned_commits=bool(batch_state.get("prefix_truncated")),
                 ejected_commits=replay_ej,
             )

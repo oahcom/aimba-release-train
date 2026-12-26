@@ -953,6 +953,10 @@ def _eject_isolated_unverified_prs(gh: Any, isolated_unverified: Sequence[Dict[s
     for uitem in isolated_unverified:
         if _is_deferred_unverified(uitem):
             continue
+        from gh_transient_retry import is_transient_audit_record
+        if is_transient_audit_record(uitem) or uitem.get("metadata_validation_error"):
+            print(f"WARNING: skipping permanent ejection label for PR #{uitem.get('pr_number')} ({uitem.get('reason') or uitem.get('metadata_validation_error')})", file=sys.stderr)
+            continue
         pr_num = uitem.get("pr_number")
         if pr_num is None:
             continue

@@ -502,11 +502,15 @@ def isolate_unverified_with_atomic_bundles(
                 f"(PR #{pr_num if pr_num else 'unknown'}): {reason}",
                 file=sys.stderr,
             )
-            ejected.append({
+            entry: Dict[str, Any] = {
                 "number": pr_num if pr_num is not None else 0,
                 "commit": str(raw_csha or ""),
                 "reason": f"evidence: {reason}",
-            })
+                **{k: True for k in ("deferred", "transient") if uitem.get(k) is True},
+            }
+            if mve := uitem.get("metadata_validation_error"):
+                entry["metadata_validation_error"] = mve
+            ejected.append(entry)
     return kept_verified, isolated
 
 

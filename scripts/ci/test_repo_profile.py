@@ -61,7 +61,7 @@ def test_load_checked_in_profiles_and_selectors() -> None:
     amba = get_repo_profile("oahcom/AiMemoryBrainArchitecture")
     assert amba.enabled and amba.merge_strategy.mode == "daily_batch_ff"
     assert amba.merge_strategy.target_branch_pattern == r"^release/\d{4}-\d{2}-\d{2}$"
-    assert amba.merge_strategy.max_commits_per_batch == 30
+    assert amba.merge_strategy.max_commits_per_batch == 50
     assert amba.review_gate.provider == "owner_gate_and_review_evidence"
     assert amba.branch_protection.reconcile_daily_release_branches is True
     assert amba.post_merge_deploy.deploy_service is None
