@@ -62,6 +62,8 @@
   - `_owner_gate_receipt_reuse.py` 以只读方式扫描 Gemini 回执表与 ChatGPT `chatgpt_jobs` 双库（`find_reusable_owner_approval_in_receipts`、`find_per_pr_owner_scope_approval_in_receipts`），在默认 `DEFAULT_DOMAIN_SCOPE_MAX_AGE_SECONDS`（`86400.0` 秒）窗口内复用同提示词或同域指纹的有效批准；若存在未解除的较新拒绝记录则自动阻断复用。
 - **自动 Squash 合入、打回与防重复派发**：
   - 审核通过后由 `_release_train_auto_merge.maybe_auto_squash_merge` / `apply_auto_squash_merge_for_action`（受 `AIMBA_OWNER_GATE_AUTO_SQUASH_MERGE` 控制，默认开启）实时复核 PR 状态与评论证据，使用 `--squash --match-head-commit <head_sha>` 锁定头部并完整保留 `%B` 提交说明合入当日 `release/YYYY-MM-DD`。
+  - **长周期 `owner-gate-bg` 保活反饥饿（Issue #487）**：当主周期 `release_train.py` 进入长耗时扫描/终审/二分阶段时，`_release_train_turbo_lifecycle.run_owner_gate_bg_loop` 在后台线程按 `AIMBA_OWNER_GATE_BG_INTERVAL_SECONDS`（默认 `90.0s`，通过无锁非阻塞 `os.pipe()` 自管道 + `selectors` 立即响应停止/交接信号，并支持 `cycle_gen` 跨周期原子接力）周期性执行单飞不重入的 `owner_gate` 巡检（受 `AIMBA_OWNER_GATE_BG_LOOP_ENABLED` 与 `AIMBA_OWNER_GATE_BG_MAX_RUNS_PER_CYCLE` 控制），每拍输出 `[turbo] event=owner_gate_bg_tick` 结构化日志，避免已就绪 PR 在长周期内被饿死；当 `main_sync` 处于非冲突 CI 等待态（`main_sync_wait_mode=waiting`）时允许只读巡检（`auto_squash_merge=False`），真冲突时仍保持 Fail-Closed 不合入。
+  - **陈旧失败 `pr-gate.yml` 幂等自动重跑（Issue #487）**：当 Owner 回执或经 `verify_review_evidence` 校验通过的 2/2 Review Evidence 评论（无可用 `session_verifier` 时 Fail-Closed 拒绝推进锚点）晚于失败的 `pr-gate.yml` 运行时间（`evidence_anchor_ts = max(receipt.created_at, latest_valid_review_evidence_created_at)`）时，`_release_train_auto_merge_helpers.run_stale_pr_gate_rerun` 会幂等触发 `gh run rerun <run_id> --failed` 并在 `pr_owner_gate_attempts.json` 中按 `(repo, pr_number, head_sha, workflow_run_id)` 持久化计数与 UTC 锚点时间戳，同时按 `updated_at` 有界裁剪（保留近 30 天、上限 500 条；受 `AIMBA_OWNER_GATE_STALE_RERUN_ENABLED` 与 `AIMBA_OWNER_GATE_STALE_RERUN_MAX_PER_HEAD` 控制；瞬态 API 错误不消耗配额，伪造评论不推进锚点）。
   - 打回时由 `owner_rejection.py`（`parse_rejection_scope`、`isolate_and_replay_remaining_prs`、`notify_rejected_integrated_prs`，默认 `DEFAULT_MAX_OWNER_REJECT_ROUNDS = 3`）解析被拒 PR 范围、隔离并重放剩余提交、向原 PR 写可追溯退回评论。
   - `owner_gate_state.py` 通过 `pr_owner_gate_attempts.json` 与文件锁（`try_reserve_attempt_with_lock`、`mark_attempt_outcome_with_lock`、`release_reserved_attempt_on_transient_error_with_lock`）实现按 `(PR, head_sha)` 尝试去重与并发限流（`AIMBA_OWNER_GATE_MAX_CONCURRENT_PRS`、`AIMBA_OWNER_GATE_MAX_IN_FLIGHT_DISPATCHES`、`AIMBA_OWNER_GATE_STALE_ATTEMPT_TTL_SECONDS`），防止同一提交重复派发；瞬态失败会释放占位，支持人工评论或重试标签重新触发。
 
@@ -69,8 +71,11 @@
 - **核心模块**：`scripts/ci/release_train_main_sync.py`、`scripts/ci/release_train_turbo.py`、`scripts/ci/_release_train_turbo_lifecycle.py`、`scripts/ci/_release_train_turbo_helpers.py`、`scripts/ci/_release_train_integration_sync.py`、`scripts/ci/release_train_locking.py`、`scripts/ci/release_train_github.py`。
 - **`main` 反向同步（`main_sync`）**：
   - `release_train_main_sync.sync_main_to_active_release` 检测 `main` 是否有尚未回流到当日 `release/YYYY-MM-DD` 的提交，通过 `sync/main-to-release-YYYY-MM-DD` 分支与 `sync-main-to-release` 标签创建或复用可信反向同步 PR（`is_trusted_sync_pr_for_main` 校验提交作者可信性）。遇到合并冲突时可调用 `default_ai_conflict_resolver` 生成受路径白名单校验的解冲突提交；冲突无法自动消解则上报 `blocker_kind=main_sync_blocked`。
+  - **零改动回流 PR 合规件自动补齐与 Phase 0 严格白名单跳过（Issue #485）**：当仓库 Profile（如 `scripts/ci/config/repo-profiles/oahcom__AiMemoryBrainArchitecture.json`）启用 `sync_pr_compliance` 且未关闭 `AIMBA_SYNC_PR_COMPLIANCE` 时，列车创建回流 PR 自动附加合规标签（如 `no-issue-required`）与通用必备正文行（`Related issue(s): NONE`，且禁止裸 `#NNN` 引用）；遇到 0-diff 同步提交时，从 `scripts/ci/config/templates/`（带 `os.lstat` / `resolve().relative_to()` 路径与符号链接防逃逸校验）自动渲染 3 份纯 LF 三语同步审计文档合入单父回流提交，并仅在存在合规审计文件时追加双语清单正文（`BILINGUAL-MANIFEST: COMPLETE`、`- Semantic parity reviewed by: aimba-release-train`、`- Pairs covered: ...`；非零热修回流 PR 不输出双语清单块）。对已开放回流 PR 先判全绿合入，仅对未全绿且缺合规件或为 0-diff 的 PR 在 `AIMBA_SYNC_PR_COMPLIANCE_MAX_REPAIR_ATTEMPTS` 上限内幂等补齐（`main_sync` 日志透出 `detail=compliance_applied` / `compliance_metadata_repaired` / `compliance_commit_repaired` / `compliance_repair_cap_reached`，且 `needs_commit` 在 `git push` 成功后才扣减自愈额度）。回流 PR 合入 `release/*` 后，`scripts/ci/release_train_integration.py` 与 `scripts/ci/release_train_selection.py` 在 Phase 0 仅对“已启用 `sync_pr_compliance` + 单父 + 唯一合法 `Synced-Main-SHA`（`main_sha` 祖先）+ GitHub REST 作者/提交者可信 + 全部变更路径严格命中白名单审计模式”的提交标记 `trusted_main_sync_commit:structural_skip`，夹带任意额外文件立即 Fail-Closed 走正常验签。
 - **跨 CST 零点自动改基（`rollover_retarget`）**：
-  - `_release_train_turbo_lifecycle.current_cst_date` 按中国标准时间（CST）确定当日分支；跨零点切换新一天 `release/YYYY-MM-DD` 后，`_release_train_integration_sync.retarget_rollover_open_prs` 自动扫描旧日期 `release/*` 分支（`_discover_older_release_bases`）上尚未合入的开放 PR，将其 `base` 安全改基到新一天分支，并输出结构化 `rollover_retarget`（或拒改时的 `rollover_retarget_refused`）审计日志。
+  - `_release_train_turbo_lifecycle.current_cst_date` 按中国标准时间（CST）确定当日分支；跨零点切换新一天 `release/YYYY-MM-DD` 后，即使 `main_sync` 处于回流 PR 等待态（`main_sync_wait_mode=waiting`），`_release_train_turbo_helpers.run_pre_cycle_governance_hooks` 仍会触发 `_release_train_integration_sync.retarget_rollover_open_prs`（仅在 `main_sync` 永久阻断时跳过，且不提前放行 `owner_gate`）。
+  - 扫描逻辑通过 `discover_older_release_bases_with_prs`（基于 `list_open_prs_for_diagnostics`）**按需筛选真正存在开放 PR 的旧日期 `release/*` 分支**，不再全量扫描无开放 PR 的历史分支；若无在途 PR 则快速返回 `status=no_open_prs checked_bases=0`。仅当旧分支相对今日分支满足 `ahead_by == 0` 且 `compare_status in {"identical", "behind"}` 时执行改基；否则 Fail-Closed 拒改并打印含 `open_pr_numbers` 的 `rollover_retarget_refused` 告警事件。
+  - 受 `AIMBA_ROLLOVER_RETARGET_ENABLED`（默认 `1`，设为 `0` 跳过并记录 `status=disabled_by_env`）、`AIMBA_ROLLOVER_RETARGET_MAX_PRS`（默认 `20`，合法范围 `[1, 100]`，超限留待下轮并记录 `truncated_count`）与 `AIMBA_ROLLOVER_RETARGET_COMMENT_ENABLED`（默认 `1`）控制；启用评论时会在改基成功的 PR 上写入带幂等标记 `<!-- aimba-rollover-retarget: old_base=<old> new_base=<new> -->` 的审计评论（评论失败仅告警记录 `comment_failed`，不影响改基成功状态），改基后原有 `head_sha`、Owner Gate 回执与 `AIMBA_REVIEW_EVIDENCE` 均保持有效、无需重审。
 - **发布分支保护对齐与 `main` 锁保护看门狗**：
   - `_release_train_turbo_helpers.run_pre_cycle_governance_hooks` 在每轮周期前根据 Profile 的 `reconcile_daily_release_branches` 自动对齐当日 `release/*` 分支保护规则并打印 `release_protection_reconciled` 事件。
   - `release_train.ensure_branch_locks` → `release_train_locking._ensure_branch_locks_impl` 联合 `release_train_github.GitHubCLI.get_branch_protection` 检查 `repo-profiles/*.json` 中的 `watchdog_enabled` 与 `lock_main`：若 `watchdog_enabled` 为 `false` 则 Fail-Closed 拒绝执行；启用时自动确保 `main` 处于锁定与受保护状态，并受 `recover_phase2_checkpoint` 约束，避免在合法 Phase 2 事务窗口内误锁。
@@ -127,17 +132,35 @@
 所有命令均在仓库根目录（或快照目录）下执行，参数均经 `--help` 实测核验：
 
 1. **`scripts/ci/publish_review_evidence.py` — 发布标准 11 字段双审证据**
-   - **适用时机**：完成独立双审（`Builder != R1 != R2`）后，向 PR 写入机器可验签的 `AIMBA_REVIEW_EVIDENCE` 评论（禁止手拼）。
-   - **核心参数**：`--repo`、`--pr`、`--worker-session`、`--reviewer-1`、`--reviewer-2`（必填）；可选 `--head-sha`、`--review-provider`、`--reviewer-1-provider`、`--reviewer-2-provider`、`--session-db`、`--supersedes-commit`、`--combine-with-commit`、`--integration-commit-sha`、`--dry-run`、`--json`。
-   - **常用示例（先本地 `--dry-run` 校验，再去掉 `--dry-run` 正式发布）**：
+   - **适用时机**：发审前做零副作用预检（`prompt-check`），以及独立双审（`Builder != R1 != R2`）完成后自动落库/验签回执、转义 `-->` 渲染 Schema V2 证据并可选发布（`submit`，默认 dry-run，显式 `--apply` 才写远端/SQLite，禁止手拼评论）；同时完全向后兼容旧版无子命令调用方式。
+   - **核心子命令与参数**：
+     - `prompt-check`：`--repo`、`--pr`（必填）；可选 `--head-sha`、`--pr-body-file`、`--prompt-file`（可重复）、`--repo-dir`、`--commit-message-file`、`--worker-session`、`--reviewer-1`、`--reviewer-2`、`--review-provider`、`--reviewer-1-provider`、`--reviewer-2-provider`、`--json`。零副作用校验 `worker_session` 规范前缀、`Aimba-Combine-With-Commit`/`Aimba-Attests-Commit` 一致性、PR 正文静态风险（如花括号路径展开与未闭合 HTML 注释）与目标仓预检。
+     - `submit`：`--repo`、`--pr`、`--worker-session`、`--reviewer-1`、`--reviewer-2`、`--reviewer-1-account`、`--reviewer-2-account`（必填）；可选 `--head-sha`、`--repo-dir`、`--reviewer-1-prompt-file`、`--reviewer-1-reply-file`、`--reviewer-2-prompt-file`、`--reviewer-2-reply-file`、`--review-provider`、`--reviewer-1-provider`、`--reviewer-2-provider`、`--pr-body-file`、`--commit-message-file`、`--combine-with-commit`、`--integration-commit-sha`、`--session-db`、`--apply`、`--add-ready-label`、`--skip-record-receipt`、`--force-repost`、`--json`。默认 dry-run 零副作用；加 `--apply` 后自动调用 `svc-gemini-receipts` 写/验回执、本地 `verify_review_evidence` 自检、按同 `head_sha` 幂等发评并支持半成功贴标续跑。
+     - 旧版无子命令模式：`--repo`、`--pr`、`--worker-session`、`--reviewer-1`、`--reviewer-2`（必填）；可选 `--head-sha`、`--review-provider`、`--reviewer-1-provider`、`--reviewer-2-provider`、`--session-db`、`--supersedes-commit`、`--combine-with-commit`、`--integration-commit-sha`、`--dry-run`、`--json`。
+   - **常用示例（可直接复制执行：先 `prompt-check` 预检，再 `submit` 默认 dry-run 校验，确认无误后追加 `--apply --add-ready-label`）**：
      ```bash
-     python3 scripts/ci/publish_review_evidence.py \
+     # 步骤 1：发审前零副作用预检（检查 PR 正文、trailer、worker 命名与 prompt 绑定）
+     python3 scripts/ci/publish_review_evidence.py prompt-check \
        --repo oahcom/AiMemoryBrainArchitecture \
-       --pr 1234 \
-       --worker-session "<worker_session_id>" \
-       --reviewer-1 "<r1_session_id>" \
-       --reviewer-2 "<r2_session_id>" \
-       --dry-run --json
+       --pr 4860 \
+       --worker-session "gemini-worker-4860" \
+       --json
+
+     # 步骤 2：双审完成后 submit（默认 dry-run 零副作用；正式落库发评请追加 --apply --add-ready-label）
+     python3 scripts/ci/publish_review_evidence.py submit \
+       --repo oahcom/AiMemoryBrainArchitecture \
+       --pr 4860 \
+       --worker-session "gemini-worker-4860" \
+       --reviewer-1 "gemini-r1-4860" \
+       --reviewer-2 "gemini-r2-4860" \
+       --reviewer-1-account "acct-r1" \
+       --reviewer-2-account "acct-r2" \
+       --review-provider gemini \
+       --reviewer-1-prompt-file /tmp/r1_prompt.txt \
+       --reviewer-1-reply-file /tmp/r1_reply.txt \
+       --reviewer-2-prompt-file /tmp/r2_prompt.txt \
+       --reviewer-2-reply-file /tmp/r2_reply.txt \
+       --json
      ```
 
 2. **`scripts/ci/pr_preflight_cli.py` — 开发者自助 PR 预检与回执复用检查**
@@ -210,7 +233,26 @@ journalctl -u aimba-release-train-cso.service -n 50 --no-pager
 | `AIMBA_ISOLATE_UNVERIFIED_INTEGRATED` | 线上 `1` | 开启后遇到未通过验签的已合入提交会将其隔离跳过，不让单颗坏提交卡死整条发布分支。 |
 | `AIMBA_DEFER_PHASE0_CI` | 线上 `1` | 延迟部分 Phase0 校验以加快批次筛选与重放反馈。 |
 | `AIMBA_OWNER_GATE_MAX_PRS_PER_CYCLE` | 源码默认 `2`（上限 `50`），线上 systemd 配置为 `10` | 每轮 `owner_gate` 最多扫描处理的候选 PR 数量（`owner_gate_state.py`），控制 GitHub API 速率和单轮耗时。 |
+| `AIMBA_OWNER_GATE_BG_LOOP_ENABLED` | 默认 `1`（`0`/`false`/`no`/`off` 关闭；非法值 Fail-Closed 关闭并输出 stderr `WARNING`） | 控制长周期期间 `owner-gate-bg` 是否周期性保活巡检（`_release_train_turbo_lifecycle.py`）；关闭后退回旧版每周期仅执行 1 次。 |
+| `AIMBA_OWNER_GATE_BG_INTERVAL_SECONDS` | 默认 `90.0`（范围 `[15.0, 1800.0]`） | `owner-gate-bg` 保活线程两拍之间的无锁自管道 `selectors` 等待间隔秒数；收到停止、周期结束或跨周期接力信号时立即唤醒。 |
+| `AIMBA_OWNER_GATE_BG_MAX_RUNS_PER_CYCLE` | 默认 `40`（范围 `[1, 200]`） | 单个长周期内 `owner-gate-bg` 保活巡检的最大轮次上限，防止极端长周期无限刷 API。 |
+| `AIMBA_OWNER_GATE_STALE_RERUN_ENABLED` | 默认 `1`（`0`/`false`/`no`/`off` 关闭；非法值 Fail-Closed 关闭并输出 stderr `WARNING`） | 控制是否对早于最新合法回执/2/2 Review Evidence 的失败 `pr-gate.yml` 检查执行幂等自动重跑（`_release_train_auto_merge_helpers.py`）。 |
+| `AIMBA_OWNER_GATE_STALE_RERUN_MAX_PER_HEAD` | 默认 `2`（范围 `[1, 5]`） | 单个 `(repo, pr_number, head_sha)` 允许自动重跑陈旧失败检查的最大次数；达上限后输出 `stale_check_rerun_cap_reached` 停止重跑。 |
 | `AIMBA_EVAL_PROVIDER` | 线上 `gemini_with_chatgpt_fallback` | Owner 评审执行引擎；优先走本地 Gemini Bridge（`127.0.0.1:3394,3393`），不可用时降级回退 ChatGPT。 |
+| `AIMBA_SYNC_PR_COMPLIANCE` | 默认 `1`（合法值 `0`/`1`/`false`/`true`） | 回流 PR 合规件总开关（`scripts/ci/repo_profile.py`）；设为 `0` 可一键关闭零改动三语审计文件渲染、合规标签/正文补齐与自动修复，回退旧版行为。 |
+| `AIMBA_SYNC_PR_COMPLIANCE_MAX_FILES` | 默认 `6`（范围 `[1, 16]`） | 单次零改动回流提交允许渲染的合规审计文件最大数量，超限或非法值 Fail-Closed。 |
+| `AIMBA_SYNC_PR_COMPLIANCE_MAX_FILE_BYTES` | 默认 `16384`（范围 `[512, 65536]`） | 单份渲染后的合规审计文件最大 UTF-8 字节数，超限 Fail-Closed。 |
+| `AIMBA_SYNC_PR_COMPLIANCE_MAX_REPAIR_ATTEMPTS` | 默认 `2`（范围 `[0, 5]`） | 对同一个已开放非合规/0-diff 回流 PR（按 `repo + pr_number + main_sha` 计数）的幂等自愈次数上限；设为 `0` 禁止自动修复既有开放 PR。 |
+| `AIMBA_ROLLOVER_RETARGET_ENABLED` | 源码默认 `1`（关闭开关：`0`/`false`） | 控制跨 CST 午夜自动改基（`retarget_rollover_open_prs`）总开关；设为 `0` 时跳过扫描并输出 `status=disabled_by_env`，非法值按 Fail-Closed 视为关闭。 |
+| `AIMBA_ROLLOVER_RETARGET_MAX_PRS` | 源码默认 `20`（合法范围 `[1, 100]`） | 单次 `rollover_retarget` 最多迁移的开放 PR 上限，防止突发大量改基冲击 GitHub Actions 队列；超出上限的 PR 留待下一轮继续迁移并在日志中记录 `truncated_count`，越界或非法值 Fail-Closed。 |
+| `AIMBA_ROLLOVER_RETARGET_COMMENT_ENABLED` | 源码默认 `1`（关闭开关：`0`/`false`） | 控制是否在成功自动改基的 PR 上写入含 `<!-- aimba-rollover-retarget: ... -->` 标记的审计评论；评论 API 失败仅记入 `comment_failed` 告警，不将已完成的改基误判为失败。 |
+| `AIMBA_EVIDENCE_CLI_SUBPROCESS_TIMEOUT_S` | 整数默认 `60`（范围 `[5, 300]`） | `publish_review_evidence.py` `prompt-check`/`submit` 调用 `git`/`gh`/`svc-gemini-receipts` 等子进程的单次超时秒数（`release_train_preflight.py`），越界 fail-closed。 |
+| `AIMBA_EVIDENCE_CLI_GH_MAX_RETRIES` | 整数默认 `3`（范围 `[0, 5]`，`0` 关闭重试） | 证据 CLI 调用 `gh` 遇到 502/503/超时等瞬态错误时的最大重试次数（复用 `gh_transient_retry.py`）。 |
+| `AIMBA_EVIDENCE_CLI_RECEIPT_CMD` | 默认 `/usr/local/sbin/svc-gemini-receipts`（非空绝对路径） | 证据 CLI `submit` 落库与验签 Gemini 回执调用的可执行文件路径；相对路径或空值 fail-closed。 |
+| `AIMBA_EVIDENCE_CLI_USE_SUDO` | 整数默认 `1`（范围 `[0, 1]`） | 控制证据 CLI 调用 `AIMBA_EVIDENCE_CLI_RECEIPT_CMD` 时是否前置 `sudo -n`（线上 `1` 走最小权限桥接；`0` 仅用于本地隔离测试）。 |
+| `AIMBA_EVIDENCE_CLI_ENABLE_TARGET_PREFLIGHT` | 整数默认 `1`（范围 `[0, 1]`，`0` 关闭） | 控制证据 CLI 是否联动执行目标仓库（如 AMBA）本地的 `check_release_boarding_preflight.py` 与 `check_pr_body_path_claims.py` 交叉校验；异常时可设 `0` 快速回滚。 |
+| `AIMBA_EVIDENCE_CLI_MAX_COMMENT_BYTES` | 整数默认 `65536`（范围 `[4096, 262144]`） | 证据 CLI `submit` 渲染后的 `AIMBA_REVIEW_EVIDENCE` 评论 UTF-8 字节上限，超限或越界 fail-closed。 |
+| `AIMBA_VERDICT_RELAX_HYPHEN_TECH_TERMS` | 默认 `1`（`0` 关闭） | `parse_strict_final_verdict` 是否对受控白名单技术标识符（`(?:aimba-)?owner-reject(?:ed)?(?:-isolation)?`，如 `Owner-Reject Isolation`）豁免词法误杀，同时保持非白名单连字符拒绝词与所有显式裁决值/多 verdict 攻击 fail-closed；设为 `0` 立即回滚旧词法。 |
 
 ---
 
@@ -224,8 +266,11 @@ journalctl -u aimba-release-train-cso.service -n 50 --no-pager
 | `action=wait_blocked:ejected_prs` / `atomic_unit_sibling_failed_rollback` | 某个原子组里有一条提交重放失败，同组其他兄弟提交被安全整体回滚 | 查日志里被点名的 `unit:issue:...` 和提交 SHA，先看 `git log --first-parent origin/main` 确认是否已在 `main` 落地；未落地则在当日 `release/*` 上提冲突归并补丁。 |
 | `action=wait_blocked:owner_rejected` | Owner 终审明确打回当前批次 | 在日志中查对应的 Owner 拒绝原因（如缺证据、架构红线、测试未覆盖），针对性补 PR 或证据后等下一轮重审，不要硬重启绕过。 |
 | `action=backoff_transient:batch_underfilled_waiting` | 批次净有效 Issue 数未达到 `AIMBA_MIN_ISSUES_PER_BATCH` 门槛，且尚未满足尾流静默窗口（`tail_drain`）或仍存在未扫描的截断提交（未合入 `release/*` 的开放 PR 不再抑制放行） | 核对 `batch_floor_decision` 中的 `net_issues` / `min` 与 `quiet_elapsed_seconds`；等待凑满阈值或经过 `AIMBA_BATCH_TAIL_DRAIN_SECONDS` 静默窗口后自动放行。 |
-| `blocker_kind=main_sync_blocked` | `main` 同步回当日 `release/*` 的 `sync/main-to-release-*` PR 被阻断，需区分两类根因：<br>1. **真实 git 合并冲突**<br>2. **0 文件改动触发 AMBA CI 门禁**（`scripts/check_bilingual_docs.py` 禁止 0 变更路径 + `scripts/ci/pr_issue_lifecycle.py` 缺豁免标签） | 1. **真实冲突**：拉取最新 `main` 与当日 `release/YYYY-MM-DD`，完成语义解冲突并合入发布分支。<br>2. **0 改动门禁**：为同步 PR 贴 `no-issue-required` 标签，正文补齐 `BILINGUAL-MANIFEST: COMPLETE` 与 `Related issue(s): NONE`（且不含任何 `#NNN` Issue 引用），补充三语纯 LF 同步审计文档使变更路径非空，CI 全绿后交由 `turbo` 自动合入（**严禁 `--admin` 强合**）。 |
+| `blocker_kind=main_sync_blocked` | `main` 同步回当日 `release/*` 的 `sync/main-to-release-*` PR 被阻断，需区分两类根因：<br>1. **真实 git 合并冲突**<br>2. **0 文件改动或合规件缺失触发 AMBA CI 门禁**（`sync_pr_compliance` 开启后 `main_sync` 日志会透出 `detail=compliance_applied` / `compliance_metadata_repaired` / `compliance_commit_repaired` / `compliance_repair_cap_reached` 及 Phase 0 `trusted_main_sync_commit:structural_skip`；若仍阻断，多为修复次数触顶或 `AIMBA_SYNC_PR_COMPLIANCE=0`） | 1. **真实冲突**：拉取最新 `main` 与当日 `release/YYYY-MM-DD`，完成语义解冲突并合入发布分支。<br>2. **合规件阻断**：先确认线上 `AIMBA_SYNC_PR_COMPLIANCE` 未被设为 `0` 且 `scripts_sha` 已含 Issue #485；若已触及 `AIMBA_SYNC_PR_COMPLIANCE_MAX_REPAIR_ATTEMPTS` 上限，核查 `<repo_dir>.sync-compliance-repairs.json` 与同步 PR 的标签（`no-issue-required`）、正文（`Related issue(s): NONE` 且零裸 `#NNN`；仅 0-diff 审计 PR 附带 `BILINGUAL-MANIFEST: COMPLETE` 与 `- Pairs covered:`）及 3 份纯 LF 审计文件，CI 全绿后交由 `turbo` 自动合入（**严禁 `--admin` 强合**）。 |
+| `rollover_retarget_refused` | 存在开放 PR 的旧 `release/YYYY-MM-DD` 分支相对今日分支存在未合入提交（`ahead_by > 0` 或 `compare_status` 异常），列车 Fail-Closed 拒绝自动改基 | 核对日志中的 `old_base`、`new_base`、`ahead_by` 与 `open_pr_numbers`：先确认旧分支独有提交是否应进入今日分支或 `main`；合入/同步对齐后再交由列车自动改基，严禁跳过祖先校验强行改基。 |
 | `ALERT [STALL_CIRCUIT_OPEN]` | 相同拓扑指纹连续多轮阻塞，触发停滞熔断告警 | 列车已确认单纯重试无法自愈；必须先按上述阻塞日志定位根因，解决并推进分支 SHA 后熔断自动解除。 |
+| `[turbo] event=owner_gate_bg_tick` | 长周期运行期间后台 `owner-gate-bg` 保活巡检完成一拍，记录 `branch`、`tick_index`、`auto_merged` 与 `stale_reruns` | 正常反饥饿保活遥测；若长周期内连续多拍 `auto_merged=0` 且存在待合 PR，可排查目标 PR 的 CI 状态、收据签名或 `main_sync_wait_mode` 是否处于只读等待态。 |
+| `event=stale_check_rerun` / `event=stale_check_rerun_cap_reached` | 检测到失败的 `pr-gate.yml` 早于最新合法回执或 2/2 Review Evidence 并触发幂等重跑，或同一 `head_sha` 重跑次数达到 `AIMBA_OWNER_GATE_STALE_RERUN_MAX_PER_HEAD` 上限 | `stale_check_rerun` 属于正常自愈，等待重跑绿灯后下拍自动合入；若出现 `stale_check_rerun_cap_reached`，说明同一 `head_sha` 多次重跑仍失败，须检查 `pr-gate.yml` 真实报错而非继续自动重试。 |
 | `circuit-open-*.json` 存在（`cso` 仓） | 合入后自动部署 `so-mcp` 失败，单 PR 列车已熔断停发 | 检查 `so-mcp` 服务日志与健康检查，修复线上故障确认恢复正常后，按 `vm43-ops` 流程清理熔断状态。 |
 
 ### 历史老 PR 阻断处置铁律
@@ -266,7 +311,7 @@ journalctl -u aimba-release-train-cso.service -n 50 --no-pager
    - **护栏**：
      - PR 正文与提交信息 `%B`（subject+body）必须字节级一致地携带 `Aimba-Combine-With-Commit: <40位hex>` trailer（禁止写入 commit subject；单原子组最多 `MAX_COMBINE_UNIT_COMMITS - 1 = 5` 个目标提交）。
      - Schema V2 `AIMBA_REVIEW_EVIDENCE` 必须配套声明 `combine_with_commits` 与 `verified_pr_body_sha256`。
-     - 通过 `sudo /usr/local/sbin/svc-gemini-receipts record-pr-review` 写入 Gemini HMAC 审查回执时，`reviewer_slot` 必须为字符串 `"reviewer_1"` 或 `"reviewer_2"`，且审核回复末尾必须独立成行输出 `FINAL_VERDICT: APPROVE`（禁止在同一行追加解释文字）。
+     - 推荐统一使用 `publish_review_evidence.py prompt-check` 与 `submit` 完成预检、回执落库/验签（自动调用 `svc-gemini-receipts` 并保证 `reviewer_slot` 为 `"reviewer_1"`/`"reviewer_2"`）、HTML `-->` 安全转义与同 `head_sha` 幂等发评；审核回复末尾必须独立成行输出 `FINAL_VERDICT: APPROVE`（禁止在同一行追加解释文字；正文中的独立连字符技术词如 `Owner-Reject Isolation` 已被精确豁免，且可通过 `AIMBA_VERDICT_RELAX_HYPHEN_TECH_TERMS=0` 回滚）。
 
 8. **阻断/隔离标签与 Owner 拒绝隔离语义不可混用**
    - **对应模块**：`scripts/ci/owner_rejection.py`、`scripts/ci/release_train_common.py`（`owner_reject_isolation_comment_state`）、`scripts/ci/_release_train_attestation_helpers.py`（`_has_hard_non_convergeable_label`）、`scripts/ci/_release_train_integrated_conflict_guard.py`（`NEEDS_OWNER_TRIAGE_LABEL`）
@@ -276,8 +321,8 @@ journalctl -u aimba-release-train-cso.service -n 50 --no-pager
      - `<!-- aimba-owner-reject-isolation: ... -->`：Owner 终审打回写入的硬不可收敛隔离标记，**不能**通过 `Aimba-Combine-With-Commit` 恢复，必须另提独立替代 PR 解决。
 
 9. **`AIMBA_REVIEW_EVIDENCE` 中 `worker_session` 的双校验器命名陷阱**
-   - **对应模块**：`scripts/ci/release_train_receipt_ledger.py`（`verify_review_sessions_with_providers`）、`scripts/ci/release_train_common.py`（`NON_CHATGPT_WORKER_RE`）、AMBA 仓 `scripts/ci/check_release_boarding_preflight.py`（`NAMED_WORKER_SESSION_RE`）
-   - **原因与护栏**：`verify_review_sessions_with_providers` 遇到纯 UUID 格式的 `worker_session` 时会按 `worker_is_uuid=True` 查询 ChatGPT `so-mcp` 的 `chatgpt_jobs` 表，导致非 ChatGPT worker（Gemini / OpenCode / Antigravity 子代理）报错 `has no succeeded execution record in so-mcp`；同时 AMBA 仓 `check_release_boarding_preflight.py` 会拒绝未识别前缀（如 `flash-worker-*`）。因此非 ChatGPT worker 必须使用匹配 `NON_CHATGPT_WORKER_RE`（`^(?:gemini[-:]|opencode-)[a-z0-9][a-z0-9._-]{2,63}$`，兼容 `NAMED_WORKER_SESSION_RE`）的标识，例如 `gemini-<suffix>` 或 `opencode-<suffix>`。
+   - **对应模块**：`scripts/ci/release_train_receipt_ledger.py`（`verify_review_sessions_with_providers`）、`scripts/ci/release_train_common.py`（`NON_CHATGPT_WORKER_RE`、`CANONICAL_NON_CHATGPT_WORKER_RE`）、`scripts/ci/publish_review_evidence.py`、AMBA 仓 `scripts/ci/check_release_boarding_preflight.py`（`NAMED_WORKER_SESSION_RE`）
+   - **原因与护栏**：`verify_review_sessions_with_providers` 遇到纯 UUID 格式的 `worker_session` 时会按 `worker_is_uuid=True` 查询 ChatGPT `so-mcp` 的 `chatgpt_jobs` 表，导致非 ChatGPT worker（Gemini / OpenCode / Antigravity 子代理）报错 `has no succeeded execution record in so-mcp`；同时 AMBA 仓 `check_release_boarding_preflight.py` 会拒绝 `gemini:`（冒号）与未识别前缀（如 `flash-worker-*`、`independent-coldstart-*`）。服务端保留对历史已合入 `gemini:*` 证据的兼容，但新发证据通过 `publish_review_evidence.py prompt-check`/`submit` 默认强制安全交集 `CANONICAL_NON_CHATGPT_WORKER_RE`（`^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{2,63}$`），例如 `gemini-<suffix>` 或 `opencode-<suffix>`（禁止占位符后缀）。
 
 10. **未合入 `release/*` 的开放 PR 与批次提交阈值解耦（Issue #482）**
     - **对应模块**：`scripts/ci/_release_train_batch_floor.py`（`_check_bypass`、`evaluate_batch_floor`、`evaluate_run_batch_floor`）

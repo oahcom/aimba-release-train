@@ -344,7 +344,10 @@ class GitHubCLI:
             "gh", "pr", "list", "-R", self.repo, "--state", "open",
             "--limit", "1000", "--json", "number,baseRefName,closingIssuesReferences,files",
         ])
-        return json.loads(out)
+        items = json.loads(out)
+        if isinstance(items, list) and len(items) >= 1000:
+            print(f"[release-train] WARNING: list_open_prs_for_diagnostics returned {len(items)} open PRs (reached --limit 1000); results may be truncated for {self.repo}", file=sys.stderr)
+        return items
 
     def tag_exists(self, tag: str) -> bool:
         return self._gh_exists(["gh", "api", f"repos/{self.repo}/git/ref/tags/{urllib.parse.quote(tag, safe='')}"])
@@ -484,6 +487,13 @@ class GitHubCLI:
             ["gh", "api", "-X", "POST", f"repos/{self.repo}/issues/{pr_number}/labels", "--input", "-"],
             input_text=json.dumps({"labels": [label]}),
         )
+
+    def list_pr_comments(self, pr_number: int) -> List[Dict[str, Any]]:
+        raw = self._run_with_transient_retry(["gh", "api", "--paginate", "--slurp", f"repos/{self.repo}/issues/{pr_number}/comments?per_page=100"])
+        pages = json.loads(raw) if raw.strip() else []
+        if not isinstance(pages, list):
+            raise ValueError(f"Malformed REST comments response for PR #{pr_number}")
+        return [c for p in pages for c in (p if isinstance(p, list) else [p]) if isinstance(c, dict)]
 
     def comment_pr(self, pr_number: int, body: str) -> None:
         if self.dry_run:

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from release_train_issue_close import make_github_issue_verifier
 from release_train_signal_guard import RunCancelledError
+from _release_train_turbo_runtime import UnreapedChildProcessError
 
 
 @dataclass(frozen=True)
@@ -121,6 +122,23 @@ def _resolve_session_verifier(cfg: TrainRunConfig, rt: Any) -> Optional[Callable
     return rt.make_sqlite_session_verifier(Path(str(cfg.session_db)), repo=cfg.repo) if _has_db(cfg.session_db) else None
 
 
+def _run_stage_rollover_retarget(rt: Any, gh: Any, tb: str, *, dry_run: bool) -> None:
+    retarget_rollover_fn = getattr(rt, "retarget_rollover_open_prs", None)
+    if not callable(retarget_rollover_fn) or type(gh).__module__.startswith("unittest.mock"):
+        return
+    try:
+        rr_res = retarget_rollover_fn(gh, tb, dry_run=dry_run)
+    except (InterruptedError, RunCancelledError, UnreapedChildProcessError):
+        raise
+    except Exception as exc:
+        err_msg = f"{type(exc).__name__}: {exc}"
+        if not any(m in err_msg for m in ("GH_TOKEN", "gh auth login", "not logged into")):
+            raise RuntimeError(f"rollover_retarget_error branch={tb} error={err_msg}") from exc
+        rr_res = None
+    if isinstance(rr_res, dict) and rr_res.get("status") in {"partial_failure", "refused_not_ancestor", "error"}:
+        raise RuntimeError(f"rollover_retarget_failed branch={tb} status={rr_res.get('status')}")
+
+
 def stage_preflight_and_branch(
     cfg: TrainRunConfig, *, release_date: Optional[date], train_status: Any, release_guard: Any, rt: Any,
 ) -> Tuple[PreflightContext, BranchUnlockGuard]:
@@ -145,21 +163,7 @@ def stage_preflight_and_branch(
             ug.active_required = rt.load_required_checks()
             release_guard.callback(ug.unlock_if_unpromoted)
     if sel.today_branch_exists and sel.selection_status == "today_branch" and not cfg.dry_run:
-        retarget_rollover_fn = getattr(rt, "retarget_rollover_open_prs", None)
-        if callable(retarget_rollover_fn) and not type(gh).__module__.startswith("unittest.mock"):
-            try:
-                rr_res = retarget_rollover_fn(gh, tb, dry_run=cfg.dry_run)
-            except Exception as exc:
-                err_msg = f"{type(exc).__name__}: {exc}"
-                if not any(m in err_msg for m in ("GH_TOKEN", "gh auth login", "not logged into")):
-                    raise RuntimeError(
-                        f"rollover_retarget_error branch={tb} error={err_msg}"
-                    ) from exc
-                rr_res = None
-            if isinstance(rr_res, dict) and rr_res.get("status") in {"partial_failure", "refused_not_ancestor", "error"}:
-                raise RuntimeError(
-                    f"rollover_retarget_failed branch={tb} status={rr_res.get('status')}"
-                )
+        _run_stage_rollover_retarget(rt, gh, tb, dry_run=cfg.dry_run)
     if sel.today_branch_exists:
         try:
             _list_params = inspect.signature(gh.list_ready_prs).parameters

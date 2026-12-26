@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import re
 import subprocess
 from pathlib import Path
@@ -31,6 +32,21 @@ from gh_transient_retry import (
     is_transient_audit_record,
     is_transient_error,
 )
+from release_train_signal_guard import run_cancellable_subprocess
+try:
+    from scripts.ci.repo_profile import (
+        SyncPrCompliance,
+        is_sync_pr_compliance_enabled,
+        matches_compliance_audit_paths,
+        resolve_sync_pr_compliance,
+    )
+except ImportError:  # pragma: no cover
+    from repo_profile import (  # type: ignore[no-redef]
+        SyncPrCompliance,
+        is_sync_pr_compliance_enabled,
+        matches_compliance_audit_paths,
+        resolve_sync_pr_compliance,
+    )
 
 _is_strict_int = _int_helpers._is_strict_int
 _parse_release_branch_date = _int_helpers._parse_release_branch_date
@@ -411,6 +427,77 @@ def _is_clean_main_convergence_merge(
     )
 
 
+def _resolve_audit_sync_compliance(repo: str | None, explicit: Any) -> SyncPrCompliance | None:
+    if not is_sync_pr_compliance_enabled():
+        return None
+    if explicit is not None:
+        return explicit if getattr(explicit, "enabled", False) else None
+    if not repo or not repo.strip():
+        return None
+    return resolve_sync_pr_compliance(repo)
+
+
+def _is_trusted_main_sync_commit(
+    commit_sha: str,
+    *,
+    repo_dir: str | None,
+    main_sha: str | None,
+    verify_commit_trusted_fn: Callable[[str], bool] | None,
+    compliance: SyncPrCompliance | None,
+) -> bool:
+    """Fail-Closed check for single-parent trusted Synced-Main-SHA commits touching only whitelisted audit paths."""
+    if compliance is None or not compliance.enabled:
+        return False
+    if not (is_sync_pr_compliance_enabled() and repo_dir and main_sha and _HEX40_RE.fullmatch(main_sha) and verify_commit_trusted_fn):
+        return False
+    run = lambda *a: run_cancellable_subprocess(["git", *a], cwd=repo_dir, timeout=60)
+    parents = run("rev-list", "--parents", "-n", "1", commit_sha)
+    pfields = parents.stdout.split() if parents.returncode == 0 else []
+    if len(pfields) != 2 or pfields[0].lower() != commit_sha.lower() or _HEX40_RE.fullmatch(pfields[1]) is None:
+        return False
+    tr = run("show", "-s", "--format=%(trailers:key=Synced-Main-SHA,valueonly)", commit_sha)
+    if tr.returncode != 0:
+        return False
+    vals = [ln.strip().lower() for ln in tr.stdout.splitlines() if ln.strip()]
+    if not vals or any(_HEX40_RE.fullmatch(v) is None for v in vals) or len(set(vals)) != 1:
+        return False
+    if run("merge-base", "--is-ancestor", vals[0], main_sha).returncode != 0:
+        return False
+    diff = run("diff", "--no-renames", "--name-only", pfields[1], commit_sha)
+    if diff.returncode != 0:
+        return False
+    changed = [ln.strip() for ln in diff.stdout.splitlines() if ln.strip()]
+    if changed and not matches_compliance_audit_paths(changed, compliance):
+        return False
+    return bool(verify_commit_trusted_fn(commit_sha))
+
+
+def _detect_structural_skip_reason(
+    commit_sha: str,
+    *,
+    repo_dir: str | None,
+    main_sha: str | None,
+    integration_branch: str,
+    list_earlier_release_bases: Optional[Callable[[], Sequence[str]]],
+    verify_ancestor_release_base: Optional[Callable[[str, str], Tuple[bool, str]]],
+    verify_commit_trusted_fn: Callable[[str], bool] | None,
+    sync_pr_compliance: SyncPrCompliance | None,
+) -> Optional[str]:
+    if _zero_diff_bridge_release_parent(
+        commit_sha, repo_dir=repo_dir, main_sha=main_sha, integration_branch=integration_branch,
+        list_earlier_release_bases=list_earlier_release_bases,
+        verify_ancestor_release_base=verify_ancestor_release_base,
+    ) is not None:
+        return "zero_diff_bridge_parent:structural_skip"
+    if _is_trusted_main_sync_commit(
+        commit_sha, repo_dir=repo_dir, main_sha=main_sha,
+        verify_commit_trusted_fn=verify_commit_trusted_fn,
+        compliance=sync_pr_compliance,
+    ):
+        return "trusted_main_sync_commit:structural_skip"
+    return None
+
+
 def _record_audit_exception(
     exc: Exception,
     record: Dict[str, Any],
@@ -497,6 +584,8 @@ def _audit_single_integrated_commit(
     blocked_attestors: List[Dict[str, Any]],
     commit_order: Optional[Dict[str, int]] = None,
     idx: int = 0,
+    verify_commit_trusted_fn: Callable[[str], bool] | None = None,
+    sync_pr_compliance: SyncPrCompliance | None = None,
 ) -> None:
     subject = _commit_subject(commit)
     numbers = extract_pr_numbers_from_commits([subject])
@@ -524,15 +613,14 @@ def _audit_single_integrated_commit(
         if commit_order is not None:
             commit_order.setdefault(commit_sha.lower(), idx)
 
-        if _zero_diff_bridge_release_parent(
+        if (skip_reason := _detect_structural_skip_reason(
             commit_sha, repo_dir=repo_dir, main_sha=main_sha, integration_branch=integration_branch,
             list_earlier_release_bases=list_earlier_release_bases,
             verify_ancestor_release_base=verify_ancestor_release_base,
-        ) is not None:
-            # Structural skip, not a promotion: the commit is a zero-diff bridge merge whose only
-            # content is an earlier release branch's history. It is accounted for in the audit
-            # ledger so pending == verified + unverified, but it can never become verified.
-            record["reason"] = "zero_diff_bridge_parent:structural_skip"
+            verify_commit_trusted_fn=verify_commit_trusted_fn,
+            sync_pr_compliance=sync_pr_compliance,
+        )) is not None:
+            record["reason"] = skip_reason
             record["structural_skip"] = True
             unverified.append(record)
             return
@@ -644,6 +732,9 @@ def audit_integrated_commits(
     tail_commit_shas: Sequence[str] = (),
     tail_blocked_attestor_ledger: Optional[List[Dict[str, Any]]] = None,
     already_replayed_shas: Sequence[str] | set[str] = (),
+    repo: str | None = None,
+    verify_commit_trusted_fn: Callable[[str], bool] | None = None,
+    sync_pr_compliance: Any = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Fail-closed audit of one squash PR per integrated commit.
 
@@ -661,6 +752,7 @@ def audit_integrated_commits(
     unverified: List[Dict[str, Any]] = []
     blocked_attestors: List[Dict[str, Any]] = []
     commit_order: Dict[str, int] = {}
+    eff_compliance = _resolve_audit_sync_compliance(repo, sync_pr_compliance)
 
     def _audit_one(
         cand: Any,
@@ -687,6 +779,8 @@ def audit_integrated_commits(
             blocked_attestors=ba_out,
             commit_order=order_map,
             idx=idx,
+            verify_commit_trusted_fn=verify_commit_trusted_fn,
+            sync_pr_compliance=eff_compliance,
         )
 
     for idx, commit in enumerate(commits):
@@ -776,3 +870,44 @@ def diagnose_superseded_integrations(
     if report["invalid_open_prs"] or report["invalid_integrated_commits"]:
         report["status"] = "incomplete"
     return report
+
+
+def make_rest_commit_trust_verifier(gh: Any, repo: str) -> Callable[[str], bool]:
+    """Build a Fail-Closed REST author/committer verifier that surfaces transient API errors."""
+    try:
+        from scripts.ci._release_train_locking_helpers import is_rest_commit_json_trusted
+        from scripts.ci.release_train_locking import resolve_repo_trusted_logins
+    except ImportError:  # pragma: no cover
+        from _release_train_locking_helpers import is_rest_commit_json_trusted  # type: ignore[no-redef]
+        from release_train_locking import resolve_repo_trusted_logins  # type: ignore[no-redef]
+    trusted_set = resolve_repo_trusted_logins(repo)
+
+    def _verify(commit_sha: str) -> bool:
+        norm = (commit_sha or "").strip().lower()
+        if not repo or not _HEX40_RE.fullmatch(norm):
+            return False
+        try:
+            run_fn = getattr(gh, "_run_with_transient_retry", None)
+            raw = (run_fn if callable(run_fn) else gh._run)(["gh", "api", f"repos/{repo}/commits/{norm}"])
+        except Exception as exc:
+            if is_transient_error(exc) or is_rate_limit_error(exc):
+                raise
+            return False
+        return is_rest_commit_json_trusted(raw, trusted_set)
+
+    return _verify
+
+
+def merge_structural_skips_into_batch_state(batch_state: Optional[Dict[str, Any]], structural_skips: Sequence[Any]) -> None:
+    if not structural_skips or batch_state is None:
+        return
+    batch_state["structural_skips"] = list(structural_skips)
+    merged = list(batch_state.get("structural_skip_shas") or ())
+    seen = {str(s).strip().lower() for s in merged}
+    for rec in structural_skips:
+        s = str(((rec.get("commit") or {}).get("sha")) or "").strip().lower() if isinstance(rec, dict) else ""
+        if s and s not in seen:
+            seen.add(s)
+            merged.append(s)
+    batch_state["structural_skip_shas"] = merged
+    batch_state["structural_skip_commits"] = len(merged)

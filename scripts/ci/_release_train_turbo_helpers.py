@@ -702,7 +702,7 @@ def _retarget_rollover_prs_if_needed(
 
         gh = (gh_cli_factory or GitHubCLI)(repo, dry_run=dry_run)
         res = retarget_rollover_open_prs(gh, active_release_branch, dry_run=dry_run)
-        log_turbo_event("rollover_retarget", branch=active_release_branch, old_base=res.get("old_base"), status=res.get("status"), checked_bases=len(res.get("checked_bases") or ()), retargeted=len(res.get("retargeted") or ()), failed=len(res.get("failed") or ()), reason=(res.get("audit") or {}).get("reason") or res.get("status"))
+        log_turbo_event("rollover_retarget", branch=active_release_branch, old_base=res.get("old_base"), status=res.get("status"), checked_bases=len(res.get("checked_bases") or ()), retargeted=len(res.get("retargeted") or ()), failed=len(res.get("failed") or ()), truncated=int(res.get("truncated_count") or 0), comment_failed=int(res.get("comment_failed") or 0), reason=(res.get("audit") or {}).get("reason") or res.get("status"))
         return res
     except (InterruptedError, RunCancelledError, UnreapedChildProcessError):
         raise
@@ -820,7 +820,7 @@ def run_pre_cycle_governance_hooks(
             blocked = action not in MAIN_SYNC_PASS_ACTIONS
             summary["main_sync_blocked"] = blocked
             summary["main_sync_wait_mode"] = "waiting" if action in MAIN_SYNC_WAIT_ACTIONS else ("permanent" if blocked else "none")
-            log_turbo_event("main_sync", branch=active_release_branch, action=action, pr_number=pr_num, blocked=blocked, wait_mode=summary["main_sync_wait_mode"])
+            log_turbo_event("main_sync", branch=active_release_branch, action=action, pr_number=pr_num, blocked=blocked, wait_mode=summary["main_sync_wait_mode"], detail=getattr(sync_res, "detail", ""))
         except (InterruptedError, RunCancelledError, UnreapedChildProcessError):
             raise
         except Exception as exc:
@@ -853,21 +853,25 @@ def run_pre_cycle_governance_hooks(
                 repo, active_release_branch, sync_repo_dir, dry_run=dry_run,
                 gh_cli_factory=gh_cli_factory,
             )
-    if allow_rollover_retarget and not summary["main_sync_blocked"] and active_release_branch == fallback_branch and (
-        retarget_rollover_fn is not None
-        or (run_main_sync and sync_repo_dir is not None and (main_sync_fn is None or owner_gate_fn is None))
+    from scripts.ci._release_train_integration_helpers import _is_rollover_retarget_blocking, _should_run_rollover_retarget
+    if _should_run_rollover_retarget(
+        allow_rollover_retarget=allow_rollover_retarget, summary=summary, active_release_branch=active_release_branch,
+        fallback_branch=fallback_branch, retarget_rollover_fn=retarget_rollover_fn, run_main_sync=run_main_sync,
+        sync_repo_dir=sync_repo_dir, main_sync_fn=main_sync_fn, owner_gate_fn=owner_gate_fn,
     ):
         rr_res = _retarget_rollover_prs_if_needed(
             repo, active_release_branch, dry_run=dry_run, retarget_rollover_fn=retarget_rollover_fn,
             gh_cli_factory=gh_cli_factory,
         )
         summary["rollover_retarget"] = rr_res
-        if isinstance(rr_res, dict) and (rr_res.get("status") in {"partial_failure", "refused_not_ancestor"} or (rr_res.get("status") == "error" and (retarget_rollover_fn is not None or not any(m in str(rr_res.get("error") or "") for m in ("GH_TOKEN", "gh auth login", "not logged into"))))):
+        if _is_rollover_retarget_blocking(rr_res, has_custom_fn=retarget_rollover_fn is not None):
             summary["main_sync_blocked"] = True
             summary["main_sync_wait_mode"] = "blocked"
             summary["owner_gate"] = {"action": "owner_gate_skipped_rollover_retarget_failed"}
             return summary
-    if not run_owner_gate:
+    if not run_owner_gate or summary["main_sync_blocked"]:
+        if run_owner_gate and summary["main_sync_blocked"] and summary["owner_gate"] is None:
+            summary["owner_gate"] = {"action": "owner_gate_skipped_main_sync_blocked"}
         return summary
     if sync_repo_dir is None:
         summary["owner_gate"] = {"action": "owner_gate_skipped_no_repo_dir"}
@@ -927,10 +931,11 @@ def run_pre_cycle_governance_hooks(
             from scripts.ci.owner_gate_state import VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK
             gate_actions = list(owner_gate_fn(**gate_kwargs))
             gate_items: list[dict[str, Any]] = []
-            bug_count = transient_rollback_count = auto_merged_count = auto_merge_refused_count = attempt_recorded_count = 0
+            bug_count = transient_rollback_count = auto_merged_count = auto_merge_refused_count = attempt_recorded_count = stale_rerun_count = 0
             for a in gate_actions:
                 act = getattr(a, "action", str(a))
                 vcls = getattr(a, "verdict_classification", "")
+                stale_rerun_count += int(getattr(a, "stale_reruns", 0))
                 item: dict[str, Any] = {"pr": getattr(a, "pr_number", None), "action": act}
                 if getattr(a, "is_bug", False):
                     bug_count += 1
@@ -946,11 +951,12 @@ def run_pre_cycle_governance_hooks(
                     attempt_recorded_count += 1
                 gate_items.append(item)
             summary["owner_gate"] = gate_items
+            summary["owner_gate_stats"] = {"auto_merged": auto_merged_count, "stale_reruns": stale_rerun_count}
             log_turbo_event(
                 "owner_gate", branch=active_release_branch, scanned=len(gate_actions),
                 protocol_bugs=bug_count, transient_rollbacks=transient_rollback_count,
                 auto_merged=auto_merged_count, auto_merge_refused=auto_merge_refused_count,
-                attempt_already_recorded=attempt_recorded_count,
+                attempt_already_recorded=attempt_recorded_count, stale_reruns=stale_rerun_count,
             )
             if bug_count:
                 print(
