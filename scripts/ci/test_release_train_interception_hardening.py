@@ -172,5 +172,75 @@ class InterceptionHardeningTests(unittest.TestCase):
         self.assertIn("CLEAN", str(err_blocked))
 
 
+
+
+    def test_owner_reject_isolation_comment_state_html_marker_and_code_stripping(self) -> None:
+        from scripts.ci.release_train_common import owner_reject_isolation_comment_state
+
+        # 1. Standard HTML marker -> True
+        self.assertIs(
+            owner_reject_isolation_comment_state(
+                {"comments": [{"body": "<!-- aimba-owner-reject-isolation: pr=#123 owner=A -->\nrejected"}]}
+            ),
+            True,
+        )
+        # 2. Minimal HTML marker -> True
+        self.assertIs(
+            owner_reject_isolation_comment_state(
+                {"comments": {"nodes": [{"body": "<!-- aimba-owner-reject-isolation -->"}]}}
+            ),
+            True,
+        )
+        # 3. Unclosed HTML marker -> True (Fail-Closed)
+        self.assertIs(
+            owner_reject_isolation_comment_state(
+                {"comments": [{"body": "<!-- aimba-owner-reject-isolation: pr=#123"}]}
+            ),
+            True,
+        )
+        # 4. Inline backtick prose mention -> False (no false positive)
+        self.assertIs(
+            owner_reject_isolation_comment_state(
+                {"comments": [{"body": "Audit: verified zero `aimba-owner-reject-isolation` marker; clearing stale triage."}]}
+            ),
+            False,
+        )
+        # 5. Fenced code block containing HTML marker -> False
+        self.assertIs(
+            owner_reject_isolation_comment_state(
+                {"comments": [{"body": "Example:\n```html\n<!-- aimba-owner-reject-isolation: pr=#1 -->\n```"}]}
+            ),
+            False,
+        )
+        # 6. Malformed meta / comments / non-string body -> None (Fail-Closed)
+        self.assertIsNone(owner_reject_isolation_comment_state("not-a-mapping"))
+        self.assertIsNone(owner_reject_isolation_comment_state({"comments": "bad"}))
+        self.assertIsNone(owner_reject_isolation_comment_state({"comments": [{"body": 123}]}))
+        # 7. Inline-backticked HTML marker & CRLF fenced block -> False
+        self.assertIs(
+            owner_reject_isolation_comment_state(
+                {"comments": [{"body": "Do not emit `<!-- aimba-owner-reject-isolation -->` in prose."}]}
+            ),
+            False,
+        )
+        self.assertIs(
+            owner_reject_isolation_comment_state(
+                {"comments": [{"body": "Example:\r\n```html\r\n<!-- aimba-owner-reject-isolation: pr=#1 -->\r\n```"}]}
+            ),
+            False,
+        )
+        # 8. Cross-comment isolation: unclosed fence/backtick in comment 1 cannot hide real marker in comment 2
+        self.assertIs(
+            owner_reject_isolation_comment_state(
+                {"comments": [
+                    {"body": "```\nunclosed fence with `unclosed backtick"},
+                    {"body": "<!-- aimba-owner-reject-isolation: pr=#123 owner=A -->\nrejected"},
+                ]}
+            ),
+            True,
+        )
+
+
+
 if __name__ == "__main__":
     unittest.main()

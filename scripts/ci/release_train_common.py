@@ -27,6 +27,9 @@ VALID_EVAL_PROVIDERS = ("gemini_with_chatgpt_fallback", "gemini", "chatgpt")
 _LOWER_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _OWNER_REJECT_ISOLATION_MARKER = "aimba-owner-reject-isolation"
+_FENCED_CODE_RE = re.compile(r"(?ms)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?^[ \t]*\1[ \t]*\r?$")
+_INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
+_OWNER_REJECT_ISOLATION_HTML_RE = re.compile(r"<!--\s*aimba-owner-reject-isolation\b", re.IGNORECASE)
 PR_SUBJECT_SUFFIX_RE = re.compile(r"\(#([1-9][0-9]*)\)[ \t.,;:!?]*\Z")
 
 
@@ -62,10 +65,8 @@ def extract_pr_label_names(meta: Any, *, missing_ok: bool = False) -> Optional[L
 
 
 def owner_reject_isolation_comment_state(meta: Any) -> Optional[bool]:
-    """Return whether an ``aimba-owner-reject-isolation`` comment is present; None if malformed."""
-    if not isinstance(meta, Mapping):
-        return None
-    comments = extract_pr_metadata_entries(meta, "comments", missing_ok=True)
+    """Return whether an HTML ``<!-- aimba-owner-reject-isolation...`` comment is present; None if malformed."""
+    comments = extract_pr_metadata_entries(meta, "comments", missing_ok=True) if isinstance(meta, Mapping) else None
     if comments is None:
         return None
     found = False
@@ -73,7 +74,7 @@ def owner_reject_isolation_comment_state(meta: Any) -> Optional[bool]:
         body = comment.get("body") if isinstance(comment, Mapping) else comment
         if not isinstance(body, str):
             return None
-        found = found or (_OWNER_REJECT_ISOLATION_MARKER in body.lower())
+        found = found or (_OWNER_REJECT_ISOLATION_MARKER in body.lower() and bool(_OWNER_REJECT_ISOLATION_HTML_RE.search(_INLINE_CODE_RE.sub("", _FENCED_CODE_RE.sub("", body)))))
     return found
 
 
