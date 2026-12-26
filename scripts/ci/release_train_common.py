@@ -757,6 +757,9 @@ _DOMAIN_REJECTED_FAIL_CLOSED_SUFFIX_RE = re.compile(r"^[ \t]+fail[- \t]+closed(?
 _TECH_INPUT_REJECTED_PREFIX_RE = re.compile(r"\b(?:inputs?|payloads?|tokens?|headers?|request_body|arguments?|args?|configs?|schemas?|retry-after|timeouts?|values?|fields?|params?|parameters?|entries|entry|records?|queries|query|options?|flags?)\b(?:[^.\n]{0,32}?\b(?:is|are|was|were|be|been))?[ \t]+$", re.IGNORECASE)
 _DECISION_SUBJECT_REJECTED_PREFIX_RE = re.compile(r"\b(?:pr|pull[ \t]+request|changes?|patch(?:es)?|merge[sd]?|reviews?|reviewers?|submissions?|verdicts?|decisions?|requests?|releases?|owners?)\b", re.IGNORECASE)
 VERDICT_RELAX_HYPHEN_TECH_TERMS_ENV = "AIMBA_VERDICT_RELAX_HYPHEN_TECH_TERMS"
+_HYPHEN_TECH_REJECT_WHITELIST_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])(?:aimba-)?owner-reject(?:ed)?(?:-isolation)?(?![A-Za-z0-9_-])"
+)
 _PR_BODY_BRACE_PATH_RE = re.compile(r"(?:[A-Za-z0-9_.-]+/)*\{[A-Za-z0-9_.-]+(?:,[A-Za-z0-9_.-]+)+\}(?:/[A-Za-z0-9_./-]+)?")
 _ATTESTS_TRAILER_RE = re.compile(r"(?im)^Aimba-Attests-Commit:\s*([0-9a-fA-F,\s]+?)\s*$")
 _ATTESTS_HTML_RE = re.compile(r"<!--\s*aimba-retroactive-attestation\b[^>]*?-->", re.IGNORECASE | re.DOTALL)
@@ -770,16 +773,16 @@ def _is_verdict_relax_hyphen_tech_terms_enabled() -> bool:
 def _is_hyphen_tech_reject_term(verdict_block: str, match: re.Match[str], prefix: str) -> bool:
     if not _is_verdict_relax_hyphen_tech_terms_enabled():
         return False
-    start = match.start()
-    if start < 2 or verdict_block[start - 1] != "-" or not (verdict_block[start - 2].isalnum() or verdict_block[start - 2] == "_"):
-        return False
-    line_start = verdict_block.rfind("\n", 0, start) + 1
+    line_start = verdict_block.rfind("\n", 0, match.start()) + 1
     line_end = verdict_block.find("\n", match.end())
     raw_line = verdict_block[line_start : len(verdict_block) if line_end == -1 else line_end]
     plain_line = _HTML_TAG_RE.sub("", raw_line).strip()
     if _VERDICT_KV_LINE_RE.match(plain_line) or _NARRATIVE_SUMMARY_KV_LINE_RE.match(plain_line):
         return False
-    return not bool(_VERDICT_KEY_PREFIX_RE.search(prefix))
+    if _VERDICT_KEY_PREFIX_RE.search(prefix):
+        return False
+    rel_s, rel_e = match.start() - line_start, match.end() - line_start
+    return any(wm.start() <= rel_s and rel_e <= wm.end() for wm in _HYPHEN_TECH_REJECT_WHITELIST_RE.finditer(raw_line))
 
 
 def _strip_markdown_code(text: str) -> str:

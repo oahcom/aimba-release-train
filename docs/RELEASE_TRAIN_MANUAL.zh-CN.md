@@ -229,10 +229,13 @@ journalctl -u aimba-release-train-cso.service -n 50 --no-pager
 | `AIMBA_DEFER_PHASE0_CI` | 线上 `1` | 延迟部分 Phase0 校验以加快批次筛选与重放反馈。 |
 | `AIMBA_OWNER_GATE_MAX_PRS_PER_CYCLE` | 源码默认 `2`（上限 `50`），线上 systemd 配置为 `10` | 每轮 `owner_gate` 最多扫描处理的候选 PR 数量（`owner_gate_state.py`），控制 GitHub API 速率和单轮耗时。 |
 | `AIMBA_EVAL_PROVIDER` | 线上 `gemini_with_chatgpt_fallback` | Owner 评审执行引擎；优先走本地 Gemini Bridge（`127.0.0.1:3394,3393`），不可用时降级回退 ChatGPT。 |
-| `AIMBA_EVIDENCE_CLI_SUBPROCESS_TIMEOUT_S` | 默认 `30.0`（范围 `[5.0, 120.0]`） | `publish_review_evidence.py` `prompt-check`/`submit` 调用 `git`/`gh`/`svc-gemini-receipts` 等子进程的单次超时秒数（`release_train_preflight.py`），越界 fail-closed。 |
-| `AIMBA_EVIDENCE_CLI_GH_MAX_RETRIES` | 默认 `3`（范围 `[1, 6]`） | 证据 CLI 调用 `gh` 遇到 502/503/超时等瞬态错误时的最大重试次数（复用 `gh_transient_retry.py`）。 |
-| `AIMBA_EVIDENCE_CLI_ENABLE_TARGET_PREFLIGHT` | 默认 `1`（`0` 关闭） | 控制证据 CLI 是否联动执行目标仓库（如 AMBA）本地的 `check_release_boarding_preflight.py` 与 `check_pr_body_path_claims.py` 交叉校验；异常时可设 `0` 快速回滚。 |
-| `AIMBA_VERDICT_RELAX_HYPHEN_TECH_TERMS` | 默认 `1`（`0` 关闭） | `parse_strict_final_verdict` 是否放行独立连字符技术词（如 `Owner-Reject Isolation`）避免词法误杀，同时保持所有伪造/多 verdict 攻击 fail-closed；设为 `0` 立即回滚旧词法。 |
+| `AIMBA_EVIDENCE_CLI_SUBPROCESS_TIMEOUT_S` | 整数默认 `60`（范围 `[5, 300]`） | `publish_review_evidence.py` `prompt-check`/`submit` 调用 `git`/`gh`/`svc-gemini-receipts` 等子进程的单次超时秒数（`release_train_preflight.py`），越界 fail-closed。 |
+| `AIMBA_EVIDENCE_CLI_GH_MAX_RETRIES` | 整数默认 `3`（范围 `[0, 5]`，`0` 关闭重试） | 证据 CLI 调用 `gh` 遇到 502/503/超时等瞬态错误时的最大重试次数（复用 `gh_transient_retry.py`）。 |
+| `AIMBA_EVIDENCE_CLI_RECEIPT_CMD` | 默认 `/usr/local/sbin/svc-gemini-receipts`（非空绝对路径） | 证据 CLI `submit` 落库与验签 Gemini 回执调用的可执行文件路径；相对路径或空值 fail-closed。 |
+| `AIMBA_EVIDENCE_CLI_USE_SUDO` | 整数默认 `1`（范围 `[0, 1]`） | 控制证据 CLI 调用 `AIMBA_EVIDENCE_CLI_RECEIPT_CMD` 时是否前置 `sudo -n`（线上 `1` 走最小权限桥接；`0` 仅用于本地隔离测试）。 |
+| `AIMBA_EVIDENCE_CLI_ENABLE_TARGET_PREFLIGHT` | 整数默认 `1`（范围 `[0, 1]`，`0` 关闭） | 控制证据 CLI 是否联动执行目标仓库（如 AMBA）本地的 `check_release_boarding_preflight.py` 与 `check_pr_body_path_claims.py` 交叉校验；异常时可设 `0` 快速回滚。 |
+| `AIMBA_EVIDENCE_CLI_MAX_COMMENT_BYTES` | 整数默认 `65536`（范围 `[4096, 262144]`） | 证据 CLI `submit` 渲染后的 `AIMBA_REVIEW_EVIDENCE` 评论 UTF-8 字节上限，超限或越界 fail-closed。 |
+| `AIMBA_VERDICT_RELAX_HYPHEN_TECH_TERMS` | 默认 `1`（`0` 关闭） | `parse_strict_final_verdict` 是否对受控白名单技术标识符（`(?:aimba-)?owner-reject(?:ed)?(?:-isolation)?`，如 `Owner-Reject Isolation`）豁免词法误杀，同时保持非白名单连字符拒绝词与所有显式裁决值/多 verdict 攻击 fail-closed；设为 `0` 立即回滚旧词法。 |
 
 ---
 

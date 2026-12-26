@@ -222,10 +222,61 @@ def handle_gemini_receipts(
     return "verified"
 
 
+def verify_pr_body_matches_remote(
+    pr_body_text: str | None, pr_snap: Mapping[str, Any] | None, *, apply: bool, sha256_fn: Callable[[str], str],
+) -> str:
+    if pr_body_text is None:
+        return str((pr_snap or {}).get("body") or "")
+    if apply:
+        local_sha = sha256_fn(pr_body_text)
+        remote_sha = sha256_fn(str((pr_snap or {}).get("body") or ""))
+        if local_sha != remote_sha:
+            raise EvidenceCliError(
+                f"--pr-body-file SHA256 ({local_sha[:12]}) does not match live GitHub PR body SHA256 ({remote_sha[:12]})"
+            )
+    return pr_body_text
+
+
+def merge_and_validate_combine_commits(pr_comb: Sequence[str], cli_comb: Sequence[str] | None) -> tuple[str, ...]:
+    comb_mod = _load_ci("_release_train_combine_commit")
+    cleaned_cli: list[str] = []
+    for raw in cli_comb or ():
+        cand = str(raw).strip().lower()
+        if not _HEX_SHA_RE.fullmatch(cand):
+            raise EvidenceCliError(f"invalid --combine-with-commit SHA {raw!r} (40-char hex required)")
+        cleaned_cli.append(cand)
+    all_comb = tuple(dict.fromkeys([*pr_comb, *cleaned_cli]))
+    max_comb = comb_mod.MAX_COMBINE_UNIT_COMMITS - 1
+    if len(all_comb) > max_comb:
+        raise EvidenceCliError(f"combine_with_commits count {len(all_comb)} exceeds limit {max_comb}")
+    return all_comb
+
+
+def build_validated_submit_slots(
+    reviewer_1: str, p1: str, p1_text: str | None, r1_text: str | None,
+    reviewer_2: str, p2: str, p2_text: str | None, r2_text: str | None,
+) -> tuple[tuple[str, str, str, str, str], ...]:
+    out: list[tuple[str, str, str, str, str]] = []
+    for role, sid, prov, prm, rep in (("reviewer_1", reviewer_1, p1, p1_text, r1_text), ("reviewer_2", reviewer_2, p2, p2_text, r2_text)):
+        flag_prefix = role.replace("_", "-")
+        if prm is None:
+            raise EvidenceCliError(f"submit requires --{flag_prefix}-prompt-file (provider={prov})")
+        if rep is None:
+            raise EvidenceCliError(f"submit requires --{flag_prefix}-reply-file (provider={prov})")
+        out.append((role, sid, prov, prm, rep))
+    return tuple(out)
+
+
+def ensure_sqlite_db_readable(db_path: Path) -> None:
+    if not (os.path.isfile(db_path) and os.access(db_path, os.R_OK)):
+        raise EvidenceCliError(f"session provenance DB is not readable at {db_path} (required for ChatGPT slot/worker verification)")
+
+
 def build_submit_payload(
     *, schema_version: int, head_sha: str, worker_session: str, reviewer_1: str, reviewer_2: str,
     acc1: str, acc2: str, pr_body: str, p1_text: str, r1_text: str, p2_text: str, r2_text: str,
     norm_p: str, p1: str, p2: str, g1: bool, g2: bool, all_comb: Sequence[str],
+    integration_commit_sha: str | None = None,
     is_gemini_fn: Callable[[str], bool], sha256_fn: Callable[[str], str],
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
@@ -246,6 +297,8 @@ def build_submit_payload(
         payload["reviewer_2_reply"] = r2_text
     if all_comb:
         payload["combine_with_commits"] = list(all_comb)
+    if integration_commit_sha:
+        payload["integration_commit_sha"] = integration_commit_sha
     return payload
 
 
@@ -258,6 +311,8 @@ def render_submit_comment(payload: Mapping[str, Any], repo: str, pr_number: int,
         f"- Reviewer 2: {payload['reviewer_2']} ({payload['reviewer_2_account']})",
         f"- Verified PR body SHA256: {payload['verified_pr_body_sha256']}",
     ]
+    if payload.get("integration_commit_sha"):
+        lines.append(f"- Integration commit SHA: {payload['integration_commit_sha']}")
     if payload.get("combine_with_commits"):
         lines.append("- Combine with commits: " + ", ".join(payload["combine_with_commits"]))
     comment_body = "\n".join(lines + ["", render_marker_fn(payload)]) + "\n"

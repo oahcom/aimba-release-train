@@ -326,7 +326,21 @@ with tempfile.TemporaryDirectory() as td:
         if rc != 0:
             sys.exit(rc)
     elif sub == "verify":
-        print(json.dumps({{"ok": True, "verified": req["review_id"]}}))
+        rec, reason = gr.verify_gemini_pr_review_receipt(
+            db_path=Path({str(db_path)!r}),
+            role=req["reviewer_slot"],
+            sid=req["review_id"],
+            head_sha=req["head_sha"],
+            pr_number=int(req["pr_number"]),
+            repo=req["repo"],
+            expected_prompt_sha256=req["expected_prompt_sha256"],
+            expected_reply_sha256=req.get("expected_reply_sha256", ""),
+            inline_reply=req["inline_reply"],
+        )
+        if rec is None:
+            print(json.dumps({{"ok": False, "error": reason}}), file=sys.stderr)
+            sys.exit(1)
+        print(json.dumps({{"ok": True, "verified": req["review_id"], "prompt_sha256": rec["prompt_sha256"], "reply_sha256": rec["reply_sha256"]}}))
     else:
         sys.exit(2)
 """,
@@ -376,6 +390,331 @@ with tempfile.TemporaryDirectory() as td:
             self.assertFalse(force_data["comment_skipped_idempotent"])
             st_force = json.loads(state_file.read_text(encoding="utf-8"))
             self.assertEqual(len(st_force["comments"]), 2)
+
+            # Tampered reply with --skip-record-receipt must fail real verify_gemini_pr_review_receipt
+            r1_tampered = root / "r1_tampered.txt"
+            r1_tampered.write_text("Tampered reply text.\nFINAL_VERDICT: APPROVE\n", encoding="utf-8")
+            tampered_args = [
+                str(r1_tampered) if a == str(r1) else a for a in base_apply_args
+            ] + ["--skip-record-receipt"]
+            res_tamp = self._run_cli(tampered_args, env_extra=apply_env)
+            self.assertNotEqual(res_tamp.returncode, 0)
+            self.assertIn("svc-gemini-receipts verify failed", res_tamp.stderr)
+
+    def test_submit_permission_isolation_and_chatgpt_precheck(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo_dir = root / "repo"
+            repo_dir.mkdir()
+            sha = _init_git_repo(repo_dir, "fix(ci): vm43 permission isolation (#4860)\n")
+            pr_body = root / "pr_body.md"
+            pr_body_text = "Clean PR body for permission isolation test.\n"
+            pr_body.write_text(pr_body_text, encoding="utf-8")
+            p1, p2 = root / "p1.txt", root / "p2.txt"
+            r1, r2 = root / "r1.txt", root / "r2.txt"
+            p1.write_text(f"Review 1 of PR #4860 in oahcom/AiMemoryBrainArchitecture at {sha}.", encoding="utf-8")
+            p2.write_text(f"Review 2 of PR #4860 in oahcom/AiMemoryBrainArchitecture at {sha}.", encoding="utf-8")
+            r1.write_text("Verified Owner-Reject Isolation cleanly.\nFINAL_VERDICT: APPROVE\n", encoding="utf-8")
+            r2.write_text("All checks pass.\nFINAL_VERDICT: APPROVE\n", encoding="utf-8")
+
+            # Privileged DB accessible ONLY to fake_rcpt (simulating root:so-mcp), NOT passed to --session-db
+            key_file, priv_db = _create_hmac_key_and_db(root)
+            unreadable_db = root / "inaccessible" / "work-items.sqlite3"
+            chmod0_db = root / "chmod0.sqlite3"
+            chmod0_db.write_bytes(b"")
+            chmod0_db.chmod(0o000)
+            record_log = root / "record_calls.log"
+            state_file = root / "gh_state.json"
+            state_file.write_text(json.dumps({"comments": [], "labels": []}), encoding="utf-8")
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            _write_exec(
+                fake_bin / "gh",
+                f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+state_p = Path({str(state_file)!r})
+st = json.loads(state_p.read_text(encoding="utf-8"))
+args = sys.argv[1:]
+if args[:2] == ["pr", "view"]:
+    print(json.dumps({{"body": {pr_body_text!r}, "headRefOid": {sha!r}, "comments": st["comments"], "labels": st["labels"]}}))
+elif args[:2] == ["pr", "comment"]:
+    body = sys.stdin.read()
+    url = f"https://github.com/oahcom/AiMemoryBrainArchitecture/pull/4860#issuecomment-{{len(st['comments']) + 1}}"
+    st["comments"].append({{"body": body, "url": url}})
+    state_p.write_text(json.dumps(st), encoding="utf-8")
+    print(url)
+else:
+    sys.exit(2)
+""",
+            )
+            fake_rcpt = _write_exec(
+                fake_bin / "svc-gemini-receipts",
+                f"""#!{sys.executable}
+import json, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, {str(CI_DIR)!r})
+import release_train_receipt_ledger as gr
+sub = sys.argv[1]
+req = json.loads(sys.stdin.read())
+with tempfile.TemporaryDirectory() as td:
+    if sub == "record-pr-review":
+        with open({str(record_log)!r}, "a", encoding="utf-8") as fh:
+            fh.write(req["review_id"] + "\\n")
+        pf = Path(td) / "p.txt"; rf = Path(td) / "r.txt"
+        pf.write_text(req["prompt"], encoding="utf-8")
+        rf.write_text(req["reply"], encoding="utf-8")
+        rc = gr.main([
+            "record-pr-review", "--session-db", {str(priv_db)!r},
+            "--review-id", req["review_id"], "--repo", req["repo"],
+            "--pr", str(req["pr_number"]), "--head-sha", req["head_sha"],
+            "--reviewer-slot", req["reviewer_slot"],
+            "--prompt-file", str(pf), "--reply-file", str(rf),
+        ])
+        if rc != 0:
+            sys.exit(rc)
+    elif sub == "verify":
+        rec, reason = gr.verify_gemini_pr_review_receipt(
+            db_path=Path({str(priv_db)!r}),
+            role=req["reviewer_slot"],
+            sid=req["review_id"],
+            head_sha=req["head_sha"],
+            pr_number=int(req["pr_number"]),
+            repo=req["repo"],
+            expected_prompt_sha256=req["expected_prompt_sha256"],
+            expected_reply_sha256=req.get("expected_reply_sha256", ""),
+            inline_reply=req["inline_reply"],
+        )
+        if rec is None:
+            print(json.dumps({{"ok": False, "error": reason}}), file=sys.stderr)
+            sys.exit(1)
+        print(json.dumps({{"ok": True, "verified": req["review_id"]}}))
+    else:
+        sys.exit(2)
+""",
+            )
+            env_iso = {
+                "AIMBA_GEMINI_RECEIPT_HMAC_KEY_FILE": str(key_file),
+                "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+                "AIMBA_EVIDENCE_CLI_RECEIPT_CMD": str(fake_rcpt),
+                "AIMBA_EVIDENCE_CLI_USE_SUDO": "0",
+                "AIMBA_EVIDENCE_CLI_GH_MAX_RETRIES": "0",
+            }
+            try:
+                # 1. Dual Gemini submit --apply succeeds even with nonexistent --session-db
+                gemini_args = [
+                    "submit", "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4860",
+                    "--repo-dir", str(repo_dir), "--pr-body-file", str(pr_body),
+                    "--worker-session", "gemini-flash-iso1",
+                    "--reviewer-1", "gemini-r1-iso1", "--reviewer-2", "gemini-r2-iso1",
+                    "--reviewer-1-account", "acct-alpha", "--reviewer-2-account", "acct-beta",
+                    "--review-provider", "gemini",
+                    "--reviewer-1-prompt-file", str(p1), "--reviewer-1-reply-file", str(r1),
+                    "--reviewer-2-prompt-file", str(p2), "--reviewer-2-reply-file", str(r2),
+                    "--session-db", str(unreadable_db), "--apply", "--json",
+                ]
+                res_apply = self._run_cli(gemini_args, env_extra=env_iso)
+                self.assertEqual(res_apply.returncode, 0, res_apply.stderr + res_apply.stdout)
+                self.assertTrue(json.loads(res_apply.stdout)["ok"])
+
+                # 2. Dual Gemini submit --skip-record-receipt succeeds even with chmod 000 --session-db
+                skip_args = [
+                    str(chmod0_db) if a == str(unreadable_db) else a for a in gemini_args
+                ] + ["--skip-record-receipt"]
+                res_skip = self._run_cli(skip_args, env_extra=env_iso)
+                self.assertEqual(res_skip.returncode, 0, res_skip.stderr + res_skip.stdout)
+                self.assertTrue(json.loads(res_skip.stdout)["ok"])
+
+                # 3. Mixed Gemini + ChatGPT slot with unreadable --session-db MUST fail BEFORE record-pr-review (0 writes)
+                before_calls = len(record_log.read_text(encoding="utf-8").splitlines()) if record_log.exists() else 0
+                mixed_args = [
+                    "submit", "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4860",
+                    "--repo-dir", str(repo_dir), "--pr-body-file", str(pr_body),
+                    "--worker-session", "gemini-flash-iso2",
+                    "--reviewer-1", "gemini-r1-iso2", "--reviewer-2", "22222222-3333-4444-5555-666666666666",
+                    "--reviewer-1-account", "acct-alpha", "--reviewer-2-account", "acct-beta",
+                    "--reviewer-1-provider", "gemini", "--reviewer-2-provider", "chatgpt",
+                    "--reviewer-1-prompt-file", str(p1), "--reviewer-1-reply-file", str(r1),
+                    "--reviewer-2-prompt-file", str(p2), "--reviewer-2-reply-file", str(r2),
+                    "--session-db", str(unreadable_db), "--apply", "--json",
+                ]
+                res_mixed = self._run_cli(mixed_args, env_extra=env_iso)
+                self.assertNotEqual(res_mixed.returncode, 0)
+                self.assertIn("not readable", res_mixed.stderr)
+                after_calls = len(record_log.read_text(encoding="utf-8").splitlines()) if record_log.exists() else 0
+                self.assertEqual(after_calls, before_calls, "record-pr-review must not be invoked when SQLite DB is unreadable")
+            finally:
+                chmod0_db.chmod(0o600)
+
+    def test_target_repo_preflight_real_scripts_pass_and_reject(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo_dir = root / "target_repo"
+            (repo_dir / "scripts" / "ci").mkdir(parents=True)
+            sha = _init_git_repo(repo_dir, "docs: target preflight real scripts (#4860)\n")
+            # Real check_pr_body_path_claims.py script
+            (repo_dir / "scripts" / "ci" / "check_pr_body_path_claims.py").write_text(
+                """from types import SimpleNamespace
+def extract_claims_and_syntax_violations(body: str):
+    if "FORBIDDEN_CLAIM" in body:
+        return [], [SimpleNamespace(code="SYNTAX_FORBIDDEN", raw_expr="FORBIDDEN_CLAIM")]
+    return ["ok"], []
+""",
+                encoding="utf-8",
+            )
+            # Real check_release_boarding_preflight.py script
+            (repo_dir / "scripts" / "ci" / "check_release_boarding_preflight.py").write_text(
+                """import json
+def validate_evidence_payload(raw: str):
+    obj = json.loads(raw)
+    if obj.get("reviewer_1_account") == "blocked-account":
+        return None, "boarding rejected blocked-account"
+    return obj, None
+""",
+                encoding="utf-8",
+            )
+            pr_ok = root / "pr_ok.md"
+            pr_bad = root / "pr_bad.md"
+            pr_ok.write_text("Normal clean PR body.\n", encoding="utf-8")
+            pr_bad.write_text("Contains FORBIDDEN_CLAIM path.\n", encoding="utf-8")
+            p1, p2 = root / "p1.txt", root / "p2.txt"
+            r1, r2 = root / "r1.txt", root / "r2.txt"
+            p1.write_text(f"Review 1 PR #4860 in oahcom/AiMemoryBrainArchitecture at {sha}.", encoding="utf-8")
+            p2.write_text(f"Review 2 PR #4860 in oahcom/AiMemoryBrainArchitecture at {sha}.", encoding="utf-8")
+            r1.write_text("Pass 1.\nFINAL_VERDICT: APPROVE\n", encoding="utf-8")
+            r2.write_text("Pass 2.\nFINAL_VERDICT: APPROVE\n", encoding="utf-8")
+
+            # 1. check_pr_body_path_claims pass & reject via prompt-check
+            res_pc_ok = self._run_cli([
+                "prompt-check", "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4860",
+                "--repo-dir", str(repo_dir), "--pr-body-file", str(pr_ok), "--prompt-file", str(p1), "--json",
+            ])
+            self.assertEqual(res_pc_ok.returncode, 0, res_pc_ok.stderr + res_pc_ok.stdout)
+            res_pc_bad = self._run_cli([
+                "prompt-check", "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4860",
+                "--repo-dir", str(repo_dir), "--pr-body-file", str(pr_bad), "--prompt-file", str(p1), "--json",
+            ])
+            self.assertNotEqual(res_pc_bad.returncode, 0)
+            self.assertIn("SYNTAX_FORBIDDEN", res_pc_bad.stdout)
+
+            # 2. check_release_boarding_preflight pass & reject via submit dry-run
+            submit_base = [
+                "submit", "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4860",
+                "--repo-dir", str(repo_dir), "--pr-body-file", str(pr_ok),
+                "--worker-session", "gemini-flash-tp1",
+                "--reviewer-1", "gemini-r1-tp1", "--reviewer-2", "gemini-r2-tp1",
+                "--reviewer-2-account", "acct-beta", "--review-provider", "gemini",
+                "--reviewer-1-prompt-file", str(p1), "--reviewer-1-reply-file", str(r1),
+                "--reviewer-2-prompt-file", str(p2), "--reviewer-2-reply-file", str(r2), "--json",
+            ]
+            res_sb_ok = self._run_cli([*submit_base, "--reviewer-1-account", "acct-alpha"])
+            self.assertEqual(res_sb_ok.returncode, 0, res_sb_ok.stderr + res_sb_ok.stdout)
+            res_sb_bad = self._run_cli([*submit_base, "--reviewer-1-account", "blocked-account"])
+            self.assertNotEqual(res_sb_bad.returncode, 0)
+            self.assertIn("boarding rejected blocked-account", res_sb_bad.stderr)
+
+    def test_submit_p2_hardening_pr_body_mismatch_integration_combine_chatgpt_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo_dir = root / "repo"
+            repo_dir.mkdir()
+            sha = _init_git_repo(repo_dir, "fix(ci): p2 hardening (#4860)\n")
+            int_sha = "c" * 40
+            pr_body = root / "pr_body.md"
+            pr_body.write_text("Local stale PR body.\n", encoding="utf-8")
+            p1, p2 = root / "p1.txt", root / "p2.txt"
+            r1, r2 = root / "r1.txt", root / "r2.txt"
+            # Prompt bound via integration_commit_sha instead of head_sha
+            p1.write_text(f"Review 1 PR #4860 in oahcom/AiMemoryBrainArchitecture integration {int_sha}.", encoding="utf-8")
+            p2.write_text(f"Review 2 PR #4860 in oahcom/AiMemoryBrainArchitecture integration {int_sha}.", encoding="utf-8")
+            r1.write_text("Approved 1.\nFINAL_VERDICT: APPROVE\n", encoding="utf-8")
+            r2.write_text("Approved 2.\nFINAL_VERDICT: APPROVE\n", encoding="utf-8")
+
+            # 1. Valid --integration-commit-sha written to payload
+            res_int = self._run_cli([
+                "submit", "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4860",
+                "--repo-dir", str(repo_dir), "--pr-body-file", str(pr_body),
+                "--integration-commit-sha", int_sha,
+                "--worker-session", "gemini-flash-p2",
+                "--reviewer-1", "gemini-r1-p2", "--reviewer-2", "gemini-r2-p2",
+                "--reviewer-1-account", "acct-alpha", "--reviewer-2-account", "acct-beta",
+                "--review-provider", "gemini",
+                "--reviewer-1-prompt-file", str(p1), "--reviewer-1-reply-file", str(r1),
+                "--reviewer-2-prompt-file", str(p2), "--reviewer-2-reply-file", str(r2), "--json",
+            ])
+            self.assertEqual(res_int.returncode, 0, res_int.stderr + res_int.stdout)
+            self.assertEqual(json.loads(res_int.stdout)["payload"]["integration_commit_sha"], int_sha)
+
+            # 2. Invalid --combine-with-commit SHA rejected fail-closed
+            res_bad_comb = self._run_cli([
+                "submit", "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4860",
+                "--repo-dir", str(repo_dir), "--pr-body-file", str(pr_body),
+                "--combine-with-commit", "not-a-40-hex-sha",
+                "--worker-session", "gemini-flash-p2",
+                "--reviewer-1", "gemini-r1-p2", "--reviewer-2", "gemini-r2-p2",
+                "--reviewer-1-account", "acct-alpha", "--reviewer-2-account", "acct-beta",
+                "--review-provider", "gemini",
+                "--reviewer-1-prompt-file", str(p1), "--reviewer-1-reply-file", str(r1),
+                "--reviewer-2-prompt-file", str(p2), "--reviewer-2-reply-file", str(r2), "--json",
+            ])
+            self.assertNotEqual(res_bad_comb.returncode, 0)
+            self.assertIn("invalid --combine-with-commit", res_bad_comb.stderr)
+
+            # 3. Exceeding MAX_COMBINE_UNIT_COMMITS - 1 via CLI --combine-with-commit rejected
+            six_flags: list[str] = []
+            for i in range(1, 7):
+                six_flags.extend(["--combine-with-commit", f"{i}" * 40])
+            res_six_comb = self._run_cli([
+                "submit", "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4860",
+                "--repo-dir", str(repo_dir), "--pr-body-file", str(pr_body),
+                *six_flags,
+                "--worker-session", "gemini-flash-p2",
+                "--reviewer-1", "gemini-r1-p2", "--reviewer-2", "gemini-r2-p2",
+                "--reviewer-1-account", "acct-alpha", "--reviewer-2-account", "acct-beta",
+                "--review-provider", "gemini",
+                "--reviewer-1-prompt-file", str(p1), "--reviewer-1-reply-file", str(r1),
+                "--reviewer-2-prompt-file", str(p2), "--reviewer-2-reply-file", str(r2), "--json",
+            ])
+            self.assertNotEqual(res_six_comb.returncode, 0)
+            self.assertIn("exceeds limit", res_six_comb.stderr)
+
+            # 4. ChatGPT provider missing prompt/reply file fails closed with explicit flag message
+            res_cgpt_missing = self._run_cli([
+                "submit", "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4860",
+                "--repo-dir", str(repo_dir), "--pr-body-file", str(pr_body),
+                "--worker-session", "11111111-2222-3333-4444-555555555555",
+                "--reviewer-1", "22222222-3333-4444-5555-666666666666",
+                "--reviewer-2", "33333333-4444-5555-6666-777777777777",
+                "--reviewer-1-account", "acct-alpha", "--reviewer-2-account", "acct-beta",
+                "--review-provider", "chatgpt", "--json",
+            ])
+            self.assertNotEqual(res_cgpt_missing.returncode, 0)
+            self.assertIn("--reviewer-1-prompt-file", res_cgpt_missing.stderr)
+
+            # 5. apply=True with --pr-body-file SHA mismatch against live GitHub PR body fails closed
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            _write_exec(
+                fake_bin / "gh",
+                f"""#!{sys.executable}
+import json, sys
+print(json.dumps({{"body": "LIVE DIFFERENT REMOTE PR BODY\\n", "headRefOid": {sha!r}, "comments": [], "labels": []}}))
+""",
+            )
+            res_mismatch = self._run_cli([
+                "submit", "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4860",
+                "--repo-dir", str(repo_dir), "--pr-body-file", str(pr_body),
+                "--integration-commit-sha", int_sha,
+                "--worker-session", "gemini-flash-p2",
+                "--reviewer-1", "gemini-r1-p2", "--reviewer-2", "gemini-r2-p2",
+                "--reviewer-1-account", "acct-alpha", "--reviewer-2-account", "acct-beta",
+                "--review-provider", "gemini",
+                "--reviewer-1-prompt-file", str(p1), "--reviewer-1-reply-file", str(r1),
+                "--reviewer-2-prompt-file", str(p2), "--reviewer-2-reply-file", str(r2),
+                "--apply", "--json",
+            ], env_extra={"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"})
+            self.assertNotEqual(res_mismatch.returncode, 0)
+            self.assertIn("does not match live GitHub PR body SHA256", res_mismatch.stderr)
 
 
 if __name__ == "__main__":

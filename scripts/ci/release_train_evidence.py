@@ -455,7 +455,7 @@ def verify_rebased_review_evidence(
                 seen.add(raw_sha.lower())
             for k in ("tree_identical_rebase_from", "tree_identical_merge_from"):
                 if isinstance(p := marker.get(k), str) and HEX40_RE.fullmatch(p) and p.lower() not in seen:
-                    cands.append((format_review_evidence_marker({**marker, "head_sha": p.lower()}), p.lower()))
+                    cands.append((render_review_evidence_marker({**marker, "head_sha": p.lower()}), p.lower()))
                     seen.add(p.lower())
     head_failure = str(reason or "") if any(evidence_sha_matches(str(head_sha or ""), s, case_insensitive=True) for _, s in cands) else ""
     for marker, raw_sha in cands:
@@ -524,7 +524,7 @@ def _validate_submit_identities(
     pf: Any, *, repo: str, pr_number: int, worker_session: str, reviewer_1: str, reviewer_2: str,
     reviewer_1_account: str, reviewer_2_account: str, review_provider: Optional[str],
     reviewer_1_provider: Optional[str], reviewer_2_provider: Optional[str],
-) -> Tuple[str, str, str, str, str, str, bool, bool]:
+) -> Tuple[str, str, str, str, str, str, bool, bool, bool]:
     clean_repo = validate_repo_slug(repo)
     if not clean_repo or isinstance(pr_number, bool) or pr_number <= 0:
         raise pf.EvidenceCliError(f"invalid repo={repo!r} or pr_number={pr_number!r}")
@@ -537,9 +537,9 @@ def _validate_submit_identities(
     g1, g2 = is_gemini_review_provider(p1), is_gemini_review_provider(p2)
     ok_w, w_err = validate_canonical_worker_session(worker_session, allow_chatgpt_uuid=not (g1 or g2))
     if not ok_w: raise pf.EvidenceCliError(w_err)
-    ok_ids, id_err, _ = validate_session_ids(worker_session, reviewer_1, reviewer_2, review_provider=norm_p, reviewer_1_provider=p1, reviewer_2_provider=p2)
+    ok_ids, id_err, worker_is_uuid = validate_session_ids(worker_session, reviewer_1, reviewer_2, review_provider=norm_p, reviewer_1_provider=p1, reviewer_2_provider=p2)
     if not ok_ids: raise pf.EvidenceCliError(id_err)
-    return clean_repo, acc1, acc2, norm_p, p1, p2, g1, g2
+    return clean_repo, acc1, acc2, norm_p, p1, p2, g1, g2, worker_is_uuid
 
 def _validate_submit_slots(
     pf: Any, *, slots: Sequence[Tuple[str, str, str, str, str]], clean_sha: str, clean_int: Optional[str],
@@ -562,28 +562,30 @@ def run_evidence_submit(
     skip_record_receipt: bool = False, force_repost: bool = False,
 ) -> Dict[str, Any]:
     pf, cfg = _pf(), _pf().load_evidence_cli_config()
-    clean_repo, acc1, acc2, norm_p, p1, p2, g1, g2 = _validate_submit_identities(
+    clean_repo, acc1, acc2, norm_p, p1, p2, g1, g2, worker_is_uuid = _validate_submit_identities(
         pf, repo=repo, pr_number=pr_number, worker_session=worker_session, reviewer_1=reviewer_1, reviewer_2=reviewer_2,
         reviewer_1_account=reviewer_1_account, reviewer_2_account=reviewer_2_account, review_provider=review_provider,
         reviewer_1_provider=reviewer_1_provider, reviewer_2_provider=reviewer_2_provider,
     )
     pr_snap = pf.fetch_pr_snapshot_via_gh(clean_repo, pr_number, cfg=cfg) if (pr_body_text is None or apply) else None
-    pr_body = pr_body_text if pr_body_text is not None else str((pr_snap or {}).get("body") or "")
+    pr_body = pf.verify_pr_body_matches_remote(pr_body_text, pr_snap, apply=apply, sha256_fn=sha256_text)
     clean_sha = pf.resolve_cli_head_sha(head_sha, repo_dir, pr_snap, float(cfg["subprocess_timeout_s"]))
     clean_int = pf.resolve_cli_head_sha(integration_commit_sha, repo_dir, None, float(cfg["subprocess_timeout_s"])) if (integration_commit_sha and integration_commit_sha.strip()) else None
     cm_text, _ = pf.read_optional_commit_message(repo_dir, clean_sha, commit_message_file, timeout=float(cfg["subprocess_timeout_s"]))
     pr_comb, _, body_errs = pf.validate_pr_body_and_commit_trailers(pr_body, cm_text, repo_dir=repo_dir, cfg=cfg)
-    all_comb = tuple(dict.fromkeys([*pr_comb, *(str(c).strip().lower() for c in (combine_with_commits or ()) if str(c).strip())]))
-    slots = (("reviewer_1", reviewer_1, p1, reviewer_1_prompt or "", reviewer_1_reply or ""), ("reviewer_2", reviewer_2, p2, reviewer_2_prompt or "", reviewer_2_reply or ""))
+    all_comb = pf.merge_and_validate_combine_commits(pr_comb, combine_with_commits)
+    slots = pf.build_validated_submit_slots(reviewer_1, p1, reviewer_1_prompt, reviewer_1_reply, reviewer_2, p2, reviewer_2_prompt, reviewer_2_reply)
     _validate_submit_slots(pf, slots=slots, clean_sha=clean_sha, clean_int=clean_int, pr_number=pr_number, clean_repo=clean_repo, all_comb=all_comb, body_errs=body_errs)
+    needs_sqlite = (not (g1 and g2)) or worker_is_uuid
+    if needs_sqlite: pf.ensure_sqlite_db_readable(db_path)
     receipt_state = pf.handle_gemini_receipts(slots=slots, repo=clean_repo, pr_number=pr_number, head_sha=clean_sha, apply=apply, skip_record=skip_record_receipt, cfg=cfg, is_gemini_fn=is_gemini_review_provider, sha256_fn=sha256_text)
     payload = pf.build_submit_payload(
         schema_version=LATEST_EVIDENCE_SCHEMA_VERSION, head_sha=clean_sha, worker_session=worker_session, reviewer_1=reviewer_1, reviewer_2=reviewer_2,
         acc1=acc1, acc2=acc2, pr_body=pr_body, p1_text=slots[0][3], r1_text=slots[0][4], p2_text=slots[1][3], r2_text=slots[1][4],
-        norm_p=norm_p, p1=p1, p2=p2, g1=g1, g2=g2, all_comb=all_comb, is_gemini_fn=is_gemini_review_provider, sha256_fn=sha256_text,
+        norm_p=norm_p, p1=p1, p2=p2, g1=g1, g2=g2, all_comb=all_comb, integration_commit_sha=clean_int, is_gemini_fn=is_gemini_review_provider, sha256_fn=sha256_text,
     )
     comment_body = pf.render_submit_comment(payload, clean_repo, pr_number, int(cfg["max_comment_bytes"]), render_review_evidence_marker)
-    sv = make_sqlite_session_verifier(db_path, repo=clean_repo) if (apply or skip_record_receipt or not (g1 or g2)) else None
+    sv = make_sqlite_session_verifier(db_path, repo=clean_repo) if (needs_sqlite and (apply or skip_record_receipt or not (g1 or g2))) else None
     ok_ev, ev_err = verify_review_evidence([comment_body], clean_sha, session_verifier=sv, pr_number=pr_number, repo=clean_repo, integration_commit_sha=clean_int, min_schema_version=LATEST_EVIDENCE_SCHEMA_VERSION)
     if not ok_ev: raise pf.EvidenceCliError(f"local verify_review_evidence failed: {ev_err}")
     if cfg["enable_target_preflight"]:
