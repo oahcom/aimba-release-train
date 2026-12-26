@@ -73,10 +73,10 @@ try:
     from scripts.ci._release_train_turbo_lifecycle import (
         CST_TZ, DEFAULT_BASELINE_DIGEST_PATH, DEFAULT_LOCK_FILE, GH_QUERY_TIMEOUT_SECONDS_ENV,
         HTTP_TRIGGER_STOP_GRACE_ENV, OWNER_GATE_BG_INTERVAL_SECONDS_ENV, OWNER_GATE_BG_LOOP_ENABLED_ENV,
-        OWNER_GATE_BG_MAX_RUNS_PER_CYCLE_ENV, VALID_RETRY_CLASSES, CycleOutcome, WorkIdentity,
+        OWNER_GATE_BG_MAX_RUNS_PER_CYCLE_ENV, VALID_RETRY_CLASSES, CycleOutcome, OwnerGateBgCycleSpec, WorkIdentity,
         WorkIdentityFetchError, _HEX_SHA_RE, build_interruptible_gh_cli, build_release_train_cmd,
         classify_retry_outcome, compute_work_identity, current_cst_date, fetch_work_identity,
-        has_pending_tx_checkpoint, parse_cycle_outcome, resolve_owner_gate_bg_interval_seconds,
+        create_nonblocking_pipe, has_pending_tx_checkpoint, parse_cycle_outcome, resolve_owner_gate_bg_interval_seconds,
         resolve_owner_gate_bg_loop_enabled, resolve_owner_gate_bg_max_runs_per_cycle,
         run_interruptible_gh, run_owner_gate_bg_loop, run_turbo_cli, should_retry_immediately,
         start_embedded_http_trigger,
@@ -85,10 +85,10 @@ except ImportError:  # pragma: no cover
     from _release_train_turbo_lifecycle import (  # type: ignore[no-redef]
         CST_TZ, DEFAULT_BASELINE_DIGEST_PATH, DEFAULT_LOCK_FILE, GH_QUERY_TIMEOUT_SECONDS_ENV,
         HTTP_TRIGGER_STOP_GRACE_ENV, OWNER_GATE_BG_INTERVAL_SECONDS_ENV, OWNER_GATE_BG_LOOP_ENABLED_ENV,
-        OWNER_GATE_BG_MAX_RUNS_PER_CYCLE_ENV, VALID_RETRY_CLASSES, CycleOutcome, WorkIdentity,
+        OWNER_GATE_BG_MAX_RUNS_PER_CYCLE_ENV, VALID_RETRY_CLASSES, CycleOutcome, OwnerGateBgCycleSpec, WorkIdentity,
         WorkIdentityFetchError, _HEX_SHA_RE, build_interruptible_gh_cli, build_release_train_cmd,
         classify_retry_outcome, compute_work_identity, current_cst_date, fetch_work_identity,
-        has_pending_tx_checkpoint, parse_cycle_outcome, resolve_owner_gate_bg_interval_seconds,
+        create_nonblocking_pipe, has_pending_tx_checkpoint, parse_cycle_outcome, resolve_owner_gate_bg_interval_seconds,
         resolve_owner_gate_bg_loop_enabled, resolve_owner_gate_bg_max_runs_per_cycle,
         run_interruptible_gh, run_owner_gate_bg_loop, run_turbo_cli, should_retry_immediately,
         start_embedded_http_trigger,
@@ -244,28 +244,15 @@ class TurboSupervisor:
         self._stop_signum: int = int(signal.SIGTERM)
         self._stop_requested_at: Optional[float] = None
         self._active_release_branch: Optional[str] = None
-        self._wakeup_rfd: Optional[int] = None
-        self._wakeup_wfd: Optional[int] = None
-        if os.name == "posix":
-            try:
-                rfd, wfd = os.pipe()
-                try:
-                    os.set_blocking(rfd, False)
-                    os.set_blocking(wfd, False)
-                except OSError:
-                    for fd in (rfd, wfd):
-                        try:
-                            os.close(fd)
-                        except OSError:
-                            pass
-                else:
-                    self._wakeup_rfd = rfd
-                    self._wakeup_wfd = wfd
-            except OSError:
-                pass
+        self._wakeup_rfd, self._wakeup_wfd = create_nonblocking_pipe()
+        self._bg_wakeup_rfd, self._bg_wakeup_wfd = create_nonblocking_pipe()
         self._active_proc: Optional[subprocess.Popen[str]] = None
         self._owner_gate_thread: Optional[threading.Thread] = None
-        self._active_bg_wake_event: Optional[threading.Event] = None
+        self._bg_state_lock = threading.Lock()
+        self._bg_thread_running: bool = False
+        self._bg_cycle_gen: int = 0
+        self._bg_finished_gen: int = 0
+        self._bg_cycle_spec: Optional[OwnerGateBgCycleSpec] = None
         self._transient_streak = 0
         self._recovery_streak = 0
         self._stall_breaker = SameStateStallBreaker()
@@ -274,10 +261,12 @@ class TurboSupervisor:
 
     def close(self) -> None:
         """Close the non-blocking self-pipe file descriptors (idempotent)."""
-        rfd, wfd = self._wakeup_rfd, self._wakeup_wfd
+        fds = (self._wakeup_rfd, self._wakeup_wfd, self._bg_wakeup_rfd, self._bg_wakeup_wfd)
         self._wakeup_rfd = None
         self._wakeup_wfd = None
-        for fd in (rfd, wfd):
+        self._bg_wakeup_rfd = None
+        self._bg_wakeup_wfd = None
+        for fd in fds:
             if fd is not None:
                 try:
                     os.close(fd)
@@ -298,15 +287,12 @@ class TurboSupervisor:
         if self._stop_requested_at is None:
             self._stop_requested_at = time.monotonic()
         self._stop_requested = True
-        wfd = self._wakeup_wfd
-        if wfd is not None:
-            try:
-                os.write(wfd, b"\x01")
-            except (BlockingIOError, OSError):
-                pass
-        bg_ev = self._active_bg_wake_event
-        if bg_ev is not None:
-            bg_ev.set()
+        for wfd in (self._wakeup_wfd, self._bg_wakeup_wfd):
+            if wfd is not None:
+                try:
+                    os.write(wfd, b"\x01")
+                except (BlockingIOError, OSError):
+                    pass
 
     @staticmethod
     def _drain_wakeup_pipe(rfd: int) -> None:
@@ -667,10 +653,30 @@ class TurboSupervisor:
         )
         return action, sleep_seconds
 
+    def _wake_owner_gate_bg(self) -> None:
+        wfd = self._bg_wakeup_wfd
+        if wfd is not None:
+            try:
+                os.write(wfd, b"\x01")
+            except (BlockingIOError, OSError):
+                pass
+
     def _finish_owner_gate_bg_cycle(self) -> None:
-        ev = self._active_bg_wake_event
-        if ev is not None:
-            ev.set()
+        self._bg_finished_gen = self._bg_cycle_gen
+        self._wake_owner_gate_bg()
+
+    def _try_exit_owner_gate_bg(self, last_seen_gen: int) -> bool:
+        with self._bg_state_lock:
+            spec = self._bg_cycle_spec
+            if not self._stop_requested and spec is not None and spec.cycle_gen > last_seen_gen and self._bg_finished_gen < spec.cycle_gen:
+                return False
+            self._bg_thread_running = False
+            return True
+
+    def _mark_owner_gate_bg_stopped(self) -> None:
+        with self._bg_state_lock:
+            if threading.current_thread() is self._owner_gate_thread:
+                self._bg_thread_running = False
 
     def _maybe_start_owner_gate_bg(
         self, cst_date: str, *, active_branch: Optional[str] = None,
@@ -678,24 +684,30 @@ class TurboSupervisor:
     ) -> None:
         if self._owner_gate_bg_fn is None or self._stop_requested:
             return
-        if self._owner_gate_thread is not None and self._owner_gate_thread.is_alive():
-            return
-        wake_ev = threading.Event()
-        self._active_bg_wake_event = wake_ev
         eff_loop = self.owner_gate_bg_loop_enabled if loop_enabled is None else bool(loop_enabled)
-        self._owner_gate_thread = threading.Thread(
-            target=run_owner_gate_bg_loop,
-            args=(self._owner_gate_bg_fn, cst_date),
-            kwargs={
-                "active_branch": active_branch, "lock_file": self.lock_file, "wake_event": wake_ev,
-                "stop_requested_fn": lambda: self._stop_requested, "loop_enabled": eff_loop,
-                "interval_seconds": self.owner_gate_bg_interval_seconds,
-                "max_runs_per_cycle": self.owner_gate_bg_max_runs_per_cycle,
-                "allow_auto_merge": allow_auto_merge,
-            },
-            name="owner-gate-bg", daemon=True,
-        )
-        self._owner_gate_thread.start()
+        with self._bg_state_lock:
+            self._bg_cycle_gen += 1
+            self._bg_cycle_spec = OwnerGateBgCycleSpec(
+                cycle_gen=self._bg_cycle_gen, cst_date=cst_date, active_branch=active_branch,
+                allow_auto_merge=allow_auto_merge, loop_enabled=eff_loop,
+            )
+            if self._bg_thread_running and self._owner_gate_thread is not None and self._owner_gate_thread.is_alive():
+                self._wake_owner_gate_bg()
+                return
+            self._bg_thread_running = True
+            self._owner_gate_thread = threading.Thread(
+                target=run_owner_gate_bg_loop, args=(self._owner_gate_bg_fn,),
+                kwargs={
+                    "lock_file": self.lock_file, "wakeup_rfd": self._bg_wakeup_rfd,
+                    "get_cycle_spec_fn": lambda: self._bg_cycle_spec,
+                    "is_cycle_finished_fn": lambda gen: self._bg_finished_gen >= gen,
+                    "claim_exit_fn": self._try_exit_owner_gate_bg, "mark_stopped_fn": self._mark_owner_gate_bg_stopped,
+                    "stop_requested_fn": lambda: self._stop_requested,
+                    "interval_seconds": self.owner_gate_bg_interval_seconds, "max_runs_per_cycle": self.owner_gate_bg_max_runs_per_cycle,
+                },
+                name="owner-gate-bg", daemon=True,
+            )
+            self._owner_gate_thread.start()
 
     def run_forever(self, *, max_cycles: Optional[int] = None, close_on_exit: bool = True) -> int:
         cycles = 0

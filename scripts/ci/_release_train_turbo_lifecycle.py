@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import selectors
 import signal
 import subprocess
 import sys
@@ -106,48 +107,151 @@ def _extract_owner_gate_tick_metrics(result: Any, default_branch: str) -> tuple[
     return branch, auto_merged, stale_reruns
 
 
+@dataclass(frozen=True)
+class OwnerGateBgCycleSpec:
+    cycle_gen: int
+    cst_date: str
+    active_branch: Optional[str]
+    allow_auto_merge: Optional[bool]
+    loop_enabled: bool
+
+
+def create_nonblocking_pipe() -> tuple[Optional[int], Optional[int]]:
+    if os.name != "posix":
+        return None, None
+    try:
+        rfd, wfd = os.pipe()
+        try:
+            os.set_blocking(rfd, False)
+            os.set_blocking(wfd, False)
+        except OSError:
+            for fd in (rfd, wfd):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            return None, None
+        return rfd, wfd
+    except OSError:
+        return None, None
+
+
+def _wait_bg_wakeup(
+    seconds: float,
+    *,
+    wakeup_rfd: Optional[int],
+    should_wake_fn: Callable[[], bool],
+) -> bool:
+    """Wait up to seconds using lock-free self-pipe + selectors (or monotonic fallback)."""
+    if should_wake_fn():
+        return True
+    if seconds <= 0:
+        return should_wake_fn()
+    deadline = time.monotonic() + seconds
+    while not should_wake_fn():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return should_wake_fn()
+        if wakeup_rfd is None:
+            time.sleep(min(0.05, remaining))
+            continue
+        sel: Optional[selectors.BaseSelector] = None
+        try:
+            sel = selectors.DefaultSelector()
+            sel.register(wakeup_rfd, selectors.EVENT_READ)
+            ready = sel.select(timeout=remaining)
+        except InterruptedError:
+            continue
+        except (OSError, ValueError):
+            time.sleep(min(0.05, remaining))
+            continue
+        finally:
+            if sel is not None:
+                try:
+                    sel.close()
+                except OSError:
+                    pass
+        if ready:
+            _turbo_helpers.drain_wakeup_pipe(wakeup_rfd)
+    return True
+
+
+def _run_single_owner_gate_bg_tick(
+    fn: Callable[..., Any], spec: OwnerGateBgCycleSpec, tick_index: int,
+) -> None:
+    default_branch = spec.active_branch or f"release/{spec.cst_date}"
+    try:
+        res = _invoke_owner_gate_bg_fn(
+            fn, spec.cst_date, active_branch=spec.active_branch, allow_auto_merge=spec.allow_auto_merge,
+        )
+        branch, auto_merged, stale_reruns = _extract_owner_gate_tick_metrics(res, default_branch)
+        _turbo_helpers.log_turbo_event(
+            "owner_gate_bg_tick",
+            branch=branch,
+            tick_index=tick_index,
+            auto_merged=auto_merged,
+            stale_reruns=stale_reruns,
+        )
+    except Exception as exc:
+        _turbo_helpers.log_turbo_event("owner_gate_bg_error", cst_date=spec.cst_date, error=type(exc).__name__)
+        print(f"[turbo] WARNING: background owner_gate failed: {exc}", file=sys.stderr)
+
+
 def run_owner_gate_bg_loop(
     fn: Callable[..., Any],
-    cst_date: str,
     *,
-    active_branch: Optional[str],
     lock_file: str,
-    wake_event: threading.Event,
+    wakeup_rfd: Optional[int],
+    get_cycle_spec_fn: Callable[[], Optional[OwnerGateBgCycleSpec]],
+    is_cycle_finished_fn: Callable[[int], bool],
+    claim_exit_fn: Callable[[int], bool],
+    mark_stopped_fn: Callable[[], None],
     stop_requested_fn: Callable[[], bool],
-    loop_enabled: bool,
     interval_seconds: float,
     max_runs_per_cycle: int,
-    allow_auto_merge: Optional[bool] = None,
 ) -> None:
-    """Run bounded periodic owner_gate keep-alive ticks with Event.wait wakeup (no bare time.sleep)."""
-    default_branch = active_branch or f"release/{cst_date}"
-    max_ticks = max(1, int(max_runs_per_cycle)) if loop_enabled else 1
-    for tick_index in range(1, max_ticks + 1):
-        if stop_requested_fn() or (tick_index > 1 and wake_event.is_set()):
-            return
-        if tick_index > 1 and has_pending_tx_checkpoint(lock_file):
-            if wake_event.wait(interval_seconds) or stop_requested_fn():
+    """Run bounded periodic owner_gate keep-alive ticks with lock-free self-pipe wakeup and cross-cycle handoff."""
+    current_gen = -1
+    tick_index = 0
+    try:
+        while not stop_requested_fn():
+            spec = get_cycle_spec_fn()
+            if spec is None or is_cycle_finished_fn(spec.cycle_gen):
+                if claim_exit_fn(current_gen):
+                    return
+                continue
+            if spec.cycle_gen != current_gen:
+                current_gen = spec.cycle_gen
+                tick_index = 0
+            max_ticks = max(1, int(max_runs_per_cycle)) if spec.loop_enabled else 1
+            if tick_index >= max_ticks:
+                if claim_exit_fn(current_gen):
+                    return
+                continue
+            def _should_wake(gen: int = current_gen) -> bool:
+                latest = get_cycle_spec_fn()
+                return (
+                    stop_requested_fn()
+                    or is_cycle_finished_fn(gen)
+                    or (latest is not None and latest.cycle_gen != gen)
+                )
+            if tick_index > 0 and has_pending_tx_checkpoint(lock_file):
+                _wait_bg_wakeup(interval_seconds, wakeup_rfd=wakeup_rfd, should_wake_fn=_should_wake)
+                continue
+            tick_index += 1
+            _run_single_owner_gate_bg_tick(fn, spec, tick_index)
+            if stop_requested_fn():
                 return
-            continue
-        try:
-            res = _invoke_owner_gate_bg_fn(
-                fn, cst_date, active_branch=active_branch, allow_auto_merge=allow_auto_merge,
-            )
-            branch, auto_merged, stale_reruns = _extract_owner_gate_tick_metrics(res, default_branch)
-            _turbo_helpers.log_turbo_event(
-                "owner_gate_bg_tick",
-                branch=branch,
-                tick_index=tick_index,
-                auto_merged=auto_merged,
-                stale_reruns=stale_reruns,
-            )
-        except Exception as exc:
-            _turbo_helpers.log_turbo_event("owner_gate_bg_error", cst_date=cst_date, error=type(exc).__name__)
-            print(f"[turbo] WARNING: background owner_gate failed: {exc}", file=sys.stderr)
-        if not loop_enabled or tick_index >= max_ticks or stop_requested_fn():
-            return
-        if wake_event.wait(interval_seconds) or stop_requested_fn():
-            return
+            latest = get_cycle_spec_fn()
+            if latest is not None and latest.cycle_gen != current_gen:
+                continue
+            if not spec.loop_enabled or tick_index >= max_ticks or is_cycle_finished_fn(current_gen):
+                if claim_exit_fn(current_gen):
+                    return
+                continue
+            _wait_bg_wakeup(interval_seconds, wakeup_rfd=wakeup_rfd, should_wake_fn=_should_wake)
+    finally:
+        mark_stopped_fn()
 
 def classify_retry_outcome(
     *,

@@ -10,6 +10,7 @@ Consolidates:
 from __future__ import annotations
 
 import concurrent.futures
+import datetime as dt
 import functools
 import hashlib
 try:
@@ -345,10 +346,15 @@ def _evaluate_pr_owner_gate_locked(
             attempt_state_path, repo, pr_number, run_no, head_sha,
             outcome_status="completed", stamp_status=outcome.status, diff_fingerprint=receipt_fp,
         )
-        reruns = (
-            _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number, attempt_state_path=attempt_state_path)
-            if outcome.status == "passed" else 0
-        )
+        if outcome.status == "passed":
+            receipt_ts = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            reruns = _maybe_rerun_stale_pr_gate_for_receipt(
+                rerun_pr_gate_fn, repo, pr, comments=comments, head_sha=head_sha, pr_number=pr_number,
+                receipt_created_at=receipt_ts, repo_root=repo_root,
+                attempt_state_path=attempt_state_path, session_verifier=session_verifier, session_db=session_db,
+            )
+        else:
+            reruns = 0
         return False, PRGateAction(
             pr_number=pr_number, head_sha=head_sha, action=f"reviewed_run{run_no}", run_number=run_no,
             status=outcome.status, verdict=outcome.verdict,

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import datetime as dt
 import inspect
 import json
 import os
@@ -490,6 +491,8 @@ DEFAULT_STALE_RERUN_MAX_PER_HEAD = 2
 MIN_STALE_RERUN_MAX_PER_HEAD = 1
 MAX_STALE_RERUN_MAX_PER_HEAD = 5
 STALE_RERUNS_STATE_KEY = "_stale_reruns"
+STALE_RERUNS_TTL_SECONDS = 30.0 * 86400.0
+STALE_RERUNS_MAX_ENTRIES = 500
 
 
 def is_stale_rerun_enabled(*, env: Mapping[str, str] | None = None) -> bool:
@@ -527,12 +530,17 @@ def resolve_latest_valid_review_evidence_created_at(
     session_db: Path | str | None = None,
 ) -> str | None:
     """Return the latest createdAt among comments passing verify_review_evidence for head_sha."""
+    from scripts.ci._release_train_auto_merge import resolve_default_session_verifier
     from scripts.ci.owner_gate_state import _parse_iso_utc
-    from scripts.ci.release_train_evidence import make_sqlite_session_verifier, verify_review_evidence
+    from scripts.ci.release_train_evidence import verify_review_evidence
 
     eff_verifier = session_verifier
     if eff_verifier is None and session_db is not None:
-        eff_verifier = make_sqlite_session_verifier(Path(session_db), repo=repo)
+        db_str = str(session_db).strip()
+        if db_str and Path(db_str).is_file():
+            eff_verifier = resolve_default_session_verifier(repo, session_db=db_str)
+    if eff_verifier is None:
+        return None
     best_dt = None
     best_ts: str | None = None
     for comment in comments or ():
@@ -614,6 +622,33 @@ def check_stale_rerun_eligibility_with_lock(
         return False, "state_error", 0
 
 
+def _prune_stale_reruns_map(
+    sr_map: Mapping[str, Any],
+    *,
+    now_ts: float,
+    ttl_seconds: float = STALE_RERUNS_TTL_SECONDS,
+    max_entries: int = STALE_RERUNS_MAX_ENTRIES,
+) -> dict[str, Any]:
+    """Bound _stale_reruns by TTL (default 30d) and entry count (default 500) using updated_at."""
+    cutoff = float(now_ts) - max(0.0, float(ttl_seconds))
+    kept: list[tuple[float, str, dict[str, Any]]] = []
+    for key, val in sr_map.items():
+        if not isinstance(val, Mapping):
+            continue
+        try:
+            updated_at = float(val.get("updated_at") or 0.0)
+        except (TypeError, ValueError):
+            updated_at = 0.0
+        if updated_at < cutoff:
+            continue
+        kept.append((updated_at, str(key), dict(val)))
+    cap = max(1, int(max_entries))
+    if len(kept) > cap:
+        kept.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        kept = kept[:cap]
+    return {key: val for _, key, val in kept}
+
+
 def record_stale_rerun_success_with_lock(
     attempt_state_path: Path,
     repo: str,
@@ -624,11 +659,14 @@ def record_stale_rerun_success_with_lock(
     *,
     lock_fn: Callable[..., Any],
     now_fn: Callable[[], float] = time.time,
+    ttl_seconds: float = STALE_RERUNS_TTL_SECONDS,
+    max_entries: int = STALE_RERUNS_MAX_ENTRIES,
 ) -> int:
     """Atomically persist a successful stale pr-gate rerun under file lock."""
     from scripts.ci.owner_gate_state import _resolve_owner_gate_lock_timeout_seconds, _save_attempt_state_atomic
 
     head_key = _stale_rerun_head_key(repo, pr_number, head_sha)
+    now_ts = float(now_fn())
     with lock_fn(attempt_state_path, timeout_seconds=_resolve_owner_gate_lock_timeout_seconds()):
         state: dict[str, Any] = {}
         if attempt_state_path.exists():
@@ -640,9 +678,11 @@ def record_stale_rerun_success_with_lock(
         runs = dict(entry.get("runs")) if isinstance(entry.get("runs"), Mapping) else {}
         new_count = int(entry.get("count") or 0) + 1
         runs[str(run_id)] = str(anchor_ts or "")
-        entry.update(count=new_count, runs=runs, last_anchor_ts=str(anchor_ts or ""), last_run_id=int(run_id), updated_at=float(now_fn()))
+        entry.update(count=new_count, runs=runs, last_anchor_ts=str(anchor_ts or ""), last_run_id=int(run_id), updated_at=now_ts)
         sr_map[head_key] = entry
-        state[STALE_RERUNS_STATE_KEY] = sr_map
+        state[STALE_RERUNS_STATE_KEY] = _prune_stale_reruns_map(
+            sr_map, now_ts=now_ts, ttl_seconds=ttl_seconds, max_entries=max_entries,
+        )
         _save_attempt_state_atomic(attempt_state_path, state)
         return new_count
 
@@ -697,7 +737,10 @@ def run_stale_pr_gate_rerun(
     run_id = _select_stale_failed_run_id(data, only_before_created_at=only_before_created_at)
     if run_id is None:
         return 0
-    anchor_label = str(only_before_created_at or "immediate")
+    anchor_label = str(
+        only_before_created_at
+        or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    )
     eff_max = resolve_stale_rerun_max_per_head(max_per_head)
     track_state = attempt_state_path is not None and pr_number is not None
     if track_state:

@@ -203,7 +203,7 @@ class TestOwnerGateBgRealSubprocessSigtermAndResume(unittest.TestCase):
             self.assertIn("event=owner_gate_bg_tick", stdout1)
             self.assertIn("event=owner_gate_bg_tick", stdout2)
 
-    def test_sigterm_interrupts_long_owner_gate_bg_event_wait_immediately(self) -> None:
+    def test_sigterm_interrupts_long_owner_gate_bg_self_pipe_wait_immediately(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aimba_bg_wait_") as td:
             tmp = Path(td)
             ready_file = tmp / "ready.json"
@@ -249,13 +249,13 @@ class TestOwnerGateBgRealSubprocessSigtermAndResume(unittest.TestCase):
             )
             try:
                 wait_for_json(ready_file, timeout=8.0)
-                time.sleep(0.15)  # allow bg thread to enter wake_event.wait(60.0)
+                time.sleep(0.15)  # allow bg thread to enter self-pipe selectors wait(60.0)
                 t0 = time.monotonic()
                 os.kill(proc.pid, signal.SIGTERM)
                 stdout, stderr = proc.communicate(timeout=8.0)
                 elapsed = time.monotonic() - t0
                 self.assertEqual(proc.returncode, 0, f"rc={proc.returncode}\nstdout={stdout}\nstderr={stderr}")
-                self.assertLess(elapsed, 3.0, f"Event.wait(60s) should wake immediately on SIGTERM, took {elapsed:.2f}s")
+                self.assertLess(elapsed, 3.0, f"self-pipe wait(60s) should wake immediately on SIGTERM, took {elapsed:.2f}s")
             finally:
                 kill_process_group_quietly(proc)
 

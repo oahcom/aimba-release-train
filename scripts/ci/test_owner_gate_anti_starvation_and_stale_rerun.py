@@ -251,6 +251,129 @@ class TestOwnerGateAntiStarvationAndEnvBounds(unittest.TestCase):
             self.assertEqual(act3, "wait_blocked:main_sync_blocked")
             self.assertEqual(len(calls), 0)
 
+    def test_cross_cycle_handoff_waiting_to_long_cycle_and_fast_to_long_cycle_never_starves(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+
+            # Case 1: waiting cycle (loop_enabled=False, allow_auto_merge=False) still in-flight
+            # when long cycle (loop_enabled=True, allow_auto_merge=None) begins -> must hand off, never starve.
+            waiting_entered = threading.Event()
+            release_waiting_tick = threading.Event()
+            long_cycle_entered = threading.Event()
+            calls: list[dict[str, object]] = []
+            calls_lock = threading.Lock()
+            cycle_no = {"n": 0}
+
+            def _pre_hooks(d: str) -> dict[str, object]:
+                cycle_no["n"] += 1
+                if cycle_no["n"] == 1:
+                    return {"active_release_branch": f"release/{d}", "main_sync_blocked": True, "main_sync_wait_mode": "waiting"}
+                return {"active_release_branch": f"release/{d}", "main_sync_blocked": False}
+
+            def _bg_waiting_to_long(
+                cst_date: str, active_branch: str | None = None, auto_squash_merge: bool | None = None,
+            ) -> dict[str, object]:
+                with calls_lock:
+                    calls.append({"branch": active_branch, "auto_squash_merge": auto_squash_merge})
+                    idx = len(calls)
+                if idx == 1:
+                    waiting_entered.set()
+                    release_waiting_tick.wait(timeout=3.0)
+                return {"active_release_branch": active_branch or f"release/{cst_date}", "owner_gate_stats": {"auto_merged": 0, "stale_reruns": 0}}
+
+            def _run_long_cycle(_cmd: object, _d: str) -> tuple[int, str, str]:
+                long_cycle_entered.set()
+                release_waiting_tick.set()
+                time.sleep(0.55)
+                return 0, json.dumps({"status": "idle", "promoted": False}), ""
+
+            sup = turbo.TurboSupervisor(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                release_train_cmd=(sys.executable, "-c", "pass"),
+                lock_file=str(tmp / "w2l.lock"),
+                baseline_digest_path=tmp / "w2l.md",
+                pre_cycle_hooks_fn=_pre_hooks,
+                fetch_work_identity_fn=lambda d: turbo.compute_work_identity(
+                    cst_date=d, main_sha="a" * 40, today_branch=f"release/{d}", today_branch_sha="b" * 40, eligible_prs=(4870,),
+                ),
+                health_check_fn=lambda: turbo.HealthCheckResult(healthy=True, reason="ok"),
+                run_cycle_fn=_run_long_cycle,
+                owner_gate_bg_fn=_bg_waiting_to_long,
+                owner_gate_bg_loop_enabled=True,
+                owner_gate_bg_interval_seconds=0.08,
+                owner_gate_bg_max_runs_per_cycle=5,
+            )
+            try:
+                act1, _ = sup.run_once()
+                self.assertEqual(act1, "wait_main_sync_pending")
+                self.assertTrue(waiting_entered.wait(timeout=2.0))
+                self.assertIsNotNone(sup._owner_gate_thread)
+                self.assertTrue(sup._owner_gate_thread.is_alive())
+                act2, _ = sup.run_once()
+                self.assertEqual(act2, "wait_idle")
+                if sup._owner_gate_thread is not None:
+                    sup._owner_gate_thread.join(timeout=3.0)
+            finally:
+                release_waiting_tick.set()
+                sup.close()
+
+            self.assertEqual(calls[0]["auto_squash_merge"], False)
+            long_calls = [c for c in calls[1:] if c["auto_squash_merge"] is None]
+            self.assertGreaterEqual(len(long_calls), 2, f"expected >=2 handed-off long-cycle ticks, got {calls}")
+
+            # Case 2: fast cycle finishes while its bg tick is still alive, followed immediately by a long cycle.
+            fast_entered = threading.Event()
+            release_fast_tick = threading.Event()
+            fast_calls: list[int] = []
+            run_idx = {"n": 0}
+
+            def _bg_fast_to_long(
+                cst_date: str, active_branch: str | None = None, auto_squash_merge: bool | None = None,
+            ) -> dict[str, object]:
+                fast_calls.append(run_idx["n"])
+                if len(fast_calls) == 1:
+                    fast_entered.set()
+                    release_fast_tick.wait(timeout=3.0)
+                return {"active_release_branch": active_branch or f"release/{cst_date}", "owner_gate_stats": {"auto_merged": 0, "stale_reruns": 0}}
+
+            def _run_fast_then_long(_cmd: object, _d: str) -> tuple[int, str, str]:
+                run_idx["n"] += 1
+                if run_idx["n"] == 1:
+                    fast_entered.wait(timeout=2.0)
+                    return 0, json.dumps({"status": "idle", "promoted": False}), ""
+                release_fast_tick.set()
+                time.sleep(0.55)
+                return 0, json.dumps({"status": "idle", "promoted": False}), ""
+
+            sup2 = turbo.TurboSupervisor(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                release_train_cmd=(sys.executable, "-c", "pass"),
+                lock_file=str(tmp / "f2l.lock"),
+                baseline_digest_path=tmp / "f2l.md",
+                fetch_work_identity_fn=lambda d: turbo.compute_work_identity(
+                    cst_date=d, main_sha="a" * 40, today_branch=f"release/{d}", today_branch_sha="b" * 40, eligible_prs=(4871,),
+                ),
+                health_check_fn=lambda: turbo.HealthCheckResult(healthy=True, reason="ok"),
+                run_cycle_fn=_run_fast_then_long,
+                owner_gate_bg_fn=_bg_fast_to_long,
+                owner_gate_bg_loop_enabled=True,
+                owner_gate_bg_interval_seconds=0.08,
+                owner_gate_bg_max_runs_per_cycle=5,
+            )
+            try:
+                sup2.run_once()  # fast cycle ends while bg tick 1 is still blocked
+                sup2._last_idle_identity = None  # force immediate second cycle
+                self.assertIsNotNone(sup2._owner_gate_thread)
+                self.assertTrue(sup2._owner_gate_thread.is_alive())
+                sup2.run_once()  # long cycle must hand off and run multiple ticks
+                if sup2._owner_gate_thread is not None:
+                    sup2._owner_gate_thread.join(timeout=3.0)
+            finally:
+                release_fast_tick.set()
+                sup2.close()
+
+            self.assertGreaterEqual(len(fast_calls), 3, f"expected fast-to-long handoff ticks >=3, got {fast_calls}")
+
 
 class TestStaleCheckIdempotentRerunAndMergeContract(unittest.TestCase):
     """Verify evidence_anchor_ts, forged-comment rejection, idempotency, cap, transient failure, and %B merge contract."""
@@ -432,6 +555,87 @@ class TestStaleCheckIdempotentRerunAndMergeContract(unittest.TestCase):
             )
             self.assertIsNone(aborted_body)
             self.assertIsNotNone(abort_err)
+
+    def test_resolve_latest_valid_review_evidence_fails_closed_without_verifier_or_db(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo_dir = Path(td) / "repo"
+            repo_dir.mkdir()
+            base_sha, head_sha = _init_temp_git_repo(repo_dir)
+            repo = "oahcom/AiMemoryBrainArchitecture"
+            ev_comment = _make_review_evidence_comment(head_sha, "2026-12-26T08:00:00Z")
+
+            # session_verifier=None and session_db=None -> strictly Fail-Closed (returns None).
+            ts_none = am_helpers.resolve_latest_valid_review_evidence_created_at(
+                [ev_comment], head_sha, repo=repo, pr_number=4872,
+                repo_root=repo_dir, base_sha=base_sha, session_verifier=None, session_db=None,
+            )
+            self.assertIsNone(ts_none)
+
+            # Non-existent session_db path -> strictly Fail-Closed (returns None).
+            ts_missing_db = am_helpers.resolve_latest_valid_review_evidence_created_at(
+                [ev_comment], head_sha, repo=repo, pr_number=4872,
+                repo_root=repo_dir, base_sha=base_sha, session_verifier=None,
+                session_db=Path(td) / "does_not_exist.sqlite3",
+            )
+            self.assertIsNone(ts_missing_db)
+
+    def test_reviewed_run1_persists_real_utc_anchor_ts_not_immediate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo_dir = Path(td) / "repo"
+            repo_dir.mkdir()
+            base_sha, head_sha = _init_temp_git_repo(repo_dir)
+            state_path = Path(td) / "attempts.json"
+            repo = "oahcom/AiMemoryBrainArchitecture"
+            pr = {"number": 4873, "baseRefOid": base_sha, "headRefOid": head_sha, "baseRefName": "release/2026-12-26"}
+            failed_run = [{"databaseId": 99001, "conclusion": "failure", "status": "completed", "startedAt": "2025-01-01T00:00:00Z"}]
+            ok_proc = subprocess.CompletedProcess(args=["gh"], returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(owner_gate, "_gh_json", return_value=failed_run), \
+                 mock.patch.object(dispatch_mod, "subprocess", SimpleNamespace(run=mock.MagicMock(return_value=ok_proc))):
+                act = owner_gate.evaluate_pr_owner_gate(
+                    repo, pr, comments=[], trusted_logins=frozenset({"oahcom0831"}),
+                    repo_root=repo_dir, attempt_state_path=state_path,
+                    run_owner_review_fn=lambda *_a, **_k: owner_gate.OwnerReviewOutcome("passed", "ok"),
+                    post_comment_fn=lambda *_a: None,
+                    session_verifier=lambda _ev, _sha: (True, "ok"),
+                )
+            self.assertEqual(act.action, "reviewed_run1")
+            self.assertEqual(act.stale_reruns, 1)
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            head_key = f"{repo.lower()}#4873:{head_sha}"
+            anchor_saved = state["_stale_reruns"][head_key]["runs"]["99001"]
+            self.assertNotEqual(anchor_saved, "immediate")
+            self.assertRegex(anchor_saved, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+    def test_stale_reruns_bounded_pruning_by_ttl_and_max_entries(self) -> None:
+        from scripts.ci.release_train_git_utils import managed_repo_lock
+
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "attempts.json"
+            repo = "oahcom/AiMemoryBrainArchitecture"
+            now_ts = 1_800_000_000.0
+            old_ts = now_ts - (31.0 * 86400.0)
+            # Seed 1 expired entry (>30d) + 5 recent entries.
+            seeded: dict[str, object] = {
+                f"{repo.lower()}#1:{'0' * 40}": {"count": 1, "runs": {"1": "2026-01-01T00:00:00Z"}, "updated_at": old_ts},
+            }
+            for i in range(5):
+                seeded[f"{repo.lower()}#{10 + i}:{'1' * 39}{i}"] = {
+                    "count": 1, "runs": {str(10 + i): "2026-12-20T00:00:00Z"}, "updated_at": now_ts - (50 - i * 5),
+                }
+            state_path.write_text(json.dumps({"_stale_reruns": seeded}), encoding="utf-8")
+
+            new_count = am_helpers.record_stale_rerun_success_with_lock(
+                state_path, repo, 99, "f" * 40, 999, "2026-12-26T09:00:00Z",
+                lock_fn=managed_repo_lock, now_fn=lambda: now_ts, max_entries=3,
+            )
+            self.assertEqual(new_count, 1)
+            after = json.loads(state_path.read_text(encoding="utf-8"))["_stale_reruns"]
+            self.assertEqual(len(after), 3)
+            self.assertNotIn(f"{repo.lower()}#1:{'0' * 40}", after)  # expired >30d evicted
+            self.assertIn(f"{repo.lower()}#99:{'f' * 40}", after)    # newest retained
+            self.assertIn(f"{repo.lower()}#14:{'1' * 39}4", after)   # 2nd newest retained
+            self.assertIn(f"{repo.lower()}#13:{'1' * 39}3", after)   # 3rd newest retained
 
 
 if __name__ == "__main__":
