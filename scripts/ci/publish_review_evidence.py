@@ -307,6 +307,10 @@ def _build_parser() -> argparse.ArgumentParser:
     return p
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    argv_list = list(sys.argv[1:] if argv is None else argv)
+    if argv_list and argv_list[0] in ("prompt-check", "submit"):
+        from release_train_preflight import main_evidence_subcommand
+        return main_evidence_subcommand(argv_list)
     args = _build_parser().parse_args(argv)
     def _read_opt(path_str: Optional[str]) -> Optional[str]:
         if not path_str:

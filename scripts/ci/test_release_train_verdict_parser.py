@@ -194,5 +194,40 @@ class ReleaseTrainVerdictParserTests(unittest.TestCase):
             ok_b, _ = parse_strict_final_verdict(bad)
             self.assertFalse(ok_b, f"Expected FAIL for {bad!r}, got PASS")
 
+    def test_488_pr4860_owner_reject_isolation_tech_term_and_rollback_flag(self) -> None:
+        import os
+        from unittest import mock
+        from scripts.ci.release_train import parse_strict_final_verdict
+
+        # Real AMBA PR #4860 reply shape: no Markdown '#' headings, mentions "Owner-Reject Isolation",
+        # ends with clean FINAL_VERDICT: APPROVE.
+        pr_4860_reply = (
+            "1. Scope & 1-to-1 Attestation: verified single attested commit fd0c0d51a3b0ed10a666fb152511fd8b41d265fb.\n"
+            "2. Owner-Reject Isolation: confirmed zero owner-reject markers and no aimba-owner-reject-isolation comments.\n"
+            "3. Merge-Tree Parity: zero conflicts against origin/main.\n"
+            "FINAL_VERDICT: APPROVE\n"
+        )
+        ok, reason = parse_strict_final_verdict(pr_4860_reply)
+        self.assertTrue(ok, f"Expected PASS for PR #4860 Owner-Reject Isolation shape, got {reason}")
+
+        # Adversarial anti-spoofing cases must all remain fail-closed.
+        for bad in (
+            "Owner-Reject Isolation; I reject this PR\nFINAL_VERDICT: APPROVE",
+            "verdict: reject\nFINAL_VERDICT: APPROVE",
+            "FINAL_VERDICT: REJECT\nFINAL_VERDICT: APPROVE",
+            "Final Verdict: Owner-Reject",
+            "Final Verdict: APPROVE (with note)",
+            "驳回\nFINAL_VERDICT: APPROVE",
+            "需修改\nFINAL_VERDICT: APPROVE",
+        ):
+            ok_bad, _ = parse_strict_final_verdict(bad)
+            self.assertFalse(ok_bad, f"Expected FAIL for adversarial payload {bad!r}, got PASS")
+
+        # Rollback switch AIMBA_VERDICT_RELAX_HYPHEN_TECH_TERMS=0 immediately restores legacy strict scan.
+        with mock.patch.dict(os.environ, {"AIMBA_VERDICT_RELAX_HYPHEN_TECH_TERMS": "0"}):
+            ok_rb, reason_rb = parse_strict_final_verdict(pr_4860_reply)
+            self.assertFalse(ok_rb, f"Expected rollback flag=0 to fail-closed, got {reason_rb}")
+            self.assertIn("global negative", reason_rb)
+
 if __name__ == "__main__":
     unittest.main()

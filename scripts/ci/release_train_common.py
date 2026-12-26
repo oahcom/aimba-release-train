@@ -593,7 +593,10 @@ HEX40_RE = re.compile(r"^[0-9a-f]{40}$", re.I)
 HEX_SHA_RE = re.compile(r"^[0-9a-f]{12,40}$", re.I)
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$", re.I)
 UUID_SESSION_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+NIL_UUID_SESSION = "00000000-0000-0000-0000-000000000000"
 NON_CHATGPT_WORKER_RE = re.compile(r"^(?:gemini[-:]|opencode-)[a-z0-9][a-z0-9._-]{2,63}$", re.I)
+CANONICAL_NON_CHATGPT_WORKER_RE = re.compile(r"^(?:gemini|opencode)-(?P<suffix>[a-z0-9][a-z0-9._-]{2,63})$", re.I)
+WORKER_PLACEHOLDER_SUFFIX_RE = re.compile(r"^(?:<[^>]+>|tbd|todo|n/a|none|null|placeholder|unknown)$", re.I)
 GEMINI_REVIEWER_RE = re.compile(r"^gemini[-:][a-z0-9][a-z0-9._-]{2,63}$", re.I)
 _REPO_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?/[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?$")
 CHATGPT_REVIEW_PROVIDERS = frozenset({"chatgpt", "so-mcp"})
@@ -681,6 +684,31 @@ def validate_session_ids(
     return True, "ok", worker_is_uuid
 
 
+def validate_canonical_worker_session(worker: str, *, allow_chatgpt_uuid: bool = False) -> Tuple[bool, str]:
+    """Validate worker_session against the cross-repo safe intersection of train and AMBA preflight rules."""
+    cleaned = str(worker or "").strip()
+    if not cleaned or "`" in cleaned or WORKER_PLACEHOLDER_SUFFIX_RE.fullmatch(cleaned):
+        return False, f"worker_session {worker!r} is empty, contains backticks, or is a placeholder"
+    if UUID_SESSION_RE.fullmatch(cleaned):
+        if cleaned.lower() == NIL_UUID_SESSION:
+            return False, f"worker_session {worker!r} must not be the nil UUID"
+        if not allow_chatgpt_uuid:
+            return False, (
+                f"non-ChatGPT worker_session {worker!r} must not be a bare UUID "
+                "(use canonical gemini-<suffix> or opencode-<suffix>)"
+            )
+        return True, "ok"
+    m = CANONICAL_NON_CHATGPT_WORKER_RE.fullmatch(cleaned)
+    if not m:
+        return False, (
+            f"worker_session {worker!r} violates cross-repo safe intersection "
+            "^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{2,63}$"
+        )
+    if WORKER_PLACEHOLDER_SUFFIX_RE.fullmatch(m.group("suffix")):
+        return False, f"worker_session {worker!r} uses a disallowed placeholder suffix"
+    return True, "ok"
+
+
 class _RA:
     """Lazy proxy for owner_verdict (avoids startup import cycles)."""
     def __getattr__(self, k: str) -> Any:
@@ -728,6 +756,30 @@ _DOMAIN_REJECTED_SUFFIX_RE = re.compile(r"^(?:[ \t]*(?:与|和|/|or|and)[ \t]*co
 _DOMAIN_REJECTED_FAIL_CLOSED_SUFFIX_RE = re.compile(r"^[ \t]+fail[- \t]+closed(?=$|[^A-Za-z])", re.IGNORECASE)
 _TECH_INPUT_REJECTED_PREFIX_RE = re.compile(r"\b(?:inputs?|payloads?|tokens?|headers?|request_body|arguments?|args?|configs?|schemas?|retry-after|timeouts?|values?|fields?|params?|parameters?|entries|entry|records?|queries|query|options?|flags?)\b(?:[^.\n]{0,32}?\b(?:is|are|was|were|be|been))?[ \t]+$", re.IGNORECASE)
 _DECISION_SUBJECT_REJECTED_PREFIX_RE = re.compile(r"\b(?:pr|pull[ \t]+request|changes?|patch(?:es)?|merge[sd]?|reviews?|reviewers?|submissions?|verdicts?|decisions?|requests?|releases?|owners?)\b", re.IGNORECASE)
+VERDICT_RELAX_HYPHEN_TECH_TERMS_ENV = "AIMBA_VERDICT_RELAX_HYPHEN_TECH_TERMS"
+_PR_BODY_BRACE_PATH_RE = re.compile(r"(?:[A-Za-z0-9_.-]+/)*\{[A-Za-z0-9_.-]+(?:,[A-Za-z0-9_.-]+)+\}(?:/[A-Za-z0-9_./-]+)?")
+_ATTESTS_TRAILER_RE = re.compile(r"(?im)^Aimba-Attests-Commit:\s*([0-9a-fA-F,\s]+?)\s*$")
+_ATTESTS_HTML_RE = re.compile(r"<!--\s*aimba-retroactive-attestation\b[^>]*?-->", re.IGNORECASE | re.DOTALL)
+
+
+def _is_verdict_relax_hyphen_tech_terms_enabled() -> bool:
+    raw = (os.environ.get(VERDICT_RELAX_HYPHEN_TECH_TERMS_ENV) or "1").strip().lower()
+    return raw not in ("0", "false", "off", "no")
+
+
+def _is_hyphen_tech_reject_term(verdict_block: str, match: re.Match[str], prefix: str) -> bool:
+    if not _is_verdict_relax_hyphen_tech_terms_enabled():
+        return False
+    start = match.start()
+    if start < 2 or verdict_block[start - 1] != "-" or not (verdict_block[start - 2].isalnum() or verdict_block[start - 2] == "_"):
+        return False
+    line_start = verdict_block.rfind("\n", 0, start) + 1
+    line_end = verdict_block.find("\n", match.end())
+    raw_line = verdict_block[line_start : len(verdict_block) if line_end == -1 else line_end]
+    plain_line = _HTML_TAG_RE.sub("", raw_line).strip()
+    if _VERDICT_KV_LINE_RE.match(plain_line) or _NARRATIVE_SUMMARY_KV_LINE_RE.match(plain_line):
+        return False
+    return not bool(_VERDICT_KEY_PREFIX_RE.search(prefix))
 
 
 def _strip_markdown_code(text: str) -> str:
@@ -748,6 +800,8 @@ def _has_global_conflict(verdict_block: str) -> bool:
         if tok.startswith("reject"):
             prefix = verdict_block[max(0, m.start() - 64):m.start()]
             if _NEGATED_REJ_PREFIX_RE.search(prefix):
+                continue
+            if _is_hyphen_tech_reject_term(verdict_block, m, prefix):
                 continue
             if tok == "rejected" and not _VERDICT_KEY_PREFIX_RE.search(prefix):
                 suffix, line_prefix = verdict_block[m.end():m.end() + 48], prefix.rsplit("\n", 1)[-1]
@@ -831,3 +885,37 @@ def parse_strict_final_verdict(reply_text: str) -> Tuple[bool, str]:
         if val.upper() != "APPROVE":
             return False, f"non-APPROVE or ambiguous verdict declaration {val!r}"
     return True, "ok"
+
+
+def check_pr_body_static_hazards(pr_body: str) -> List[str]:
+    """Static fail-closed checks on PR body: brace-expansion paths and unclosed HTML comments."""
+    body = pr_body or ""
+    no_fenced = _FENCED_CODE_RE.sub(" ", body)
+    errors: List[str] = []
+    for match in _PR_BODY_BRACE_PATH_RE.finditer(no_fenced):
+        expr = match.group(0)
+        if "/" in expr:
+            errors.append(f"CLAIM_BRACE_EXPANSION_UNSUPPORTED: expand brace path expression {expr!r}")
+    no_code = _INLINE_CODE_RE.sub(" ", no_fenced)
+    pos = 0
+    while (open_idx := no_code.find("<!--", pos)) != -1:
+        close_idx = no_code.find("-->", open_idx + 4)
+        if close_idx == -1:
+            errors.append("unclosed HTML comment '<!--' detected in PR body")
+            break
+        pos = close_idx + 3
+    return errors
+
+
+def parse_attests_commit_refs(text: str) -> frozenset[str]:
+    """Extract 40-char lowercase SHAs from Aimba-Attests-Commit trailers or attestation markers."""
+    cleaned = _INLINE_CODE_RE.sub(" ", _FENCED_CODE_RE.sub(" ", text or ""))
+    found: set[str] = set()
+    for grp in _ATTESTS_TRAILER_RE.findall(cleaned):
+        for tok in re.split(r"[,\s]+", grp.strip()):
+            if HEX40_RE.fullmatch(tok):
+                found.add(tok.lower())
+    for block in _ATTESTS_HTML_RE.findall(cleaned):
+        for sha in re.findall(r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])", block, re.IGNORECASE):
+            found.add(sha.lower())
+    return frozenset(found)

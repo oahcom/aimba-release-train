@@ -31,6 +31,8 @@ for _k in (
 ALLOWED_REVIEW_PROVIDERS, CHATGPT_REVIEW_PROVIDERS, GEMINI_REVIEW_PROVIDERS = _ledger.ALLOWED_REVIEW_PROVIDERS, _ledger.CHATGPT_REVIEW_PROVIDERS, _ledger.GEMINI_REVIEW_PROVIDERS
 HEX40_RE, HEX_SHA_RE, SHA256_HEX_RE, UUID_SESSION_RE = _ledger.HEX40_RE, _ledger.HEX_SHA_RE, _ledger.SHA256_HEX_RE, _ledger.UUID_SESSION_RE
 NON_CHATGPT_WORKER_RE, GEMINI_REVIEWER_RE, REVIEW_PROMPT_INTENT_RE = _ledger.NON_CHATGPT_WORKER_RE, _ledger.GEMINI_REVIEWER_RE, _ledger.REVIEW_PROMPT_INTENT_RE
+CANONICAL_NON_CHATGPT_WORKER_RE, WORKER_PLACEHOLDER_SUFFIX_RE = _common.CANONICAL_NON_CHATGPT_WORKER_RE, _common.WORKER_PLACEHOLDER_SUFFIX_RE
+validate_canonical_worker_session, check_pr_body_static_hazards = _common.validate_canonical_worker_session, _common.check_pr_body_static_hazards
 _REVIEW_PROMPT_INTENT_RE, sha256_text, validate_repo_slug = REVIEW_PROMPT_INTENT_RE, _ledger.sha256_text, _ledger.validate_repo_slug
 normalize_review_provider, is_gemini_review_provider, resolve_reviewer_providers = _ledger.normalize_review_provider, _ledger.is_gemini_review_provider, _ledger.resolve_reviewer_providers
 validate_session_ids, open_readonly_sqlite = _ledger.validate_session_ids, _ledger.open_readonly_sqlite
@@ -465,3 +467,127 @@ def verify_rebased_review_evidence(
         reason = r_reason
     final_reason = str(reason or "no valid review evidence")
     return False, (f"head_sha review failed: {head_failure}; fallback failed: {final_reason}" if head_failure and head_failure not in final_reason else final_reason), ""
+
+def _pf() -> Any:
+    return sys.modules.get("scripts.ci.release_train_preflight") or sys.modules.get("release_train_preflight") or __import__(f"{__package__}.release_train_preflight" if __package__ else "release_train_preflight", fromlist=["load_evidence_cli_config"])
+
+def _check_prompts_bindings(prompts: Sequence[Tuple[str, str, str]], clean_sha: str, pr_number: int, clean_repo: str, combine_shas: Sequence[str], errors: list[str], *, integration_sha: Optional[str] = None) -> None:
+    for role, sid, text in prompts:
+        if not isinstance(text, str) or not text.strip():
+            errors.append(f"{role} prompt is empty"); continue
+        low = text.lower()
+        if clean_sha not in low and (not integration_sha or integration_sha not in low):
+            errors.append(f"{role} {sid} prompt is not bound to head {clean_sha[:12]}")
+        ok_b, b_err = validate_reviewer_prompt_bindings(text, role=role, sid=sid, pr_number=pr_number, repo=clean_repo)
+        if not ok_b: errors.append(b_err)
+        ok_c, c_err = _ledger.validate_combine_prompt_bindings(text, combine_shas, role=role, sid=sid)
+        if not ok_c: errors.append(c_err)
+
+def run_evidence_prompt_check(
+    *, repo: str, pr_number: int, head_sha: Optional[str] = None, repo_dir: str = ".",
+    pr_body_text: Optional[str] = None, commit_message_file: Optional[str] = None, prompts: Sequence[str] = (),
+    worker_session: Optional[str] = None, reviewer_1: Optional[str] = None, reviewer_2: Optional[str] = None,
+    review_provider: Optional[str] = None, reviewer_1_provider: Optional[str] = None, reviewer_2_provider: Optional[str] = None,
+) -> Dict[str, Any]:
+    pf, cfg = _pf(), _pf().load_evidence_cli_config()
+    clean_repo = validate_repo_slug(repo)
+    if not clean_repo or isinstance(pr_number, bool) or pr_number <= 0:
+        raise pf.EvidenceCliError(f"invalid repo={repo!r} or pr_number={pr_number!r}")
+    pr_snap = pf.fetch_pr_snapshot_via_gh(clean_repo, pr_number, cfg=cfg) if pr_body_text is None else None
+    pr_body = pr_body_text if pr_body_text is not None else str((pr_snap or {}).get("body") or "")
+    clean_sha = pf.resolve_cli_head_sha(head_sha, repo_dir, pr_snap, float(cfg["subprocess_timeout_s"]))
+    cm_text, cm_src = pf.read_optional_commit_message(repo_dir, clean_sha, commit_message_file, timeout=float(cfg["subprocess_timeout_s"]))
+    pr_comb, pr_att, errors = pf.validate_pr_body_and_commit_trailers(pr_body, cm_text, repo_dir=repo_dir, cfg=cfg)
+    prompt_items = [(f"prompt_{i + 1}", f"slot-{i + 1}", p) for i, p in enumerate(prompts)]
+    _check_prompts_bindings(prompt_items, clean_sha, pr_number, clean_repo, pr_comb, errors)
+    if worker_session is not None:
+        norm_p, p1, p2, p_err = resolve_reviewer_providers(review_provider, reviewer_1_provider, reviewer_2_provider)
+        if norm_p is None:
+            errors.append(p_err)
+        else:
+            allow_uuid = not (is_gemini_review_provider(p1) or is_gemini_review_provider(p2))
+            ok_w, w_err = validate_canonical_worker_session(worker_session, allow_chatgpt_uuid=allow_uuid)
+            if not ok_w: errors.append(w_err)
+            if reviewer_1 is not None and reviewer_2 is not None:
+                ok_ids, id_err, _ = validate_session_ids(worker_session, reviewer_1, reviewer_2, review_provider=norm_p, reviewer_1_provider=p1, reviewer_2_provider=p2)
+                if not ok_ids: errors.append(id_err)
+    return {"ok": not errors, "repo": clean_repo, "pr_number": pr_number, "head_sha": clean_sha, "commit_message_source": cm_src, "combine_with_commits": list(pr_comb), "attests_commits": list(pr_att), "verified_pr_body_sha256": sha256_text(pr_body), "prompts_checked": len(prompts), "errors": errors}
+
+def _find_existing_valid_evidence_url(comments: Sequence[Any], head_sha: str, pr_number: int, repo: str) -> Optional[str]:
+    for item in reversed(comments or ()):
+        body = _comment_body(item)
+        if body and verify_review_evidence([body], head_sha, pr_number=pr_number, repo=repo, min_schema_version=LATEST_EVIDENCE_SCHEMA_VERSION)[0]:
+            return str(item.get("url") or "existing_comment") if isinstance(item, Mapping) else "existing_comment"
+    return None
+
+def _validate_submit_identities(
+    pf: Any, *, repo: str, pr_number: int, worker_session: str, reviewer_1: str, reviewer_2: str,
+    reviewer_1_account: str, reviewer_2_account: str, review_provider: Optional[str],
+    reviewer_1_provider: Optional[str], reviewer_2_provider: Optional[str],
+) -> Tuple[str, str, str, str, str, str, bool, bool]:
+    clean_repo = validate_repo_slug(repo)
+    if not clean_repo or isinstance(pr_number, bool) or pr_number <= 0:
+        raise pf.EvidenceCliError(f"invalid repo={repo!r} or pr_number={pr_number!r}")
+    acc1, acc2 = (reviewer_1_account or "").strip(), (reviewer_2_account or "").strip()
+    if not acc1 or not acc2 or acc1.casefold() == acc2.casefold():
+        raise pf.EvidenceCliError("reviewer_1_account and reviewer_2_account must be non-empty and distinct")
+    norm_p, p1, p2, p_err = resolve_reviewer_providers(review_provider, reviewer_1_provider, reviewer_2_provider)
+    if norm_p is None or p1 is None or p2 is None:
+        raise pf.EvidenceCliError(f"invalid review_provider: {p_err}")
+    g1, g2 = is_gemini_review_provider(p1), is_gemini_review_provider(p2)
+    ok_w, w_err = validate_canonical_worker_session(worker_session, allow_chatgpt_uuid=not (g1 or g2))
+    if not ok_w: raise pf.EvidenceCliError(w_err)
+    ok_ids, id_err, _ = validate_session_ids(worker_session, reviewer_1, reviewer_2, review_provider=norm_p, reviewer_1_provider=p1, reviewer_2_provider=p2)
+    if not ok_ids: raise pf.EvidenceCliError(id_err)
+    return clean_repo, acc1, acc2, norm_p, p1, p2, g1, g2
+
+def _validate_submit_slots(
+    pf: Any, *, slots: Sequence[Tuple[str, str, str, str, str]], clean_sha: str, clean_int: Optional[str],
+    pr_number: int, clean_repo: str, all_comb: Sequence[str], body_errs: list[str],
+) -> None:
+    _check_prompts_bindings([(r, s, prm) for r, s, _, prm, _ in slots], clean_sha, pr_number, clean_repo, all_comb, body_errs, integration_sha=clean_int)
+    for role, _, _, _, rep in slots:
+        ok_v, v_err = parse_strict_final_verdict(rep)
+        if not ok_v: body_errs.append(f"{role} strict verdict check failed: {v_err}")
+    if sha256_text(slots[0][4]) == sha256_text(slots[1][4]):
+        body_errs.append("reviewer_1 and reviewer_2 share identical reply_sha256")
+    if body_errs: raise pf.EvidenceCliError("; ".join(body_errs))
+
+def run_evidence_submit(
+    *, repo: str, pr_number: int, head_sha: Optional[str], repo_dir: str, worker_session: str, reviewer_1: str, reviewer_2: str,
+    reviewer_1_account: str, reviewer_2_account: str, reviewer_1_prompt: Optional[str], reviewer_1_reply: Optional[str],
+    reviewer_2_prompt: Optional[str], reviewer_2_reply: Optional[str], review_provider: Optional[str], reviewer_1_provider: Optional[str],
+    reviewer_2_provider: Optional[str], pr_body_text: Optional[str], commit_message_file: Optional[str], combine_with_commits: Sequence[str],
+    integration_commit_sha: Optional[str], db_path: Path, apply: bool = False, add_ready_label: bool = False,
+    skip_record_receipt: bool = False, force_repost: bool = False,
+) -> Dict[str, Any]:
+    pf, cfg = _pf(), _pf().load_evidence_cli_config()
+    clean_repo, acc1, acc2, norm_p, p1, p2, g1, g2 = _validate_submit_identities(
+        pf, repo=repo, pr_number=pr_number, worker_session=worker_session, reviewer_1=reviewer_1, reviewer_2=reviewer_2,
+        reviewer_1_account=reviewer_1_account, reviewer_2_account=reviewer_2_account, review_provider=review_provider,
+        reviewer_1_provider=reviewer_1_provider, reviewer_2_provider=reviewer_2_provider,
+    )
+    pr_snap = pf.fetch_pr_snapshot_via_gh(clean_repo, pr_number, cfg=cfg) if (pr_body_text is None or apply) else None
+    pr_body = pr_body_text if pr_body_text is not None else str((pr_snap or {}).get("body") or "")
+    clean_sha = pf.resolve_cli_head_sha(head_sha, repo_dir, pr_snap, float(cfg["subprocess_timeout_s"]))
+    clean_int = pf.resolve_cli_head_sha(integration_commit_sha, repo_dir, None, float(cfg["subprocess_timeout_s"])) if (integration_commit_sha and integration_commit_sha.strip()) else None
+    cm_text, _ = pf.read_optional_commit_message(repo_dir, clean_sha, commit_message_file, timeout=float(cfg["subprocess_timeout_s"]))
+    pr_comb, _, body_errs = pf.validate_pr_body_and_commit_trailers(pr_body, cm_text, repo_dir=repo_dir, cfg=cfg)
+    all_comb = tuple(dict.fromkeys([*pr_comb, *(str(c).strip().lower() for c in (combine_with_commits or ()) if str(c).strip())]))
+    slots = (("reviewer_1", reviewer_1, p1, reviewer_1_prompt or "", reviewer_1_reply or ""), ("reviewer_2", reviewer_2, p2, reviewer_2_prompt or "", reviewer_2_reply or ""))
+    _validate_submit_slots(pf, slots=slots, clean_sha=clean_sha, clean_int=clean_int, pr_number=pr_number, clean_repo=clean_repo, all_comb=all_comb, body_errs=body_errs)
+    receipt_state = pf.handle_gemini_receipts(slots=slots, repo=clean_repo, pr_number=pr_number, head_sha=clean_sha, apply=apply, skip_record=skip_record_receipt, cfg=cfg, is_gemini_fn=is_gemini_review_provider, sha256_fn=sha256_text)
+    payload = pf.build_submit_payload(
+        schema_version=LATEST_EVIDENCE_SCHEMA_VERSION, head_sha=clean_sha, worker_session=worker_session, reviewer_1=reviewer_1, reviewer_2=reviewer_2,
+        acc1=acc1, acc2=acc2, pr_body=pr_body, p1_text=slots[0][3], r1_text=slots[0][4], p2_text=slots[1][3], r2_text=slots[1][4],
+        norm_p=norm_p, p1=p1, p2=p2, g1=g1, g2=g2, all_comb=all_comb, is_gemini_fn=is_gemini_review_provider, sha256_fn=sha256_text,
+    )
+    comment_body = pf.render_submit_comment(payload, clean_repo, pr_number, int(cfg["max_comment_bytes"]), render_review_evidence_marker)
+    sv = make_sqlite_session_verifier(db_path, repo=clean_repo) if (apply or skip_record_receipt or not (g1 or g2)) else None
+    ok_ev, ev_err = verify_review_evidence([comment_body], clean_sha, session_verifier=sv, pr_number=pr_number, repo=clean_repo, integration_commit_sha=clean_int, min_schema_version=LATEST_EVIDENCE_SCHEMA_VERSION)
+    if not ok_ev: raise pf.EvidenceCliError(f"local verify_review_evidence failed: {ev_err}")
+    if cfg["enable_target_preflight"]:
+        ok_tb, tb_err = pf.run_target_boarding_preflight_check(repo_dir, payload, timeout=float(cfg["subprocess_timeout_s"]))
+        if not ok_tb: raise pf.EvidenceCliError(tb_err)
+    comment_url, skipped_idem, label_added = pf.publish_submit_to_github(repo=clean_repo, pr_number=pr_number, head_sha=clean_sha, comment_body=comment_body, pr_snap=pr_snap, force_repost=force_repost, add_ready_label=add_ready_label, cfg=cfg, find_existing_fn=_find_existing_valid_evidence_url) if apply else ("", False, False)
+    return {"ok": True, "dry_run": not apply, "published": apply, "comment_skipped_idempotent": skipped_idem, "label_added": label_added, "receipt_state": receipt_state, "repo": clean_repo, "pr_number": pr_number, "head_sha": clean_sha, "comment_url": comment_url, "payload": payload, "comment_body": comment_body}

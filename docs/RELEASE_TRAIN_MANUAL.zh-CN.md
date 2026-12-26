@@ -127,17 +127,35 @@
 所有命令均在仓库根目录（或快照目录）下执行，参数均经 `--help` 实测核验：
 
 1. **`scripts/ci/publish_review_evidence.py` — 发布标准 11 字段双审证据**
-   - **适用时机**：完成独立双审（`Builder != R1 != R2`）后，向 PR 写入机器可验签的 `AIMBA_REVIEW_EVIDENCE` 评论（禁止手拼）。
-   - **核心参数**：`--repo`、`--pr`、`--worker-session`、`--reviewer-1`、`--reviewer-2`（必填）；可选 `--head-sha`、`--review-provider`、`--reviewer-1-provider`、`--reviewer-2-provider`、`--session-db`、`--supersedes-commit`、`--combine-with-commit`、`--integration-commit-sha`、`--dry-run`、`--json`。
-   - **常用示例（先本地 `--dry-run` 校验，再去掉 `--dry-run` 正式发布）**：
+   - **适用时机**：发审前做零副作用预检（`prompt-check`），以及独立双审（`Builder != R1 != R2`）完成后自动落库/验签回执、转义 `-->` 渲染 Schema V2 证据并可选发布（`submit`，默认 dry-run，显式 `--apply` 才写远端/SQLite，禁止手拼评论）；同时完全向后兼容旧版无子命令调用方式。
+   - **核心子命令与参数**：
+     - `prompt-check`：`--repo`、`--pr`（必填）；可选 `--head-sha`、`--pr-body-file`、`--prompt-file`（可重复）、`--repo-dir`、`--commit-message-file`、`--worker-session`、`--reviewer-1`、`--reviewer-2`、`--review-provider`、`--reviewer-1-provider`、`--reviewer-2-provider`、`--json`。零副作用校验 `worker_session` 规范前缀、`Aimba-Combine-With-Commit`/`Aimba-Attests-Commit` 一致性、PR 正文静态风险（如裸反引号路径）与目标仓预检。
+     - `submit`：`--repo`、`--pr`、`--worker-session`、`--reviewer-1`、`--reviewer-2`、`--reviewer-1-account`、`--reviewer-2-account`（必填）；可选 `--head-sha`、`--repo-dir`、`--reviewer-1-prompt-file`、`--reviewer-1-reply-file`、`--reviewer-2-prompt-file`、`--reviewer-2-reply-file`、`--review-provider`、`--reviewer-1-provider`、`--reviewer-2-provider`、`--pr-body-file`、`--commit-message-file`、`--combine-with-commit`、`--integration-commit-sha`、`--session-db`、`--apply`、`--add-ready-label`、`--skip-record-receipt`、`--force-repost`、`--json`。默认 dry-run 零副作用；加 `--apply` 后自动调用 `svc-gemini-receipts` 写/验回执、本地 `verify_review_evidence` 自检、按同 `head_sha` 幂等发评并支持半成功贴标续跑。
+     - 旧版无子命令模式：`--repo`、`--pr`、`--worker-session`、`--reviewer-1`、`--reviewer-2`（必填）；可选 `--head-sha`、`--review-provider`、`--reviewer-1-provider`、`--reviewer-2-provider`、`--session-db`、`--supersedes-commit`、`--combine-with-commit`、`--integration-commit-sha`、`--dry-run`、`--json`。
+   - **常用示例（可直接复制执行：先 `prompt-check` 预检，再 `submit` 默认 dry-run 校验，确认无误后追加 `--apply --add-ready-label`）**：
      ```bash
-     python3 scripts/ci/publish_review_evidence.py \
+     # 步骤 1：发审前零副作用预检（检查 PR 正文、trailer、worker 命名与 prompt 绑定）
+     python3 scripts/ci/publish_review_evidence.py prompt-check \
        --repo oahcom/AiMemoryBrainArchitecture \
-       --pr 1234 \
-       --worker-session "<worker_session_id>" \
-       --reviewer-1 "<r1_session_id>" \
-       --reviewer-2 "<r2_session_id>" \
-       --dry-run --json
+       --pr 4860 \
+       --worker-session "gemini-worker-4860" \
+       --json
+
+     # 步骤 2：双审完成后 submit（默认 dry-run 零副作用；正式落库发评请追加 --apply --add-ready-label）
+     python3 scripts/ci/publish_review_evidence.py submit \
+       --repo oahcom/AiMemoryBrainArchitecture \
+       --pr 4860 \
+       --worker-session "gemini-worker-4860" \
+       --reviewer-1 "gemini-r1-4860" \
+       --reviewer-2 "gemini-r2-4860" \
+       --reviewer-1-account "acct-r1" \
+       --reviewer-2-account "acct-r2" \
+       --review-provider gemini \
+       --reviewer-1-prompt-file /tmp/r1_prompt.txt \
+       --reviewer-1-reply-file /tmp/r1_reply.txt \
+       --reviewer-2-prompt-file /tmp/r2_prompt.txt \
+       --reviewer-2-reply-file /tmp/r2_reply.txt \
+       --json
      ```
 
 2. **`scripts/ci/pr_preflight_cli.py` — 开发者自助 PR 预检与回执复用检查**
@@ -211,6 +229,10 @@ journalctl -u aimba-release-train-cso.service -n 50 --no-pager
 | `AIMBA_DEFER_PHASE0_CI` | 线上 `1` | 延迟部分 Phase0 校验以加快批次筛选与重放反馈。 |
 | `AIMBA_OWNER_GATE_MAX_PRS_PER_CYCLE` | 源码默认 `2`（上限 `50`），线上 systemd 配置为 `10` | 每轮 `owner_gate` 最多扫描处理的候选 PR 数量（`owner_gate_state.py`），控制 GitHub API 速率和单轮耗时。 |
 | `AIMBA_EVAL_PROVIDER` | 线上 `gemini_with_chatgpt_fallback` | Owner 评审执行引擎；优先走本地 Gemini Bridge（`127.0.0.1:3394,3393`），不可用时降级回退 ChatGPT。 |
+| `AIMBA_EVIDENCE_CLI_SUBPROCESS_TIMEOUT_S` | 默认 `30.0`（范围 `[5.0, 120.0]`） | `publish_review_evidence.py` `prompt-check`/`submit` 调用 `git`/`gh`/`svc-gemini-receipts` 等子进程的单次超时秒数（`release_train_preflight.py`），越界 fail-closed。 |
+| `AIMBA_EVIDENCE_CLI_GH_MAX_RETRIES` | 默认 `3`（范围 `[1, 6]`） | 证据 CLI 调用 `gh` 遇到 502/503/超时等瞬态错误时的最大重试次数（复用 `gh_transient_retry.py`）。 |
+| `AIMBA_EVIDENCE_CLI_ENABLE_TARGET_PREFLIGHT` | 默认 `1`（`0` 关闭） | 控制证据 CLI 是否联动执行目标仓库（如 AMBA）本地的 `check_release_boarding_preflight.py` 与 `check_pr_body_path_claims.py` 交叉校验；异常时可设 `0` 快速回滚。 |
+| `AIMBA_VERDICT_RELAX_HYPHEN_TECH_TERMS` | 默认 `1`（`0` 关闭） | `parse_strict_final_verdict` 是否放行独立连字符技术词（如 `Owner-Reject Isolation`）避免词法误杀，同时保持所有伪造/多 verdict 攻击 fail-closed；设为 `0` 立即回滚旧词法。 |
 
 ---
 
@@ -266,7 +288,7 @@ journalctl -u aimba-release-train-cso.service -n 50 --no-pager
    - **护栏**：
      - PR 正文与提交信息 `%B`（subject+body）必须字节级一致地携带 `Aimba-Combine-With-Commit: <40位hex>` trailer（禁止写入 commit subject；单原子组最多 `MAX_COMBINE_UNIT_COMMITS - 1 = 5` 个目标提交）。
      - Schema V2 `AIMBA_REVIEW_EVIDENCE` 必须配套声明 `combine_with_commits` 与 `verified_pr_body_sha256`。
-     - 通过 `sudo /usr/local/sbin/svc-gemini-receipts record-pr-review` 写入 Gemini HMAC 审查回执时，`reviewer_slot` 必须为字符串 `"reviewer_1"` 或 `"reviewer_2"`，且审核回复末尾必须独立成行输出 `FINAL_VERDICT: APPROVE`（禁止在同一行追加解释文字）。
+     - 推荐统一使用 `publish_review_evidence.py prompt-check` 与 `submit` 完成预检、回执落库/验签（自动调用 `svc-gemini-receipts` 并保证 `reviewer_slot` 为 `"reviewer_1"`/`"reviewer_2"`）、HTML `-->` 安全转义与同 `head_sha` 幂等发评；审核回复末尾必须独立成行输出 `FINAL_VERDICT: APPROVE`（禁止在同一行追加解释文字；正文中的独立连字符技术词如 `Owner-Reject Isolation` 已被精确豁免，且可通过 `AIMBA_VERDICT_RELAX_HYPHEN_TECH_TERMS=0` 回滚）。
 
 8. **阻断/隔离标签与 Owner 拒绝隔离语义不可混用**
    - **对应模块**：`scripts/ci/owner_rejection.py`、`scripts/ci/release_train_common.py`（`owner_reject_isolation_comment_state`）、`scripts/ci/_release_train_attestation_helpers.py`（`_has_hard_non_convergeable_label`）、`scripts/ci/_release_train_integrated_conflict_guard.py`（`NEEDS_OWNER_TRIAGE_LABEL`）
@@ -276,8 +298,8 @@ journalctl -u aimba-release-train-cso.service -n 50 --no-pager
      - `<!-- aimba-owner-reject-isolation: ... -->`：Owner 终审打回写入的硬不可收敛隔离标记，**不能**通过 `Aimba-Combine-With-Commit` 恢复，必须另提独立替代 PR 解决。
 
 9. **`AIMBA_REVIEW_EVIDENCE` 中 `worker_session` 的双校验器命名陷阱**
-   - **对应模块**：`scripts/ci/release_train_receipt_ledger.py`（`verify_review_sessions_with_providers`）、`scripts/ci/release_train_common.py`（`NON_CHATGPT_WORKER_RE`）、AMBA 仓 `scripts/ci/check_release_boarding_preflight.py`（`NAMED_WORKER_SESSION_RE`）
-   - **原因与护栏**：`verify_review_sessions_with_providers` 遇到纯 UUID 格式的 `worker_session` 时会按 `worker_is_uuid=True` 查询 ChatGPT `so-mcp` 的 `chatgpt_jobs` 表，导致非 ChatGPT worker（Gemini / OpenCode / Antigravity 子代理）报错 `has no succeeded execution record in so-mcp`；同时 AMBA 仓 `check_release_boarding_preflight.py` 会拒绝未识别前缀（如 `flash-worker-*`）。因此非 ChatGPT worker 必须使用匹配 `NON_CHATGPT_WORKER_RE`（`^(?:gemini[-:]|opencode-)[a-z0-9][a-z0-9._-]{2,63}$`，兼容 `NAMED_WORKER_SESSION_RE`）的标识，例如 `gemini-<suffix>` 或 `opencode-<suffix>`。
+   - **对应模块**：`scripts/ci/release_train_receipt_ledger.py`（`verify_review_sessions_with_providers`）、`scripts/ci/release_train_common.py`（`NON_CHATGPT_WORKER_RE`、`CANONICAL_NON_CHATGPT_WORKER_RE`）、`scripts/ci/publish_review_evidence.py`、AMBA 仓 `scripts/ci/check_release_boarding_preflight.py`（`NAMED_WORKER_SESSION_RE`）
+   - **原因与护栏**：`verify_review_sessions_with_providers` 遇到纯 UUID 格式的 `worker_session` 时会按 `worker_is_uuid=True` 查询 ChatGPT `so-mcp` 的 `chatgpt_jobs` 表，导致非 ChatGPT worker（Gemini / OpenCode / Antigravity 子代理）报错 `has no succeeded execution record in so-mcp`；同时 AMBA 仓 `check_release_boarding_preflight.py` 会拒绝 `gemini:`（冒号）与未识别前缀（如 `flash-worker-*`、`independent-coldstart-*`）。服务端保留对历史已合入 `gemini:*` 证据的兼容，但新发证据通过 `publish_review_evidence.py prompt-check`/`submit` 默认强制安全交集 `CANONICAL_NON_CHATGPT_WORKER_RE`（`^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{2,63}$`），例如 `gemini-<suffix>` 或 `opencode-<suffix>`（禁止占位符后缀）。
 
 10. **未合入 `release/*` 的开放 PR 与批次提交阈值解耦（Issue #482）**
     - **对应模块**：`scripts/ci/_release_train_batch_floor.py`（`_check_bypass`、`evaluate_batch_floor`、`evaluate_run_batch_floor`）
