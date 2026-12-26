@@ -524,12 +524,7 @@ def _init_convergence_baseline(
     return True, base_had_conflict, base_conflict_set, base_head
 
 def _is_combine_replayed_item(item: Mapping[str, Any]) -> bool:
-    raw_m = item.get("combine_member_shas")
-    return bool(
-        (isinstance(raw_m, Sequence) and not isinstance(raw_m, (str, bytes)) and raw_m)
-        or item.get("combined_bundle_replay")
-        or item.get("combine_with_commit_replay")
-    )
+    return bool(item.get("combine_with_commit_replay"))
 
 
 def _extract_item_source_shas(item: Mapping[str, Any]) -> Tuple[List[str], List[str]]:

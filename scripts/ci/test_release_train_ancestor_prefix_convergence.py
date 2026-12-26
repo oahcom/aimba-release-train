@@ -566,5 +566,35 @@ class TestStage0B6bCombineExistingFileAncestorConvergence(unittest.TestCase):
             self.assertTrue(any("merge_back_conflict_with_release_branch" in str(e.get("reason", "")) for e in ejected_2))
 
 
+    def test_i_negative_plain_combined_bundle_without_explicit_combine_with_commit_still_fails_closed(self) -> None:
+        """Plain auto-folded combined_bundle_replay (without explicit combine_with_commit_replay) fails closed on existing files."""
+        with tempfile.TemporaryDirectory() as tmp:
+            _, work, base_sha = _init_repo_with_origin(Path(tmp))
+            _git(work, "checkout", "release/2026-12-26")
+            (work / "base.txt").write_text("base-v1\n", encoding="utf-8")
+            _git(work, "add", "base.txt")
+            _git(work, "commit", "-m", "feat: edit existing base.txt (#301)")
+            s1 = _git(work, "rev-parse", "HEAD")
+            (work / "base.txt").write_text("base-v2\n", encoding="utf-8")
+            _git(work, "add", "base.txt")
+            _git(work, "commit", "-m", "feat: evolve base.txt (#305)")
+            rel_tip = _git(work, "rev-parse", "HEAD")
+
+            _git(work, "checkout", "-B", "staging-plain-bundle", base_sha)
+            _git(work, "cherry-pick", s1)
+            replayed_sha = _git(work, "rev-parse", "HEAD")
+            run_git = _make_run_git(work)
+            plain_bundle_item = {
+                "pr_number": 301,
+                "commit": {"sha": s1},
+                "replayed_sha": replayed_sha,
+                "combined_bundle_replay": True,
+                "combined_bundle_anchor_sha": s1,
+            }
+            filtered = rtgu._filter_release_ancestor_prefix_conflicts(
+                ["base.txt"], rel_tip, [plain_bundle_item], run_git, base_head=base_sha,
+            )
+            self.assertEqual(filtered, ["base.txt"])
+
 if __name__ == "__main__":
     unittest.main()
