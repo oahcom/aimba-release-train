@@ -122,34 +122,52 @@ def _ls_tree_entry_z(
     return True, (parts[0], parts[2].lower())
 
 
+def _resolve_first_parent(
+    anc: str, run_git: Callable[[Sequence[str]], Any], parent_cache: Optional[Dict[str, Optional[str]]],
+) -> Optional[str]:
+    if parent_cache is not None and anc in parent_cache:
+        return parent_cache[anc]
+    p_proc = run_git(["rev-parse", "--verify", "--quiet", f"{anc}^1"])
+    raw_p1 = str(getattr(p_proc, "stdout", "") or "").strip().lower()
+    p1 = raw_p1 if (getattr(p_proc, "returncode", 1) == 0 and is_hex40(raw_p1)) else None
+    if parent_cache is not None:
+        parent_cache[anc] = p1
+    return p1
+
+
 def _is_ancestor_prefix_evolution_path(
     rel_path: str, *, release_ref: str, candidate_ref: str, merge_base_sha: str,
     ancestors: Sequence[str], run_git: Callable[[Sequence[str]], Any],
     parent_cache: Optional[Dict[str, Optional[str]]] = None,
     require_absent_in_merge_base: bool = False,
+    existing_file_ancestors: Optional[Sequence[str]] = None,
+    base_head_ref: Optional[str] = None,
 ) -> bool:
-    """Return True iff `rel_path` satisfies all 3 Fail-Closed ancestor-prefix iron conditions."""
+    """Return True iff `rel_path` satisfies all Fail-Closed ancestor-prefix iron conditions."""
     rel_ok, rel_entry = _ls_tree_entry_z(release_ref, rel_path, run_git)
     cand_ok, cand_entry = _ls_tree_entry_z(candidate_ref, rel_path, run_git)
     mb_ok, mb_entry = _ls_tree_entry_z(merge_base_sha, rel_path, run_git)
     if not (rel_ok and rel_entry is not None and cand_ok and cand_entry is not None and mb_ok):
         return False
-    if require_absent_in_merge_base and mb_entry is not None:
-        return False
-    for anc in ancestors:
+    check_ancs: Sequence[str] = ancestors
+    if mb_entry is not None:
+        if require_absent_in_merge_base:
+            return False
+        if existing_file_ancestors is not None:
+            check_ancs = existing_file_ancestors
+            if not check_ancs:
+                return False
+        if base_head_ref is not None:
+            bh_ok, bh_entry = _ls_tree_entry_z(base_head_ref, rel_path, run_git) if base_head_ref else (False, None)
+            if not (bh_ok and bh_entry == mb_entry):
+                return False
+    for anc in check_ancs:
         s_ok, s_entry = _ls_tree_entry_z(anc, rel_path, run_git)
         if not s_ok or s_entry != cand_entry:
             continue
         if mb_entry is None:
             return True
-        if parent_cache is not None and anc in parent_cache:
-            p1 = parent_cache[anc]
-        else:
-            p_proc = run_git(["rev-parse", "--verify", "--quiet", f"{anc}^1"])
-            raw_p1 = str(getattr(p_proc, "stdout", "") or "").strip().lower()
-            p1 = raw_p1 if (getattr(p_proc, "returncode", 1) == 0 and is_hex40(raw_p1)) else None
-            if parent_cache is not None:
-                parent_cache[anc] = p1
+        p1 = _resolve_first_parent(anc, run_git, parent_cache)
         if p1 is not None:
             p1_ok, p1_entry = _ls_tree_entry_z(p1, rel_path, run_git)
             if p1_ok and p1_entry == mb_entry:

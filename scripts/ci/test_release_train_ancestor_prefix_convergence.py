@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import hashlib
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Sequence
 
@@ -50,6 +51,32 @@ def _init_repo_with_origin(root: Path, release_branch: str = "release/2026-12-26
     _git(work, "push", "-u", "origin", release_branch)
     _git(work, "checkout", "main")
     return origin, work, base_sha
+
+
+def _make_verified_item(
+    sha: str, pr_number: int, *, body: str = "Fix body", combine_with: Sequence[str] = (),
+) -> Dict[str, Any]:
+    review_ev: Dict[str, Any] = {
+        "verified_head_sha": sha,
+        "verified_pr_body_sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
+    }
+    if combine_with:
+        review_ev["combine_with_commits"] = list(combine_with)
+    return {
+        "commit": {"sha": sha},
+        "pr_number": pr_number,
+        "pr_meta": {
+            "number": pr_number,
+            "title": f"fix: PR #{pr_number}",
+            "body": body,
+            "headRefOid": sha,
+            "mergeCommit": {"oid": sha},
+            "state": "MERGED",
+            "createdAt": "2026-12-26T00:00:00Z",
+            "mergedAt": "2026-12-26T00:00:00Z",
+        },
+        "review_evidence": review_ev,
+    }
 
 
 class TestPhase0AncestorPrefixConvergence(unittest.TestCase):
@@ -305,6 +332,238 @@ class TestMainSyncAncestorPrefixConvergence(unittest.TestCase):
             self.assertEqual(res_hotfix.action, "conflict_file_too_large")
             self.assertTrue(res_hotfix.had_conflicts)
             self.assertEqual(ai_calls, [])
+
+
+class TestStage0B6bCombineExistingFileAncestorConvergence(unittest.TestCase):
+    """Stage 0B-6b Fail-Closed tests for Combine replay on existing merge-base files."""
+
+    def test_e_positive_combine_existing_file_v0_v1_v2_phase0_and_main_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, work, _ = _init_repo_with_origin(Path(tmp))
+            rel_branch = "release/2026-12-26"
+            big_v0 = ("# existing v0 line\n" * 2800)
+            big_v1 = ("# existing v1 line\n" * 2800)
+            big_v2 = ("# existing v2 line\n" * 2800)
+            self.assertGreater(len(big_v0), msync.MAX_CONFLICT_FILE_CHARS)
+
+            # Add oversized existing file to merge-base (both main and release start here)
+            _git(work, "checkout", "main")
+            (work / "existing_big.py").write_text(big_v0, encoding="utf-8")
+            _git(work, "add", "existing_big.py")
+            _git(work, "commit", "-m", "chore: seed existing_big v0")
+            mb_sha = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "main")
+            _git(work, "checkout", "-B", rel_branch, mb_sha)
+            _git(work, "push", "--force", "origin", rel_branch)
+
+            # Release linear evolution: v0 -> v1 (#3918) + companion (#4866) -> v2 (#4001)
+            (work / "base.txt").write_text("base-v1\n", encoding="utf-8")
+            (work / "existing_big.py").write_text(big_v1, encoding="utf-8")
+            _git(work, "add", "base.txt", "existing_big.py")
+            _git(work, "commit", "-m", "feat: evolve existing files to v1 (#3918)")
+            s1 = _git(work, "rev-parse", "HEAD")
+
+            (work / "companion.py").write_text("COMPANION = 4866\n", encoding="utf-8")
+            _git(work, "add", "companion.py")
+            _git(work, "commit", "-m", f"feat: companion (#4866)\n\nAimba-Combine-With-Commit: {s1}")
+            c_sha = _git(work, "rev-parse", "HEAD")
+
+            (work / "base.txt").write_text("base-v2\n", encoding="utf-8")
+            (work / "existing_big.py").write_text(big_v2, encoding="utf-8")
+            _git(work, "add", "base.txt", "existing_big.py")
+            _git(work, "commit", "-m", "feat: evolve existing files to v2 (#4001)")
+            rel_tip = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", rel_branch)
+
+            # Phase 0: Combine replay (#3918 + #4866) onto main (mb_sha)
+            _git(work, "checkout", "main")
+            run_git = _make_run_git(work)
+            item_3918 = _make_verified_item(s1, 3918)
+            item_4866 = _make_verified_item(
+                c_sha, 4866,
+                body=f"Companion\n\nAimba-Combine-With-Commit: {s1}\n",
+                combine_with=[s1],
+            )
+            replayed, ejected = rtgu.replay_verified_commits(
+                [item_3918, item_4866], run_git, convergence_ref=rel_tip,
+            )
+            self.assertEqual(ejected, [])
+            self.assertEqual(len(replayed), 2)
+            self.assertTrue(all(r.get("combine_with_commit_replay") for r in replayed))
+            self.assertEqual((work / "base.txt").read_text(encoding="utf-8"), "base-v1\n")
+            self.assertEqual((work / "existing_big.py").read_text(encoding="utf-8"), big_v1)
+            self.assertEqual((work / "companion.py").read_text(encoding="utf-8"), "COMPANION = 4866\n")
+
+            # Land on origin/main and run main_sync -> deterministic --ours keeps v2, 0 conflicts, 0 AI calls
+            _git(work, "push", "origin", "main")
+            ai_calls: List[int] = []
+            pushed: Dict[str, str] = {}
+
+            def _capture_push(wt_dir: Path, *, sync_branch: str, commit_sha: str) -> None:
+                pushed["base"] = _git(wt_dir, "show", f"{commit_sha}:base.txt")
+                pushed["big"] = _git(wt_dir, "show", f"{commit_sha}:existing_big.py")
+                pushed["companion"] = _git(wt_dir, "show", f"{commit_sha}:companion.py")
+
+            res = msync.sync_main_to_active_release(
+                "oahcom/AiMemoryBrainArchitecture",
+                work,
+                active_release_branch=rel_branch,
+                required_checks=REQUIRED_CHECKS,
+                find_open_sync_pr_fn=lambda *_a: None,
+                push_sync_branch_fn=_capture_push,
+                create_or_update_pr_fn=lambda *_a, **_kw: 888,
+                verify_commit_trusted_fn=lambda _sha: True,
+                ai_conflict_resolver=lambda _c: (ai_calls.append(1), {})[1],
+            )
+            self.assertEqual(res.action, "pr_created")
+            self.assertEqual(res.pr_number, 888)
+            self.assertFalse(res.had_conflicts)
+            self.assertEqual(ai_calls, [])
+            self.assertEqual(pushed["base"], "base-v2")
+            self.assertEqual(pushed["big"] + "\n", big_v2)
+            self.assertEqual(pushed["companion"], "COMPANION = 4866")
+
+    def test_f_negative_plain_single_commit_existing_file_still_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, work, base_sha = _init_repo_with_origin(Path(tmp))
+            rel_branch = "release/2026-12-26"
+            _git(work, "checkout", rel_branch)
+            (work / "base.txt").write_text("base-v1\n", encoding="utf-8")
+            _git(work, "add", "base.txt")
+            _git(work, "commit", "-m", "feat: modify existing base.txt v1 (#3918)")
+            s1 = _git(work, "rev-parse", "HEAD")
+            (work / "base.txt").write_text("base-v2\n", encoding="utf-8")
+            _git(work, "add", "base.txt")
+            _git(work, "commit", "-m", "feat: evolve base.txt v2 (#4001)")
+            rel_tip = _git(work, "rev-parse", "HEAD")
+
+            _git(work, "checkout", "-B", "staging-single-existing", base_sha)
+            run_git = _make_run_git(work)
+            replayed, ejected = rtgu.replay_verified_commits(
+                [{"pr_number": 3918, "commit": {"sha": s1}}],
+                run_git,
+                convergence_ref=rel_tip,
+            )
+            self.assertEqual(replayed, [])
+            self.assertTrue(any("merge_back_conflict_with_release_branch" in str(e.get("reason", "")) for e in ejected))
+
+    def test_g_negative_combine_existing_file_main_hotfix_divergence_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, work, base_sha = _init_repo_with_origin(Path(tmp))
+            rel_branch = "release/2026-12-26"
+            _git(work, "checkout", rel_branch)
+            (work / "base.txt").write_text("base-v1\n", encoding="utf-8")
+            _git(work, "add", "base.txt")
+            _git(work, "commit", "-m", "feat: base v1 (#3918)")
+            s1 = _git(work, "rev-parse", "HEAD")
+            (work / "companion.py").write_text("C = 1\n", encoding="utf-8")
+            _git(work, "add", "companion.py")
+            _git(work, "commit", "-m", "feat: companion (#4866)")
+            c_sha = _git(work, "rev-parse", "HEAD")
+            (work / "base.txt").write_text("base-v2\n", encoding="utf-8")
+            _git(work, "add", "base.txt")
+            _git(work, "commit", "-m", "feat: base v2 (#4001)")
+            rel_tip = _git(work, "rev-parse", "HEAD")
+
+            # origin/main independently hotfixed base.txt (base_head:base.txt != mb:base.txt)
+            _git(work, "checkout", "-B", "main-hotfix", base_sha)
+            (work / "base.txt").write_text("main-independent-hotfix\n", encoding="utf-8")
+            _git(work, "add", "base.txt")
+            _git(work, "commit", "-m", "fix: main hotfix on base.txt")
+            main_hotfix_head = _git(work, "rev-parse", "HEAD")
+
+            # Synthetic combine commit on top of main_hotfix_head sets HEAD:base.txt == s1:base.txt
+            (work / "base.txt").write_text("base-v1\n", encoding="utf-8")
+            (work / "companion.py").write_text("C = 1\n", encoding="utf-8")
+            _git(work, "add", "base.txt", "companion.py")
+            _git(work, "commit", "-m", f"feat: combine\n\nMembers: {s1} {c_sha}")
+            comb_sha = _git(work, "rev-parse", "HEAD")
+
+            run_git = _make_run_git(work)
+            comb_item: Dict[str, Any] = {
+                "pr_number": 3918,
+                "commit": {"sha": s1},
+                "combine_member_shas": [s1, c_sha],
+                "replayed_sha": comb_sha,
+                "combined_bundle_replay": True,
+                "combine_with_commit_replay": True,
+            }
+            ejected: List[Dict[str, Any]] = []
+            surviving = rtgu._isolate_convergence_conflicts(
+                rel_tip, main_hotfix_head, False, set(), [comb_item], ejected, run_git,
+                verified=[comb_item],
+            )
+            self.assertEqual(surviving, [])
+            self.assertTrue(any("merge_back_conflict_with_release_branch" in str(e.get("reason", "")) for e in ejected))
+
+    def test_h_negative_combine_existing_file_tampered_head_or_non_mb_parent_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, work, base_sha = _init_repo_with_origin(Path(tmp))
+            rel_branch = "release/2026-12-26"
+            _git(work, "checkout", rel_branch)
+            (work / "base.txt").write_text("base-v0.5\n", encoding="utf-8")
+            _git(work, "add", "base.txt")
+            _git(work, "commit", "-m", "feat: intermediate v0.5 (#3900)")
+            s0 = _git(work, "rev-parse", "HEAD")
+            (work / "base.txt").write_text("base-v1\n", encoding="utf-8")
+            _git(work, "add", "base.txt")
+            _git(work, "commit", "-m", "feat: step v1 whose parent is s0 not mb (#3918)")
+            s1 = _git(work, "rev-parse", "HEAD")
+            (work / "companion.py").write_text("C = 1\n", encoding="utf-8")
+            _git(work, "add", "companion.py")
+            _git(work, "commit", "-m", "feat: companion (#4866)")
+            c_sha = _git(work, "rev-parse", "HEAD")
+            (work / "base.txt").write_text("base-v2\n", encoding="utf-8")
+            _git(work, "add", "base.txt")
+            _git(work, "commit", "-m", "feat: evolve v2 (#4001)")
+            rel_tip = _git(work, "rev-parse", "HEAD")
+
+            run_git = _make_run_git(work)
+
+            # (h1) Tampered HEAD: HEAD:base.txt != s0:base.txt -> MUST fail closed
+            _git(work, "checkout", "-B", "staging-tampered-existing", base_sha)
+            (work / "base.txt").write_text("base-v3-tampered\n", encoding="utf-8")
+            _git(work, "add", "base.txt")
+            _git(work, "commit", "-m", f"feat: tampered combine\n\nMembers: {s0} {c_sha}")
+            tampered_sha = _git(work, "rev-parse", "HEAD")
+            tampered_item: Dict[str, Any] = {
+                "pr_number": 3900,
+                "commit": {"sha": s0},
+                "combine_member_shas": [s0, c_sha],
+                "replayed_sha": tampered_sha,
+                "combined_bundle_replay": True,
+                "combine_with_commit_replay": True,
+            }
+            ejected_1: List[Dict[str, Any]] = []
+            surv_1 = rtgu._isolate_convergence_conflicts(
+                rel_tip, base_sha, False, set(), [tampered_item], ejected_1, run_git,
+                verified=[tampered_item],
+            )
+            self.assertEqual(surv_1, [])
+            self.assertTrue(any("merge_back_conflict_with_release_branch" in str(e.get("reason", "")) for e in ejected_1))
+
+            # (h2) S^1:base.txt != mb:base.txt (s1^1 == s0 has v0.5, not mb's v0) -> MUST fail closed
+            _git(work, "checkout", "-B", "staging-non-mb-parent", base_sha)
+            (work / "base.txt").write_text("base-v1\n", encoding="utf-8")
+            (work / "companion.py").write_text("C = 1\n", encoding="utf-8")
+            _git(work, "add", "base.txt", "companion.py")
+            _git(work, "commit", "-m", f"feat: combine s1+c\n\nMembers: {s1} {c_sha}")
+            non_mb_sha = _git(work, "rev-parse", "HEAD")
+            non_mb_item: Dict[str, Any] = {
+                "pr_number": 3918,
+                "commit": {"sha": s1},
+                "combine_member_shas": [s1, c_sha],
+                "replayed_sha": non_mb_sha,
+                "combined_bundle_replay": True,
+                "combine_with_commit_replay": True,
+            }
+            ejected_2: List[Dict[str, Any]] = []
+            surv_2 = rtgu._isolate_convergence_conflicts(
+                rel_tip, base_sha, False, set(), [non_mb_item], ejected_2, run_git,
+                verified=[non_mb_item],
+            )
+            self.assertEqual(surv_2, [])
+            self.assertTrue(any("merge_back_conflict_with_release_branch" in str(e.get("reason", "")) for e in ejected_2))
 
 
 if __name__ == "__main__":
