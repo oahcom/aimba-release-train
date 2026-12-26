@@ -485,6 +485,13 @@ class GitHubCLI:
             input_text=json.dumps({"labels": [label]}),
         )
 
+    def list_pr_comments(self, pr_number: int) -> List[Dict[str, Any]]:
+        raw = self._run_with_transient_retry(["gh", "api", "--paginate", "--slurp", f"repos/{self.repo}/issues/{pr_number}/comments?per_page=100"])
+        pages = json.loads(raw) if raw.strip() else []
+        if not isinstance(pages, list):
+            raise ValueError(f"Malformed REST comments response for PR #{pr_number}")
+        return [c for p in pages for c in (p if isinstance(p, list) else [p]) if isinstance(c, dict)]
+
     def comment_pr(self, pr_number: int, body: str) -> None:
         if self.dry_run:
             return

@@ -50,7 +50,6 @@ class _StubRolloverGH:
         fail_prs: set[int] | None = None,
         dry_run: bool = False,
         all_open_prs: list[dict] | None = None,
-        release_branches: list[str] | None = None,
     ) -> None:
         self.existing_branches = set(existing_branches)
         self.compare_result = dict(compare_result)
@@ -58,7 +57,6 @@ class _StubRolloverGH:
         self.fail_prs = set(fail_prs or set())
         self.dry_run = dry_run
         self.all_open_prs = list(all_open_prs) if all_open_prs is not None else None
-        self.release_branches = list(release_branches) if release_branches is not None else None
         self.compare_calls: list[tuple[str, str]] = []
         self.list_calls: list[str] = []
         self.retarget_calls: list[tuple[int, str]] = []
@@ -82,11 +80,6 @@ class _StubRolloverGH:
             for base, prs in self.open_prs_by_base.items()
             for pr in prs
         ]
-
-    def list_release_branches(self) -> list[str]:
-        if self.release_branches is not None:
-            return list(self.release_branches)
-        return sorted(self.existing_branches)
 
     def retarget_pr_base(self, pr_number: int, new_base: str) -> None:
         if pr_number in self.fail_prs:
@@ -671,14 +664,27 @@ class SigtermPayloadAndTeardownTests(unittest.TestCase):
 class _RealGitRolloverGH:
     """Git-backed GitHub client stub computing compare_branches from a real local git repository."""
 
-    def __init__(self, repo_dir: Path, open_prs: list[dict], *, comment_error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        repo_dir: Path,
+        open_prs: list[dict],
+        *,
+        comment_error: Exception | None = None,
+        existing_comments: dict[int, list[dict]] | None = None,
+        list_comments_error: Exception | None = None,
+    ) -> None:
         self.repo_dir = repo_dir
         self.open_prs = [dict(p) for p in open_prs]
         self.comment_error = comment_error
+        self.existing_comments: dict[int, list[dict]] = {
+            k: [dict(c) for c in v] for k, v in (existing_comments or {}).items()
+        }
+        self.list_comments_error = list_comments_error
         self.dry_run = False
         self.compare_calls: list[tuple[str, str]] = []
         self.retarget_calls: list[tuple[int, str]] = []
         self.comment_calls: list[tuple[int, str]] = []
+        self.list_comments_calls: list[int] = []
         self.list_release_branches_calls = 0
 
     def _git(self, *args: str) -> subprocess.CompletedProcess[str]:
@@ -720,10 +726,17 @@ class _RealGitRolloverGH:
             if p["number"] == pr_number:
                 p["base"] = new_base
 
+    def list_pr_comments(self, pr_number: int) -> list[dict]:
+        self.list_comments_calls.append(pr_number)
+        if self.list_comments_error is not None:
+            raise self.list_comments_error
+        return list(self.existing_comments.get(pr_number, []))
+
     def comment_pr(self, pr_number: int, body: str) -> None:
         if self.comment_error is not None:
             raise self.comment_error
         self.comment_calls.append((pr_number, body))
+        self.existing_comments.setdefault(pr_number, []).append({"body": body})
 
 
 class Issue486RolloverRetargetIntegrationTests(unittest.TestCase):
@@ -920,6 +933,170 @@ class Issue486RolloverRetargetIntegrationTests(unittest.TestCase):
         self.assertTrue(summary["main_sync_blocked"])
         self.assertEqual(summary["main_sync_wait_mode"], "blocked")
         self.assertEqual(summary["owner_gate"], {"action": "owner_gate_skipped_rollover_retarget_failed"})
+
+    def test_post_rollover_audit_comment_deduplicates_and_fails_safe_on_query_error(self) -> None:
+        from scripts.ci._release_train_integration_helpers import post_rollover_audit_comment
+        from scripts.ci._release_train_turbo_runtime import UnreapedChildProcessError
+        from scripts.ci.release_train_github import GitHubCLI
+
+        with tempfile.TemporaryDirectory() as raw_td:
+            repo = self._init_git_repo(Path(raw_td))
+            gh = _RealGitRolloverGH(repo, [])
+            failures: list[dict] = []
+            # First call posts 1 comment; repeated call / retry sees marker and skips.
+            post_rollover_audit_comment(
+                gh, 4855, "release/2026-12-25", "release/2026-12-26",
+                compare_status="behind", comment_failures=failures,
+            )
+            post_rollover_audit_comment(
+                gh, 4855, "release/2026-12-25", "release/2026-12-26",
+                compare_status="behind", comment_failures=failures,
+            )
+            self.assertEqual(len(gh.comment_calls), 1)
+            self.assertEqual(gh.list_comments_calls, [4855, 4855])
+            self.assertEqual(failures, [])
+
+            # Transient failure querying existing comments fails safe: logs warning and does NOT spam.
+            gh_err = _RealGitRolloverGH(repo, [], list_comments_error=RuntimeError("503 Service Unavailable"))
+            err_failures: list[dict] = []
+            stderr_buf = io.StringIO()
+            with redirect_stderr(stderr_buf):
+                post_rollover_audit_comment(
+                    gh_err, 4856, "release/2026-12-25", "release/2026-12-26",
+                    compare_status="identical", comment_failures=err_failures,
+                )
+            self.assertEqual(gh_err.comment_calls, [])
+            self.assertEqual(len(err_failures), 1)
+            self.assertIn("503 Service Unavailable", err_failures[0]["error"])
+            self.assertIn("comment dedup check failed for PR #4856", stderr_buf.getvalue())
+
+            # Cancellation/unreaped errors during comment listing propagate immediately.
+            for exc_obj in (
+                InterruptedError("sigint"),
+                RunCancelledError("sigterm"),
+                UnreapedChildProcessError("gh", 5.0),
+            ):
+                gh_cancel = _RealGitRolloverGH(repo, [], list_comments_error=exc_obj)
+                with self.assertRaises(type(exc_obj)):
+                    post_rollover_audit_comment(
+                        gh_cancel, 4857, "release/2026-12-25", "release/2026-12-26",
+                        compare_status="identical",
+                    )
+
+        # Verify GitHubCLI.list_pr_comments parses paginated --slurp responses.
+        cli = GitHubCLI("oahcom/AiMemoryBrainArchitecture", dry_run=False)
+        with mock.patch.object(
+            cli, "_run_with_transient_retry",
+            return_value=json.dumps([[{"body": "first"}], [{"body": "second"}]]),
+        ) as mock_run:
+            comments = cli.list_pr_comments(4855)
+        self.assertEqual(comments, [{"body": "first"}, {"body": "second"}])
+        self.assertIn("repos/oahcom/AiMemoryBrainArchitecture/issues/4855/comments?per_page=100", mock_run.call_args.args[0])
+
+    def test_invalid_rollover_enabled_env_fails_closed_and_cross_base_max_prs_truncates(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_td:
+            repo = self._init_git_repo(Path(raw_td))
+            _git = lambda *a: subprocess.run(["git", *a], cwd=str(repo), capture_output=True, text=True, check=True)
+            for br in ("release/2026-12-23", "release/2026-12-24", "release/2026-12-25", "release/2026-12-26"):
+                _git("checkout", "-b", br, "main")
+
+            # Invalid AIMBA_ROLLOVER_RETARGET_ENABLED values fail closed to disabled_by_env.
+            for bad_bool in ("maybe", "2", "enabled"):
+                gh_bad = _RealGitRolloverGH(repo, [{"number": 31, "base": "release/2026-12-25"}])
+                stderr_bad = io.StringIO()
+                with mock.patch.dict(os.environ, {"AIMBA_ROLLOVER_RETARGET_ENABLED": bad_bool}, clear=False), redirect_stderr(stderr_bad):
+                    res_bad = retarget_rollover_open_prs(gh_bad, "release/2026-12-26")
+                self.assertEqual(res_bad["status"], "disabled_by_env", msg=f"bad_bool={bad_bool}")
+                self.assertEqual(gh_bad.compare_calls, [])
+                self.assertEqual(gh_bad.retarget_calls, [])
+                self.assertIn("failing closed to False", stderr_bad.getvalue())
+
+            # Cross multiple older branches hitting AIMBA_ROLLOVER_RETARGET_MAX_PRS=3 truncates remainder accurately.
+            gh_multi = _RealGitRolloverGH(
+                repo,
+                [
+                    {"number": 101, "base": "release/2026-12-23"},
+                    {"number": 102, "base": "release/2026-12-23"},
+                    {"number": 201, "base": "release/2026-12-24"},
+                    {"number": 202, "base": "release/2026-12-24"},
+                    {"number": 301, "base": "release/2026-12-25"},
+                    {"number": 302, "base": "release/2026-12-25"},
+                ],
+            )
+            stderr_multi = io.StringIO()
+            with mock.patch.dict(os.environ, {"AIMBA_ROLLOVER_RETARGET_MAX_PRS": "3"}, clear=False), redirect_stderr(stderr_multi):
+                res_multi = retarget_rollover_open_prs(gh_multi, "release/2026-12-26")
+            self.assertEqual(res_multi["status"], "retargeted")
+            self.assertEqual(res_multi["retargeted"], [101, 102, 201])
+            self.assertEqual(res_multi["max_prs"], 3)
+            self.assertEqual(res_multi["truncated_count"], 3)
+            self.assertIn("truncated_count=3", stderr_multi.getvalue())
+
+    def test_stage_preflight_propagates_interrupted_and_unreaped_errors_directly(self) -> None:
+        from scripts.ci._release_train_turbo_runtime import UnreapedChildProcessError
+
+        class _FakeGH:
+            def __init__(self, repo: str, dry_run: bool = False) -> None:
+                self.repo = repo
+                self.dry_run = dry_run
+
+        class _FakeStatus:
+            def mark_running(self, **kwargs) -> None:
+                pass
+
+        class _FakeGuard:
+            def callback(self, fn) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "sessions.sqlite3"
+            db_path.write_text("", encoding="utf-8")
+            cfg = TrainRunConfig(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                dry_run=False,
+                lock_path=Path(td) / "rt.lock",
+                timeout_per_pr=60,
+                batch_size=10,
+                require_review_evidence=False,
+                chatgpt_eval_cmd=None,
+                approval_issue=None,
+                session_db=str(db_path),
+                effective_max_commits=20,
+            )
+            for exc_obj in (
+                InterruptedError("interrupted"),
+                RunCancelledError("cancelled"),
+                UnreapedChildProcessError("gh", 5.0),
+            ):
+                rt = SimpleNamespace(
+                    GitHubCLI=_FakeGH,
+                    CST=CST,
+                    datetime=datetime,
+                    daily_release_branches=lambda _dt: ("release/2026-12-15", "release/2026-12-16"),
+                    daily_release_tag=lambda _dt: "v2026.12.15",
+                    make_sqlite_session_verifier=lambda *_a, **_kw: (lambda *_x: (True, "ok")),
+                    run_startup_preflight=lambda *_a, **_kw: None,
+                    _verify_baseline_digest=lambda *_a, **_kw: None,
+                    _resolve_baseline_digest_path=lambda *_a, **_kw: Path(td) / "digest.md",
+                    resolve_target_release_branch=lambda *_a, **_kw: BranchSelection(
+                        target_date=date(2026, 12, 15),
+                        today_branch="release/2026-12-15",
+                        next_branch="release/2026-12-16",
+                        today_branch_exists=True,
+                        selection_status="today_branch",
+                    ),
+                    load_required_checks=lambda: ["CI"],
+                    retarget_rollover_open_prs=lambda *_a, _e=exc_obj, **_kw: (_ for _ in ()).throw(_e),
+                    select_eligible_prs=lambda *_a, **_kw: ([], []),
+                )
+                with self.assertRaises(type(exc_obj)):
+                    stage_preflight_and_branch(
+                        cfg,
+                        release_date=None,
+                        train_status=_FakeStatus(),
+                        release_guard=_FakeGuard(),
+                        rt=rt,
+                    )
 
 
 if __name__ == "__main__":

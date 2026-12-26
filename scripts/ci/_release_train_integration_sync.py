@@ -381,10 +381,6 @@ def _rollover_outcome(
     return out
 
 
-def _discover_older_release_bases(gh: Any, today_date: Any, yesterday_branch: str) -> List[str]:
-    return _int_helpers.discover_older_release_bases_with_prs(gh, today_date, yesterday_branch)[0]
-
-
 def retarget_rollover_open_prs(
     gh: Any,
     today_branch: str,

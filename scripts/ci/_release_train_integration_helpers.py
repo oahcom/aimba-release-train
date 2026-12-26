@@ -52,14 +52,27 @@ def resolve_rollover_retarget_max_prs(env: Optional[Mapping[str, str]] = None) -
     )
 
 
+def _rollover_comment_marker(old_base: str, new_base: str) -> str:
+    return f"<!-- aimba-rollover-retarget: old_base={old_base} new_base={new_base} -->"
+
+
 def build_rollover_retarget_comment(old_base: str, new_base: str, *, compare_status: str) -> str:
     """Build idempotent audit comment for automatic rollover base retargeting."""
+    marker = _rollover_comment_marker(old_base, new_base)
     return (
-        f"<!-- aimba-rollover-retarget: old_base={old_base} new_base={new_base} -->\n"
+        f"{marker}\n"
         f"**[Release Train Rollover Retarget]** Automatically retargeted PR base from `{old_base}` to `{new_base}` "
         f"after CST midnight rollover (`compare_status={compare_status}`, `ahead_by=0` verified).\n\n"
         "Existing `head_sha`, Owner Gate receipts, and `AIMBA_REVIEW_EVIDENCE` remain valid — no re-review is required."
     )
+
+
+def _comment_contains_marker(comments: Any, marker: str) -> bool:
+    for item in comments or ():
+        text = item.get("body") if isinstance(item, Mapping) else item
+        if isinstance(text, str) and marker in text:
+            return True
+    return False
 
 
 def post_rollover_audit_comment(
@@ -75,6 +88,20 @@ def post_rollover_audit_comment(
     except ImportError:  # pragma: no cover
         from release_train_signal_guard import RunCancelledError  # type: ignore[no-redef]
         from _release_train_turbo_runtime import UnreapedChildProcessError  # type: ignore[no-redef]
+    marker = _rollover_comment_marker(old_base, new_base)
+    list_fn = getattr(gh, "list_pr_comments", None)
+    if callable(list_fn):
+        try:
+            if _comment_contains_marker(list_fn(pr_number), marker):
+                return
+        except (InterruptedError, RunCancelledError, UnreapedChildProcessError):
+            raise
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"
+            print(f"[release-train] WARNING: rollover_retarget comment dedup check failed for PR #{pr_number}: {err}", file=sys.stderr)
+            if comment_failures is not None:
+                comment_failures.append({"number": pr_number, "old_base": old_base, "error": err})
+            return
     body = build_rollover_retarget_comment(old_base, new_base, compare_status=compare_status)
     try:
         comment_fn(pr_number, body)

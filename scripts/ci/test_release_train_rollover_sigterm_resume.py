@@ -87,14 +87,18 @@ def _build_fake_gh_script() -> str:
 
         if len(args) >= 2 and args[0] == "api":
             endpoint = next((a for a in args[1:] if a.startswith("repos/")), args[-1])
-            if "-X" in args and "POST" in args and "/comments" in endpoint:
+            if "/comments" in endpoint:
                 pr_num = int(endpoint.split("/issues/")[1].split("/")[0])
-                if stall_stage == "comment" and pr_num == stall_pr:
-                    _stall_with_grandchild()
-                body = json.loads(sys.stdin.read()).get("body", "")
-                state["comments"].append({"number": pr_num, "body": body})
-                _save(state)
-                print("{}")
+                if "-X" in args and "POST" in args:
+                    if stall_stage == "comment" and pr_num == stall_pr:
+                        _stall_with_grandchild()
+                    body = json.loads(sys.stdin.read()).get("body", "")
+                    state["comments"].append({"number": pr_num, "body": body})
+                    _save(state)
+                    print("{}")
+                    sys.exit(0)
+                existing = [{"body": c["body"]} for c in state["comments"] if c["number"] == pr_num]
+                print(json.dumps([existing]))
                 sys.exit(0)
             if "/git/ref/heads/" in endpoint or "/branches/" in endpoint:
                 sep = "/git/ref/heads/" if "/git/ref/heads/" in endpoint else "/branches/"
