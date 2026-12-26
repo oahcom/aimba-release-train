@@ -479,7 +479,7 @@ def resolve_missing_tail_attestors(
     missing_attestors = {
         int(it["attested_by_pr"])
         for it in bundled
-        if is_positive_int(it.get("attested_by_pr")) and int(it["attested_by_pr"]) not in known_prs
+        if is_positive_int(it.get("attested_by_pr")) and it.get("attested_by_promoted_main_pr") is not True and int(it["attested_by_pr"]) not in known_prs
     }
     if not (missing_attestors and unseen_tail):
         return [], []

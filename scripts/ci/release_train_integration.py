@@ -730,6 +730,9 @@ def audit_integrated_commits(
         unverified, repo_dir=repo_dir, main_sha=main_sha,
         already_replayed_shas=already_replayed_shas, audit_commit_fn=_audit_promoted_main_source,
     )
+    verified, unverified = _int_helpers.promote_pr_records_attested_on_main(
+        verified, unverified, repo_dir=repo_dir, main_sha=main_sha, already_replayed_shas=already_replayed_shas,
+        audit_commit_fn=_audit_promoted_main_source, append_verified_via_fn=_append_verified_via, blocked_attestors=blocked_attestors, commit_order=commit_order)
     # Only the audited batch's own blocked attestors belong in this batch's ledger. Tail-scan rows
     # describe commits outside ``commits``; counting them here would make
     # len(verified) + len(unverified) exceed the audited commit count.

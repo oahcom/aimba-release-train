@@ -252,7 +252,7 @@ def _find_main_commits_mentioning_sha(repo_dir: str, main_sha: str, target_sha: 
     return [ln.strip().lower() for ln in proc.stdout.splitlines() if is_hex40(ln.strip().lower())] if proc.returncode == 0 else []
 
 
-def _matching_replayed_sources(u_sha: str, m_sha: str, repo_dir: str, replayed_pool: Sequence[str], patch_cache: Dict[str, Optional[str]]) -> List[str]:
+def _matching_replayed_sources(u_sha: str, m_sha: str, repo_dir: str, replayed_pool: Sequence[str], patch_cache: Dict[str, Optional[str]], *, ref_extractor: Callable[[Optional[str]], frozenset[str]] = _extract_main_verified_commit_refs) -> List[str]:
     if _is_strict_git_ancestor(repo_dir, u_sha, m_sha):
         return [m_sha]
     if not replayed_pool:
@@ -263,7 +263,7 @@ def _matching_replayed_sources(u_sha: str, m_sha: str, repo_dir: str, replayed_p
     return [
         s_sha for s_sha in replayed_pool
         if _is_strict_git_ancestor(repo_dir, u_sha, s_sha)
-        and u_sha in _extract_main_verified_commit_refs(_read_git_commit_message(repo_dir, s_sha))
+        and u_sha in ref_extractor(_read_git_commit_message(repo_dir, s_sha))
         and patch_cache.setdefault(s_sha, _compute_git_patch_id(repo_dir, s_sha)) == m_pid
     ]
 
@@ -302,3 +302,50 @@ def skip_bare_commits_superseded_on_main(unverified: Sequence[Dict[str, Any]], *
             continue
         print(f"INFO: skipping bare commit {u_sha[:12]} already superseded/attested on main by verified PR #{matched[0]} ({matched[1][:12]} -> {matched[2][:12]})", file=sys.stderr)
     return remaining
+
+
+def _find_promoted_main_attestor(u_sha: str, repo_dir: str, norm_main: str, replayed_pool: Sequence[str], patch_cache: Dict[str, Optional[str]], audit_commit_fn: Callable[[Dict[str, Any]], List[Dict[str, Any]]]) -> Optional[Tuple[int, str]]:
+    for m_sha in _find_main_commits_mentioning_sha(repo_dir, norm_main, u_sha):
+        if u_sha in parse_retroactive_attestation_commits(_read_git_commit_message(repo_dir, m_sha)):
+            for s_sha in _matching_replayed_sources(u_sha, m_sha, repo_dir, replayed_pool, patch_cache, ref_extractor=parse_retroactive_attestation_commits):
+                if (pr := _verify_promoted_source_pr(s_sha, repo_dir, audit_commit_fn)) is not None:
+                    return pr, m_sha
+    return None
+
+
+def _eligible_promoted_pr_sha(rec: Mapping[str, Any], verified_shas: set[str]) -> str:
+    commit = rec.get("commit")
+    sha = str(commit.get("sha") or "").strip().lower() if isinstance(commit, Mapping) else ""
+    if not is_hex40(sha) or sha in verified_shas or not is_positive_int(rec.get("pr_number")) or rec.get("metadata_validation_error") or rec.get("structural_skip") or _has_hard_non_convergeable_label(rec):
+        return ""
+    return sha
+
+
+def promote_pr_records_attested_on_main(verified: Sequence[Dict[str, Any]], unverified: Sequence[Dict[str, Any]], *, repo_dir: Optional[str], main_sha: Optional[str], already_replayed_shas: Sequence[str] | set[str], audit_commit_fn: Optional[Callable[[Dict[str, Any]], List[Dict[str, Any]]]], append_verified_via_fn: Callable[[Dict[str, Any], str], None], blocked_attestors: Optional[Sequence[Dict[str, Any]]] = None, commit_order: Optional[Mapping[str, int]] = None) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Promote PR records retroactively attested by a verified PR already promoted to main."""
+    norm_main = str(main_sha or "").strip().lower()
+    if not (repo_dir and is_hex40(norm_main) and audit_commit_fn is not None and (unverified or blocked_attestors)):
+        return list(verified), list(unverified)
+    replayed_pool = [sha for raw in already_replayed_shas if is_hex40(sha := str(raw or "").strip().lower())]
+    verified_shas = {str(rec["commit"].get("sha") or "").strip().lower() for rec in verified if isinstance(rec.get("commit"), Mapping)}
+    patch_cache: Dict[str, Optional[str]] = {}; promoted: List[Dict[str, Any]] = []; remaining: List[Dict[str, Any]] = []
+    for from_blocked, rec in [*((False, r) for r in unverified), *((True, r) for r in (blocked_attestors or ()))]:
+        u_sha = _eligible_promoted_pr_sha(rec, verified_shas)
+        hit = _find_promoted_main_attestor(u_sha, repo_dir, norm_main, replayed_pool, patch_cache, audit_commit_fn) if u_sha else None
+        if hit is None:
+            if not from_blocked:
+                remaining.append(rec)
+            continue
+        verified_shas.add(u_sha)
+        upgraded = dict(rec)
+        if (prior_reason := upgraded.pop("reason", None)) is not None:
+            upgraded["prior_reason"] = prior_reason
+        append_verified_via_fn(upgraded, "retroactive_pr_attestation")
+        upgraded.update({"attested_by_pr": hit[0], "attested_by_promoted_main_pr": True, "attested_by_promoted_main_sha": hit[1]})
+        promoted.append(upgraded)
+    if not promoted:
+        return list(verified), remaining
+    combined = list(verified) + promoted
+    if commit_order:
+        combined.sort(key=lambda item: commit_order.get(str(item["commit"].get("sha") or "").strip().lower() if isinstance(item.get("commit"), Mapping) else "", len(commit_order)))
+    return combined, remaining

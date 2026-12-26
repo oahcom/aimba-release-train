@@ -189,6 +189,11 @@ def check_convergence_guardrails(
     return True, "ok"
 
 
+def _pending_attestor_pr(item: Mapping[str, Any]) -> Optional[int]:
+    att = item.get("attested_by_pr")
+    return int(att) if is_positive_int(att) and item.get("attested_by_promoted_main_pr") is not True else None
+
+
 def _prune_orphaned_attested_items(
     active: List[Dict[str, Any]],
     extra_by_pr: Dict[int, Dict[str, Any]],
@@ -203,15 +208,15 @@ def _prune_orphaned_attested_items(
         next_active: List[Dict[str, Any]] = []
         changed = False
         for item in active:
-            attestor_pr = item.get("attested_by_pr")
-            if not is_positive_int(attestor_pr) or attestor_pr in active_by_pr or attestor_pr in extra_by_pr:
+            attestor_pr = _pending_attestor_pr(item)
+            if attestor_pr is None or attestor_pr in active_by_pr or attestor_pr in extra_by_pr:
                 next_active.append(item)
             else:
                 deferred.append(item)
                 changed = True
         for pr_num in list(extra_by_pr):
-            attestor_pr = extra_by_pr[pr_num].get("attested_by_pr")
-            if is_positive_int(attestor_pr) and attestor_pr not in active_by_pr and attestor_pr not in extra_by_pr:
+            attestor_pr = _pending_attestor_pr(extra_by_pr[pr_num])
+            if attestor_pr is not None and attestor_pr not in active_by_pr and attestor_pr not in extra_by_pr:
                 extra_by_pr.pop(pr_num, None)
                 changed = True
         active = next_active
@@ -238,13 +243,8 @@ def bundle_attested_convergence_pairs(
     queue: List[Dict[str, Any]] = list(active)
     while queue:
         item = queue.pop(0)
-        attestor_pr = item.get("attested_by_pr")
-        if (
-            is_positive_int(attestor_pr)
-            and attestor_pr not in active_by_pr
-            and attestor_pr in extra_by_pr
-            and attestor_pr not in pulled_prs
-        ):
+        attestor_pr = _pending_attestor_pr(item)
+        if attestor_pr is not None and attestor_pr not in active_by_pr and attestor_pr in extra_by_pr and attestor_pr not in pulled_prs:
             pulled_prs.append(attestor_pr)
             queue.append(extra_by_pr[attestor_pr])
     for pr_num in pulled_prs:
@@ -306,10 +306,10 @@ def enforce_replayed_pair_atomicity(
     safe: List[Dict[str, Any]] = []
     extra_ejections: List[Dict[str, Any]] = []
     for item in replayed_integrated:
-        attestor_pr = item.get("attested_by_pr")
+        attestor_pr = _pending_attestor_pr(item)
         item_pr = item.get("pr_number")
         unit_id = str(item.get("atomic_unit_id") or "").strip()
-        if is_positive_int(attestor_pr) and (attestor_pr in ejected_prs or attestor_pr not in replayed_prs):
+        if attestor_pr is not None and (attestor_pr in ejected_prs or attestor_pr not in replayed_prs):
             extra_ejections.append(_rollback_entry(item, f"attested_pair_ejected_atomic_rollback:#{attestor_pr}"))
             continue
         if is_positive_int(item_pr) and item_pr in ejected_a_attestors:
