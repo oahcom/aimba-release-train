@@ -11,83 +11,25 @@ sys.modules.setdefault("_release_train_attested_replay", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci._release_train_attested_replay", sys.modules[__name__])
 
 try:
-    from scripts.ci._release_train_attestation_helpers import (
-        _collect_verified_attestors,
-        _match_verified_attestor,
-        _promote_attested_blocked_records,
-        parse_retroactive_attestation_commits,
-    )
-    from scripts.ci._release_train_batch_floor import (
-        HARD_MAX_COMMITS_ENV_VAR,
-        _resolve_hard_max_commits,
-        bill_unit_issue_quota,
-        extend_unique_ejections,
-        extract_item_issue_keys,
-        group_atomic_issue_unit_indices,
-        log_staging_batch_summary,
-        resolve_replay_max,
-    )
-    from scripts.ci._release_train_combine_commit import (
-        _commit_sha_of,
-        _normalize_sha,
-        _sha_order,
-        build_tail_supersedes_provider,
-    )
+    from scripts.ci._release_train_attestation_helpers import _collect_verified_attestors, _match_verified_attestor, _promote_attested_blocked_records, parse_retroactive_attestation_commits
+    from scripts.ci._release_train_batch_floor import HARD_MAX_COMMITS_ENV_VAR, _resolve_hard_max_commits, bill_unit_issue_quota, extend_unique_ejections, extract_item_issue_keys, group_atomic_issue_unit_indices, log_staging_batch_summary, resolve_replay_max
+    from scripts.ci._release_train_combine_commit import _commit_sha_of, _normalize_sha, _sha_order, build_tail_supersedes_provider, extract_combine_with_commit_refs, parse_combine_with_commit_refs
+    from scripts.ci._release_train_conflict_reconciliation import _evidence_matches_item, _has_verifiable_non_retroactive_evidence
     from scripts.ci.release_train_common import is_hex40, is_positive_int, read_local_commit_messages
-    from scripts.ci._release_train_issue_bundle import (
-        build_unified_atomic_units,
-        extract_pr_issue_bundle_keys,
-        find_tail_same_issue_shas,
-        resolve_missing_tail_attestors,
-    )
-    from scripts.ci.release_train_convergence import (
-        bundle_attested_convergence_pairs,
-        enforce_replayed_pair_atomicity,
-    )
+    from scripts.ci._release_train_issue_bundle import build_unified_atomic_units, extract_pr_issue_bundle_keys, find_tail_same_issue_shas, resolve_missing_tail_attestors
+    from scripts.ci.release_train_convergence import bundle_attested_convergence_pairs, enforce_replayed_pair_atomicity
 except ImportError:  # pragma: no cover
-    from _release_train_attestation_helpers import (  # type: ignore[no-redef]
-        _collect_verified_attestors,
-        _match_verified_attestor,
-        _promote_attested_blocked_records,
-        parse_retroactive_attestation_commits,
-    )
-    from _release_train_batch_floor import (  # type: ignore[no-redef]
-        HARD_MAX_COMMITS_ENV_VAR,
-        _resolve_hard_max_commits,
-        bill_unit_issue_quota,
-        extend_unique_ejections,
-        extract_item_issue_keys,
-        group_atomic_issue_unit_indices,
-        log_staging_batch_summary,
-        resolve_replay_max,
-    )
-    from _release_train_combine_commit import (  # type: ignore[no-redef]
-        _commit_sha_of,
-        _normalize_sha,
-        _sha_order,
-        build_tail_supersedes_provider,
-    )
+    from _release_train_attestation_helpers import _collect_verified_attestors, _match_verified_attestor, _promote_attested_blocked_records, parse_retroactive_attestation_commits  # type: ignore[no-redef]
+    from _release_train_batch_floor import HARD_MAX_COMMITS_ENV_VAR, _resolve_hard_max_commits, bill_unit_issue_quota, extend_unique_ejections, extract_item_issue_keys, group_atomic_issue_unit_indices, log_staging_batch_summary, resolve_replay_max  # type: ignore[no-redef]
+    from _release_train_combine_commit import _commit_sha_of, _normalize_sha, _sha_order, build_tail_supersedes_provider, extract_combine_with_commit_refs, parse_combine_with_commit_refs  # type: ignore[no-redef]
+    from _release_train_conflict_reconciliation import _evidence_matches_item, _has_verifiable_non_retroactive_evidence  # type: ignore[no-redef]
     from release_train_common import is_hex40, is_positive_int, read_local_commit_messages  # type: ignore[no-redef]
-    from _release_train_issue_bundle import (  # type: ignore[no-redef]
-        build_unified_atomic_units,
-        extract_pr_issue_bundle_keys,
-        find_tail_same_issue_shas,
-        resolve_missing_tail_attestors,
-    )
-    from release_train_convergence import (  # type: ignore[no-redef]
-        bundle_attested_convergence_pairs,
-        enforce_replayed_pair_atomicity,
-    )
+    from _release_train_issue_bundle import build_unified_atomic_units, extract_pr_issue_bundle_keys, find_tail_same_issue_shas, resolve_missing_tail_attestors  # type: ignore[no-redef]
+    from release_train_convergence import bundle_attested_convergence_pairs, enforce_replayed_pair_atomicity  # type: ignore[no-redef]
 
 
 def _pr_identity(value: Any) -> Any:
-    """Canonical, hashable PR identity. ``None`` means only "no PR number was recorded".
-
-    Positive integers and their decimal string form normalize to the same int (``"456"`` -> 456).
-    Every other non-empty value (0, bools, "", lists, dicts, ...) keeps a distinct sentinel
-    identity: it must never collapse onto the bare-commit ``None`` and silently drop an unrelated
-    isolated/ejected record that shares the commit SHA.
-    """
+    """Canonical hashable PR identity; positive ints/numeric strings normalize to int, malformed values keep a sentinel."""
     if value is None:
         return None
     if is_positive_int(value):
@@ -130,31 +72,16 @@ def filter_remaining_isolated(
 
 
 def split_blocked_attestor_ledger(unverified: Sequence[Any]) -> Tuple[List[Any], List[Any]]:
-    """Split (actionable_unverified, blocked_attestor_ledger).
-
-    Blocked-attestor rows stay in the audit ledger for accounting, but they are already blocked
-    upstream and must not be re-isolated or re-ejected as fresh audit failures.
-    """
+    """Split (actionable_unverified, blocked_attestor_ledger)."""
     ledger = [rec for rec in unverified if isinstance(rec, dict) and rec.get("blocked_attestor")]
-    rest = [
-        rec for rec in unverified
-        if not (isinstance(rec, dict) and rec.get("blocked_attestor"))
-    ]
+    rest = [rec for rec in unverified if not (isinstance(rec, dict) and rec.get("blocked_attestor"))]
     return rest, ledger
 
 
 def split_structural_skips(unverified: Sequence[Any]) -> Tuple[List[Any], List[Any]]:
-    """Split (actionable_unverified, structural_skip_ledger).
-
-    Structural skips (zero-diff bridge parents) are explainable accounting rows only. They must
-    not reach unverified isolation/ejection, which would turn a non-PR merge commit into a fresh
-    audit failure or block the release train.
-    """
+    """Split (actionable_unverified, structural_skip_ledger)."""
     ledger = [rec for rec in unverified if isinstance(rec, dict) and rec.get("structural_skip")]
-    rest = [
-        rec for rec in unverified
-        if not (isinstance(rec, dict) and rec.get("structural_skip"))
-    ]
+    rest = [rec for rec in unverified if not (isinstance(rec, dict) and rec.get("structural_skip"))]
     return rest, ledger
 
 
@@ -288,18 +215,8 @@ def _is_bare_isolated_record(item: Any) -> bool:
     )
 
 
-def _promote_bare_attested_ancestors(
-    bare_records: Sequence[Dict[str, Any]],
-    attestors: Sequence[Tuple[int, str, frozenset[str]]],
-    *,
-    repo_dir: str,
-    append_verified_via_fn: Callable[[Dict[str, Any], str], None],
-) -> List[Dict[str, Any]]:
-    """Promote bare isolated commits only when a verified merged attestor strictly descends from them.
-
-    Bare records carry no PR metadata, so the PR hard-label gate never applies to them (and is not
-    called here). Non-bare records keep going through ``_promote_attested_blocked_records`` unchanged.
-    """
+def _promote_bare_attested_ancestors(bare_records: Sequence[Dict[str, Any]], attestors: Sequence[Tuple[int, str, frozenset[str]]], *, repo_dir: str, append_verified_via_fn: Callable[[Dict[str, Any], str], None]) -> List[Dict[str, Any]]:
+    """Promote bare isolated commits only when a verified merged attestor strictly descends from them."""
     if not (bare_records and attestors):
         return []
     promoted: List[Dict[str, Any]] = []
@@ -400,6 +317,97 @@ def _promote_tail_attested_records(
     return True
 
 
+def _read_tail_combine_messages(repo_dir: Optional[str], shas: Sequence[str], cache: Dict[str, str]) -> None:
+    if not (repo_dir and shas):
+        return
+    missing = list(dict.fromkeys(ns for s in shas if is_hex40(ns := _normalize_sha(s)) and ns not in cache))
+    if not missing:
+        return
+    try:
+        proc = subprocess.run(["git", "log", "--no-walk", "--format=%H%x00%B%x00", *missing], cwd=repo_dir, capture_output=True, text=True, check=False, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return
+    if proc.returncode != 0:
+        return
+    parts = (proc.stdout or "").split("\x00")
+    for idx in range(0, len(parts) - 1, 2):
+        sha = _normalize_sha(parts[idx])
+        if sha:
+            cache[sha] = parts[idx + 1]
+    for sha in missing:
+        cache.setdefault(_normalize_sha(sha), "")
+
+
+def _audit_combine_tail_hits(hits: Sequence[str], unseen_tail: Sequence[str], audited_tail_shas: set[str], run_audit_fn: Callable[..., Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]], extra_verified: List[Dict[str, Any]], extra_unverified: List[Any]) -> List[Dict[str, Any]]:
+    hit_set = {_normalize_sha(s) for s in hits}
+    audited_tail_shas.update(hit_set)
+    tail_v, tail_u = _invoke_run_audit_with_tail(run_audit_fn, hits, [s for s in unseen_tail if _normalize_sha(s) not in hit_set])
+    tail_u, _ = split_structural_skips(tail_u)
+    extra_unverified.extend(tail_u)
+    extra_verified.extend(tail_v)
+    return tail_v
+
+
+def _pull_combine_combiners(bundled: List[Dict[str, Any]], bundled_shas: set[str], extra_verified: List[Dict[str, Any]], extra_unverified: List[Any], deferred_shas: set[str], audited_tail_shas: set[str], compute_unseen_tail: Callable[[set[str]], List[str]], run_audit_fn: Callable[..., Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]], repo_dir: Optional[str], tail_msg_cache: Dict[str, str]) -> bool:
+    changed = False
+    for cand in extra_verified:
+        csha = _commit_sha_of(cand)
+        if csha and csha not in bundled_shas and csha not in deferred_shas and (set(extract_combine_with_commit_refs(cand, has_verified_evidence_fn=_has_verifiable_non_retroactive_evidence, evidence_matches_fn=_evidence_matches_item)) & bundled_shas):
+            bundled.append(dict(cand))
+            bundled_shas.add(csha)
+            changed = True
+    unseen_tail = compute_unseen_tail(bundled_shas)
+    if not unseen_tail or not repo_dir:
+        return changed
+    _read_tail_combine_messages(repo_dir, unseen_tail, tail_msg_cache)
+    hits = [s for s in unseen_tail if parse_combine_with_commit_refs(tail_msg_cache.get(_normalize_sha(s), "")) & bundled_shas]
+    if not hits:
+        return changed
+    for tv in _audit_combine_tail_hits(hits, unseen_tail, audited_tail_shas, run_audit_fn, extra_verified, extra_unverified):
+        tsha = _commit_sha_of(tv)
+        if tsha and tsha not in bundled_shas and tsha not in deferred_shas and (set(extract_combine_with_commit_refs(tv, has_verified_evidence_fn=_has_verifiable_non_retroactive_evidence, evidence_matches_fn=_evidence_matches_item)) & bundled_shas):
+            bundled.append(dict(tv))
+            bundled_shas.add(tsha)
+            changed = True
+    return changed
+
+
+def _pull_combine_targets(bundled: List[Dict[str, Any]], bundled_shas: set[str], extra_verified: List[Dict[str, Any]], extra_unverified: List[Any], deferred_shas: set[str], audited_tail_shas: set[str], compute_unseen_tail: Callable[[set[str]], List[str]], run_audit_fn: Callable[..., Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]]) -> bool:
+    needed = {ref for it in bundled for ref in extract_combine_with_commit_refs(it, has_verified_evidence_fn=_has_verifiable_non_retroactive_evidence, evidence_matches_fn=_evidence_matches_item) if ref not in bundled_shas and ref not in deferred_shas}
+    if not needed:
+        return False
+    changed = False
+    for cand in extra_verified:
+        csha = _commit_sha_of(cand)
+        if csha in needed:
+            bundled.append(dict(cand))
+            bundled_shas.add(csha)
+            needed.discard(csha)
+            changed = True
+    if not needed:
+        return changed
+    unseen_tail = compute_unseen_tail(bundled_shas)
+    hits = [s for s in unseen_tail if _normalize_sha(s) in needed]
+    if not hits:
+        return changed
+    for tv in _audit_combine_tail_hits(hits, unseen_tail, audited_tail_shas, run_audit_fn, extra_verified, extra_unverified):
+        tsha = _commit_sha_of(tv)
+        if tsha in needed:
+            bundled.append(dict(tv))
+            bundled_shas.add(tsha)
+            needed.discard(tsha)
+            changed = True
+    return changed
+
+
+def _pull_cross_wave_combine_commits(bundled: List[Dict[str, Any]], bundled_shas: set[str], extra_verified: List[Dict[str, Any]], extra_unverified: List[Any], deferred_shas: set[str], audited_tail_shas: set[str], compute_unseen_tail: Callable[[set[str]], List[str]], run_audit_fn: Callable[..., Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]], repo_dir: Optional[str], tail_msg_cache: Dict[str, str]) -> bool:
+    if not bundled:
+        return False
+    c1 = _pull_combine_combiners(bundled, bundled_shas, extra_verified, extra_unverified, deferred_shas, audited_tail_shas, compute_unseen_tail, run_audit_fn, repo_dir, tail_msg_cache)
+    c2 = _pull_combine_targets(bundled, bundled_shas, extra_verified, extra_unverified, deferred_shas, audited_tail_shas, compute_unseen_tail, run_audit_fn)
+    return c1 or c2
+
+
 def prepare_staging_attested_batch(
     verified_integrated: Sequence[Dict[str, Any]],
     raw_commit_shas: Sequence[str],
@@ -436,6 +444,7 @@ def prepare_staging_attested_batch(
     deferred_shas: set[str] = set()
     audited_tail_shas: set[str] = set()
     blocked_tail_issues: set[int] = set()
+    tail_msg_cache: Dict[str, str] = {}
     target_repo = str(repo_name or "").strip()
 
     def _compute_unseen_tail(cur_bundled_shas: set[str]) -> List[str]:
@@ -494,6 +503,7 @@ def prepare_staging_attested_batch(
                                 bundled.append(dict(tv))
                                 bundled_shas.add(tsha)
                                 changed = True
+        changed |= _pull_cross_wave_combine_commits(bundled, bundled_shas, extra_verified, extra_unverified, deferred_shas, audited_tail_shas, _compute_unseen_tail, run_audit_fn, repo_dir, tail_msg_cache)
         audit_targets, rem_tail = resolve_missing_tail_attestors(
             bundled, extra_verified, _compute_unseen_tail(bundled_shas),
             repo_dir=repo_dir, resolve_pr_num=resolve_pr_num, get_pr_meta=get_pr_meta,
@@ -742,41 +752,16 @@ def rollback_unpaired_replayed_commits(
     return main_sha, [], replay_ejections
 
 
-def _can_bridge_already_replayed_commits(
-    run_git: Callable[[Sequence[str]], Any],
-    main_sha: str,
-    target_ref: Optional[str],
-    *,
-    already_replayed_shas: set[str],
-    verified_count: int,
-    commit_shas_count: int,
-    isolated_unverified: Sequence[Any],
-    unverified_integrated: Sequence[Any],
-    batch_rewritten: bool = False,
-    ancestor_ok: Optional[bool] = None,
-) -> bool:
+def _can_bridge_already_replayed_commits(run_git: Callable[[Sequence[str]], Any], main_sha: str, target_ref: Optional[str], *, already_replayed_shas: set[str], verified_count: int, commit_shas_count: int, isolated_unverified: Sequence[Any], unverified_integrated: Sequence[Any], batch_rewritten: bool = False, ancestor_ok: Optional[bool] = None) -> bool:
     """Allow fast-forward staging bridge when main_sha is an ancestor of target_ref and all pending commits verified."""
-    if (
-        batch_rewritten
-        or not already_replayed_shas
-        or not target_ref
-        or verified_count <= 0
-        or commit_shas_count <= 0
-        or verified_count != commit_shas_count
-        or isolated_unverified
-        or unverified_integrated
-    ):
+    if batch_rewritten or not already_replayed_shas or not target_ref or verified_count <= 0 or commit_shas_count <= 0 or verified_count != commit_shas_count or isolated_unverified or unverified_integrated:
         return False
     if ancestor_ok is None:
         ancestor_ok = _main_is_ancestor_of_target(run_git, main_sha, target_ref)
     return ancestor_ok
 
 
-def _main_is_ancestor_of_target(
-    run_git: Callable[[Sequence[str]], Any],
-    main_sha: str,
-    target_ref: Optional[str],
-) -> bool:
+def _main_is_ancestor_of_target(run_git: Callable[[Sequence[str]], Any], main_sha: str, target_ref: Optional[str]) -> bool:
     """Fail-closed ancestry probe used by every bridge approval (never short-circuited away)."""
     if not target_ref:
         return False
@@ -787,21 +772,8 @@ def _main_is_ancestor_of_target(
     return getattr(ancestor, "returncode", 1) == 0
 
 
-def _reachable_commits_accounted(
-    run_git: Callable[[Sequence[str]], Any],
-    main_sha: str,
-    target_sha: str,
-    accounted: set[str],
-) -> bool:
-    """Fail-Closed: every commit in ``main_sha..target_sha`` must be audited or structural.
-
-    A first-parent-only accounting check is not enough: a zero-diff bridge carries an earlier
-    release branch's history, and the DAG-safe cut expansion audits those carried commits on the
-    second parent. Walking the reachable set (all parents) is what proves the bridged tip adds no
-    unaudited content. Clean main convergence merges are already in ``already_replayed_shas``
-    (selection adds every ``_is_clean_main_convergence_merge`` commit there), so anything else that
-    is reachable and unaccounted is unaudited history and must refuse the bridge.
-    """
+def _reachable_commits_accounted(run_git: Callable[[Sequence[str]], Any], main_sha: str, target_sha: str, accounted: set[str]) -> bool:
+    """Fail-Closed: every reachable commit in ``main_sha..target_sha`` must be audited or structural."""
     if not target_sha:
         return False
     try:
@@ -810,11 +782,7 @@ def _reachable_commits_accounted(
         return False
     if getattr(listing, "returncode", 1) != 0:
         return False
-    reachable = {
-        _normalize_sha(line)
-        for line in str(getattr(listing, "stdout", "") or "").split()
-        if line.strip()
-    }
+    reachable = {_normalize_sha(line) for line in str(getattr(listing, "stdout", "") or "").split() if line.strip()}
     return reachable <= accounted
 
 
@@ -834,31 +802,7 @@ def resolve_staging_integration_ref(
     structural_skip_shas: Sequence[str] = (),
     full_branch_fast_forward: bool = False,
 ) -> Optional[str]:
-    """Return target_ref for fast-forward staging init only when prepared SHA sequence matches audited commit_shas.
-
-    Fail-Closed: without the audited ``commit_shas`` there is no bridge (never a fallback to
-    pre-promotion evidence), so an unaudited batch cannot fast-forward staging onto the release DAG.
-
-    The non-empty target ref, positive verified/pending counts and ``main_sha`` ancestry of
-    ``target_ref`` are unconditional bridge guards: they run even when there is no already-replayed
-    prefix, so an ancestor-less target can never be bridged.
-
-    Single filtering point: callers hand in ``isolated_unverified``/``unverified_integrated`` already
-    reduced by ``filter_remaining_isolated`` against ``prepared_verified``. This function deliberately
-    does not filter a second time, so the bridge decision and the caller's ``has_unverified`` staging
-    flag are derived from that one filtering step and cannot disagree.
-
-    The target ref is resolved once to an immutable commit SHA, which must equal the audited tip:
-    ``expected_target_sha`` when the caller knows it (the last commit of the audited first-parent
-    list), otherwise the last audited batch commit. A ref that moved after the audit therefore
-    cannot bridge, and the returned ref is always that immutable SHA.
-
-    Structural skips (zero-diff bridge parents) make the release tip carry merge commits. Bridging
-    onto it is only allowed when the whole auditable branch fits this batch (the DAG-safe
-    ``full_branch_fast_forward`` case, where the audited batch covers every carried commit); a
-    plain bridge-only branch replays linearly instead of copying the merges. Even in the allowed
-    case the reachable history is re-proved against the audited set.
-    """
+    """Return immutable target_sha for fast-forward staging init only when prepared SHAs match audited commit_shas (Fail-Closed)."""
     if commit_shas is None:
         _record_bridge_decision(bridge_state, "missing_audited_commit_shas")
         return None
