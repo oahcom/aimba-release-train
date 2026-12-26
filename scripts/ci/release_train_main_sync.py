@@ -28,13 +28,23 @@ sys.modules.setdefault("scripts.ci.release_train_main_sync", sys.modules[__name_
 
 from scripts.ci._release_train_integration_helpers import _is_valid_release_branch_date
 from scripts.ci._release_train_git_probes import _is_ancestor_prefix_evolution_path, _ls_tree_entry_z
+from scripts.ci._release_train_turbo_runtime import parse_bounded_int_env
 from scripts.ci.release_train_common import parse_ordered_status_check_rollup
 from scripts.ci.release_train_git_utils import _HEX40_RE, _is_git_ancestor, has_synced_main_trailer, managed_repo_lock
 from scripts.ci.release_train_github import build_github_git_env
-from scripts.ci.owner_gate_state import resolve_trusted_logins
+from scripts.ci._release_train_locking_helpers import (
+    ConflictContext, _extract_json_object, build_conflict_resolution_prompt,
+    build_revert_conflict_resolution_prompt, default_ai_conflict_resolver, is_rest_commit_json_trusted,
+)
 from scripts.ci.release_train_locking import resolve_repo_trusted_logins
 from scripts.ci.release_train_selection import load_required_checks
 from scripts.ci.release_train_signal_guard import run_cancellable_subprocess
+from scripts.ci.repo_profile import (
+    SyncPrCompliance, build_sync_pr_body, compliance_desired_labels, extract_pr_file_paths,
+    extract_pr_label_names, filter_compliance_audit_paths, has_sync_repair_attempt_remaining,
+    open_sync_pr_needs_compliance_repair, resolve_sync_pr_compliance, resolve_sync_pr_compliance_limits,
+    stage_zero_diff_compliance_files, try_consume_sync_repair_attempt,
+)
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
 
@@ -55,12 +65,6 @@ DEFAULT_MAIN_SYNC_GIT_TIMEOUT_SECONDS = 60
 MAX_MAIN_SYNC_GIT_TIMEOUT_SECONDS = 300
 _CLEANUP_GIT_TIMEOUT_SECONDS = 30
 _EMPTY_CHERRY_PICK_PHRASES = ("the previous cherry-pick is now empty", "nothing to commit")
-
-
-@dataclass(frozen=True)
-class ConflictContext:
-    repo: str; active_release_branch: str; main_sha: str; release_sha: str
-    conflict_files: Mapping[str, str]; main_hotfix_diff: str
 
 
 @dataclass(frozen=True)
@@ -87,16 +91,7 @@ def _assert_safe_sync_branch(branch: str) -> None:
 
 
 def _resolve_main_sync_git_timeout() -> int:
-    raw = (os.environ.get(MAIN_SYNC_GIT_TIMEOUT_ENV) or "").strip()
-    if not raw:
-        return DEFAULT_MAIN_SYNC_GIT_TIMEOUT_SECONDS
-    try:
-        val = int(raw)
-    except ValueError as exc:
-        raise ValueError(f"{MAIN_SYNC_GIT_TIMEOUT_ENV} must be an integer: {raw!r}") from exc
-    if val < MIN_MAIN_SYNC_GIT_TIMEOUT_SECONDS or val > MAX_MAIN_SYNC_GIT_TIMEOUT_SECONDS:
-        raise ValueError(f"{MAIN_SYNC_GIT_TIMEOUT_ENV} out of bounds [{MIN_MAIN_SYNC_GIT_TIMEOUT_SECONDS}, {MAX_MAIN_SYNC_GIT_TIMEOUT_SECONDS}]: {raw!r}")
-    return val
+    return parse_bounded_int_env(MAIN_SYNC_GIT_TIMEOUT_ENV, DEFAULT_MAIN_SYNC_GIT_TIMEOUT_SECONDS, min_value=MIN_MAIN_SYNC_GIT_TIMEOUT_SECONDS, max_value=MAX_MAIN_SYNC_GIT_TIMEOUT_SECONDS)
 
 
 def _run_git(
@@ -188,17 +183,7 @@ def _default_verify_commit_trusted(
     proc = _run_gh_with(gh_run_fn, ["api", f"repos/{repo}/commits/{norm}"], timeout=20)
     if proc.returncode != 0:
         return False
-    try:
-        data = json.loads(proc.stdout or "{}")
-    except json.JSONDecodeError:
-        return False
-    if not isinstance(data, Mapping):
-        return False
-    author = data.get("author")
-    committer = data.get("committer")
-    a_login = str(author.get("login") or "").strip().lower() if isinstance(author, Mapping) else ""
-    c_login = str(committer.get("login") or "").strip().lower() if isinstance(committer, Mapping) else ""
-    return bool(a_login and a_login in trusted_logins and c_login and c_login in (trusted_logins | {"web-flow"}))
+    return is_rest_commit_json_trusted(proc.stdout, trusted_logins)
 
 
 def is_main_already_synced(
@@ -279,7 +264,7 @@ def _default_find_open_sync_pr(
     proc = _run_gh_with(gh_run_fn, [
         "pr", "list", "--repo", repo, "--head", sync_branch, "--base", active_release_branch,
         "--state", "open", "--limit", "20",
-        "--json", "number,body,headRefOid,mergeable,statusCheckRollup,author,commits,isCrossRepository",
+        "--json", "number,body,headRefOid,mergeable,statusCheckRollup,author,commits,isCrossRepository,labels,files",
     ])
     if proc.returncode != 0:
         raise RuntimeError(f"gh pr list sync PR failed (rc={proc.returncode}): {proc.stderr.strip()[:300]}")
@@ -309,91 +294,32 @@ def _default_create_or_update_sync_pr(
     repo: str, *, sync_branch: str, active_release_branch: str,
     main_sha: str, had_conflicts: bool, existing_pr_number: int | None,
     gh_run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    compliance: SyncPrCompliance | None = None,
+    audit_paths: Sequence[str] = (),
+    existing_labels: Sequence[str] = (),
 ) -> int:
     title = f"chore(release-train): sync main ({main_sha[:12]}) into {active_release_branch}"
-    note = "Resolved merge conflicts via AI conflict resolver (preserving main hotfix logic)." if had_conflicts else "Clean merge with zero conflicts."
-    body = (
-        f"Automated back-sync of `main` (`{main_sha[:12]}`) into `{active_release_branch}`.\n\n"
-        f"- Mode: {note}\n- Linear history safe: merge via `--squash` after required PR Gate checks pass.\n\n"
-        f"Synced-Main-SHA: {main_sha}\n"
-    )
+    body = build_sync_pr_body(active_release_branch, main_sha, had_conflicts, compliance, audit_paths=audit_paths)
+    desired_labels = compliance_desired_labels(compliance, default_label=SYNC_LABEL)
     if existing_pr_number is not None:
-        proc = _run_gh_with(gh_run_fn, ["pr", "edit", str(existing_pr_number), "--repo", repo, "--title", title, "--body", body])
+        edit_cmd = ["pr", "edit", str(existing_pr_number), "--repo", repo, "--title", title, "--body", body]
+        present = {str(lbl).strip().lower() for lbl in existing_labels if str(lbl).strip()}
+        for lbl in desired_labels:
+            if compliance is not None and lbl.lower() not in present:
+                edit_cmd.extend(["--add-label", lbl])
+        proc = _run_gh_with(gh_run_fn, edit_cmd)
         if proc.returncode != 0:
             raise RuntimeError(f"gh pr edit #{existing_pr_number} failed: {proc.stderr.strip()[:300]}")
         return existing_pr_number
     base_cmd = ["pr", "create", "--repo", repo, "--base", active_release_branch, "--head", sync_branch, "--title", title, "--body", body]
-    proc = _run_gh_with(gh_run_fn, [*base_cmd, "--label", SYNC_LABEL])
-    if proc.returncode != 0:
+    lbl_args = [arg for lbl in desired_labels for arg in ("--label", lbl)]
+    proc = _run_gh_with(gh_run_fn, [*base_cmd, *lbl_args])
+    if proc.returncode != 0 and compliance is None:
         proc = _run_gh_with(gh_run_fn, base_cmd)
     if proc.returncode != 0:
         raise RuntimeError(f"gh pr create sync PR failed (rc={proc.returncode}): {proc.stderr.strip()[:300]}")
     m = re.search(r"/pull/(\d+)", proc.stdout or "")
     return int(m.group(1)) if m else 0
-
-
-def build_conflict_resolution_prompt(ctx: ConflictContext) -> str:
-    parts = [
-        "You are resolving Git merge conflicts while syncing `main` back into an active release branch.",
-        f"Repository: {ctx.repo} | Release: {ctx.active_release_branch} ({ctx.release_sha[:12]}) | Main: {ctx.main_sha[:12]}",
-        "MANDATORY RULES:",
-        "1. PRESERVE all emergency hotfix logic from `main` — never drop or revert hotfix fixes.",
-        "2. PRESERVE non-conflicting and compatible changes already on the active `release/*` branch.",
-        '3. Output ONLY valid JSON: {"files": {"<relative_path>": "<full resolved file content>"}}.',
-        "4. Resolved files MUST contain ZERO Git conflict markers (<<<<<<<, =======, >>>>>>>).",
-        "\n### Main Hotfix Diff Context (truncated)", ctx.main_hotfix_diff[:20000], "\n### Conflicted Files",
-    ]
-    for path, content in sorted(ctx.conflict_files.items()):
-        parts.append(f"--- FILE: {path} ---\n{content}")
-    return "\n".join(parts)
-
-
-
-def build_revert_conflict_resolution_prompt(ctx: ConflictContext) -> str:
-    """Prompt for `git revert target_sha`: remove A while preserving downstream work."""
-    parts = [
-        "You are resolving conflicts produced by `git revert --no-commit target_sha`.",
-        f"Repository: {ctx.repo} | Release branch: {ctx.active_release_branch} | target_sha: {ctx.main_sha}",
-        "MANDATORY REVERT SEMANTICS:",
-        f"1. Revert target_sha {ctx.main_sha}: completely remove/undo every change introduced by ancestor A.",
-        "2. Preserve all valid downstream PR changes and later commits that are not part of target_sha.",
-        "3. Where the same lines conflict, choose content that excludes target_sha's contribution while retaining downstream intent.",
-        "4. Do not restore target_sha's feature/hotfix logic merely because it appears in the conflict context.",
-        '5. Output ONLY valid JSON: {"files": {"<relative_path>": "<full resolved file content>"}}.',
-        "6. Resolved files MUST contain ZERO Git conflict markers (<<<<<<<, =======, >>>>>>>).",
-        "\n### Target commit diff (the changes to remove)", ctx.main_hotfix_diff[:20000],
-        "\n### Conflicted files",
-    ]
-    for path, content in sorted(ctx.conflict_files.items()):
-        parts.append(f"--- FILE: {path} ---\n{content}")
-    return "\n".join(parts)
-
-def _extract_json_object(raw: str) -> dict[str, Any]:
-    text = (raw or "").strip()
-    fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.DOTALL)
-    candidate = fence.group(1) if fence else text
-    if not candidate.startswith("{"):
-        s, e = candidate.find("{"), candidate.rfind("}")
-        if s != -1 and e > s:
-            candidate = candidate[s : e + 1]
-    parsed = json.loads(candidate)
-    if not isinstance(parsed, dict) or not isinstance(parsed.get("files"), dict):
-        raise ValueError("AI conflict resolver output must be JSON object with 'files' mapping")
-    return parsed
-
-
-def default_ai_conflict_resolver(
-    ctx: ConflictContext, *, eval_cmd: str, timeout_seconds: int = 600,
-    prompt_builder_fn: Callable[[ConflictContext], str] = build_conflict_resolution_prompt,
-) -> dict[str, str]:
-    if not (eval_cmd or "").strip():
-        raise RuntimeError("eval_cmd is not configured for AI conflict resolution")
-    proc_env = dict(os.environ)
-    proc_env["AIMBA_EXPECTED_MAIN_SHA"] = ctx.main_sha.strip().lower()
-    proc = subprocess.run(shlex.split(eval_cmd), input=prompt_builder_fn(ctx), capture_output=True, text=True, timeout=timeout_seconds, check=False, env=proc_env)
-    if proc.returncode != 0:
-        raise RuntimeError(f"AI conflict resolver exited {proc.returncode}: {proc.stderr.strip()[:300]}")
-    return {str(k): str(v) for k, v in _extract_json_object(proc.stdout)["files"].items()}
 
 
 def _validate_safe_conflict_paths(root: Path, conflict_paths: Sequence[str]) -> tuple[str, str]:
@@ -812,6 +738,75 @@ def _create_linear_sync_commit(wt_dir: Path, *, release_sha: str, main_sha: str,
     return new_sha
 
 
+def _sync_pr_extra_kwargs(
+    create_or_update_pr_fn: Callable[..., int], *, gh_run_fn: Any, compliance: SyncPrCompliance | None,
+    audit_paths: Sequence[str], open_pr: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    if create_or_update_pr_fn is not _default_create_or_update_sync_pr:
+        return {}
+    return {
+        "gh_run_fn": gh_run_fn, "compliance": compliance, "audit_paths": audit_paths,
+        "existing_labels": extract_pr_label_names(open_pr) if open_pr is not None else (),
+    }
+
+
+def _needs_open_pr_commit_repair(
+    open_pr: Mapping[str, Any],
+    *,
+    repo: str,
+    repo_path: Path,
+    main_sha: str,
+    req_checks: Sequence[str],
+    compliance: SyncPrCompliance | None,
+    max_repairs: int,
+) -> bool:
+    if _evaluate_sync_pr_checks(open_pr, required_checks=req_checks) == "ready_to_merge":
+        return False
+    _, needs_commit = open_sync_pr_needs_compliance_repair(open_pr, compliance=compliance)
+    if not needs_commit:
+        return False
+    repair_state = Path(f"{repo_path}.sync-compliance-repairs.json")
+    return has_sync_repair_attempt_remaining(
+        repair_state, repo=repo, pr_number=int(open_pr["number"]), main_sha=main_sha, max_attempts=max_repairs,
+    )
+
+
+def _sync_result_detail(pending_commit_repair_pr: int | None, audit_paths: Sequence[str]) -> str:
+    if pending_commit_repair_pr is not None:
+        return "compliance_commit_repaired"
+    return "compliance_applied" if audit_paths else ""
+
+
+def _handle_existing_open_sync_pr(
+    open_pr: Mapping[str, Any], *, repo: str, repo_path: Path, active_release_branch: str, sync_branch: str,
+    main_sha: str, release_sha: str, req_checks: Sequence[str], compliance: SyncPrCompliance | None,
+    max_repairs: int, merge_sync_pr_fn: Callable[..., None], create_or_update_pr_fn: Callable[..., int],
+    gh_run_fn: Callable[..., subprocess.CompletedProcess[str]] | None,
+) -> MainSyncResult:
+    pr_num = int(open_pr["number"])
+    state = _evaluate_sync_pr_checks(open_pr, required_checks=req_checks)
+    if state == "ready_to_merge":
+        merge_kw: dict[str, Any] = {"main_sha": main_sha}
+        if merge_sync_pr_fn is _default_merge_sync_pr and gh_run_fn is not None:
+            merge_kw["gh_run_fn"] = gh_run_fn
+        merge_sync_pr_fn(repo, pr_num, **merge_kw)
+        return MainSyncResult(action="merged", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, pr_number=pr_num)
+    needs_meta, needs_commit = open_sync_pr_needs_compliance_repair(open_pr, compliance=compliance)
+    detail = ""
+    if needs_meta or needs_commit:
+        repair_state = Path(f"{repo_path}.sync-compliance-repairs.json")
+        if has_sync_repair_attempt_remaining(repair_state, repo=repo, pr_number=pr_num, main_sha=main_sha, max_attempts=max_repairs):
+            if needs_meta and not needs_commit:
+                audit_paths = filter_compliance_audit_paths(extract_pr_file_paths(open_pr), compliance)
+                pr_kw = _sync_pr_extra_kwargs(create_or_update_pr_fn, gh_run_fn=gh_run_fn, compliance=compliance, audit_paths=audit_paths, open_pr=open_pr)
+                create_or_update_pr_fn(repo, sync_branch=sync_branch, active_release_branch=active_release_branch, main_sha=main_sha, had_conflicts=False, existing_pr_number=pr_num, **pr_kw)
+                try_consume_sync_repair_attempt(repair_state, repo=repo, pr_number=pr_num, main_sha=main_sha, max_attempts=max_repairs)
+                return MainSyncResult(action="pr_updated", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, pr_number=pr_num, detail="compliance_metadata_repaired")
+        else:
+            detail = "compliance_repair_cap_reached"
+    return MainSyncResult(action="pr_checks_failed" if state == "failed" else "pr_pending", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, pr_number=pr_num, detail=detail)
+
+
 def _default_push_sync_branch(wt_dir: Path, *, sync_branch: str, commit_sha: str) -> None:
     _assert_safe_sync_branch(sync_branch)
     ls = _run_git(["ls-remote", "--heads", "origin", f"refs/heads/{sync_branch}"], cwd=wt_dir, auth=True)
@@ -836,8 +831,11 @@ def sync_main_to_active_release(
     verify_commit_trusted_fn: Callable[[str], bool] | None = None,
     gh_run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     fetch_remote: bool = True,
+    compliance: SyncPrCompliance | None = None,
 ) -> MainSyncResult:
     git_timeout = _resolve_main_sync_git_timeout()
+    _, _, max_repairs = resolve_sync_pr_compliance_limits()
+    eff_compliance = resolve_sync_pr_compliance(repo, explicit_compliance=compliance)
     sync_branch = sync_branch_for_release(active_release_branch)
     if repo_dir is None or not Path(repo_dir).is_dir():
         return MainSyncResult(action="skipped_no_repo_dir", active_release_branch=active_release_branch, sync_branch=sync_branch)
@@ -846,6 +844,8 @@ def sync_main_to_active_release(
 
     wt_parent: Path | None = None
     wt_dir: Path | None = None
+    pending_commit_repair_pr: int | None = None
+    handle_open_pr_outside_lock = False
     try:
         with managed_repo_lock(repo_path):
             if fetch_remote:
@@ -883,22 +883,20 @@ def sync_main_to_active_release(
                 else find_open_sync_pr_fn(repo, sync_branch, active_release_branch)
             )
             if open_pr is not None and is_trusted_sync_pr_for_main(open_pr, main_sha=main_sha, trusted_logins=trusted):
-                pr_num = int(open_pr["number"])
-                state = _evaluate_sync_pr_checks(open_pr, required_checks=req_checks)
-                if state == "ready_to_merge":
-                    merge_kwargs: dict[str, Any] = {"main_sha": main_sha}
-                    if merge_sync_pr_fn is _default_merge_sync_pr and gh_run_fn is not None:
-                        merge_kwargs["gh_run_fn"] = gh_run_fn
-                    merge_sync_pr_fn(repo, pr_num, **merge_kwargs)
-                    return MainSyncResult(action="merged", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, pr_number=pr_num)
-                action = "pr_checks_failed" if state == "failed" else "pr_pending"
-                return MainSyncResult(action=action, active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, pr_number=pr_num)
+                if _needs_open_pr_commit_repair(
+                    open_pr, repo=repo, repo_path=repo_path, main_sha=main_sha,
+                    req_checks=req_checks, compliance=eff_compliance, max_repairs=max_repairs,
+                ):
+                    pending_commit_repair_pr = int(open_pr["number"])
+                else:
+                    handle_open_pr_outside_lock = True
 
-            wt_parent = Path(tempfile.mkdtemp(prefix="aimba-main-sync-"))
-            wt_dir = wt_parent / "wt"
-            add_wt = _run_git(["worktree", "add", "--detach", str(wt_dir), release_sha], cwd=repo_path, timeout=git_timeout)
-            if add_wt.returncode != 0:
-                raise RuntimeError(f"git worktree add failed: {add_wt.stderr.strip()[:200]}")
+            if not handle_open_pr_outside_lock:
+                wt_parent = Path(tempfile.mkdtemp(prefix="aimba-main-sync-"))
+                wt_dir = wt_parent / "wt"
+                add_wt = _run_git(["worktree", "add", "--detach", str(wt_dir), release_sha], cwd=repo_path, timeout=git_timeout)
+                if add_wt.returncode != 0:
+                    raise RuntimeError(f"git worktree add failed: {add_wt.stderr.strip()[:200]}")
     except TimeoutError as exc:
         if wt_parent is not None:
             shutil.rmtree(wt_parent, ignore_errors=True)
@@ -907,6 +905,15 @@ def sync_main_to_active_release(
         if wt_parent is not None:
             shutil.rmtree(wt_parent, ignore_errors=True)
         raise
+
+    if handle_open_pr_outside_lock:
+        assert open_pr is not None
+        return _handle_existing_open_sync_pr(
+            open_pr, repo=repo, repo_path=repo_path, active_release_branch=active_release_branch,
+            sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, req_checks=req_checks,
+            compliance=eff_compliance, max_repairs=max_repairs, merge_sync_pr_fn=merge_sync_pr_fn,
+            create_or_update_pr_fn=create_or_update_pr_fn, gh_run_fn=gh_run_fn,
+        )
 
     had_conflicts = False
     try:
@@ -931,6 +938,7 @@ def sync_main_to_active_release(
         if err_res is not None:
             return err_res
 
+        audit_paths = stage_zero_diff_compliance_files(wt_dir, release_sha=release_sha, main_sha=main_sha, active_release_branch=active_release_branch, compliance=eff_compliance, run_git_fn=_run_git)
         commit_sha = _create_linear_sync_commit(wt_dir, release_sha=release_sha, main_sha=main_sha, active_release_branch=active_release_branch)
         try:
             with managed_repo_lock(repo_path):
@@ -947,16 +955,23 @@ def sync_main_to_active_release(
             return MainSyncResult(action="lock_timeout", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, had_conflicts=had_conflicts, detail=str(exc))
         except Exception as exc:
             return MainSyncResult(action="push_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, had_conflicts=had_conflicts, detail=str(exc))
+        if pending_commit_repair_pr is not None:
+            try_consume_sync_repair_attempt(
+                Path(f"{repo_path}.sync-compliance-repairs.json"),
+                repo=repo, pr_number=pending_commit_repair_pr, main_sha=main_sha, max_attempts=max_repairs,
+            )
         existing_num = int(open_pr["number"]) if (open_pr is not None and not bool(open_pr.get("isCrossRepository")) and _pr_author_login(open_pr) in trusted) else None
+        pr_kw = _sync_pr_extra_kwargs(create_or_update_pr_fn, gh_run_fn=gh_run_fn, compliance=eff_compliance, audit_paths=audit_paths, open_pr=open_pr)
         pr_num = create_or_update_pr_fn(
             repo, sync_branch=sync_branch, active_release_branch=active_release_branch,
             main_sha=main_sha, had_conflicts=had_conflicts, existing_pr_number=existing_num,
-            **({"gh_run_fn": gh_run_fn} if create_or_update_pr_fn is _default_create_or_update_sync_pr else {}),
+            **pr_kw,
         )
         return MainSyncResult(
             action="pr_updated" if existing_num is not None else "pr_created",
             active_release_branch=active_release_branch, sync_branch=sync_branch,
             main_sha=main_sha, release_sha=release_sha, pr_number=pr_num, had_conflicts=had_conflicts,
+            detail=_sync_result_detail(pending_commit_repair_pr, audit_paths),
         )
     finally:
         if wt_dir is not None:

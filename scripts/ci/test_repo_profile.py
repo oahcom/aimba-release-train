@@ -297,3 +297,241 @@ def test_allow_chatgpt_fallback_defaults_false_and_enforces_eval_provider() -> N
     prof_ok = validate_repo_profile_dict(ok)
     assert prof_ok.review_gate.allow_chatgpt_fallback is True
     assert prof_ok.review_gate.eval_provider == "gemini_with_chatgpt_fallback"
+
+
+def _sample_sync_compliance() -> dict[str, object]:
+    return {
+        "enabled": True,
+        "labels": ["no-issue-required"],
+        "body_required_lines": ["Related issue(s): NONE"],
+        "zero_diff_audit_files": [
+            {
+                "path_template": "14-ai-development/reports/main-sync-{main_short}-to-{release_slug}.md",
+                "template_source_path": "scripts/ci/config/templates/amba-main-sync-record.root.md",
+                "allowed_path_prefix": "14-ai-development/reports/main-sync-",
+            },
+            {
+                "path_template": "docs/en/14-ai-development/reports/main-sync-{main_short}-to-{release_slug}.md",
+                "template_source_path": "scripts/ci/config/templates/amba-main-sync-record.en.md",
+                "allowed_path_prefix": "docs/en/14-ai-development/reports/main-sync-",
+            },
+            {
+                "path_template": "docs/zh-CN/14-ai-development/reports/main-sync-{main_short}-to-{release_slug}.md",
+                "template_source_path": "scripts/ci/config/templates/amba-main-sync-record.zh-CN.md",
+                "allowed_path_prefix": "docs/zh-CN/14-ai-development/reports/main-sync-",
+            },
+        ],
+    }
+
+
+def test_amba_profile_loads_sync_pr_compliance_and_renders_pure_lf() -> None:
+    import repo_profile as rp
+
+    prof = rp.get_repo_profile("oahcom/AiMemoryBrainArchitecture")
+    comp = prof.sync_pr_compliance
+    assert comp is not None
+    assert comp.enabled is True
+    assert "no-issue-required" in comp.labels
+    assert "Related issue(s): NONE" in comp.body_required_lines
+    assert len(comp.zero_diff_audit_files) == 3
+
+    main_sha = "b6790cd401060000111122223333444455556666"
+    rendered = rp.render_zero_diff_audit_files(
+        comp,
+        main_sha=main_sha,
+        release_branch="release/2026-12-26",
+        release_sha="d655f344edb715fbfdada7f064ae0546a70890a3",
+    )
+    assert len(rendered) == 3
+    paths = [p for p, _ in rendered]
+    assert rp.matches_compliance_audit_paths(paths, comp) is True
+    assert rp.matches_compliance_audit_paths([*paths, "crates/foo.rs"], comp) is False
+    assert rp.matches_compliance_audit_paths([], comp) is True
+    for rel_path, content in rendered:
+        assert "\r" not in content
+        assert "document_metadata:" in content
+        assert "b6790cd40106" in rel_path
+    body = rp.build_sync_pr_body("release/2026-12-26", main_sha, False, comp, paths)
+    assert "BILINGUAL-MANIFEST: COMPLETE" in body
+    assert "Related issue(s): NONE" in body
+    assert f"Synced-Main-SHA: {main_sha}" in body
+    assert "#" not in body
+
+
+def test_sync_pr_compliance_rejects_bare_issue_ref_and_unsafe_paths(tmp_path: Path) -> None:
+    import repo_profile as rp
+
+    bad_ref = _sample("oahcom/repo-bad-ref")
+    bad_ref["sync_pr_compliance"] = _sample_sync_compliance()
+    bad_ref["sync_pr_compliance"]["body_required_lines"] = ["Refs #123"]
+    with pytest.raises(RepoProfileError, match="bare #NNN"):
+        validate_repo_profile_dict(bad_ref)
+
+    bad_prefix = _sample("oahcom/repo-bad-prefix")
+    bad_prefix["sync_pr_compliance"] = _sample_sync_compliance()
+    bad_prefix["sync_pr_compliance"]["zero_diff_audit_files"][0]["path_template"] = "crates/main-sync-{main_short}.md"
+    bad_prefix["sync_pr_compliance"]["zero_diff_audit_files"][0]["allowed_path_prefix"] = "crates/main-sync-"
+    with pytest.raises(RepoProfileError, match="forbidden"):
+        validate_repo_profile_dict(bad_prefix)
+
+    bad_trav = _sample("oahcom/repo-bad-trav")
+    bad_trav["sync_pr_compliance"] = _sample_sync_compliance()
+    bad_trav["sync_pr_compliance"]["zero_diff_audit_files"][0]["template_source_path"] = "../etc/passwd"
+    with pytest.raises(RepoProfileError, match="traversal|relative|templates"):
+        validate_repo_profile_dict(bad_trav)
+
+    # Symlink escape in template file must fail closed at render time.
+    tpl_dir = tmp_path / "scripts" / "ci" / "config" / "templates"
+    tpl_dir.mkdir(parents=True)
+    outside = tmp_path / "secret.md"
+    outside.write_text("secret\n", encoding="utf-8")
+    sym = tpl_dir / "escape.md"
+    sym.symlink_to(outside)
+    comp = rp.SyncPrCompliance(
+        enabled=True,
+        labels=("no-issue-required",),
+        body_required_lines=("Related issue(s): NONE",),
+        zero_diff_audit_files=(
+            rp.ZeroDiffAuditFile(
+                path_template="14-ai-development/reports/main-sync-{main_short}-to-{release_slug}.md",
+                template_source_path="scripts/ci/config/templates/escape.md",
+                allowed_path_prefix="14-ai-development/reports/main-sync-",
+            ),
+        ),
+    )
+    with pytest.raises(RepoProfileError, match="symlink|escape"):
+        rp.render_zero_diff_audit_files(
+            comp,
+            main_sha="a" * 40,
+            release_branch="release/2026-12-26",
+            release_sha="b" * 40,
+            repo_root=tmp_path,
+        )
+
+
+def test_sync_pr_compliance_env_bounds_and_kill_switch() -> None:
+    import repo_profile as rp
+
+    assert rp.is_sync_pr_compliance_enabled({"AIMBA_SYNC_PR_COMPLIANCE": "1"}) is True
+    assert rp.is_sync_pr_compliance_enabled({"AIMBA_SYNC_PR_COMPLIANCE": "0"}) is False
+    assert rp.is_sync_pr_compliance_enabled({"AIMBA_SYNC_PR_COMPLIANCE": "false"}) is False
+    with pytest.raises(ValueError):
+        rp.is_sync_pr_compliance_enabled({"AIMBA_SYNC_PR_COMPLIANCE": "maybe"})
+
+    assert rp.resolve_sync_pr_compliance_limits({}) == (6, 16384, 2)
+    assert rp.resolve_sync_pr_compliance_limits({
+        "AIMBA_SYNC_PR_COMPLIANCE_MAX_FILES": "3",
+        "AIMBA_SYNC_PR_COMPLIANCE_MAX_FILE_BYTES": "4096",
+        "AIMBA_SYNC_PR_COMPLIANCE_MAX_REPAIR_ATTEMPTS": "0",
+    }) == (3, 4096, 0)
+    with pytest.raises(ValueError):
+        rp.resolve_sync_pr_compliance_limits({"AIMBA_SYNC_PR_COMPLIANCE_MAX_FILES": "99"})
+    with pytest.raises(ValueError):
+        rp.resolve_sync_pr_compliance_limits({"AIMBA_SYNC_PR_COMPLIANCE_MAX_FILE_BYTES": "100"})
+    with pytest.raises(ValueError):
+        rp.resolve_sync_pr_compliance_limits({"AIMBA_SYNC_PR_COMPLIANCE_MAX_REPAIR_ATTEMPTS": "99"})
+
+    prof = rp.get_repo_profile("oahcom/AiMemoryBrainArchitecture")
+    assert prof.sync_pr_compliance is not None
+    with pytest.raises(ValueError, match="exceeds"):
+        rp.render_zero_diff_audit_files(
+            prof.sync_pr_compliance,
+            main_sha="a" * 40,
+            release_branch="release/2026-12-26",
+            release_sha="b" * 40,
+            env={"AIMBA_SYNC_PR_COMPLIANCE_MAX_FILES": "2"},
+        )
+    with pytest.raises(ValueError, match="exceeds"):
+        rp.render_zero_diff_audit_files(
+            prof.sync_pr_compliance,
+            main_sha="a" * 40,
+            release_branch="release/2026-12-26",
+            release_sha="b" * 40,
+            env={"AIMBA_SYNC_PR_COMPLIANCE_MAX_FILE_BYTES": "512"},
+        )
+
+
+def test_open_sync_pr_needs_compliance_repair_detection() -> None:
+    import repo_profile as rp
+
+    prof = rp.get_repo_profile("oahcom/AiMemoryBrainArchitecture")
+    comp = prof.sync_pr_compliance
+    assert comp is not None
+    main_sha = "11223344556677889900aabbccddeeff00112233"
+    rendered = rp.render_zero_diff_audit_files(
+        comp, main_sha=main_sha, release_branch="release/2026-12-26", release_sha="d" * 40
+    )
+    paths = [p for p, _ in rendered]
+    good_body = rp.build_sync_pr_body("release/2026-12-26", main_sha, False, comp, paths)
+    good_pr = {
+        "number": 4861,
+        "body": good_body,
+        "labels": [{"name": "sync-main-to-release"}, {"name": "no-issue-required"}],
+        "files": [{"path": p} for p in paths],
+    }
+    assert rp.open_sync_pr_needs_compliance_repair(good_pr, compliance=comp) == (False, False)
+
+    missing_label_pr = {**good_pr, "labels": [{"name": "sync-main-to-release"}]}
+    assert rp.open_sync_pr_needs_compliance_repair(missing_label_pr, compliance=comp) == (True, False)
+
+    missing_body_pr = {**good_pr, "body": f"Synced-Main-SHA: {main_sha}"}
+    assert rp.open_sync_pr_needs_compliance_repair(missing_body_pr, compliance=comp) == (True, False)
+
+    zero_diff_pr = {**good_pr, "files": []}
+    assert rp.open_sync_pr_needs_compliance_repair(zero_diff_pr, compliance=comp) == (False, True)
+
+    hotfix_body = rp.build_sync_pr_body("release/2026-12-26", main_sha, False, comp, ())
+    assert "Related issue(s): NONE" in hotfix_body
+    assert "BILINGUAL-MANIFEST: COMPLETE" not in hotfix_body
+    assert "- Pairs covered:" not in hotfix_body
+    assert "- Audit record files:" not in hotfix_body
+
+    hotfix_pr = {
+        "number": 4862,
+        "body": hotfix_body,
+        "labels": [{"name": "sync-main-to-release"}, {"name": "no-issue-required"}],
+        "files": [{"path": "crates/foo.rs"}],
+    }
+    assert rp.open_sync_pr_needs_compliance_repair(hotfix_pr, compliance=comp) == (False, False)
+
+    poisoned_hotfix_pr = {
+        **hotfix_pr,
+        "body": f"BILINGUAL-MANIFEST: COMPLETE\nRelated issue(s): NONE\nSynced-Main-SHA: {main_sha}\n",
+    }
+    assert rp.open_sync_pr_needs_compliance_repair(poisoned_hotfix_pr, compliance=comp) == (True, False)
+
+
+def test_sync_repair_ledger_flock_concurrency_and_release(tmp_path: Path) -> None:
+    import fcntl
+    from concurrent.futures import ThreadPoolExecutor
+    from scripts.ci import repo_profile as rp
+
+    state_path = tmp_path / "repo.sync-compliance-repairs.json"
+    sha = "a" * 40
+    max_attempts = 5
+
+    def _worker(_idx: int) -> bool:
+        return rp.try_consume_sync_repair_attempt(
+            state_path,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            pr_number=493,
+            main_sha=sha,
+            max_attempts=max_attempts,
+        )
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_worker, range(20)))
+
+    assert sum(1 for ok in results if ok) == max_attempts
+    assert not rp.has_sync_repair_attempt_remaining(
+        state_path,
+        repo="oahcom/AiMemoryBrainArchitecture",
+        pr_number=493,
+        main_sha=sha,
+        max_attempts=max_attempts,
+    )
+    lock_path = Path(f"{state_path}.lock")
+    assert lock_path.exists()
+    with lock_path.open("r+") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
