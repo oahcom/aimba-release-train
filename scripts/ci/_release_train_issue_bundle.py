@@ -502,26 +502,33 @@ def resolve_missing_tail_attestors(
     return audit_targets, rem_tail
 
 
-def _is_pr_backed_attestor(node: Mapping[str, Any], pr_int: int, targets: Mapping[int, Sequence[int]]) -> bool:
-    if pr_int not in targets:
-        return False
-    meta, commit = node.get("pr_meta"), node.get("commit")
-    body = str(meta.get("body") or "") if isinstance(meta, Mapping) else ""
+_ATTESTATION_META_GOVERNANCE_ISSUES: frozenset[int] = frozenset({4432})
+
+def _has_verified_attestation_marker(node: Mapping[str, Any]) -> bool:
+    commit = node.get("commit")
     msg = str(commit.get("message") or "") if isinstance(commit, Mapping) else ""
-    return bool(_ATTESTATION_MARKER_RE.search(body) or _ATTESTATION_MARKER_RE.search(msg))
+    cleaned = _strip_markdown_code(msg)
+    return bool(_ATTESTATION_MARKER_RE.search(cleaned))
 
 def _union_scoped_issues(nodes: Sequence[Mapping[str, Any]], node_issues: List[Tuple[int, ...]], node_poisoned: List[bool], blocked_issue_set: set[int], union: Callable[[int, int], None]) -> None:
     pr_targets: Dict[int, List[int]] = {}
+    bare_attestors: set[int] = set()
     for idx, node in enumerate(nodes):
         att = node.get("attested_by_pr")
-        if is_positive_int(att) and is_positive_int(node.get("pr_number")):
+        if not is_positive_int(att):
+            continue
+        if is_positive_int(node.get("pr_number")):
             pr_targets.setdefault(int(att), []).append(idx)
+        else:
+            bare_attestors.add(int(att))
     issue_hub: Dict[int, int] = {}
     for idx, node in enumerate(nodes):
         pr_num, keys = node.get("pr_number"), node_issues[idx]
-        if is_positive_int(pr_num) and _is_pr_backed_attestor(node, int(pr_num), pr_targets):
-            t_iss = {k for t in pr_targets[int(pr_num)] for k in node_issues[t]}
-            keys = node_issues[idx] = tuple(k for k in keys if k in t_iss)
+        if is_positive_int(pr_num):
+            pr_int = int(pr_num)
+            if pr_int in pr_targets and pr_int not in bare_attestors and _has_verified_attestation_marker(node):
+                t_iss = {k for t in pr_targets[pr_int] for k in node_issues[t]}
+                keys = node_issues[idx] = tuple(k for k in keys if (k not in _ATTESTATION_META_GOVERNANCE_ISSUES) or (k in t_iss))
         if any(k in blocked_issue_set for k in keys):
             node_poisoned[idx] = True
         for issue_num in keys:
