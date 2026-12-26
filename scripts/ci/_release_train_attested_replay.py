@@ -355,6 +355,51 @@ def _promote_isolated_attested_ancestors(
     return merged
 
 
+
+def _collect_tail_promo_pool(records: Sequence[Any], excluded: set[str]) -> List[Dict[str, Any]]:
+    pool: List[Dict[str, Any]] = []
+    seen = set(excluded)
+    for rec in records:
+        rsha = _commit_sha_of(rec) if isinstance(rec, Mapping) else ""
+        if rsha and rsha not in seen:
+            seen.add(rsha)
+            pool.append(dict(rec))
+    return pool
+
+
+def _promote_tail_attested_records(
+    bundled: List[Dict[str, Any]],
+    bundled_shas: set[str],
+    extra_verified: List[Dict[str, Any]],
+    extra_unverified: List[Any],
+    blocked_attestor_ledger: Sequence[Any],
+    repo_dir: Optional[str],
+    deferred_shas: set[str],
+) -> bool:
+    """Promote tail/blocked records attested by already-verified commits in bundled/extra_verified."""
+    if not repo_dir:
+        return False
+    attestors = _collect_verified_attestors([*bundled, *extra_verified], repo_dir=repo_dir)
+    pool = _collect_tail_promo_pool((*extra_unverified, *blocked_attestor_ledger), bundled_shas | deferred_shas) if attestors else []
+    if not pool:
+        return False
+    bare = [it for it in pool if _is_bare_isolated_record(it)]
+    pr_backed = [it for it in pool if not _is_bare_isolated_record(it)]
+    promoted = [
+        *_promote_bare_attested_ancestors(bare, attestors, repo_dir=repo_dir, append_verified_via_fn=_append_verified_via),
+        *_promote_attested_blocked_records(pr_backed, attestors, repo_dir=repo_dir, append_verified_via_fn=_append_verified_via),
+    ]
+    if not promoted:
+        return False
+    promoted_shas = {_commit_sha_of(it) for it in promoted}
+    for it in promoted:
+        bundled.append(it)
+        extra_verified.append(it)
+    bundled_shas.update(promoted_shas)
+    extra_unverified[:] = [it for it in extra_unverified if _commit_sha_of(it) not in promoted_shas]
+    return True
+
+
 def prepare_staging_attested_batch(
     verified_integrated: Sequence[Dict[str, Any]],
     raw_commit_shas: Sequence[str],
@@ -461,6 +506,9 @@ def prepare_staging_attested_batch(
             if att_v:
                 extra_verified = [*extra_verified, *att_v]
                 changed = True
+        changed |= _promote_tail_attested_records(
+            bundled, bundled_shas, extra_verified, extra_unverified, blocked_attestor_ledger, repo_dir, deferred_shas,
+        )
         prev_shas = set(bundled_shas)
         prev_len = len(bundled)
         bundled, step_deferred = bundle_attested_convergence_pairs(
@@ -483,7 +531,9 @@ def prepare_staging_attested_batch(
             break
     rem_isolated = filter_remaining_isolated(isolated_unverified, bundled)
     rem_unverified = filter_remaining_isolated(remaining_unverified, bundled)
-    blocking_pool = [*rem_unverified, *rem_isolated, *extra_unverified, *blocked_attestor_ledger, *deferred]
+    rem_extra_u = filter_remaining_isolated(extra_unverified, bundled)
+    rem_blocked_att = filter_remaining_isolated(blocked_attestor_ledger, bundled)
+    blocking_pool = [*rem_unverified, *rem_isolated, *rem_extra_u, *rem_blocked_att, *deferred]
     if tail_scan_state is not None:
         tail_scan_state["extra_unverified"] = list(extra_unverified)
     bundled, unit_deferred = build_unified_atomic_units(
