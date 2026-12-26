@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -120,11 +121,7 @@ def get_supersedes_cutoff_utc(cutoff_utc: Optional[str] = None) -> datetime:
     return parse_utc_timestamp(raw)
 
 
-def is_supersedes_disallowed(
-    timestamp: Optional[str] = None,
-    *,
-    cutoff_utc: Optional[str] = None,
-) -> Tuple[bool, str]:
+def is_supersedes_disallowed(timestamp: Optional[str] = None, *, cutoff_utc: Optional[str] = None) -> Tuple[bool, str]:
     """Fail-Closed check: return (True, reason) when legacy supersedes is disallowed at timestamp."""
     try:
         cutoff_dt = get_supersedes_cutoff_utc(cutoff_utc)
@@ -171,11 +168,7 @@ def _extract_item_timestamp(item: Mapping[str, Any]) -> Tuple[Optional[str], boo
     return None, looks_real
 
 
-def is_item_supersedes_disallowed(
-    item: Mapping[str, Any],
-    *,
-    cutoff_utc: Optional[str] = None,
-) -> Tuple[bool, str]:
+def is_item_supersedes_disallowed(item: Mapping[str, Any], *, cutoff_utc: Optional[str] = None) -> Tuple[bool, str]:
     """Return (True, reason) if a replay item's legacy supersedes claim is past the cutoff."""
     ts, looks_real = _extract_item_timestamp(item)
     if ts is None:
@@ -185,12 +178,7 @@ def is_item_supersedes_disallowed(
     return is_supersedes_disallowed(ts, cutoff_utc=cutoff_utc)
 
 
-def validate_retroactive_attestation_scope(
-    pr: Mapping[str, Any],
-    expected_attested: Sequence[str] | frozenset[str],
-    *,
-    repo_name: str = "",
-) -> Optional[str]:
+def validate_retroactive_attestation_scope(pr: Mapping[str, Any], expected_attested: Sequence[str] | frozenset[str], *, repo_name: str = "") -> Optional[str]:
     """Enforce #4432 hard guard: retroactive attestation PRs targeting release/* must satisfy
     (<= 1 attested commit) OR (== 1 linked issue), with NO label exemption backdoor."""
     attested_count = len(expected_attested)
@@ -216,16 +204,7 @@ def validate_retroactive_attestation_scope(
     )
 
 
-def validate_auto_merge_combine_and_supersedes(
-    pr: Mapping[str, Any],
-    *,
-    subject: str,
-    pr_body: str,
-    merge_body: str,
-    expected_attested: frozenset[str],
-    repo_name: str = "",
-    cutoff_utc: Optional[str] = None,
-) -> Optional[str]:
+def validate_auto_merge_combine_and_supersedes(pr: Mapping[str, Any], *, subject: str, pr_body: str, merge_body: str, expected_attested: frozenset[str], repo_name: str = "", cutoff_utc: Optional[str] = None) -> Optional[str]:
     """Validate #4432 retroactive attestation scope, post-cutoff supersedes ban, and combine marker integrity."""
     raw_ts = next((v for k in ("updatedAt", "updated_at", "mergedAt", "merged_at", "createdAt", "created_at") if (v := str(pr.get(k) or "").strip())), None)
     post_cutoff, cutoff_reason = is_supersedes_disallowed(raw_ts, cutoff_utc=cutoff_utc)
@@ -294,12 +273,7 @@ def _extract_verified_pr_body(item: Mapping[str, Any], item_sha: str, evidence_m
     return body
 
 
-def extract_combine_with_commit_refs(
-    item: Mapping[str, Any],
-    *,
-    has_verified_evidence_fn: Callable[[Mapping[str, Any], str], bool],
-    evidence_matches_fn: Callable[..., bool],
-) -> Tuple[str, ...]:
+def extract_combine_with_commit_refs(item: Mapping[str, Any], *, has_verified_evidence_fn: Callable[[Mapping[str, Any], str], bool], evidence_matches_fn: Callable[..., bool]) -> Tuple[str, ...]:
     """Return verified Aimba-Combine-With-Commit 40-char SHAs from non-retroactive review_evidence/body."""
     item_sha = _item_sha(item)
     if not is_hex40(item_sha) or not has_verified_evidence_fn(item, item_sha):
@@ -327,14 +301,7 @@ def _first_oid(proc: Any) -> Optional[str]:
     return lines[0] if lines else None
 
 
-def _collect_upfront_combine_group(
-    a_sha: str,
-    later_items: Sequence[Mapping[str, Any]],
-    folded_shas: set[str],
-    *,
-    has_verified_evidence_fn: Callable[[Mapping[str, Any], str], bool],
-    evidence_matches_fn: Callable[..., bool],
-) -> Tuple[List[Mapping[str, Any]], set[str], int]:
+def _collect_upfront_combine_group(a_sha: str, later_items: Sequence[Mapping[str, Any]], folded_shas: set[str], *, has_verified_evidence_fn: Callable[[Mapping[str, Any], str], bool], evidence_matches_fn: Callable[..., bool]) -> Tuple[List[Mapping[str, Any]], set[str], int]:
     later_pool = [
         cand for cand in later_items
         if (csha := _item_sha(cand)) and csha != a_sha and csha not in folded_shas
@@ -363,16 +330,7 @@ def _collect_upfront_combine_group(
     return ordered_members, declared_targets, max(1 + len(ordered_members), max_declared_span)
 
 
-def _record_combined_members(
-    item: Mapping[str, Any],
-    all_items: Sequence[Mapping[str, Any]],
-    replayed_sha: str,
-    replayed: List[Dict[str, Any]],
-    landed_shas: set[str],
-    folded_shas: set[str],
-    *,
-    empty_cancel: bool = False,
-) -> None:
+def _record_combined_members(item: Mapping[str, Any], all_items: Sequence[Mapping[str, Any]], replayed_sha: str, replayed: List[Dict[str, Any]], landed_shas: set[str], folded_shas: set[str], *, empty_cancel: bool = False) -> None:
     anchor_sha = _item_sha(item)
     for member in all_items:
         rec = dict(member)
@@ -391,14 +349,7 @@ def _record_combined_members(
                 folded_shas.add(msha)
 
 
-def _eject_combine_group(
-    item: Mapping[str, Any],
-    ordered_members: Sequence[Mapping[str, Any]],
-    reason: str,
-    detail: str,
-    ejected: List[Dict[str, Any]],
-    folded_shas: set[str],
-) -> None:
+def _eject_combine_group(item: Mapping[str, Any], ordered_members: Sequence[Mapping[str, Any]], reason: str, detail: str, ejected: List[Dict[str, Any]], folded_shas: set[str]) -> None:
     for member in (item, *ordered_members):
         msha = _item_sha(member)
         if msha:
@@ -412,12 +363,82 @@ def _eject_combine_group(
                 folded_shas.add(msha)
 
 
-def _compute_combined_final_tree(
-    a_sha: str,
-    ordered_members: Sequence[Mapping[str, Any]],
-    run_git: Callable[[Sequence[str]], Any],
-    build_combined_tree_fn: Callable[[str, str, Sequence[str], Callable[[Sequence[str]], Any]], Optional[str]],
-) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
+_CONFLICT_LINE_RE = re.compile(r"^[0-7]{6} [0-9a-f]{40} [123]\t(.+)$")
+_EMPTY_TREE_OID = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+def _git_tree_entry(ref: str, rel_path: str, run_git: Callable[[Sequence[str]], Any]) -> Optional[Tuple[str, str]]:
+    ls = run_git(["ls-tree", "--", ref, "--", rel_path])
+    if getattr(ls, "returncode", 1) != 0:
+        return None
+    out = str(getattr(ls, "stdout", "") or "").strip()
+    if not out:
+        return ("absent", "")
+    parts = out.splitlines()[0].split()
+    return (parts[0], parts[2].lower()) if (len(parts) >= 3 and parts[1] == "blob" and is_hex40(parts[2].lower())) else None
+
+def _mktree(git_dir: str, entries: Mapping[str, Tuple[str, str, str]]) -> Optional[str]:
+    if not entries:
+        return _EMPTY_TREE_OID
+    payload = "".join(f"{m} {t} {o}\t{n}\n" for n, (m, t, o) in sorted(entries.items()))
+    proc = subprocess.run(["git", "--git-dir", git_dir, "mktree"], input=payload, text=True, capture_output=True, check=False)
+    oid = (proc.stdout or "").strip().lower()
+    return oid if (proc.returncode == 0 and is_hex40(oid)) else None
+
+def _patch_tree_obj(tree_oid: str, updates: Mapping[str, Tuple[str, str]], git_dir: str, run_git: Callable[[Sequence[str]], Any]) -> Optional[str]:
+    ls = run_git(["ls-tree", tree_oid]) if tree_oid != _EMPTY_TREE_OID else None
+    if ls is not None and getattr(ls, "returncode", 1) != 0:
+        return None
+    entries: Dict[str, Tuple[str, str, str]] = {}
+    for ln in (str(getattr(ls, "stdout", "") or "") if ls is not None else "").splitlines():
+        if "\t" in ln:
+            meta, name = ln.split("\t", 1)
+            m, t, o = meta.split()
+            entries[name] = (m, t, o)
+    subdirs: Dict[str, Dict[str, Tuple[str, str]]] = {}
+    for path, val in updates.items():
+        if "/" in path:
+            d, rest = path.split("/", 1)
+            subdirs.setdefault(d, {})[rest] = val
+        elif val[0] == "absent":
+            entries.pop(path, None)
+        else:
+            entries[path] = (val[0], "blob", val[1])
+    for dname, sub_upd in subdirs.items():
+        cur = entries.get(dname)
+        sub_oid = cur[2] if (cur and cur[1] == "tree") else _EMPTY_TREE_OID
+        if sub_oid == _EMPTY_TREE_OID and all(v[0] == "absent" for v in sub_upd.values()):
+            continue
+        new_sub = _patch_tree_obj(sub_oid, sub_upd, git_dir, run_git)
+        if new_sub is None:
+            return None
+        entries.pop(dname, None) if new_sub == _EMPTY_TREE_OID else entries.__setitem__(dname, ("040000", "tree", new_sub))
+    return _mktree(git_dir, entries)
+
+def _try_parity_aligned_merge(base_parent: str, head_sha: str, combined_tree: str, last_sha: str, mt_stdout: str, run_git: Callable[[Sequence[str]], Any]) -> Optional[str]:
+    cpaths = {m.group(1) for ln in (mt_stdout or "").splitlines() if (m := _CONFLICT_LINE_RE.match(ln))}
+    if not (cpaths and is_hex40(last_sha)):
+        return None
+    if any(not _first_oid(run_git(["rev-parse", "--verify", f"{r}^{{tree}}"])) for r in (head_sha, last_sha)):
+        return None
+    updates: Dict[str, Tuple[str, str]] = {}
+    for rp in sorted(cpaths):
+        hs, ls = _git_tree_entry(head_sha, rp, run_git), _git_tree_entry(last_sha, rp, run_git)
+        if hs is None or ls is None or hs != ls:
+            return None
+        updates[rp] = hs
+    gd_proc = run_git(["rev-parse", "--absolute-git-dir"])
+    git_dir = str(getattr(gd_proc, "stdout", "") or "").strip()
+    if getattr(gd_proc, "returncode", 1) != 0 or not git_dir:
+        return None
+    aligned_tree = _patch_tree_obj(combined_tree, updates, git_dir, run_git)
+    if not aligned_tree:
+        return None
+    aligned_commit = _first_oid(run_git(["commit-tree", aligned_tree, "-p", base_parent, "-m", "combine-net-diff-parity"]))
+    if not aligned_commit:
+        return None
+    return _first_oid(run_git(["merge-tree", "--write-tree", f"--merge-base={base_parent}", head_sha, aligned_commit]))
+
+def _compute_combined_final_tree(a_sha: str, ordered_members: Sequence[Mapping[str, Any]], run_git: Callable[[Sequence[str]], Any], build_combined_tree_fn: Callable[[str, str, Sequence[str], Callable[[Sequence[str]], Any]], Optional[str]]) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
     base_parent = _first_oid(run_git(["rev-parse", "--verify", f"{a_sha}^1"]))
     head_sha = _first_oid(run_git(["rev-parse", "--verify", "HEAD"]))
     head_tree = _first_oid(run_git(["rev-parse", "--verify", "HEAD^{tree}"]))
@@ -434,27 +455,14 @@ def _compute_combined_final_tree(
         return None, None, None, "combine_with_commit_git_error"
     mt = run_git(["merge-tree", "--write-tree", f"--merge-base={base_parent}", head_sha, combined_commit])
     final_tree = _first_oid(mt)
+    if not final_tree and member_shas:
+        final_tree = _try_parity_aligned_merge(base_parent, head_sha, combined_tree, member_shas[-1], str(getattr(mt, "stdout", "") or ""), run_git)
     if not final_tree:
         return None, None, None, "combine_with_commit_head_conflict"
     return final_tree, head_sha, head_tree, None
 
 
-def try_upfront_combine_with_commit_replay(
-    item: Mapping[str, Any],
-    items_to_replay: Sequence[Mapping[str, Any]],
-    idx: int,
-    run_git: Callable[[Sequence[str]], Any],
-    replayed: List[Dict[str, Any]],
-    ejected: List[Dict[str, Any]],
-    landed_shas: set[str],
-    folded_shas: set[str],
-    *,
-    has_verified_evidence_fn: Callable[[Mapping[str, Any], str], bool],
-    evidence_matches_fn: Callable[..., bool],
-    build_combined_tree_fn: Callable[[str, str, Sequence[str], Callable[[Sequence[str]], Any]], Optional[str]],
-    external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
-    max_combine_commits: int = MAX_COMBINE_UNIT_COMMITS,
-) -> bool:
+def try_upfront_combine_with_commit_replay(item: Mapping[str, Any], items_to_replay: Sequence[Mapping[str, Any]], idx: int, run_git: Callable[[Sequence[str]], Any], replayed: List[Dict[str, Any]], ejected: List[Dict[str, Any]], landed_shas: set[str], folded_shas: set[str], *, has_verified_evidence_fn: Callable[[Mapping[str, Any], str], bool], evidence_matches_fn: Callable[..., bool], build_combined_tree_fn: Callable[[str, str, Sequence[str], Callable[[Sequence[str]], Any]], Optional[str]], external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None, max_combine_commits: int = MAX_COMBINE_UNIT_COMMITS) -> bool:
     """Upfront grouping for explicit Aimba-Combine-With-Commit (A + B... -> net diff on HEAD).
 
     Trust anchor is placed on the declaring patch/revert B (full independent review + prompt-bound
@@ -536,13 +544,7 @@ def try_upfront_combine_with_commit_replay(
         return True
     _record_combined_members(item, all_items, new_commit, replayed, landed_shas, folded_shas)
     return True
-def normalize_and_check_sup_comb(
-    supersedes_commits: Sequence[str],
-    combine_with_commits: Sequence[str],
-    *,
-    now_utc: Optional[str],
-    supersedes_cutoff_utc: Optional[str],
-) -> Tuple[Tuple[str, ...], Tuple[str, ...], Optional[str]]:
+def normalize_and_check_sup_comb(supersedes_commits: Sequence[str], combine_with_commits: Sequence[str], *, now_utc: Optional[str], supersedes_cutoff_utc: Optional[str]) -> Tuple[Tuple[str, ...], Tuple[str, ...], Optional[str]]:
     sup_list = tuple(str(s).strip().lower() for s in (supersedes_commits or ()) if str(s).strip())
     comb_list = tuple(dict.fromkeys(str(s).strip().lower() for s in (combine_with_commits or ()) if str(s).strip()))
     if sup_list:
@@ -558,17 +560,7 @@ def normalize_and_check_sup_comb(
     return sup_list, comb_list, None
 
 
-def _replay_step_with_combine(
-    item: Mapping[str, Any], items_to_replay: Sequence[Mapping[str, Any]], idx: int,
-    run_git: Callable[[Sequence[str]], Any], replayed: List[Dict[str, Any]], ejected: List[Dict[str, Any]], *,
-    replay_commit_into_fn: Callable[..., None], has_verified_evidence_fn: Callable[[Mapping[str, Any]], bool],
-    evidence_matches_fn: Callable[[Mapping[str, Any]], bool], build_combined_tree_fn: Callable[..., Any],
-    try_fold_bundle_fn: Callable[..., bool], convergence_ref: Optional[str], supersedes_credit: Dict[str, Any],
-    landed_shas: set[str], folded_bundle_shas: set[str],
-    external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]],
-    pulled_superseders: List[Mapping[str, Any]], base_conflict_set: set[str], reconcile_merge_back: bool,
-    replayed_ancestors: Optional[set[str]] = None,
-) -> None:
+def _replay_step_with_combine(item: Mapping[str, Any], items_to_replay: Sequence[Mapping[str, Any]], idx: int, run_git: Callable[[Sequence[str]], Any], replayed: List[Dict[str, Any]], ejected: List[Dict[str, Any]], *, replay_commit_into_fn: Callable[..., None], has_verified_evidence_fn: Callable[[Mapping[str, Any]], bool], evidence_matches_fn: Callable[[Mapping[str, Any]], bool], build_combined_tree_fn: Callable[..., Any], try_fold_bundle_fn: Callable[..., bool], convergence_ref: Optional[str], supersedes_credit: Dict[str, Any], landed_shas: set[str], folded_bundle_shas: set[str], external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]], pulled_superseders: List[Mapping[str, Any]], base_conflict_set: set[str], reconcile_merge_back: bool, replayed_ancestors: Optional[set[str]] = None) -> None:
     before_landed = set(landed_shas) if replayed_ancestors is not None else None
     if try_upfront_combine_with_commit_replay(
         item, items_to_replay, idx, run_git, replayed, ejected, landed_shas, folded_bundle_shas,
@@ -594,10 +586,7 @@ def _replay_step_with_combine(
         replayed_ancestors.update(landed_shas - before_landed)
 
 
-def _should_cap_defer_item(
-    item: Mapping[str, Any], later_items: Sequence[Mapping[str, Any]], replayed: Sequence[Mapping[str, Any]],
-    required_superseder_shas: set[str], max_replayed: int,
-) -> bool:
+def _should_cap_defer_item(item: Mapping[str, Any], later_items: Sequence[Mapping[str, Any]], replayed: Sequence[Mapping[str, Any]], required_superseder_shas: set[str], max_replayed: int) -> bool:
     req_prs = {int(it["attested_by_pr"]) for it in replayed if is_positive_int(it.get("attested_by_pr"))}
 
     def _is_req(cand: Mapping[str, Any]) -> bool:
@@ -609,17 +598,7 @@ def _should_cap_defer_item(
     return not _is_req(item) and len(replayed) + sum(1 for later in later_items if _is_req(later)) >= max_replayed
 
 
-def _run_replay_pass(
-    items_to_replay: List[Mapping[str, Any]], run_git: Callable[[Sequence[str]], Any],
-    replayed: List[Dict[str, Any]], ejected: List[Dict[str, Any]], *,
-    replay_step_fn: Callable[..., None], credit_shas_fn: Callable[[Mapping[str, Any], str], Sequence[str]],
-    append_superseders_fn: Callable[..., None], convergence_ref: Optional[str], supersedes_credit: Dict[str, Any],
-    landed_shas: set[str], base_conflict_set: set[str], reconcile_merge_back: bool,
-    max_replayed: int = 0, enforce_required_slots: bool = True,
-    external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
-    queued_shas: Optional[set[str]] = None, order_map: Optional[Mapping[str, int]] = None,
-    cap_deferred_out: Optional[List[str]] = None, replayed_ancestors: Optional[set[str]] = None,
-) -> None:
+def _run_replay_pass(items_to_replay: List[Mapping[str, Any]], run_git: Callable[[Sequence[str]], Any], replayed: List[Dict[str, Any]], ejected: List[Dict[str, Any]], *, replay_step_fn: Callable[..., None], credit_shas_fn: Callable[[Mapping[str, Any], str], Sequence[str]], append_superseders_fn: Callable[..., None], convergence_ref: Optional[str], supersedes_credit: Dict[str, Any], landed_shas: set[str], base_conflict_set: set[str], reconcile_merge_back: bool, max_replayed: int = 0, enforce_required_slots: bool = True, external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None, queued_shas: Optional[set[str]] = None, order_map: Optional[Mapping[str, int]] = None, cap_deferred_out: Optional[List[str]] = None, replayed_ancestors: Optional[set[str]] = None) -> None:
     """Shared replay loop for Pass 1 and convergence-isolation Pass 2 (with combine/fold parity)."""
     required_superseder_shas: set[str] = set()
     folded_bundle_shas: set[str] = set()
@@ -678,14 +657,7 @@ def _sha_order(raw_commit_shas: Sequence[str]) -> Dict[str, int]:
     return order
 
 
-def _merge_supersedes_items(
-    dest: Dict[str, Dict[str, Any]],
-    items: Sequence[Mapping[str, Any]],
-    *,
-    in_batch_shas: set[str],
-    sha_order: Mapping[str, int],
-    norm_replayed: set[str],
-) -> None:
+def _merge_supersedes_items(dest: Dict[str, Dict[str, Any]], items: Sequence[Mapping[str, Any]], *, in_batch_shas: set[str], sha_order: Mapping[str, int], norm_replayed: set[str]) -> None:
     for item in items:
         csha = _commit_sha_of(item)
         if not csha or csha in in_batch_shas or csha not in sha_order:
@@ -696,13 +668,7 @@ def _merge_supersedes_items(
         dest.setdefault(csha, entry)
 
 
-def _collect_prefilter_excluded_shas(
-    in_batch_shas: set[str],
-    cap_deferred_items: Sequence[Dict[str, Any]],
-    isolated_unverified: Sequence[Any],
-    blocked_attestor_ledger: Sequence[Any],
-    structural_skip_shas: Sequence[str],
-) -> set[str]:
+def _collect_prefilter_excluded_shas(in_batch_shas: set[str], cap_deferred_items: Sequence[Dict[str, Any]], isolated_unverified: Sequence[Any], blocked_attestor_ledger: Sequence[Any], structural_skip_shas: Sequence[str]) -> set[str]:
     excluded = set(in_batch_shas)
     for group in (cap_deferred_items, isolated_unverified, blocked_attestor_ledger):
         excluded.update(_commit_sha_of(it) for it in group if _commit_sha_of(it))
@@ -710,18 +676,7 @@ def _collect_prefilter_excluded_shas(
     return excluded
 
 
-def _select_later_audit_targets(
-    raw_commit_shas: Sequence[str],
-    sha_order: Mapping[str, int],
-    *,
-    norm_target: str,
-    target_pos: int,
-    excluded: set[str],
-    audited_shas: set[str],
-    norm_replayed: set[str],
-    full_scanned: bool,
-    supersedes_prefilter_fn: Callable[[Sequence[str], str], Sequence[str]],
-) -> List[str]:
+def _select_later_audit_targets(raw_commit_shas: Sequence[str], sha_order: Mapping[str, int], *, norm_target: str, target_pos: int, excluded: set[str], audited_shas: set[str], norm_replayed: set[str], full_scanned: bool, supersedes_prefilter_fn: Callable[[Sequence[str], str], Sequence[str]]) -> List[str]:
     later_pool = [
         s for s in raw_commit_shas
         if (n := _normalize_sha(s)) not in excluded
@@ -739,10 +694,7 @@ def _select_later_audit_targets(
     return [s for s in filtered if (n := _normalize_sha(s)) in pool_norms and n not in audited_shas]
 
 
-def _query_prefiltered_supersedes(
-    target_sha: str,
-    state: Dict[str, Any],
-) -> List[Dict[str, Any]]:
+def _query_prefiltered_supersedes(target_sha: str, state: Dict[str, Any]) -> List[Dict[str, Any]]:
     sha_order: Mapping[str, int] = state["sha_order"]
     norm_target = _normalize_sha(target_sha)
     target_pos = sha_order.get(norm_target)
@@ -782,20 +734,7 @@ def _query_prefiltered_supersedes(
     ]
 
 
-def _build_prefiltered_supersedes_provider(
-    raw_commit_shas: Sequence[str],
-    sha_order: Mapping[str, int],
-    in_batch_shas: set[str],
-    already_replayed_shas: set[str],
-    run_audit_fn: Callable[[Sequence[str]], Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
-    supersedes_prefilter_fn: Callable[[Sequence[str], str], Sequence[str]],
-    *,
-    cap_deferred_items: Sequence[Dict[str, Any]],
-    tail_scan_state: Optional[Mapping[str, Any]],
-    isolated_unverified: Sequence[Any],
-    blocked_attestor_ledger: Sequence[Any],
-    structural_skip_shas: Sequence[str],
-) -> Callable[[str], List[Dict[str, Any]]]:
+def _build_prefiltered_supersedes_provider(raw_commit_shas: Sequence[str], sha_order: Mapping[str, int], in_batch_shas: set[str], already_replayed_shas: set[str], run_audit_fn: Callable[[Sequence[str]], Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]], supersedes_prefilter_fn: Callable[[Sequence[str], str], Sequence[str]], *, cap_deferred_items: Sequence[Dict[str, Any]], tail_scan_state: Optional[Mapping[str, Any]], isolated_unverified: Sequence[Any], blocked_attestor_ledger: Sequence[Any], structural_skip_shas: Sequence[str]) -> Callable[[str], List[Dict[str, Any]]]:
     state: Dict[str, Any] = {
         "raw_commit_shas": raw_commit_shas,
         "sha_order": sha_order,
