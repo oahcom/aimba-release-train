@@ -132,17 +132,35 @@ The six modules below map directly to the production codebase under `scripts/ci/
 All commands below are executed from the repository root (or snapshot directory), with flags verified directly against `--help`:
 
 1. **`scripts/ci/publish_review_evidence.py` — Publish canonical 11-field dual-review evidence**
-   - **When to use**: After completing independent blind review (`Builder != R1 != R2`), to generate, locally self-verify, and publish `AIMBA_REVIEW_EVIDENCE` on the PR (never hand-craft).
-   - **Key flags**: `--repo`, `--pr`, `--worker-session`, `--reviewer-1`, `--reviewer-2` (required); optional `--head-sha`, `--review-provider`, `--reviewer-1-provider`, `--reviewer-2-provider`, `--session-db`, `--supersedes-commit`, `--combine-with-commit`, `--integration-commit-sha`, `--dry-run`, `--json`.
-   - **Example (verify locally with `--dry-run` first, then remove `--dry-run` to publish)**:
+   - **When to use**: Run zero-side-effect pre-review validation (`prompt-check`) before dispatching reviewers, and after independent blind review (`Builder != R1 != R2`) run `submit` (default dry-run; pass `--apply` to record/verify receipts via `svc-gemini-receipts`, escape `-->` via `render_review_evidence_marker`, locally self-verify, and idempotently publish `AIMBA_REVIEW_EVIDENCE` — never hand-craft). Legacy no-subcommand invocation remains fully backward-compatible.
+   - **Subcommands & key flags**:
+     - `prompt-check`: `--repo`, `--pr` (required); optional `--head-sha`, `--pr-body-file`, `--prompt-file` (repeatable), `--repo-dir`, `--commit-message-file`, `--worker-session`, `--reviewer-1`, `--reviewer-2`, `--review-provider`, `--reviewer-1-provider`, `--reviewer-2-provider`, `--json`. Performs zero-side-effect validation of canonical `worker_session` naming, `Aimba-Combine-With-Commit`/`Aimba-Attests-Commit` parity, static PR-body hazards (such as brace path expansion and unclosed HTML comments), and optional target-repo preflight.
+     - `submit`: `--repo`, `--pr`, `--worker-session`, `--reviewer-1`, `--reviewer-2`, `--reviewer-1-account`, `--reviewer-2-account` (required); optional `--head-sha`, `--repo-dir`, `--reviewer-1-prompt-file`, `--reviewer-1-reply-file`, `--reviewer-2-prompt-file`, `--reviewer-2-reply-file`, `--review-provider`, `--reviewer-1-provider`, `--reviewer-2-provider`, `--pr-body-file`, `--commit-message-file`, `--combine-with-commit`, `--integration-commit-sha`, `--session-db`, `--apply`, `--add-ready-label`, `--skip-record-receipt`, `--force-repost`, `--json`. Defaults to dry-run with zero GitHub/SQLite writes; `--apply` records/verifies receipts, runs local `verify_review_evidence`, posts idempotently per `head_sha`, and supports half-success label resume.
+     - Legacy no-subcommand mode: `--repo`, `--pr`, `--worker-session`, `--reviewer-1`, `--reviewer-2` (required); optional `--head-sha`, `--review-provider`, `--reviewer-1-provider`, `--reviewer-2-provider`, `--session-db`, `--supersedes-commit`, `--combine-with-commit`, `--integration-commit-sha`, `--dry-run`, `--json`.
+   - **Example (copy-paste ready: run `prompt-check` first, then `submit` in default dry-run, and append `--apply --add-ready-label` to publish)**:
      ```bash
-     python3 scripts/ci/publish_review_evidence.py \
+     # Step 1: Zero-side-effect pre-review check (PR body, trailers, worker ID, prompt bindings)
+     python3 scripts/ci/publish_review_evidence.py prompt-check \
        --repo oahcom/AiMemoryBrainArchitecture \
-       --pr 1234 \
-       --worker-session "<worker_session_id>" \
-       --reviewer-1 "<r1_session_id>" \
-       --reviewer-2 "<r2_session_id>" \
-       --dry-run --json
+       --pr 4860 \
+       --worker-session "gemini-worker-4860" \
+       --json
+
+     # Step 2: Submit after 2/2 review (default dry-run; append --apply --add-ready-label to publish)
+     python3 scripts/ci/publish_review_evidence.py submit \
+       --repo oahcom/AiMemoryBrainArchitecture \
+       --pr 4860 \
+       --worker-session "gemini-worker-4860" \
+       --reviewer-1 "gemini-r1-4860" \
+       --reviewer-2 "gemini-r2-4860" \
+       --reviewer-1-account "acct-r1" \
+       --reviewer-2-account "acct-r2" \
+       --review-provider gemini \
+       --reviewer-1-prompt-file /tmp/r1_prompt.txt \
+       --reviewer-1-reply-file /tmp/r1_reply.txt \
+       --reviewer-2-prompt-file /tmp/r2_prompt.txt \
+       --reviewer-2-reply-file /tmp/r2_reply.txt \
+       --json
      ```
 
 2. **`scripts/ci/pr_preflight_cli.py` — Self-service PR preflight & receipt-reuse checker**
@@ -228,6 +246,13 @@ Most frequently tuned parameters for production `aimba-release-train-turbo.servi
 | `AIMBA_ROLLOVER_RETARGET_ENABLED` | Source default `1` (kill switch: `0`/`false`) | Master toggle for post-midnight CST rollover retargeting (`retarget_rollover_open_prs`); `0` skips scanning and logs `status=disabled_by_env`, invalid values fail closed to disabled. |
 | `AIMBA_ROLLOVER_RETARGET_MAX_PRS` | Source default `20` (valid range `[1, 100]`) | Upper bound on open PRs retargeted per `rollover_retarget` invocation to prevent GitHub Actions queue bursts; overflow PRs defer to the next cycle (`truncated_count` logged), out-of-range or invalid values fail closed. |
 | `AIMBA_ROLLOVER_RETARGET_COMMENT_ENABLED` | Source default `1` (toggle off: `0`/`false`) | Controls whether retargeted PRs receive an audit comment with the `<!-- aimba-rollover-retarget: ... -->` marker; comment API failures warn and record `comment_failed` without failing the retarget. |
+| `AIMBA_EVIDENCE_CLI_SUBPROCESS_TIMEOUT_S` | Int default `60` (range `[5, 300]`) | Per-call timeout in seconds for `git`/`gh`/`svc-gemini-receipts` subprocesses invoked by `publish_review_evidence.py` `prompt-check`/`submit` (`release_train_preflight.py`); out-of-range values fail closed. |
+| `AIMBA_EVIDENCE_CLI_GH_MAX_RETRIES` | Int default `3` (range `[0, 5]`, `0` disables retries) | Maximum retry attempts on transient `gh` failures (502/503/timeout) in the evidence CLI (reuses `gh_transient_retry.py`). |
+| `AIMBA_EVIDENCE_CLI_RECEIPT_CMD` | Default `/usr/local/sbin/svc-gemini-receipts` (non-empty absolute path) | Executable path invoked by `submit` to record and verify Gemini receipts; empty or relative paths fail closed. |
+| `AIMBA_EVIDENCE_CLI_USE_SUDO` | Int default `1` (range `[0, 1]`) | Controls whether the evidence CLI prefixes `AIMBA_EVIDENCE_CLI_RECEIPT_CMD` with `sudo -n` (prod `1` for least-privilege bridge; `0` for isolated local tests). |
+| `AIMBA_EVIDENCE_CLI_ENABLE_TARGET_PREFLIGHT` | Int default `1` (range `[0, 1]`, `0` to disable) | Controls whether the evidence CLI runs target-repo local cross-checks (`check_release_boarding_preflight.py` and `check_pr_body_path_claims.py`); set `0` for immediate rollback. |
+| `AIMBA_EVIDENCE_CLI_MAX_COMMENT_BYTES` | Int default `65536` (range `[4096, 262144]`) | Maximum UTF-8 byte length of the rendered `AIMBA_REVIEW_EVIDENCE` comment produced by `submit`; oversized comments or out-of-range values fail closed. |
+| `AIMBA_VERDICT_RELAX_HYPHEN_TECH_TERMS` | Default `1` (`0` to disable) | Controls whether `parse_strict_final_verdict` exempts strictly whitelisted tech identifiers (`(?:aimba-)?owner-reject(?:ed)?(?:-isolation)?`, e.g. `Owner-Reject Isolation`) while keeping non-whitelisted hyphenated reject terms and all explicit verdict/multi-verdict spoofing attacks fail-closed; set `0` to revert to legacy lexical matching. |
 
 ---
 
@@ -286,7 +311,7 @@ All 10 guardrails below come from 2026-12-24 through 2026-12-25 production incid
    - **Guardrail**:
      - Both the PR body and commit message `%B` (subject+body) must carry byte-for-byte matching `Aimba-Combine-With-Commit: <40-hex>` trailers (disallowed in commit subject; bounded to `MAX_COMBINE_UNIT_COMMITS - 1 = 5` target commits per unit).
      - Schema V2 `AIMBA_REVIEW_EVIDENCE` must pair `combine_with_commits` with `verified_pr_body_sha256`.
-     - When recording Gemini HMAC PR review receipts via `sudo /usr/local/sbin/svc-gemini-receipts record-pr-review`, `reviewer_slot` must be string `"reviewer_1"` or `"reviewer_2"`, and the review reply must end with a standalone `FINAL_VERDICT: APPROVE` line (no trailing explanation text on that line).
+     - Use `publish_review_evidence.py prompt-check` and `submit` as the canonical path for preflight, receipt recording/verification (invoking `svc-gemini-receipts` with `reviewer_slot` `"reviewer_1"`/`"reviewer_2"`), HTML `-->` escaping, and per-`head_sha` idempotent publishing; review replies must still end with a standalone `FINAL_VERDICT: APPROVE` line (no trailing explanation text; standalone hyphenated tech terms such as `Owner-Reject Isolation` are narrowly exempted and can be rolled back via `AIMBA_VERDICT_RELAX_HYPHEN_TECH_TERMS=0`).
 
 8. **Blocking/isolation labels and Owner rejection isolation semantics are not interchangeable**
    - **Source modules**: `scripts/ci/owner_rejection.py`, `scripts/ci/release_train_common.py` (`owner_reject_isolation_comment_state`), `scripts/ci/_release_train_attestation_helpers.py` (`_has_hard_non_convergeable_label`), `scripts/ci/_release_train_integrated_conflict_guard.py` (`NEEDS_OWNER_TRIAGE_LABEL`)
@@ -296,8 +321,8 @@ All 10 guardrails below come from 2026-12-24 through 2026-12-25 production incid
      - `<!-- aimba-owner-reject-isolation: ... -->`: hard non-convergeable isolation marker written on Owner final-review rejection; **cannot** be recovered via `Aimba-Combine-With-Commit` and must be resolved with a separate replacement PR.
 
 9. **Dual-validator `worker_session` naming pitfall in `AIMBA_REVIEW_EVIDENCE`**
-   - **Source modules**: `scripts/ci/release_train_receipt_ledger.py` (`verify_review_sessions_with_providers`), `scripts/ci/release_train_common.py` (`NON_CHATGPT_WORKER_RE`), AMBA repo `scripts/ci/check_release_boarding_preflight.py` (`NAMED_WORKER_SESSION_RE`)
-   - **Cause & guardrail**: When `worker_session` is a pure UUID, `verify_review_sessions_with_providers` sets `worker_is_uuid=True` and queries ChatGPT `so-mcp`'s `chatgpt_jobs` table, causing non-ChatGPT workers (Gemini / OpenCode / Antigravity subagents) to fail with `has no succeeded execution record in so-mcp`; meanwhile AMBA's `check_release_boarding_preflight.py` rejects unrecognized prefixes (such as `flash-worker-*`). Non-ChatGPT workers must therefore use an ID matching `NON_CHATGPT_WORKER_RE` (`^(?:gemini[-:]|opencode-)[a-z0-9][a-z0-9._-]{2,63}$`, compatible with `NAMED_WORKER_SESSION_RE`), e.g. `gemini-<suffix>` or `opencode-<suffix>`.
+   - **Source modules**: `scripts/ci/release_train_receipt_ledger.py` (`verify_review_sessions_with_providers`), `scripts/ci/release_train_common.py` (`NON_CHATGPT_WORKER_RE`, `CANONICAL_NON_CHATGPT_WORKER_RE`), `scripts/ci/publish_review_evidence.py`, AMBA repo `scripts/ci/check_release_boarding_preflight.py` (`NAMED_WORKER_SESSION_RE`)
+   - **Cause & guardrail**: When `worker_session` is a pure UUID, `verify_review_sessions_with_providers` sets `worker_is_uuid=True` and queries ChatGPT `so-mcp`'s `chatgpt_jobs` table, causing non-ChatGPT workers (Gemini / OpenCode / Antigravity subagents) to fail with `has no succeeded execution record in so-mcp`; meanwhile AMBA's `check_release_boarding_preflight.py` rejects `gemini:` (colon) and unrecognized prefixes (such as `flash-worker-*` or `independent-coldstart-*`). The server retains backward compatibility for historical merged `gemini:*` evidence, while `publish_review_evidence.py prompt-check`/`submit` enforces the safe intersection `CANONICAL_NON_CHATGPT_WORKER_RE` (`^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{2,63}$`), e.g. `gemini-<suffix>` or `opencode-<suffix>` (disallowing placeholder suffixes).
 
 10. **Unmerged open PRs targeting `release/*` are decoupled from the batch admission floor (Issue #482)**
     - **Source modules**: `scripts/ci/_release_train_batch_floor.py` (`_check_bypass`, `evaluate_batch_floor`, `evaluate_run_batch_floor`)
