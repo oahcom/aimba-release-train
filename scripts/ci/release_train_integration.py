@@ -887,7 +887,8 @@ def make_rest_commit_trust_verifier(gh: Any, repo: str) -> Callable[[str], bool]
         if not repo or not _HEX40_RE.fullmatch(norm):
             return False
         try:
-            raw = gh._run(["gh", "api", f"repos/{repo}/commits/{norm}"])
+            run_fn = getattr(gh, "_run_with_transient_retry", None)
+            raw = (run_fn if callable(run_fn) else gh._run)(["gh", "api", f"repos/{repo}/commits/{norm}"])
         except Exception as exc:
             if is_transient_error(exc) or is_rate_limit_error(exc):
                 raise

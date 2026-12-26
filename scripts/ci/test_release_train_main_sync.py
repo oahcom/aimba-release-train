@@ -1428,6 +1428,31 @@ class TestMainSyncLogic(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 verifier_err(sha)
 
+        # 4. P2-1: prefer gh._run_with_transient_retry when available, falling back to gh._run.
+        class _RetryGh:
+            def __init__(self, payload: str | Exception) -> None:
+                self.payload = payload
+                self.retry_calls = 0
+                self.raw_calls = 0
+
+            def _run_with_transient_retry(self, _argv: list[str]) -> str:
+                self.retry_calls += 1
+                if isinstance(self.payload, Exception):
+                    raise self.payload
+                return self.payload
+
+            def _run(self, _argv: list[str]) -> str:
+                self.raw_calls += 1
+                return self.payload if isinstance(self.payload, str) else ""
+
+        retry_ok = _RetryGh(ok_payload)
+        self.assertTrue(rti.make_rest_commit_trust_verifier(retry_ok, "oahcom/AiMemoryBrainArchitecture")(sha))
+        self.assertEqual((retry_ok.retry_calls, retry_ok.raw_calls), (1, 0))
+        retry_err = _RetryGh(RuntimeError("HTTP 503 Service Unavailable"))
+        with self.assertRaises(RuntimeError):
+            rti.make_rest_commit_trust_verifier(retry_err, "oahcom/AiMemoryBrainArchitecture")(sha)
+        self.assertEqual((retry_err.retry_calls, retry_err.raw_calls), (1, 0))
+
 
 if __name__ == "__main__":
     unittest.main()
