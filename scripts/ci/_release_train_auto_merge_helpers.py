@@ -495,6 +495,44 @@ STALE_RERUNS_TTL_SECONDS = 30.0 * 86400.0
 STALE_RERUNS_MAX_ENTRIES = 500
 
 
+_PR_GATE_ROLLUP_FAILING_STATES = frozenset({
+    "FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR",
+})
+_PR_GATE_ROLLUP_NON_FAILING_STATES = frozenset({
+    "SUCCESS", "IN_PROGRESS", "QUEUED", "PENDING", "NEUTRAL", "SKIPPED", "WAITING", "REQUESTED", "EXPECTED",
+})
+
+
+def _is_pr_gate_rollup_entry(entry: Mapping[str, Any]) -> bool:
+    name = str(entry.get("name") or entry.get("context") or "").strip().lower()
+    wf = str(entry.get("workflowName") or "").strip().lower()
+    return any(tok in name or tok in wf for tok in ("pr-gate", "pr gate", "pr_gate"))
+
+
+def has_non_failing_pr_gate_rollup(pr: Mapping[str, Any]) -> bool:
+    """Return True only when statusCheckRollup has >=1 PR Gate check and ALL are non-failing (Fail-Safe)."""
+    raw = pr.get("statusCheckRollup")
+    if isinstance(raw, Mapping):
+        raw = raw.get("nodes")
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)) or not raw:
+        return False
+    entries = [c for c in raw if isinstance(c, Mapping) and _is_pr_gate_rollup_entry(c)]
+    if not entries:
+        return False
+    ordered = sorted(
+        enumerate(entries),
+        key=lambda pair: (str(pair[1].get("completedAt") or pair[1].get("startedAt") or ""), pair[0]),
+    )
+    latest_by_name: dict[str, str] = {}
+    for idx, c in ordered:
+        key = str(c.get("name") or c.get("context") or f"pr-gate-{idx}").strip().lower()
+        latest_by_name[key] = str(c.get("conclusion") or c.get("status") or c.get("state") or "").strip().upper()
+    return bool(latest_by_name) and all(
+        st in _PR_GATE_ROLLUP_NON_FAILING_STATES and st not in _PR_GATE_ROLLUP_FAILING_STATES
+        for st in latest_by_name.values()
+    )
+
+
 def is_stale_rerun_enabled(*, env: Mapping[str, str] | None = None) -> bool:
     """Return whether stale pr-gate auto-rerun is enabled (Fail-Closed on invalid values)."""
     raw_val = (os.environ if env is None else env).get(OWNER_GATE_STALE_RERUN_ENABLED_ENV)

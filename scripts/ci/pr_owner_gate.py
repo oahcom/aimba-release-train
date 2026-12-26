@@ -46,7 +46,8 @@ from scripts.ci._release_train_auto_merge import (
     apply_auto_squash_merge_for_action, is_auto_squash_merge_enabled, resolve_max_auto_merges_per_cycle,
 )
 from scripts.ci._release_train_auto_merge_helpers import (
-    compute_evidence_anchor_ts, resolve_latest_valid_review_evidence_created_at,
+    compute_evidence_anchor_ts, has_non_failing_pr_gate_rollup, is_stale_rerun_enabled,
+    resolve_latest_valid_review_evidence_created_at,
 )
 from scripts.ci._release_train_diff_fingerprint import (
     MAX_OWNER_GATE_RUNS, RECEIPT_RE as _RECEIPT_RE, build_owner_gate_receipt_comment as _build_receipt_comment,
@@ -238,6 +239,10 @@ def _maybe_rerun_stale_pr_gate_for_receipt(
     session_verifier: Callable[[dict[str, str], str], tuple[bool, str]] | None = None,
     session_db: Path | str | None = None,
 ) -> int:
+    if not is_stale_rerun_enabled():
+        return 0
+    if has_non_failing_pr_gate_rollup(pr):
+        return 0
     base_sha = str(pr.get("baseRefOid") or "").strip().lower() or None
     latest_ev_ts = resolve_latest_valid_review_evidence_created_at(
         comments, head_sha, repo=repo, pr_number=pr_number, repo_root=repo_root,

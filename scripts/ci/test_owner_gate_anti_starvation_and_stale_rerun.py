@@ -749,5 +749,70 @@ class TestStaleCheckIdempotentRerunAndMergeContract(unittest.TestCase):
                 self.assertIn(env_name, err_out, msg=f"{env_name}={bad!r}")
 
 
+
+    def test_stale_rerun_hot_path_short_circuit_on_kill_switch_and_status_check_rollup(self) -> None:
+        """P1-1: kill-switch=0 and non-failing PR Gate statusCheckRollup must short-circuit with 0 evidence/gh calls; FAILURE or missing rollup proceeds."""
+        from scripts.ci import pr_owner_gate as og
+
+        head_sha = "c" * 40
+        repo = "oahcom/AiMemoryBrainArchitecture"
+        base_pr = {"number": 4888, "headRefOid": head_sha, "baseRefOid": "d" * 40}
+
+        def _invoke(pr_obj: dict[str, object], *, env_override: dict[str, str] | None = None) -> tuple[int, int, int]:
+            ev_calls = 0
+            rerun_calls = 0
+
+            def _fake_resolve(*_args: object, **_kwargs: object) -> str | None:
+                nonlocal ev_calls
+                ev_calls += 1
+                return "2026-12-26T12:00:00Z"
+
+            def _fake_rerun(*_args: object, **_kwargs: object) -> int:
+                nonlocal rerun_calls
+                rerun_calls += 1
+                return 1
+
+            env_patch = mock.patch.dict(os.environ, env_override or {}, clear=False)
+            with env_patch, mock.patch.object(og, "resolve_latest_valid_review_evidence_created_at", side_effect=_fake_resolve):
+                rc = og._maybe_rerun_stale_pr_gate_for_receipt(
+                    _fake_rerun, repo, pr_obj,
+                    comments=[], head_sha=head_sha, pr_number=4888,
+                    receipt_created_at="2026-12-26T11:55:00Z",
+                    repo_root=Path("."), attempt_state_path=None,
+                )
+            return rc, ev_calls, rerun_calls
+
+        # (1) Kill-switch=0 -> 0 calls to resolve_latest_valid_review_evidence_created_at and rerun_pr_gate_fn
+        rc, ev_c, rr_c = _invoke(
+            {**base_pr, "statusCheckRollup": [{"name": "PR Gate", "conclusion": "FAILURE"}]},
+            env_override={"AIMBA_OWNER_GATE_STALE_RERUN_ENABLED": "0"},
+        )
+        self.assertEqual((rc, ev_c, rr_c), (0, 0, 0))
+
+        # (2) statusCheckRollup shows PR Gate SUCCESS or IN_PROGRESS -> 0 calls
+        for rollup in (
+            [{"name": "PR Gate", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+            [{"name": "pr-gate", "status": "IN_PROGRESS", "conclusion": None}],
+            [{"name": "PR Gate", "workflowName": "pr-gate.yml", "state": "QUEUED"}],
+        ):
+            rc, ev_c, rr_c = _invoke(
+                {**base_pr, "statusCheckRollup": rollup},
+                env_override={"AIMBA_OWNER_GATE_STALE_RERUN_ENABLED": "1"},
+            )
+            self.assertEqual((rc, ev_c, rr_c), (0, 0, 0), msg=f"rollup={rollup!r}")
+
+        # (3) statusCheckRollup shows PR Gate FAILURE, or rollup missing/empty -> proceeds to verify & rerun
+        for rollup_pr in (
+            {**base_pr, "statusCheckRollup": [{"name": "PR Gate", "status": "COMPLETED", "conclusion": "FAILURE"}]},
+            {**base_pr, "statusCheckRollup": []},
+            dict(base_pr),
+        ):
+            rc, ev_c, rr_c = _invoke(
+                rollup_pr,
+                env_override={"AIMBA_OWNER_GATE_STALE_RERUN_ENABLED": "1"},
+            )
+            self.assertEqual((rc, ev_c, rr_c), (1, 1, 1), msg=f"pr={rollup_pr!r}")
+
+
 if __name__ == "__main__":
     unittest.main()
