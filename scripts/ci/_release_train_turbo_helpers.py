@@ -931,10 +931,11 @@ def run_pre_cycle_governance_hooks(
             from scripts.ci.owner_gate_state import VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK
             gate_actions = list(owner_gate_fn(**gate_kwargs))
             gate_items: list[dict[str, Any]] = []
-            bug_count = transient_rollback_count = auto_merged_count = auto_merge_refused_count = attempt_recorded_count = 0
+            bug_count = transient_rollback_count = auto_merged_count = auto_merge_refused_count = attempt_recorded_count = stale_rerun_count = 0
             for a in gate_actions:
                 act = getattr(a, "action", str(a))
                 vcls = getattr(a, "verdict_classification", "")
+                stale_rerun_count += int(getattr(a, "stale_reruns", 0))
                 item: dict[str, Any] = {"pr": getattr(a, "pr_number", None), "action": act}
                 if getattr(a, "is_bug", False):
                     bug_count += 1
@@ -950,11 +951,12 @@ def run_pre_cycle_governance_hooks(
                     attempt_recorded_count += 1
                 gate_items.append(item)
             summary["owner_gate"] = gate_items
+            summary["owner_gate_stats"] = {"auto_merged": auto_merged_count, "stale_reruns": stale_rerun_count}
             log_turbo_event(
                 "owner_gate", branch=active_release_branch, scanned=len(gate_actions),
                 protocol_bugs=bug_count, transient_rollbacks=transient_rollback_count,
                 auto_merged=auto_merged_count, auto_merge_refused=auto_merge_refused_count,
-                attempt_already_recorded=attempt_recorded_count,
+                attempt_already_recorded=attempt_recorded_count, stale_reruns=stale_rerun_count,
             )
             if bug_count:
                 print(

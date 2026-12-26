@@ -215,17 +215,18 @@ def _effective_run_dt(run: Mapping[str, Any]) -> dt.datetime | None:
 
 def _safe_rerun_pr_gate(
     rerun_fn: Callable[..., int], repo: str, head_sha: str, pr_number: int,
-    *, only_before_created_at: str | None = None,
+    *, only_before_created_at: str | None = None, attempt_state_path: Path | None = None,
 ) -> int:
+    from scripts.ci._release_train_auto_merge_helpers import is_stale_rerun_enabled
+    if not is_stale_rerun_enabled():
+        return 0
     try:
-        sig = inspect.signature(rerun_fn)
-        if "only_before_created_at" in sig.parameters or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-        ):
-            return int(rerun_fn(repo, head_sha, only_before_created_at=only_before_created_at))
-        if only_before_created_at is not None:
+        params = inspect.signature(rerun_fn).parameters
+        has_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if only_before_created_at is not None and "only_before_created_at" not in params and not has_kw:
             return 0
-        return int(rerun_fn(repo, head_sha))
+        kw = {k: v for k, v in (("only_before_created_at", only_before_created_at), ("pr_number", pr_number), ("attempt_state_path", attempt_state_path)) if k in params or has_kw}
+        return int(rerun_fn(repo, head_sha, **kw))
     except Exception as exc:
         print(f"[owner-gate] WARNING: PR #{pr_number} pr-gate rerun failed safely: {exc}", file=sys.stderr)
         return 0
@@ -1188,17 +1189,11 @@ class OwnerReviewOutcome:
 
 @dataclass(frozen=True)
 class PRGateAction:
-    pr_number: int
-    head_sha: str
-    action: str
-    run_number: int = 0
-    status: str = ""
-    detail: str = ""
-    verdict: str = ""
-    verdict_classification: str = ""
-    is_bug: bool = False
-    bug_code: str = ""
-    bug_diagnostics: tuple[dict[str, Any], ...] = ()
+    pr_number: int; head_sha: str; action: str
+    run_number: int = 0; status: str = ""; detail: str = ""
+    verdict: str = ""; verdict_classification: str = ""
+    is_bug: bool = False; bug_code: str = ""
+    bug_diagnostics: tuple[dict[str, Any], ...] = (); stale_reruns: int = 0
 
 def _needs_live_dispatch(plan: Mapping[str, Any], reusable_receipts: Mapping[str, Mapping[str, Any]] | None) -> bool:
     chief_owner = str(plan.get("chief_owner") or "A").strip().upper()
