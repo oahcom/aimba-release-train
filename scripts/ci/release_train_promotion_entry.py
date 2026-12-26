@@ -292,6 +292,9 @@ def _build_promotion_candidates(
         candidates.append(PromotionCandidate(
             sha=cand_sha, pr_number=pr.number, head_sha=pr.head_sha,
             comments=pr.comments, subject=pr.title, is_open_pr=not is_integrated,
+            attested_by_pr=getattr(pr, "attested_by_pr", None),
+            attested_by_promoted_main_pr=getattr(pr, "attested_by_promoted_main_pr", False) is True,
+            attested_by_promoted_main_sha=str(getattr(pr, "attested_by_promoted_main_sha", "") or ""),
         ))
         pr_by_sha[str(pr.head_sha).lower()] = pr.number
         pr_by_sha[str(cand_sha).lower()] = pr.number
