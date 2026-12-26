@@ -820,7 +820,7 @@ def run_pre_cycle_governance_hooks(
             blocked = action not in MAIN_SYNC_PASS_ACTIONS
             summary["main_sync_blocked"] = blocked
             summary["main_sync_wait_mode"] = "waiting" if action in MAIN_SYNC_WAIT_ACTIONS else ("permanent" if blocked else "none")
-            log_turbo_event("main_sync", branch=active_release_branch, action=action, pr_number=pr_num, blocked=blocked, wait_mode=summary["main_sync_wait_mode"])
+            log_turbo_event("main_sync", branch=active_release_branch, action=action, pr_number=pr_num, blocked=blocked, wait_mode=summary["main_sync_wait_mode"], detail=getattr(sync_res, "detail", ""))
         except (InterruptedError, RunCancelledError, UnreapedChildProcessError):
             raise
         except Exception as exc:

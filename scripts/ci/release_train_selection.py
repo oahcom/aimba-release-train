@@ -33,7 +33,7 @@ from release_train_integration import (
     TransientAuditError,
     _is_clean_main_convergence_merge,
     _zero_diff_bridge_release_parent,
-    extract_pr_numbers_from_commits,
+    extract_pr_numbers_from_commits, make_rest_commit_trust_verifier, merge_structural_skips_into_batch_state,
 )
 from _release_train_issue_bundle import _resolve_tail_pr_num, build_tail_pr_resolver
 from release_train_selection_replay import (
@@ -508,6 +508,7 @@ def audit_and_replay_integration_branch(
             "verify_ancestor_release_base": base_resolver.verify_ancestor_release_base,
             "main_sha": main_sha, "already_replayed_shas": already_replayed_shas,
             "list_earlier_release_bases": base_resolver.list_earlier_release_bases,
+            "repo": repo, "verify_commit_trusted_fn": make_rest_commit_trust_verifier(gh, repo),
         }
         effective_max = resolve_max_commits(max_commits)
         tail_blocked_attestor_ledger: List[Dict[str, Any]] = []
@@ -558,8 +559,7 @@ def audit_and_replay_integration_branch(
                     "structural_skip": True,
                 })
         unverified_integrated, structural_skips = split_structural_skips(unverified_integrated)
-        if structural_skips and batch_state is not None:
-            batch_state["structural_skips"] = structural_skips
+        merge_structural_skips_into_batch_state(batch_state, structural_skips)
         integrated_commits = [{"sha": sha, "subject": get_subject(sha)} for sha in commit_shas]
         _make_paused_call(emit_diagnostics_fn)(gh, verified_integrated, today_branch)
         verified_integrated, isolated_unverified, partial_batch = _resolve_unverified_isolation(

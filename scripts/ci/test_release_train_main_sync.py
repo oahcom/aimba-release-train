@@ -974,6 +974,460 @@ class TestMainSyncLogic(unittest.TestCase):
         finally:
             _git(self.work, "worktree", "remove", "--force", str(wt_dir))
 
+    def test_zero_diff_sync_generates_trilingual_audit_files_and_compliance_metadata(self) -> None:
+        _git(self.work, "checkout", "main")
+        _git(self.work, "commit", "--allow-empty", "-m", "chore: empty main advance")
+        _git(self.work, "push", "origin", "main")
+        main_sha = _git(self.work, "rev-parse", "origin/main")
+
+        gh_calls: list[list[str]] = []
+
+        def _fake_gh(args: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            gh_calls.append(list(args))
+            if args[:3] == ["gh", "pr", "create"]:
+                return subprocess.CompletedProcess(args, 0, "https://github.com/oahcom/AiMemoryBrainArchitecture/pull/4862\n", "")
+            return subprocess.CompletedProcess(args, 0, "[]", "")
+
+        res = msync.sync_main_to_active_release(
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_dir=self.work,
+            active_release_branch="release/2026-12-13",
+            required_checks=("PR Gate",),
+            find_open_sync_pr_fn=lambda *_a, **_k: None,
+            gh_run_fn=_fake_gh,
+            merge_sync_pr_fn=lambda *_a, **_k: None,
+        )
+        self.assertEqual(res.action, "pr_created")
+        self.assertEqual(res.pr_number, 4862)
+        create_args = next(c for c in gh_calls if c[:3] == ["gh", "pr", "create"])
+        self.assertIn("no-issue-required", create_args)
+        self.assertIn("sync-main-to-release", create_args)
+        body = create_args[create_args.index("--body") + 1]
+        self.assertIn("BILINGUAL-MANIFEST: COMPLETE", body)
+        self.assertIn("Related issue(s): NONE", body)
+        self.assertIn(f"Synced-Main-SHA: {main_sha}", body)
+        self.assertNotIn("#", body)
+
+        _git(self.work, "fetch", "origin")
+        sync_ref = f"origin/{res.sync_branch}"
+        parents = _git(self.work, "rev-list", "--parents", "-n", "1", sync_ref).split()
+        self.assertEqual(len(parents), 2)
+        changed = _git(self.work, "diff", "--name-only", "origin/release/2026-12-13", sync_ref).splitlines()
+        self.assertEqual(len(changed), 3)
+        for path in changed:
+            content = _git(self.work, "show", f"{sync_ref}:{path}")
+            self.assertNotIn("\r", content)
+            self.assertIn("document_metadata:", content)
+
+    def test_nonzero_hotfix_sync_skips_zero_diff_files_but_keeps_compliance_metadata(self) -> None:
+        _git(self.work, "checkout", "main")
+        (self.work / "hotfix_real.txt").write_text("hotfix-body\n", encoding="utf-8")
+        _git(self.work, "add", "hotfix_real.txt")
+        _git(self.work, "commit", "-m", "fix: real hotfix")
+        _git(self.work, "push", "origin", "main")
+
+        gh_calls: list[list[str]] = []
+
+        def _fake_gh(args: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            gh_calls.append(list(args))
+            if args[:3] == ["gh", "pr", "create"]:
+                return subprocess.CompletedProcess(args, 0, "https://github.com/oahcom/AiMemoryBrainArchitecture/pull/4863\n", "")
+            return subprocess.CompletedProcess(args, 0, "[]", "")
+
+        res = msync.sync_main_to_active_release(
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_dir=self.work,
+            active_release_branch="release/2026-12-13",
+            required_checks=("PR Gate",),
+            find_open_sync_pr_fn=lambda *_a, **_k: None,
+            gh_run_fn=_fake_gh,
+            merge_sync_pr_fn=lambda *_a, **_k: None,
+        )
+        self.assertEqual(res.action, "pr_created")
+        create_args = next(c for c in gh_calls if c[:3] == ["gh", "pr", "create"])
+        self.assertIn("no-issue-required", create_args)
+        body = create_args[create_args.index("--body") + 1]
+        self.assertIn("Related issue(s): NONE", body)
+        self.assertNotIn("BILINGUAL-MANIFEST: COMPLETE", body)
+        self.assertNotIn("- Semantic parity reviewed by:", body)
+        self.assertNotIn("- Pairs covered:", body)
+        self.assertNotIn("- Audit record files:", body)
+        self.assertNotIn("hotfix_real.txt", body)
+        _git(self.work, "fetch", "origin")
+        changed = _git(self.work, "diff", "--name-only", "origin/release/2026-12-13", f"origin/{res.sync_branch}").splitlines()
+        self.assertEqual(changed, ["hotfix_real.txt"])
+
+    def test_compliance_kill_switch_disables_zero_diff_files(self) -> None:
+        _git(self.work, "checkout", "main")
+        _git(self.work, "commit", "--allow-empty", "-m", "chore: empty under kill switch")
+        _git(self.work, "push", "origin", "main")
+
+        gh_calls: list[list[str]] = []
+
+        def _fake_gh(args: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            gh_calls.append(list(args))
+            if args[:3] == ["gh", "pr", "create"]:
+                return subprocess.CompletedProcess(args, 0, "https://github.com/oahcom/AiMemoryBrainArchitecture/pull/4864\n", "")
+            return subprocess.CompletedProcess(args, 0, "[]", "")
+
+        with mock.patch.dict(os.environ, {"AIMBA_SYNC_PR_COMPLIANCE": "0"}):
+            res = msync.sync_main_to_active_release(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                repo_dir=self.work,
+                active_release_branch="release/2026-12-13",
+                required_checks=("PR Gate",),
+                find_open_sync_pr_fn=lambda *_a, **_k: None,
+                gh_run_fn=_fake_gh,
+                merge_sync_pr_fn=lambda *_a, **_k: None,
+            )
+        self.assertEqual(res.action, "pr_created")
+        create_args = next(c for c in gh_calls if c[:3] == ["gh", "pr", "create"])
+        self.assertNotIn("no-issue-required", create_args)
+        _git(self.work, "fetch", "origin")
+        changed = _git(self.work, "diff", "--name-only", "origin/release/2026-12-13", f"origin/{res.sync_branch}").splitlines()
+        self.assertEqual(changed, [])
+
+    def test_open_sync_pr_idempotent_repair_and_busy_ci_non_interruption(self) -> None:
+        import repo_profile as rp
+
+        _git(self.work, "checkout", "main")
+        _git(self.work, "commit", "--allow-empty", "-m", "chore: empty for repair")
+        _git(self.work, "push", "origin", "main")
+        main_sha = _git(self.work, "rev-parse", "origin/main")
+        rel_sha = _git(self.work, "rev-parse", "origin/release/2026-12-13")
+
+        prof = rp.get_repo_profile("oahcom/AiMemoryBrainArchitecture")
+        assert prof.sync_pr_compliance is not None
+        rendered = rp.render_zero_diff_audit_files(
+            prof.sync_pr_compliance,
+            main_sha=main_sha,
+            release_branch="release/2026-12-13",
+            release_sha=rel_sha,
+        )
+        good_paths = [p for p, _ in rendered]
+        good_body = rp.build_sync_pr_body("release/2026-12-13", main_sha, False, prof.sync_pr_compliance, good_paths)
+
+        edit_calls: list[int] = []
+        head_oid = "f" * 40
+        trusted_commits = [{
+            "oid": head_oid,
+            "authors": [{"login": "oahcom"}],
+            "messageHeadline": "chore(release-train): sync main",
+            "messageBody": f"Synced-Main-SHA: {main_sha}",
+        }]
+        compliant_pr = {
+            "number": 4865,
+            "url": "https://github.com/oahcom/AiMemoryBrainArchitecture/pull/4865",
+            "author": {"login": "oahcom"},
+            "isCrossRepository": False,
+            "headRefOid": head_oid,
+            "commits": trusted_commits,
+            "body": good_body,
+            "labels": [{"name": "sync-main-to-release"}, {"name": "no-issue-required"}],
+            "files": [{"path": p} for p in good_paths],
+            "statusCheckRollup": [{"name": "PR Gate", "status": "IN_PROGRESS", "conclusion": ""}],
+        }
+        res_ok = msync.sync_main_to_active_release(
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_dir=self.work,
+            active_release_branch="release/2026-12-13",
+            required_checks=("PR Gate",),
+            trusted_logins=("oahcom",),
+            find_open_sync_pr_fn=lambda *_a, **_k: compliant_pr,
+            create_or_update_pr_fn=lambda *a, **k: (edit_calls.append(1), 4865)[1],
+            merge_sync_pr_fn=lambda *_a, **_k: None,
+        )
+        self.assertEqual(res_ok.action, "pr_pending")
+        self.assertEqual(edit_calls, [])
+
+        broken_pr = {
+            "number": 4866,
+            "url": "https://github.com/oahcom/AiMemoryBrainArchitecture/pull/4866",
+            "author": {"login": "oahcom"},
+            "isCrossRepository": False,
+            "headRefOid": head_oid,
+            "commits": trusted_commits,
+            "body": f"Synced-Main-SHA: {main_sha}",
+            "labels": [{"name": "sync-main-to-release"}],
+            "files": [],
+            "statusCheckRollup": [{"name": "PR Gate", "status": "COMPLETED", "conclusion": "FAILURE"}],
+        }
+        repair_calls: list[list[str]] = []
+
+        def _fake_gh_repair(args: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            repair_calls.append(list(args))
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with mock.patch.dict(os.environ, {"AIMBA_SYNC_PR_COMPLIANCE_MAX_REPAIR_ATTEMPTS": "1"}):
+            res_rep = msync.sync_main_to_active_release(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                repo_dir=self.work,
+                active_release_branch="release/2026-12-13",
+                required_checks=("PR Gate",),
+                trusted_logins=("oahcom",),
+                find_open_sync_pr_fn=lambda *_a, **_k: broken_pr,
+                gh_run_fn=_fake_gh_repair,
+                merge_sync_pr_fn=lambda *_a, **_k: None,
+            )
+            self.assertEqual(res_rep.action, "pr_updated")
+            self.assertEqual(len(repair_calls), 1)
+            self.assertIn("--add-label", repair_calls[0])
+            self.assertIn("no-issue-required", repair_calls[0])
+
+            res_cap = msync.sync_main_to_active_release(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                repo_dir=self.work,
+                active_release_branch="release/2026-12-13",
+                required_checks=("PR Gate",),
+                trusted_logins=("oahcom",),
+                find_open_sync_pr_fn=lambda *_a, **_k: broken_pr,
+                gh_run_fn=_fake_gh_repair,
+                merge_sync_pr_fn=lambda *_a, **_k: None,
+            )
+            self.assertEqual(res_cap.action, "pr_checks_failed")
+            self.assertEqual(len(repair_calls), 1)
+
+    def test_phase0_structural_skip_strict_fail_closed(self) -> None:
+        import release_train_integration as rti
+        import repo_profile as rp
+
+        _git(self.work, "checkout", "main")
+        _git(self.work, "commit", "--allow-empty", "-m", "chore: main target")
+        _git(self.work, "push", "origin", "main")
+        main_sha = _git(self.work, "rev-parse", "origin/main")
+
+        _git(self.work, "checkout", "release/2026-12-13")
+        base_sha = _git(self.work, "rev-parse", "HEAD")
+        prof = rp.get_repo_profile("oahcom/AiMemoryBrainArchitecture")
+        assert prof.sync_pr_compliance is not None
+        rendered = rp.render_zero_diff_audit_files(
+            prof.sync_pr_compliance,
+            main_sha=main_sha,
+            release_branch="release/2026-12-13",
+            release_sha=base_sha,
+        )
+        for rel_path, content in rendered:
+            p = self.work / rel_path
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8", newline="\n")
+        _git(self.work, "add", "--", *[p for p, _ in rendered])
+        _git(self.work, "commit", "-m", f"chore(release-train): sync main\n\nSynced-Main-SHA: {main_sha}")
+        good_sync_sha = _git(self.work, "rev-parse", "HEAD")
+        good_commits = [{"sha": good_sync_sha, "subject": "chore(release-train): sync main"}]
+
+        verified, unverified = rti.audit_integrated_commits(
+            good_commits,
+            fetch_pr_meta=lambda _n: {},
+            verify_evidence=lambda _p: (False, "no_evidence"),
+            repo_dir=str(self.work),
+            integration_branch="release/2026-12-13",
+            main_sha=main_sha,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            verify_commit_trusted_fn=lambda _s: True,
+        )
+        self.assertEqual(verified, [])
+        self.assertEqual(len(unverified), 1)
+        self.assertTrue(unverified[0].get("structural_skip"))
+        self.assertEqual(unverified[0].get("reason"), "trusted_main_sync_commit:structural_skip")
+
+        v_u, u_u = rti.audit_integrated_commits(
+            good_commits,
+            fetch_pr_meta=lambda _n: {},
+            verify_evidence=lambda _p: (False, "no_evidence"),
+            repo_dir=str(self.work),
+            integration_branch="release/2026-12-13",
+            main_sha=main_sha,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            verify_commit_trusted_fn=lambda _s: False,
+        )
+        self.assertEqual(v_u, [])
+        self.assertEqual(len(u_u), 1)
+        self.assertFalse(u_u[0].get("structural_skip", False))
+
+        def _raise_transient(_sha: str) -> bool:
+            raise RuntimeError("503 rate limit")
+
+        v_e, u_e = rti.audit_integrated_commits(
+            good_commits,
+            fetch_pr_meta=lambda _n: {},
+            verify_evidence=lambda _p: (False, "no_evidence"),
+            repo_dir=str(self.work),
+            integration_branch="release/2026-12-13",
+            main_sha=main_sha,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            verify_commit_trusted_fn=_raise_transient,
+        )
+        self.assertEqual(v_e, [])
+        self.assertEqual(len(u_e), 1)
+        self.assertIn("503 rate limit", str(u_e[0].get("metadata_validation_error") or ""))
+
+        _git(self.work, "checkout", "-B", "release/2026-12-13", base_sha)
+        for rel_path, content in rendered:
+            p = self.work / rel_path
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8", newline="\n")
+        smuggled = self.work / "crates" / "foo.rs"
+        smuggled.parent.mkdir(parents=True, exist_ok=True)
+        smuggled.write_text("pub fn smuggled() {}\n", encoding="utf-8")
+        _git(self.work, "add", "--", *[p for p, _ in rendered], "crates/foo.rs")
+        _git(self.work, "commit", "-m", f"chore(release-train): sync main\n\nSynced-Main-SHA: {main_sha}")
+        bad_sync_sha = _git(self.work, "rev-parse", "HEAD")
+        bad_commits = [{"sha": bad_sync_sha, "subject": "chore(release-train): sync main"}]
+
+        v_s, u_s = rti.audit_integrated_commits(
+            bad_commits,
+            fetch_pr_meta=lambda _n: {},
+            verify_evidence=lambda _p: (False, "no_evidence"),
+            repo_dir=str(self.work),
+            integration_branch="release/2026-12-13",
+            main_sha=main_sha,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            verify_commit_trusted_fn=lambda _s: True,
+        )
+        self.assertEqual(v_s, [])
+        self.assertEqual(len(u_s), 1)
+        self.assertFalse(u_s[0].get("structural_skip", False))
+
+        # Repo without sync_pr_compliance configured must stay 100% Fail-Closed even for 0-diff Synced-Main-SHA.
+        _git(self.work, "checkout", "-B", "release/2026-12-13", base_sha)
+        _git(self.work, "commit", "--allow-empty", "-m", f"chore(release-train): sync main\n\nSynced-Main-SHA: {main_sha}")
+        zero_diff_sync_sha = _git(self.work, "rev-parse", "HEAD")
+        self.assertFalse(
+            rti._is_trusted_main_sync_commit(
+                zero_diff_sync_sha,
+                repo_dir=str(self.work),
+                main_sha=main_sha,
+                verify_commit_trusted_fn=lambda _s: True,
+                compliance=None,
+            )
+        )
+        v_n, u_n = rti.audit_integrated_commits(
+            [{"sha": zero_diff_sync_sha, "subject": "chore(release-train): sync main"}],
+            fetch_pr_meta=lambda _n: {},
+            verify_evidence=lambda _p: (False, "no_evidence"),
+            repo_dir=str(self.work),
+            integration_branch="release/2026-12-13",
+            main_sha=main_sha,
+            repo="oahcom/unconfigured-repo",
+            verify_commit_trusted_fn=lambda _s: True,
+        )
+        self.assertEqual(v_n, [])
+        self.assertEqual(len(u_n), 1)
+        self.assertFalse(u_n[0].get("structural_skip", False))
+
+    def test_open_sync_pr_merges_when_green_and_hotfix_meta_repair_outside_lock_without_audit_pollution(self) -> None:
+        import fcntl
+
+        _git(self.work, "checkout", "main")
+        (self.work / "hotfix_meta.txt").write_text("hotfix-meta\n", encoding="utf-8")
+        _git(self.work, "add", "hotfix_meta.txt")
+        _git(self.work, "commit", "-m", "fix: hotfix meta")
+        _git(self.work, "push", "origin", "main")
+        main_sha = _git(self.work, "rev-parse", "origin/main")
+
+        head_oid = "c" * 40
+        trusted_commits = [{
+            "oid": head_oid,
+            "authors": [{"login": "oahcom"}],
+            "messageHeadline": "chore(release-train): sync main",
+            "messageBody": f"Synced-Main-SHA: {main_sha}",
+        }]
+        green_missing_meta_pr = {
+            "number": 4870,
+            "url": "https://github.com/oahcom/AiMemoryBrainArchitecture/pull/4870",
+            "author": {"login": "oahcom"},
+            "isCrossRepository": False,
+            "headRefOid": head_oid,
+            "mergeable": "MERGEABLE",
+            "commits": trusted_commits,
+            "body": f"Synced-Main-SHA: {main_sha}",
+            "labels": [{"name": "sync-main-to-release"}],
+            "files": [{"path": "hotfix_meta.txt"}],
+            "statusCheckRollup": [{"name": "PR Gate", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        }
+        merged_prs: list[int] = []
+        edit_calls: list[list[str]] = []
+
+        def _fake_gh(args: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            # Verify repo lock is NOT held while network PR edit runs.
+            lock_path = Path(f"{self.work}.lock")
+            if lock_path.exists():
+                with lock_path.open("a+") as fh:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            edit_calls.append(list(args))
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        res_green = msync.sync_main_to_active_release(
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_dir=self.work,
+            active_release_branch="release/2026-12-13",
+            required_checks=("PR Gate",),
+            trusted_logins=("oahcom",),
+            find_open_sync_pr_fn=lambda *_a, **_k: green_missing_meta_pr,
+            gh_run_fn=_fake_gh,
+            merge_sync_pr_fn=lambda _r, pr_num, **_k: merged_prs.append(pr_num),
+        )
+        self.assertEqual(res_green.action, "merged")
+        self.assertEqual(merged_prs, [4870])
+        self.assertEqual(edit_calls, [])
+
+        failing_hotfix_pr = {
+            **green_missing_meta_pr,
+            "number": 4871,
+            "statusCheckRollup": [{"name": "PR Gate", "status": "COMPLETED", "conclusion": "FAILURE"}],
+        }
+        res_fix = msync.sync_main_to_active_release(
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_dir=self.work,
+            active_release_branch="release/2026-12-13",
+            required_checks=("PR Gate",),
+            trusted_logins=("oahcom",),
+            find_open_sync_pr_fn=lambda *_a, **_k: failing_hotfix_pr,
+            gh_run_fn=_fake_gh,
+            merge_sync_pr_fn=lambda *_a, **_k: None,
+        )
+        self.assertEqual(res_fix.action, "pr_updated")
+        self.assertEqual(res_fix.detail, "compliance_metadata_repaired")
+        self.assertEqual(len(edit_calls), 1)
+        body = edit_calls[0][edit_calls[0].index("--body") + 1]
+        self.assertIn("Related issue(s): NONE", body)
+        self.assertNotIn("hotfix_meta.txt", body)
+        self.assertNotIn("- Audit record files:", body)
+        self.assertNotIn("BILINGUAL-MANIFEST: COMPLETE", body)
+        self.assertNotIn("- Pairs covered:", body)
+
+    def test_make_rest_commit_trust_verifier_uses_profile_trusted_logins_and_fail_closes(self) -> None:
+        import release_train_integration as rti
+
+        sha = "a" * 40
+
+        class _FakeGh:
+            def __init__(self, payload: str | Exception) -> None:
+                self.payload = payload
+
+            def _run(self, _argv: list[str]) -> str:
+                if isinstance(self.payload, Exception):
+                    raise self.payload
+                return self.payload
+
+        # 1. Profile review_gate.trusted_logins ("oahcom0831-design") must be honored.
+        ok_payload = json.dumps({"author": {"login": "oahcom0831-design"}, "committer": {"login": "web-flow"}})
+        verifier_ok = rti.make_rest_commit_trust_verifier(_FakeGh(ok_payload), "oahcom/AiMemoryBrainArchitecture")
+        self.assertTrue(verifier_ok(sha))
+
+        # 2. Untrusted author or untrusted committer must Fail-Closed to False.
+        bad_author = json.dumps({"author": {"login": "random-stranger"}, "committer": {"login": "web-flow"}})
+        self.assertFalse(rti.make_rest_commit_trust_verifier(_FakeGh(bad_author), "oahcom/AiMemoryBrainArchitecture")(sha))
+        bad_committer = json.dumps({"author": {"login": "oahcom0831-design"}, "committer": {"login": "random-stranger"}})
+        self.assertFalse(rti.make_rest_commit_trust_verifier(_FakeGh(bad_committer), "oahcom/AiMemoryBrainArchitecture")(sha))
+
+        # 3. REST 5xx / rate limit / transient errors must propagate (never swallowed as False).
+        for err_msg in ("HTTP 503 Service Unavailable", "API rate limit exceeded", "connection reset by peer"):
+            verifier_err = rti.make_rest_commit_trust_verifier(_FakeGh(RuntimeError(err_msg)), "oahcom/AiMemoryBrainArchitecture")
+            with self.assertRaises(RuntimeError):
+                verifier_err(sha)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -52,5 +52,36 @@
     "enabled": true,
     "label": "priority:p0-hotfix",
     "trusted_only": true
+  },
+  "sync_pr_compliance": {
+    "enabled": true,
+    "labels": [
+      "sync-main-to-release",
+      "no-issue-required"
+    ],
+    "body_required_lines": [
+      "Related issue(s): NONE"
+    ],
+    "zero_diff_body_required_lines": [
+      "BILINGUAL-MANIFEST: COMPLETE",
+      "- Semantic parity reviewed by: aimba-release-train"
+    ],
+    "zero_diff_audit_files": [
+      {
+        "path_template": "14-ai-development/reports/main-sync-{main_short}-to-{release_slug}.md",
+        "template_source_path": "scripts/ci/config/templates/amba-main-sync-record.root.md",
+        "allowed_path_prefix": "14-ai-development/reports/main-sync-"
+      },
+      {
+        "path_template": "docs/en/14-ai-development/reports/main-sync-{main_short}-to-{release_slug}.md",
+        "template_source_path": "scripts/ci/config/templates/amba-main-sync-record.en.md",
+        "allowed_path_prefix": "docs/en/14-ai-development/reports/main-sync-"
+      },
+      {
+        "path_template": "docs/zh-CN/14-ai-development/reports/main-sync-{main_short}-to-{release_slug}.md",
+        "template_source_path": "scripts/ci/config/templates/amba-main-sync-record.zh-CN.md",
+        "allowed_path_prefix": "docs/zh-CN/14-ai-development/reports/main-sync-"
+      }
+    ]
   }
 }
