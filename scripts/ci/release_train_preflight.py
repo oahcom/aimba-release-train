@@ -407,7 +407,7 @@ def publish_submit_to_github(
             add_ready_for_release_label_via_gh(repo, pr_number, cfg=cfg)
             label_added = True
         except EvidenceCliError as exc:
-            raise EvidenceCliError(f"comment published ({comment_url}) but failed to add ready-for-release label: {exc}", error_kind=exc.error_kind) from exc
+            raise EvidenceCliError(f"comment published ({comment_url}) but failed to add ready-for-release label: {exc}; re-run with --skip-record-receipt to retry labeling without re-recording receipts", error_kind=exc.error_kind) from exc
     return comment_url, skipped_idem, label_added
 
 
@@ -425,10 +425,42 @@ def read_optional_commit_message(
     return None, "unavailable"
 
 
+_PR_BODY_BRACE_PATH_RE = re.compile(r"(?:[A-Za-z0-9_.-]+/)*\{[A-Za-z0-9_.-]+(?:,[A-Za-z0-9_.-]+)+\}(?:/[A-Za-z0-9_./-]+)?")
+_ATTESTS_TRAILER_RE = re.compile(r"(?im)^Aimba-Attests-Commit:\s*([0-9a-fA-F,\s]+?)\s*$")
+_ATTESTS_HTML_RE = re.compile(r"<!--\s*aimba-retroactive-attestation\b[^>]*?-->", re.IGNORECASE | re.DOTALL)
+
+
+def check_pr_body_static_hazards(pr_body: str) -> list[str]:
+    """Static fail-closed checks on PR body: brace-expansion paths and unclosed HTML comments."""
+    common_mod = _load_ci("release_train_common")
+    no_fenced = common_mod._FENCED_CODE_RE.sub(" ", pr_body or "")
+    errors = [f"CLAIM_BRACE_EXPANSION_UNSUPPORTED: expand brace path expression {m.group(0)!r}" for m in _PR_BODY_BRACE_PATH_RE.finditer(no_fenced) if "/" in m.group(0)]
+    no_code, pos = common_mod._INLINE_CODE_RE.sub(" ", no_fenced), 0
+    while (open_idx := no_code.find("<!--", pos)) != -1:
+        close_idx = no_code.find("-->", open_idx + 4)
+        if close_idx == -1:
+            errors.append("unclosed HTML comment '<!--' detected in PR body")
+            break
+        pos = close_idx + 3
+    return errors
+
+
+def parse_attests_commit_refs(text: str) -> frozenset[str]:
+    """Extract 40-char lowercase SHAs from Aimba-Attests-Commit trailers or attestation markers."""
+    common_mod = _load_ci("release_train_common")
+    cleaned = common_mod._INLINE_CODE_RE.sub(" ", common_mod._FENCED_CODE_RE.sub(" ", text or ""))
+    found: set[str] = set()
+    for grp in _ATTESTS_TRAILER_RE.findall(cleaned):
+        found.update(tok.lower() for tok in re.split(r"[,\s]+", grp.strip()) if common_mod.HEX40_RE.fullmatch(tok))
+    for block in _ATTESTS_HTML_RE.findall(cleaned):
+        found.update(sha.lower() for sha in re.findall(r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])", block, re.IGNORECASE))
+    return frozenset(found)
+
+
 def _check_trailer_subject(label: str, subject: str, comb_mod: Any, common_mod: Any, errors: list[str]) -> None:
     if comb_mod.has_combine_with_commit_marker(subject) or re.search(r"aimba-combine-with-commit\s*:", subject, re.I):
         errors.append(f"{label} must not contain Aimba-Combine-With-Commit marker")
-    if common_mod.parse_attests_commit_refs(subject) or re.search(r"aimba-attests-commit\s*:", subject, re.I):
+    if parse_attests_commit_refs(subject) or re.search(r"aimba-attests-commit\s*:", subject, re.I):
         errors.append(f"{label} must not contain Aimba-Attests-Commit marker")
 
 
@@ -442,7 +474,7 @@ def _check_branch_commit_trailers(
             errors.append("commit %B contains malformed Aimba-Combine-With-Commit marker")
         elif cm_comb != pr_comb:
             errors.append(f"commit %B Aimba-Combine-With-Commit mismatch with PR body (pr={sorted(pr_comb)}, commit={sorted(cm_comb)})")
-    cm_att = common_mod.parse_attests_commit_refs(commit_msg)
+    cm_att = parse_attests_commit_refs(commit_msg)
     if cm_att or re.search(r"aimba-attests-commit\s*:", commit_msg, re.I):
         if not cm_att:
             errors.append("commit %B contains malformed Aimba-Attests-Commit marker")
@@ -456,14 +488,14 @@ def validate_pr_body_and_commit_trailers(
     """Extract and validate Combine/Attests trailers, static body hazards, and optional target preflight."""
     comb_mod = _load_ci("_release_train_combine_commit")
     common_mod = _load_ci("release_train_common")
-    errors: list[str] = list(common_mod.check_pr_body_static_hazards(pr_body))
+    errors: list[str] = list(check_pr_body_static_hazards(pr_body))
     has_comb = comb_mod.has_combine_with_commit_marker(pr_body)
     pr_comb = comb_mod.parse_combine_with_commit_refs(pr_body) if has_comb else frozenset()
     if has_comb and not pr_comb:
         errors.append("PR body contains malformed Aimba-Combine-With-Commit marker (strict 40-char SHAs required)")
     if len(pr_comb) > comb_mod.MAX_COMBINE_UNIT_COMMITS - 1:
         errors.append(f"Aimba-Combine-With-Commit count {len(pr_comb)} exceeds limit {comb_mod.MAX_COMBINE_UNIT_COMMITS - 1}")
-    pr_att = common_mod.parse_attests_commit_refs(pr_body)
+    pr_att = parse_attests_commit_refs(pr_body)
     if not pr_att and re.search(r"aimba-attests-commit\s*:", pr_body, re.I):
         errors.append("PR body contains malformed Aimba-Attests-Commit marker (strict 40-char SHAs required)")
     # Align with owner_gate pre-merge squash %B = f"{pr_title}\n\n{pr_body}".
@@ -473,7 +505,7 @@ def validate_pr_body_and_commit_trailers(
     sq_comb = comb_mod.parse_combine_with_commit_refs(squash_msg) if comb_mod.has_combine_with_commit_marker(squash_msg) else frozenset()
     if sq_comb != pr_comb:
         errors.append(f"pre-merge squash %B Aimba-Combine-With-Commit mismatch with PR body (pr={sorted(pr_comb)}, squash={sorted(sq_comb)})")
-    sq_att = common_mod.parse_attests_commit_refs(squash_msg)
+    sq_att = parse_attests_commit_refs(squash_msg)
     if (pr_att or sq_att) and sq_att != pr_att:
         errors.append(f"pre-merge squash %B Aimba-Attests-Commit mismatch with PR body (pr={sorted(pr_att)}, squash={sorted(sq_att)})")
     if commit_msg is not None:

@@ -292,7 +292,10 @@ def publish_review_evidence(
     }
 
 def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Generate, locally self-verify, and publish canonical 11-field AIMBA_REVIEW_EVIDENCE.")
+    p = argparse.ArgumentParser(
+        description="Generate, locally self-verify, and publish canonical 11-field AIMBA_REVIEW_EVIDENCE.",
+        epilog="Subcommands: `prompt-check --help` (pre-review check) | `submit --help` (verify, record & publish).",
+    )
     for flag, kw in (
         ("--repo", {"required": True}), ("--pr", {"type": int, "required": True, "dest": "pr_number"}), ("--head-sha", {"default": None}),
         ("--repo-dir", {"default": "."}), ("--worker-session", {"required": True}), ("--reviewer-1", {"required": True}), ("--reviewer-2", {"required": True}),
