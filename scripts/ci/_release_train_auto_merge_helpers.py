@@ -584,6 +584,21 @@ def _stale_rerun_head_key(repo: str, pr_number: int, head_sha: str) -> str:
     return f"{repo.strip().lower()}#{int(pr_number)}:{head_sha.strip().lower()}"
 
 
+def _is_stale_rerun_anchor_covered(prev_anchor: str, cur_anchor: str) -> bool:
+    """Return True when cur_anchor is covered by prev_anchor (UTC time order with string fallback)."""
+    from scripts.ci.owner_gate_state import _parse_iso_utc
+
+    prev_s = str(prev_anchor or "").strip()
+    cur_s = str(cur_anchor or "").strip()
+    if not prev_s:
+        return False
+    prev_dt = _parse_iso_utc(prev_s)
+    cur_dt = _parse_iso_utc(cur_s)
+    if prev_dt is not None and cur_dt is not None:
+        return cur_dt <= prev_dt
+    return prev_s == cur_s
+
+
 def check_stale_rerun_eligibility_with_lock(
     attempt_state_path: Path,
     repo: str,
@@ -612,7 +627,7 @@ def check_stale_rerun_eligibility_with_lock(
                 return True, "ok", 0
             count = int(entry.get("count") or 0)
             runs = entry.get("runs") if isinstance(entry.get("runs"), Mapping) else {}
-            if str(runs.get(str(run_id)) or "") == str(anchor_ts or ""):
+            if str(run_id) in runs and _is_stale_rerun_anchor_covered(str(runs.get(str(run_id)) or ""), str(anchor_ts or "")):
                 return False, "already_rerun", count
             if count >= max_per_head:
                 return False, "cap_reached", count

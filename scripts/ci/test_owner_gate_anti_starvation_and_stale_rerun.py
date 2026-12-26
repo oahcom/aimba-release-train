@@ -638,5 +638,66 @@ class TestStaleCheckIdempotentRerunAndMergeContract(unittest.TestCase):
             self.assertIn(f"{repo.lower()}#13:{'1' * 39}3", after)   # 3rd newest retained
 
 
+
+    def test_stale_rerun_dedup_utc_time_order_plus_minus_1s_and_fallback(self) -> None:
+        """±1s clock skew: cur_dt <= prev_dt is covered (no duplicate rerun); +1s newer anchor is allowed; non-ISO falls back to exact string."""
+        from scripts.ci._release_train_auto_merge_helpers import (
+            check_stale_rerun_eligibility_with_lock,
+            record_stale_rerun_success_with_lock,
+        )
+        from scripts.ci.release_train_git_utils import managed_repo_lock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "owner_gate_state.json"
+            head_sha = "b" * 40
+            record_stale_rerun_success_with_lock(
+                state_path, "oahcom/AiMemoryBrainArchitecture", 4879, head_sha, 99100,
+                "2026-12-26T10:00:05Z", lock_fn=managed_repo_lock,
+            )
+            # -1s (GitHub server created_at 1s earlier than local UTC): already covered
+            ok_m1, reason_m1, cnt_m1 = check_stale_rerun_eligibility_with_lock(
+                state_path, "oahcom/AiMemoryBrainArchitecture", 4879, head_sha, 99100,
+                "2026-12-26T10:00:04Z", max_per_head=3, lock_fn=managed_repo_lock,
+            )
+            self.assertFalse(ok_m1)
+            self.assertEqual(reason_m1, "already_rerun")
+            self.assertEqual(cnt_m1, 1)
+
+            # Equal timestamp (different ISO offset representation +00:00 vs Z): already covered
+            ok_eq, reason_eq, _ = check_stale_rerun_eligibility_with_lock(
+                state_path, "oahcom/AiMemoryBrainArchitecture", 4879, head_sha, 99100,
+                "2026-12-26T10:00:05+00:00", max_per_head=3, lock_fn=managed_repo_lock,
+            )
+            self.assertFalse(ok_eq)
+            self.assertEqual(reason_eq, "already_rerun")
+
+            # +1s newer valid evidence anchor: eligible to rerun
+            ok_p1, reason_p1, cnt_p1 = check_stale_rerun_eligibility_with_lock(
+                state_path, "oahcom/AiMemoryBrainArchitecture", 4879, head_sha, 99100,
+                "2026-12-26T10:00:06Z", max_per_head=3, lock_fn=managed_repo_lock,
+            )
+            self.assertTrue(ok_p1)
+            self.assertEqual(reason_p1, "ok")
+            self.assertEqual(cnt_p1, 1)
+
+            # Unparseable anchor falls back to exact string equality
+            record_stale_rerun_success_with_lock(
+                state_path, "oahcom/AiMemoryBrainArchitecture", 4879, head_sha, 99101,
+                "legacy-non-iso-anchor", lock_fn=managed_repo_lock,
+            )
+            ok_fb_eq, reason_fb_eq, _ = check_stale_rerun_eligibility_with_lock(
+                state_path, "oahcom/AiMemoryBrainArchitecture", 4879, head_sha, 99101,
+                "legacy-non-iso-anchor", max_per_head=5, lock_fn=managed_repo_lock,
+            )
+            self.assertFalse(ok_fb_eq)
+            self.assertEqual(reason_fb_eq, "already_rerun")
+            ok_fb_diff, reason_fb_diff, _ = check_stale_rerun_eligibility_with_lock(
+                state_path, "oahcom/AiMemoryBrainArchitecture", 4879, head_sha, 99101,
+                "legacy-non-iso-anchor-2", max_per_head=5, lock_fn=managed_repo_lock,
+            )
+            self.assertTrue(ok_fb_diff)
+            self.assertEqual(reason_fb_diff, "ok")
+
+
 if __name__ == "__main__":
     unittest.main()
