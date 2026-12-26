@@ -344,7 +344,10 @@ class GitHubCLI:
             "gh", "pr", "list", "-R", self.repo, "--state", "open",
             "--limit", "1000", "--json", "number,baseRefName,closingIssuesReferences,files",
         ])
-        return json.loads(out)
+        items = json.loads(out)
+        if isinstance(items, list) and len(items) >= 1000:
+            print(f"[release-train] WARNING: list_open_prs_for_diagnostics returned {len(items)} open PRs (reached --limit 1000); results may be truncated for {self.repo}", file=sys.stderr)
+        return items
 
     def tag_exists(self, tag: str) -> bool:
         return self._gh_exists(["gh", "api", f"repos/{self.repo}/git/ref/tags/{urllib.parse.quote(tag, safe='')}"])

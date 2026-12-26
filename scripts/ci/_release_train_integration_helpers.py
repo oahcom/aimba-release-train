@@ -8,6 +8,7 @@ import posixpath
 import re
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 import inspect
 
@@ -79,6 +80,8 @@ def post_rollover_audit_comment(
     gh: Any, pr_number: int, old_base: str, new_base: str,
     *, compare_status: str, comment_failures: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
+    if bool(getattr(gh, "dry_run", False)):
+        return
     comment_fn = getattr(gh, "comment_pr", None)
     if not callable(comment_fn):
         return
@@ -796,3 +799,28 @@ def is_clean_main_convergence_merge(
         return True
     except (OSError, subprocess.SubprocessError, UnicodeDecodeError, ValueError):
         return False
+
+
+def _should_run_rollover_retarget(
+    *, allow_rollover_retarget: bool, summary: Mapping[str, Any], active_release_branch: str,
+    fallback_branch: str, retarget_rollover_fn: Any, run_main_sync: bool,
+    sync_repo_dir: Optional[Path], main_sync_fn: Any, owner_gate_fn: Any,
+) -> bool:
+    if not allow_rollover_retarget or active_release_branch != fallback_branch:
+        return False
+    if summary["main_sync_blocked"] and summary.get("main_sync_wait_mode") != "waiting":
+        return False
+    return retarget_rollover_fn is not None or (
+        run_main_sync and sync_repo_dir is not None and (main_sync_fn is None or owner_gate_fn is None)
+    )
+
+
+def _is_rollover_retarget_blocking(rr_res: Any, *, has_custom_fn: bool) -> bool:
+    if not isinstance(rr_res, dict):
+        return False
+    status = rr_res.get("status")
+    if status in {"partial_failure", "refused_not_ancestor"}:
+        return True
+    return status == "error" and (
+        has_custom_fn or not any(m in str(rr_res.get("error") or "") for m in ("GH_TOKEN", "gh auth login", "not logged into"))
+    )

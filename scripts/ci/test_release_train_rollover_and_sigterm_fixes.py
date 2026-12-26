@@ -1099,5 +1099,44 @@ class Issue486RolloverRetargetIntegrationTests(unittest.TestCase):
                     )
 
 
+
+    def test_post_rollover_audit_comment_skips_list_and_comment_in_dry_run(self) -> None:
+        from scripts.ci._release_train_integration_helpers import post_rollover_audit_comment
+
+        class _DryRunGh:
+            dry_run = True
+            list_calls = 0
+            comment_calls = 0
+
+            def list_pr_comments(self, pr_number: int) -> list[dict]:
+                self.list_calls += 1
+                return []
+
+            def comment_pr(self, pr_number: int, body: str) -> None:
+                self.comment_calls += 1
+
+        gh = _DryRunGh()
+        post_rollover_audit_comment(gh, 498, "release/2026-12-25", "release/2026-12-26", compare_status="identical")
+        self.assertEqual(gh.list_calls, 0)
+        self.assertEqual(gh.comment_calls, 0)
+
+    def test_list_open_prs_for_diagnostics_warns_on_1000_limit_truncation(self) -> None:
+        from scripts.ci.release_train_github import GitHubCLI
+
+        gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture", dry_run=False)
+        full_payload = json.dumps([{"number": i, "baseRefName": "release/2026-12-26"} for i in range(1000)])
+        small_payload = json.dumps([{"number": 1, "baseRefName": "release/2026-12-26"}])
+
+        with mock.patch.object(gh, "_run_with_transient_retry", return_value=full_payload), mock.patch("sys.stderr", new=io.StringIO()) as err:
+            items = gh.list_open_prs_for_diagnostics()
+        self.assertEqual(len(items), 1000)
+        self.assertIn("WARNING: list_open_prs_for_diagnostics", err.getvalue())
+        self.assertIn("--limit 1000", err.getvalue())
+
+        with mock.patch.object(gh, "_run_with_transient_retry", return_value=small_payload), mock.patch("sys.stderr", new=io.StringIO()) as err2:
+            items2 = gh.list_open_prs_for_diagnostics()
+        self.assertEqual(len(items2), 1)
+        self.assertEqual(err2.getvalue(), "")
+
 if __name__ == "__main__":
     unittest.main()

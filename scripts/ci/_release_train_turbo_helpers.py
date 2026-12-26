@@ -714,31 +714,6 @@ def _retarget_rollover_prs_if_needed(
         return {"new_base": active_release_branch, "status": "error", "error": safe_err, "retargeted": [], "failed": []}
 
 
-def _should_run_rollover_retarget(
-    *, allow_rollover_retarget: bool, summary: Mapping[str, Any], active_release_branch: str,
-    fallback_branch: str, retarget_rollover_fn: Any, run_main_sync: bool,
-    sync_repo_dir: Optional[Path], main_sync_fn: Any, owner_gate_fn: Any,
-) -> bool:
-    if not allow_rollover_retarget or active_release_branch != fallback_branch:
-        return False
-    if summary["main_sync_blocked"] and summary.get("main_sync_wait_mode") != "waiting":
-        return False
-    return retarget_rollover_fn is not None or (
-        run_main_sync and sync_repo_dir is not None and (main_sync_fn is None or owner_gate_fn is None)
-    )
-
-
-def _is_rollover_retarget_blocking(rr_res: Any, *, has_custom_fn: bool) -> bool:
-    if not isinstance(rr_res, dict):
-        return False
-    status = rr_res.get("status")
-    if status in {"partial_failure", "refused_not_ancestor"}:
-        return True
-    return status == "error" and (
-        has_custom_fn or not any(m in str(rr_res.get("error") or "") for m in ("GH_TOKEN", "gh auth login", "not logged into"))
-    )
-
-
 def _ensure_repo_for_pre_cycle(
     repo: str, branch: str, summary: dict[str, Any], *,
     ensure_repo_fn: Optional[Callable[..., Path]], stop_requested_fn: Optional[Callable[[], bool]],
@@ -878,10 +853,10 @@ def run_pre_cycle_governance_hooks(
                 repo, active_release_branch, sync_repo_dir, dry_run=dry_run,
                 gh_cli_factory=gh_cli_factory,
             )
+    from scripts.ci._release_train_integration_helpers import _is_rollover_retarget_blocking, _should_run_rollover_retarget
     if _should_run_rollover_retarget(
-        allow_rollover_retarget=allow_rollover_retarget, summary=summary,
-        active_release_branch=active_release_branch, fallback_branch=fallback_branch,
-        retarget_rollover_fn=retarget_rollover_fn, run_main_sync=run_main_sync,
+        allow_rollover_retarget=allow_rollover_retarget, summary=summary, active_release_branch=active_release_branch,
+        fallback_branch=fallback_branch, retarget_rollover_fn=retarget_rollover_fn, run_main_sync=run_main_sync,
         sync_repo_dir=sync_repo_dir, main_sync_fn=main_sync_fn, owner_gate_fn=owner_gate_fn,
     ):
         rr_res = _retarget_rollover_prs_if_needed(
