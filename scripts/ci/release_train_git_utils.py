@@ -1,13 +1,7 @@
 """Shared low-level git helpers for aimba-release-train scripts."""
 from __future__ import annotations
 
-import contextlib
-import fcntl
-import os
-import subprocess
-import sys
-import threading
-import time
+import contextlib, fcntl, os, subprocess, sys, threading, time
 from pathlib import Path
 from typing import Any, Callable, Collection, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
@@ -15,25 +9,20 @@ sys.modules.setdefault("release_train_git_utils", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_git_utils", sys.modules[__name__])
 
 try:
-    from scripts.ci.release_train_signal_guard import (
-        RunCancelledError, get_active_signal_guard, run_cancellable_subprocess,
-    )
+    from scripts.ci.release_train_signal_guard import RunCancelledError, get_active_signal_guard, run_cancellable_subprocess
     from scripts.ci._release_train_git_probes import (
         DEFAULT_REPLAY_GIT_TIMEOUT_SECONDS, REPLAY_GIT_TIMEOUT_SECONDS_ENV,
-        _is_missing_ancestor_cherry_pick_conflict, _read_head_hex40, merge_tree_conflicts,
+        _is_ancestor_prefix_evolution_path, _is_missing_ancestor_cherry_pick_conflict,
+        _ls_tree_entry_z, _read_head_hex40, merge_tree_conflicts,
     )
     from scripts.ci._release_train_turbo_runtime import parse_bounded_float_env
     from scripts.ci.release_train_common import _LOWER_HEX40_RE as _HEX40_RE, is_hex40, is_positive_int
     from scripts.ci._release_train_combine_commit import (
-        _replay_step_with_combine as _combine_replay_step,
-        _run_replay_pass as _combine_run_replay_pass,
-        _should_cap_defer_item,
-        try_upfront_combine_with_commit_replay,
+        _replay_step_with_combine as _combine_replay_step, _run_replay_pass as _combine_run_replay_pass,
+        _should_cap_defer_item, try_upfront_combine_with_commit_replay,
     )
     from scripts.ci._release_train_issue_bundle import (
-        _build_combined_bundle_tree,
-        collect_squash_preserved_markers,
-        try_fold_same_issue_bundle_after_conflict,
+        _build_combined_bundle_tree, collect_squash_preserved_markers, try_fold_same_issue_bundle_after_conflict,
     )
     from scripts.ci._release_train_conflict_reconciliation import (
         _changed_files_for_commit, _credit_shas_for, _evidence_matches_item, _extract_superseded_commit_refs,
@@ -43,25 +32,20 @@ try:
         partition_convergence_conflicts, reconcile_post_replay_merge_back_conflict, select_conflict_reconciliation_strategy,
     )
 except ImportError:  # pragma: no cover
-    from release_train_signal_guard import (  # type: ignore[no-redef]
-        RunCancelledError, get_active_signal_guard, run_cancellable_subprocess,
-    )
+    from release_train_signal_guard import RunCancelledError, get_active_signal_guard, run_cancellable_subprocess  # type: ignore[no-redef]
     from _release_train_git_probes import (  # type: ignore[no-redef]
         DEFAULT_REPLAY_GIT_TIMEOUT_SECONDS, REPLAY_GIT_TIMEOUT_SECONDS_ENV,
-        _is_missing_ancestor_cherry_pick_conflict, _read_head_hex40, merge_tree_conflicts,
+        _is_ancestor_prefix_evolution_path, _is_missing_ancestor_cherry_pick_conflict,
+        _ls_tree_entry_z, _read_head_hex40, merge_tree_conflicts,
     )
     from _release_train_turbo_runtime import parse_bounded_float_env  # type: ignore[no-redef]
     from release_train_common import _LOWER_HEX40_RE as _HEX40_RE, is_hex40, is_positive_int  # type: ignore[no-redef]
     from _release_train_combine_commit import (  # type: ignore[no-redef]
-        _replay_step_with_combine as _combine_replay_step,
-        _run_replay_pass as _combine_run_replay_pass,
-        _should_cap_defer_item,
-        try_upfront_combine_with_commit_replay,
+        _replay_step_with_combine as _combine_replay_step, _run_replay_pass as _combine_run_replay_pass,
+        _should_cap_defer_item, try_upfront_combine_with_commit_replay,
     )
     from _release_train_issue_bundle import (  # type: ignore[no-redef]
-        _build_combined_bundle_tree,
-        collect_squash_preserved_markers,
-        try_fold_same_issue_bundle_after_conflict,
+        _build_combined_bundle_tree, collect_squash_preserved_markers, try_fold_same_issue_bundle_after_conflict,
     )
     from _release_train_conflict_reconciliation import (  # type: ignore[no-redef]
         _changed_files_for_commit, _credit_shas_for, _evidence_matches_item, _extract_superseded_commit_refs,
@@ -72,11 +56,7 @@ except ImportError:  # pragma: no cover
     )
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
-_SAFE_GIT_CONFIG_FLAGS: Tuple[str, ...] = (
-    "-c", "gc.auto=0",
-    "-c", "maintenance.auto=false",
-    "-c", "fetch.writeCommitGraph=false",
-)
+_SAFE_GIT_CONFIG_FLAGS: Tuple[str, ...] = ("-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "fetch.writeCommitGraph=false")
 _THREAD_HELD_REPO_LOCKS = threading.local()
 
 def _lock_key(repo_dir: Path) -> str:
@@ -96,11 +76,7 @@ def _require_hex40(value: str, label: str) -> str:
     return clean
 
 def _run_git(
-    repo_dir: str,
-    args: Sequence[str],
-    *,
-    timeout: Optional[float] = None,
-    allow_during_cleanup: bool = False,
+    repo_dir: str, args: Sequence[str], *, timeout: Optional[float] = None, allow_during_cleanup: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     argv = ["git", *_SAFE_GIT_CONFIG_FLAGS, *args]
     eff_timeout = parse_bounded_float_env(
@@ -110,20 +86,10 @@ def _run_git(
     )
     if subprocess.run is _ORIG_SUBPROCESS_RUN:
         return run_cancellable_subprocess(
-            argv,
-            cwd=repo_dir,
-            timeout=eff_timeout,
-            guard=get_active_signal_guard(),
-            allow_during_cleanup=allow_during_cleanup,
+            argv, cwd=repo_dir, timeout=eff_timeout,
+            guard=get_active_signal_guard(), allow_during_cleanup=allow_during_cleanup,
         )
-    return subprocess.run(
-        argv,
-        cwd=repo_dir,
-        text=True,
-        capture_output=True,
-        check=False,
-        timeout=eff_timeout,
-    )
+    return subprocess.run(argv, cwd=repo_dir, text=True, capture_output=True, check=False, timeout=eff_timeout)
 
 def _is_git_ancestor(repo_dir: str, anc: str, desc: str) -> Optional[bool]:
     proc = _run_git(repo_dir, ["merge-base", "--is-ancestor", anc, desc])
@@ -134,11 +100,7 @@ def _is_git_ancestor(repo_dir: str, anc: str, desc: str) -> Optional[bool]:
     return None
 
 def has_synced_main_trailer(
-    repo_dir: str,
-    release_ref: str,
-    main_sha: str,
-    *,
-    verify_commit_trusted_fn: Optional[Callable[[str], bool]] = None,
+    repo_dir: str, release_ref: str, main_sha: str, *, verify_commit_trusted_fn: Optional[Callable[[str], bool]] = None,
 ) -> bool:
     """Return True iff `release_ref` has a REST-verified trusted commit with exact `Synced-Main-SHA` trailer."""
     target = (main_sha or "").strip().lower()
@@ -190,10 +152,7 @@ def managed_repo_lock(repo_dir: Path, *, timeout_seconds: float = 60.0) -> Itera
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 def _collect_exclude_refs(
-    repo_dir: str,
-    exclude_refs: Sequence[str],
-    today_branch: str,
-    pr_number: int,
+    repo_dir: str, exclude_refs: Sequence[str], today_branch: str, pr_number: int,
 ) -> Tuple[List[str], Optional[str]]:
     cand_refs: List[str] = []
     for ref in exclude_refs:
@@ -214,12 +173,7 @@ def _collect_exclude_refs(
     return cand_refs, None
 
 def _select_closest_merge_base(
-    repo_dir: str,
-    pr_head: str,
-    clean_base: str,
-    chosen_mb: str,
-    cand_refs: Sequence[str],
-    pr_number: int,
+    repo_dir: str, pr_head: str, clean_base: str, chosen_mb: str, cand_refs: Sequence[str], pr_number: int,
 ) -> Tuple[str, List[str], Optional[str]]:
     valid_base_refs: List[str] = [clean_base]
     for ex_ref in cand_refs:
@@ -239,11 +193,7 @@ def _select_closest_merge_base(
     return chosen_mb, valid_base_refs, None
 
 def _validate_merge_commits(
-    repo_dir: str,
-    chosen_mb: str,
-    pr_head: str,
-    valid_base_refs: Sequence[str],
-    pr_number: int,
+    repo_dir: str, chosen_mb: str, pr_head: str, valid_base_refs: Sequence[str], pr_number: int,
 ) -> Tuple[List[str], Optional[str]]:
     merges = _run_git(repo_dir, ["rev-list", "--merges", f"{chosen_mb}..{pr_head}"])
     if merges.returncode != 0:
@@ -261,11 +211,7 @@ def _validate_merge_commits(
     return merge_shas, None
 
 def _build_pr_squash_commit(
-    repo_dir: str,
-    chosen_mb: str,
-    pr_head: str,
-    pr_number: int,
-    subject: str,
+    repo_dir: str, chosen_mb: str, pr_head: str, pr_number: int, subject: str,
 ) -> Tuple[List[str], Optional[str]]:
     mb_tree = _run_git(repo_dir, ["rev-parse", f"{chosen_mb}^{{tree}}"])
     pr_tree = _run_git(repo_dir, ["rev-parse", f"{pr_head}^{{tree}}"])
@@ -286,11 +232,8 @@ def _build_pr_squash_commit(
     ct = _run_git(
         repo_dir,
         [
-            "-c", "user.name=aimba-release-train",
-            "-c", "user.email=release-train@aimba.local",
-            "commit-tree", pr_tree.stdout.strip(),
-            "-p", chosen_mb,
-            "-m", msg,
+            "-c", "user.name=aimba-release-train", "-c", "user.email=release-train@aimba.local",
+            "commit-tree", pr_tree.stdout.strip(), "-p", chosen_mb, "-m", msg,
         ],
     )
     if ct.returncode != 0:
@@ -298,14 +241,8 @@ def _build_pr_squash_commit(
     return [_require_hex40(ct.stdout, f"PR #{pr_number} squash commit")], None
 
 def resolve_open_pr_replay_commits(
-    repo_dir: str,
-    pr_ref: str,
-    base_sha: str,
-    *,
-    pr_number: int,
-    subject: str = "",
-    exclude_refs: Sequence[str] = (),
-    today_branch: str = "",
+    repo_dir: str, pr_ref: str, base_sha: str, *, pr_number: int,
+    subject: str = "", exclude_refs: Sequence[str] = (), today_branch: str = "",
 ) -> Tuple[List[str], Optional[str]]:
     """Resolve an open PR's own changes into linear replayable commit SHA(s).
 
@@ -354,9 +291,7 @@ def resolve_open_pr_replay_commits(
     return _build_pr_squash_commit(repo_dir, chosen_mb, pr_head, pr_number, subject)
 
 def cherry_pick_replay_commits(
-    repo_dir: str,
-    commit_shas: Sequence[str],
-    *,
+    repo_dir: str, commit_shas: Sequence[str], *,
     git_id: Sequence[str] = ("-c", "user.name=aimba-release-train", "-c", "user.email=release-train@aimba.local"),
 ) -> bool:
     """Cherry-pick linear commit_shas onto current HEAD; skip empty redundant picks, abort on conflict."""
@@ -375,13 +310,9 @@ def cherry_pick_replay_commits(
     return True
 
 def _select_conflict_reconciliation_strategy(
-    sha: str,
-    unmerged_files: set[str],
-    later_items: Sequence[Mapping[str, Any]],
-    convergence_ref: Optional[str],
-    run_git: Callable[[Sequence[str]], Any],
-    supersedes_credit_out: Optional[Dict[str, Any]] = None,
-    *,
+    sha: str, unmerged_files: set[str], later_items: Sequence[Mapping[str, Any]],
+    convergence_ref: Optional[str], run_git: Callable[[Sequence[str]], Any],
+    supersedes_credit_out: Optional[Dict[str, Any]] = None, *,
     external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
     pulled_superseder_out: Optional[List[Mapping[str, Any]]] = None,
     current_item: Optional[Mapping[str, Any]] = None,
@@ -399,13 +330,8 @@ def _select_conflict_reconciliation_strategy(
 _apply_conflict_reconciliation = apply_conflict_reconciliation
 
 def _try_reconcile_cherry_pick_conflict(
-    sha: str,
-    unmerged_files: set[str],
-    later_items: Sequence[Mapping[str, Any]],
-    convergence_ref: Optional[str],
-    run_git: Callable[[Sequence[str]], Any],
-    *,
-    missing_ancestor: bool,
+    sha: str, unmerged_files: set[str], later_items: Sequence[Mapping[str, Any]],
+    convergence_ref: Optional[str], run_git: Callable[[Sequence[str]], Any], *, missing_ancestor: bool,
     supersedes_credit_out: Optional[Dict[str, Any]] = None,
     external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
     pulled_superseder_out: Optional[List[Mapping[str, Any]]] = None,
@@ -422,12 +348,7 @@ def _try_reconcile_cherry_pick_conflict(
     pulled_local: List[Mapping[str, Any]] = []
     try:
         strategy = _select_conflict_reconciliation_strategy(
-            sha,
-            unmerged_files,
-            later_items,
-            convergence_ref,
-            run_git,
-            credit,
+            sha, unmerged_files, later_items, convergence_ref, run_git, credit,
             external_later_items_fn=external_later_items_fn,
             pulled_superseder_out=pulled_local, current_item=current_item,
         )
@@ -439,13 +360,7 @@ def _try_reconcile_cherry_pick_conflict(
     _raw_sup = credit.get(sha)
     _sup_set = set(_raw_sup) if isinstance(_raw_sup, (set, list, tuple, frozenset)) else ({_raw_sup} if _raw_sup else set())
     supersedes_sha = sorted(str(s) for s in _sup_set if s)[0] if _sup_set else ""
-    reconciled_status = _apply_conflict_reconciliation(
-        sha,
-        unmerged_files,
-        strategy,
-        run_git,
-        supersedes_sha=supersedes_sha,
-    )
+    reconciled_status = _apply_conflict_reconciliation(sha, unmerged_files, strategy, run_git, supersedes_sha=supersedes_sha)
     if reconciled_status is not None:
         if _sup_set and supersedes_credit_out is not None:
             _dst = supersedes_credit_out.setdefault(sha, set())
@@ -455,11 +370,8 @@ def _try_reconcile_cherry_pick_conflict(
     return reconciled_status
 
 def _replay_one_commit(
-    item: Mapping[str, Any],
-    run_git: Callable[[Sequence[str]], Any],
-    *,
-    later_items: Sequence[Mapping[str, Any]] = (),
-    convergence_ref: Optional[str] = None,
+    item: Mapping[str, Any], run_git: Callable[[Sequence[str]], Any], *,
+    later_items: Sequence[Mapping[str, Any]] = (), convergence_ref: Optional[str] = None,
     replayed_ancestors: Optional[set[str]] = None,
     supersedes_credit: Optional[Dict[str, Any]] = None,
     external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
@@ -517,36 +429,19 @@ def _replay_one_commit(
             missing_ancestor = False
     if unmerged_ok and unmerged_files:
         reconciled_status = _try_reconcile_cherry_pick_conflict(
-            sha,
-            unmerged_files,
-            later_items,
-            convergence_ref,
-            run_git,
-            missing_ancestor=missing_ancestor,
-            supersedes_credit_out=supersedes_credit,
-            external_later_items_fn=external_later_items_fn,
-            pulled_superseder_out=pulled_superseder_out, current_item=item,
+            sha, unmerged_files, later_items, convergence_ref, run_git,
+            missing_ancestor=missing_ancestor, supersedes_credit_out=supersedes_credit,
+            external_later_items_fn=external_later_items_fn, pulled_superseder_out=pulled_superseder_out, current_item=item,
         )
         if reconciled_status is not None:
             return reconciled_status, None
     abort_proc = run_git(["cherry-pick", "--abort"])
     if getattr(abort_proc, "returncode", 1) != 0:
         detail = str(getattr(abort_proc, "stderr", "") or getattr(abort_proc, "stdout", "") or "").strip()
-        raise RuntimeError(
-            f"Fail-Closed: git cherry-pick --abort failed for PR #{number} ({sha[:12]}): {detail}"
-        )
+        raise RuntimeError(f"Fail-Closed: git cherry-pick --abort failed for PR #{number} ({sha[:12]}): {detail}")
     if missing_ancestor:
-        return "failed", {
-            "number": number,
-            "commit": sha,
-            "reason": "cherry_pick_blocked_by_missing_ancestor",
-            "transient": True,
-        }
-    err: Dict[str, Any] = {
-        "number": number,
-        "commit": sha,
-        "reason": "cherry_pick_conflict_after_main_hotfix",
-    }
+        return "failed", {"number": number, "commit": sha, "reason": "cherry_pick_blocked_by_missing_ancestor", "transient": True}
+    err: Dict[str, Any] = {"number": number, "commit": sha, "reason": "cherry_pick_conflict_after_main_hotfix"}
     if number is None:
         err["transient"] = True
         attested_by_pr = item.get("attested_by_pr")
@@ -555,13 +450,9 @@ def _replay_one_commit(
     return "failed", err
 
 def _replay_commit_into(
-    item: Mapping[str, Any],
-    run_git: Callable[[Sequence[str]], Any],
-    target_list: List[Dict[str, Any]],
-    ejected: List[Dict[str, Any]],
-    *,
-    later_items: Sequence[Mapping[str, Any]] = (),
-    convergence_ref: Optional[str] = None,
+    item: Mapping[str, Any], run_git: Callable[[Sequence[str]], Any],
+    target_list: List[Dict[str, Any]], ejected: List[Dict[str, Any]], *,
+    later_items: Sequence[Mapping[str, Any]] = (), convergence_ref: Optional[str] = None,
     replayed_ancestors: Optional[set[str]] = None,
     supersedes_credit: Optional[Dict[str, Any]] = None,
     landed_shas: Optional[set[str]] = None,
@@ -611,8 +502,7 @@ def _replay_commit_into(
     return status
 
 def _init_convergence_baseline(
-    convergence_ref: Optional[str],
-    run_git: Callable[[Sequence[str]], Any],
+    convergence_ref: Optional[str], run_git: Callable[[Sequence[str]], Any],
 ) -> Tuple[bool, bool, set[str], str]:
     if not convergence_ref:
         return False, False, set(), ""
@@ -633,31 +523,100 @@ def _init_convergence_baseline(
         raise RuntimeError("Fail-Closed: convergence baseline git rev-parse HEAD failed")
     return True, base_had_conflict, base_conflict_set, base_head
 
+def _extract_item_source_shas(item: Mapping[str, Any]) -> Tuple[List[str], List[str]]:
+    csha = _item_commit_sha(item).lower()
+    raw: List[Any] = [csha, item.get("combined_bundle_anchor_sha")]
+    raw_m = item.get("combine_member_shas")
+    if isinstance(raw_m, Sequence) and not isinstance(raw_m, (str, bytes)):
+        raw.extend(raw_m)
+    cobj = item.get("commit")
+    if isinstance(cobj, Mapping):
+        raw.extend(_HEX40_RE.findall(str(cobj.get("message") or "").lower()))
+    cands = [s for v in raw if is_hex40(s := str(v or "").strip().lower())]
+    msg_refs: List[str] = []
+    if raw_m or item.get("combined_bundle_replay") or item.get("combine_with_commit_replay"):
+        msg_refs = [s for v in (item.get("replayed_sha"), csha) if is_hex40(s := str(v or "").strip().lower())]
+    return cands, msg_refs
+
+
+def _collect_replayed_release_ancestors(
+    replayed: Sequence[Mapping[str, Any]], convergence_ref: str, run_git: Callable[[Sequence[str]], Any],
+) -> List[str]:
+    cands: List[str] = []
+    msg_shas: List[str] = []
+    for item in replayed:
+        if not isinstance(item, Mapping):
+            continue
+        ic, im = _extract_item_source_shas(item)
+        cands.extend(ic); msg_shas.extend(im)
+    cands, msg_shas = list(dict.fromkeys(cands)), list(dict.fromkeys(msg_shas))
+    seen = set(cands)
+    ancestors: List[str] = []
+    checked: Dict[str, bool] = {}
+    for sha in cands:
+        checked[sha] = getattr(run_git(["merge-base", "--is-ancestor", sha, convergence_ref]), "returncode", 1) == 0
+        if checked[sha]:
+            ancestors.append(sha)
+        elif sha not in msg_shas:
+            msg_shas.append(sha)
+    for msha in msg_shas:
+        mp = run_git(["show", "-s", "--format=%B", msha])
+        if getattr(mp, "returncode", 1) == 0:
+            for tok in _HEX40_RE.findall(str(getattr(mp, "stdout", "") or "").lower()):
+                if tok not in seen:
+                    seen.add(tok)
+                    if getattr(run_git(["merge-base", "--is-ancestor", tok, convergence_ref]), "returncode", 1) == 0:
+                        ancestors.append(tok)
+    return ancestors
+
+
+def _filter_release_ancestor_prefix_conflicts(
+    conflict_files: Sequence[str], convergence_ref: str,
+    replayed: Sequence[Mapping[str, Any]], run_git: Callable[[Sequence[str]], Any],
+) -> List[str]:
+    """Fail-Closed filter: exempt only strict release-ancestor prefix evolution conflicts."""
+    if not conflict_files:
+        return []
+    ancestors = _collect_replayed_release_ancestors(replayed, convergence_ref, run_git)
+    if not ancestors:
+        return list(conflict_files)
+    mb_proc = run_git(["merge-base", convergence_ref, "HEAD"])
+    mb_sha = str(getattr(mb_proc, "stdout", "") or "").strip().lower()
+    if getattr(mb_proc, "returncode", 1) != 0 or not is_hex40(mb_sha):
+        return list(conflict_files)
+    parent_cache: Dict[str, Optional[str]] = {}
+    return [
+        f for f in conflict_files
+        if not _is_ancestor_prefix_evolution_path(
+            f, release_ref=convergence_ref, candidate_ref="HEAD",
+            merge_base_sha=mb_sha, ancestors=ancestors, run_git=run_git, parent_cache=parent_cache,
+            require_absent_in_merge_base=True,
+        )
+    ]
+
+
+def _has_unexempt_incremental_conflict(
+    has_conflict: bool, conflict_files: Sequence[str], base_had_conflict: bool,
+    base_conflict_set: set[str], convergence_ref: str,
+    replayed: Sequence[Mapping[str, Any]], run_git: Callable[[Sequence[str]], Any],
+) -> Tuple[bool, List[str]]:
+    raw_new = [f for f in conflict_files if f not in base_conflict_set]
+    filtered = _filter_release_ancestor_prefix_conflicts(raw_new, convergence_ref, replayed, run_git) if raw_new else []
+    return bool(has_conflict) and (bool(filtered) if raw_new else not base_had_conflict), filtered
+
+
 def _isolate_convergence_conflicts(
-    convergence_ref: str,
-    base_head: str,
-    base_had_conflict: bool,
-    base_conflict_set: set[str],
-    replayed: List[Dict[str, Any]],
-    ejected: List[Dict[str, Any]],
-    run_git: Callable[[Sequence[str]], Any],
-    *,
-    verified: Sequence[Mapping[str, Any]] = (),
-    supersedes_credit: Optional[Dict[str, Any]] = None,
-    landed_shas: Optional[set[str]] = None,
-    max_replayed: int = 0,
+    convergence_ref: str, base_head: str, base_had_conflict: bool, base_conflict_set: set[str],
+    replayed: List[Dict[str, Any]], ejected: List[Dict[str, Any]], run_git: Callable[[Sequence[str]], Any], *,
+    verified: Sequence[Mapping[str, Any]] = (), supersedes_credit: Optional[Dict[str, Any]] = None,
+    landed_shas: Optional[set[str]] = None, max_replayed: int = 0,
 ) -> Optional[List[Dict[str, Any]]]:
     batch_conflict, conflict_files = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
     if batch_conflict is None:
         return None
-    # File-level set-difference boundary: `git merge-tree --write-tree --name-only`
-    # reports conflicting file paths rather than hunk-level conflict regions, so
-    # subtracting `base_conflict_set` isolates newly conflicting files while
-    # additional hunks on an already-conflicting baseline file remain part of the
-    # pre-existing baseline conflict (handled by today_branch convergence).
-    new_conflict_files = [f for f in conflict_files if f not in base_conflict_set]
-    has_incremental_conflict = bool(batch_conflict) and (
-        bool(new_conflict_files) if base_had_conflict else True
+    has_incremental_conflict, new_conflict_files = _has_unexempt_incremental_conflict(
+        bool(batch_conflict), conflict_files, base_had_conflict, base_conflict_set,
+        convergence_ref, replayed, run_git,
     )
     if not has_incremental_conflict:
         return replayed
@@ -701,8 +660,11 @@ def _isolate_convergence_conflicts(
                 run_git(["reset", "--hard", base_head])
                 clear_replay_transient_state(landed_shas, supersedes_credit)
                 return None
-            still_new = [f for f in still_files if f not in base_conflict_set]
-            if still_conflict and (bool(still_new) if base_had_conflict else True):
+            still_has_inc, _still_new = _has_unexempt_incremental_conflict(
+                bool(still_conflict), still_files, base_had_conflict, base_conflict_set,
+                convergence_ref, surviving, run_git,
+            )
+            if still_has_inc:
                 reset_proc = run_git(["reset", "--hard", base_head])
                 if getattr(reset_proc, "returncode", 1) != 0:
                     return None
@@ -717,12 +679,7 @@ def _isolate_convergence_conflicts(
         raise
     ejected[:] = ejected_entries
     for item in conflicting_items:
-        ejection = {
-            "number": item.get("pr_number"),
-            "commit": _item_commit_sha(item),
-            "reason": f"merge_back_conflict_with_release_branch{detail}",
-            "transient": True,
-        }
+        ejection = {"number": item.get("pr_number"), "commit": _item_commit_sha(item), "reason": f"merge_back_conflict_with_release_branch{detail}", "transient": True}
         attested_by_pr = item.get("attested_by_pr")
         if is_positive_int(attested_by_pr):
             ejection["attested_by_pr"] = attested_by_pr
@@ -882,10 +839,7 @@ def _run_git_cleanup(repo_dir: str, args: Sequence[str]) -> subprocess.Completed
         return _run_git(repo_dir, args)
 
 def _rollback_staging_on_error(
-    repo_dir: str,
-    staging_branch: str,
-    branch_ref: str,
-    clean_base: str,
+    repo_dir: str, staging_branch: str, branch_ref: str, clean_base: str,
 ) -> None:
     """Reset temporary staging branch back to clean_base if it exists during exception unwinding."""
     try:
@@ -893,14 +847,10 @@ def _rollback_staging_on_error(
         if branch_state.returncode == 0:
             co = _run_git_cleanup(repo_dir, ["checkout", "-B", staging_branch, clean_base])
             if co.returncode != 0:
-                raise RuntimeError(
-                    f"Fail-Closed: cannot checkout {staging_branch} at {clean_base[:12]}: {co.stderr.strip()}"
-                )
+                raise RuntimeError(f"Fail-Closed: cannot checkout {staging_branch} at {clean_base[:12]}: {co.stderr.strip()}")
             rst = _run_git_cleanup(repo_dir, ["reset", "--hard", clean_base])
             if rst.returncode != 0:
-                raise RuntimeError(
-                    f"Fail-Closed: cannot reset {staging_branch} to {clean_base[:12]}: {rst.stderr.strip()}"
-                )
+                raise RuntimeError(f"Fail-Closed: cannot reset {staging_branch} to {clean_base[:12]}: {rst.stderr.strip()}")
         elif branch_state.returncode != 1:
             raise RuntimeError(f"Fail-Closed: cannot inspect temporary staging branch {staging_branch}")
     except RunCancelledError as exc:
@@ -910,11 +860,7 @@ def _rollback_staging_on_error(
         )
 
 def _restore_checkout_and_delete_staging(
-    repo_dir: str,
-    staging_branch: str,
-    branch_ref: str,
-    original_ref: str,
-    original_sha: str,
+    repo_dir: str, staging_branch: str, branch_ref: str, original_ref: str, original_sha: str,
 ) -> None:
     """Restore original git checkout and delete the temporary staging branch."""
     try:
@@ -923,20 +869,14 @@ def _restore_checkout_and_delete_staging(
             ["checkout", "-f", original_ref] if original_ref else ["checkout", "-f", "--detach", original_sha],
         )
         if restore.returncode != 0:
-            raise RuntimeError(
-                f"Fail-Closed: cannot restore checkout after staging: {restore.stderr.strip()}"
-            )
+            raise RuntimeError(f"Fail-Closed: cannot restore checkout after staging: {restore.stderr.strip()}")
         branch_state = _run_git_cleanup(repo_dir, ["show-ref", "--verify", "--quiet", branch_ref])
         if branch_state.returncode == 0:
             deleted = _run_git_cleanup(repo_dir, ["branch", "-D", staging_branch])
             if deleted.returncode != 0:
-                raise RuntimeError(
-                    f"Fail-Closed: cannot clean temporary staging branch {staging_branch}: {deleted.stderr.strip()}"
-                )
+                raise RuntimeError(f"Fail-Closed: cannot clean temporary staging branch {staging_branch}: {deleted.stderr.strip()}")
         elif branch_state.returncode != 1:
-            raise RuntimeError(
-                f"Fail-Closed: cannot inspect temporary staging branch {staging_branch}: {branch_state.stderr.strip()}"
-            )
+            raise RuntimeError(f"Fail-Closed: cannot inspect temporary staging branch {staging_branch}: {branch_state.stderr.strip()}")
     except RunCancelledError as exc:
         print(
             f"WARNING: staging teardown interrupted by exhausted cleanup budget for {staging_branch}: {exc}",
