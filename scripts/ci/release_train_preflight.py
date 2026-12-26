@@ -2,7 +2,7 @@
 """Preflight checks, /tmp threshold, hygiene cleanup, and CI contract guard."""
 from __future__ import annotations
 
-import argparse, contextlib, fcntl, importlib, json, math, os, re, shutil, sys, tempfile, time
+import argparse, contextlib, fcntl, importlib, json, math, os, re, shutil, sqlite3, sys, tempfile, time
 import urllib.parse as _up, urllib.request as _ur
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -56,6 +56,9 @@ def load_evidence_cli_config(env: Mapping[str, str] | None = None) -> dict[str, 
         use_sudo = parse_int(EVIDENCE_CLI_USE_SUDO_ENV, 1, min_value=0, max_value=1, env=em)
         enable_target = parse_int(EVIDENCE_CLI_ENABLE_TARGET_PREFLIGHT_ENV, 1, min_value=0, max_value=1, env=em)
         max_bytes = parse_int(EVIDENCE_CLI_MAX_COMMENT_BYTES_ENV, 65536, min_value=4096, max_value=262144, env=em)
+        relax_raw = em.get("AIMBA_VERDICT_RELAX_HYPHEN_TECH_TERMS")
+        if relax_raw is not None and relax_raw.strip() not in ("", "0", "1"):
+            raise ValueError(f"AIMBA_VERDICT_RELAX_HYPHEN_TECH_TERMS must be '0' or '1', got {relax_raw!r}")
     except ValueError as exc:
         raise EvidenceCliError(f"invalid evidence CLI env config: {exc}") from exc
     receipt_cmd = (em.get(EVIDENCE_CLI_RECEIPT_CMD_ENV) or DEFAULT_EVIDENCE_CLI_RECEIPT_CMD).strip()
@@ -269,9 +272,38 @@ def build_validated_submit_slots(
     return tuple(out)
 
 
-def ensure_sqlite_db_readable(db_path: Path) -> None:
+def check_gemini_receipt_head_sha_protocol(
+    slots: Sequence[tuple[str, str, str, str, str]], *, head_sha: str, integration_sha: str | None,
+    apply: bool, skip_record: bool, is_gemini_fn: Callable[[str], bool],
+) -> None:
+    if not integration_sha or not (apply or skip_record):
+        return
+    for role, sid, prov, prm, _ in slots:
+        if is_gemini_fn(prov) and head_sha not in prm.lower():
+            raise EvidenceCliError(
+                f"{role} {sid} prompt binds integration_commit_sha {integration_sha[:12]} without head_sha {head_sha[:12]}; "
+                "svc-gemini-receipts requires head_sha in Gemini review prompts when --apply or --skip-record-receipt is used"
+            )
+
+
+def ensure_sqlite_db_readable(db_path: Path, *, worker_session: str | None = None) -> None:
     if not (os.path.isfile(db_path) and os.access(db_path, os.R_OK)):
         raise EvidenceCliError(f"session provenance DB is not readable at {db_path} (required for ChatGPT slot/worker verification)")
+    if worker_session:
+        con: sqlite3.Connection | None = None
+        try:
+            con = sqlite3.connect(f"file:{_up.quote(str(Path(db_path).resolve()))}?mode=ro", uri=True, timeout=5.0)
+            row = con.execute(
+                "SELECT 1 FROM chatgpt_jobs WHERE conversation_id = ? AND operation = 'session.send' AND status = 'succeeded' LIMIT 1",
+                (worker_session.strip(),),
+            ).fetchone()
+        except sqlite3.Error as exc:
+            raise EvidenceCliError(f"session provenance DB read error at {db_path}: {exc}") from exc
+        finally:
+            if con is not None:
+                con.close()
+        if not row:
+            raise EvidenceCliError(f"worker_session {worker_session.strip()} has no succeeded execution record in so-mcp")
 
 
 def build_submit_payload(
@@ -288,15 +320,12 @@ def build_submit_payload(
         "verified_pr_body_sha256": sha256_fn(pr_body),
         "reviewer_1_prompt_sha256": sha256_fn(p1_text), "reviewer_1_reply_sha256": sha256_fn(r1_text),
         "reviewer_2_prompt_sha256": sha256_fn(p2_text), "reviewer_2_reply_sha256": sha256_fn(r2_text),
+        "reviewer_1_reply": r1_text, "reviewer_2_reply": r2_text,
     }
     if p1 != p2:
         payload["reviewer_1_provider"], payload["reviewer_2_provider"] = p1, p2
     elif is_gemini_fn(norm_p):
         payload["review_provider"] = norm_p
-    if g1:
-        payload["reviewer_1_reply"] = r1_text
-    if g2:
-        payload["reviewer_2_reply"] = r2_text
     if all_comb:
         payload["combine_with_commits"] = list(all_comb)
     if integration_commit_sha:
@@ -425,6 +454,8 @@ def validate_pr_body_and_commit_trailers(
     if len(pr_comb) > comb_mod.MAX_COMBINE_UNIT_COMMITS - 1:
         errors.append(f"Aimba-Combine-With-Commit count {len(pr_comb)} exceeds limit {comb_mod.MAX_COMBINE_UNIT_COMMITS - 1}")
     pr_att = common_mod.parse_attests_commit_refs(pr_body)
+    if not pr_att and re.search(r"aimba-attests-commit\s*:", pr_body, re.I):
+        errors.append("PR body contains malformed Aimba-Attests-Commit marker (strict 40-char SHAs required)")
     # Align with owner_gate pre-merge squash %B = f"{pr_title}\n\n{pr_body}".
     if pr_title:
         _check_trailer_subject("PR title", pr_title, comb_mod, common_mod, errors)

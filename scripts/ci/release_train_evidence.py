@@ -503,8 +503,7 @@ def run_evidence_prompt_check(
         if norm_p is None:
             errors.append(p_err)
         else:
-            allow_uuid = not (is_gemini_review_provider(p1) or is_gemini_review_provider(p2))
-            ok_w, w_err = validate_canonical_worker_session(worker_session, allow_chatgpt_uuid=allow_uuid)
+            ok_w, w_err = validate_canonical_worker_session(worker_session, allow_chatgpt_uuid=True)
             if not ok_w: errors.append(w_err)
             if reviewer_1 is not None and reviewer_2 is not None:
                 ok_ids, id_err, _ = validate_session_ids(worker_session, reviewer_1, reviewer_2, review_provider=norm_p, reviewer_1_provider=p1, reviewer_2_provider=p2)
@@ -535,7 +534,7 @@ def _validate_submit_identities(
     if norm_p is None or p1 is None or p2 is None:
         raise pf.EvidenceCliError(f"invalid review_provider: {p_err}")
     g1, g2 = is_gemini_review_provider(p1), is_gemini_review_provider(p2)
-    ok_w, w_err = validate_canonical_worker_session(worker_session, allow_chatgpt_uuid=not (g1 or g2))
+    ok_w, w_err = validate_canonical_worker_session(worker_session, allow_chatgpt_uuid=True)
     if not ok_w: raise pf.EvidenceCliError(w_err)
     ok_ids, id_err, worker_is_uuid = validate_session_ids(worker_session, reviewer_1, reviewer_2, review_provider=norm_p, reviewer_1_provider=p1, reviewer_2_provider=p2)
     if not ok_ids: raise pf.EvidenceCliError(id_err)
@@ -576,20 +575,24 @@ def run_evidence_submit(
     all_comb = pf.merge_and_validate_combine_commits(pr_comb, combine_with_commits)
     slots = pf.build_validated_submit_slots(reviewer_1, p1, reviewer_1_prompt, reviewer_1_reply, reviewer_2, p2, reviewer_2_prompt, reviewer_2_reply)
     _validate_submit_slots(pf, slots=slots, clean_sha=clean_sha, clean_int=clean_int, pr_number=pr_number, clean_repo=clean_repo, all_comb=all_comb, body_errs=body_errs)
-    needs_sqlite = (not (g1 and g2)) or worker_is_uuid
-    if needs_sqlite: pf.ensure_sqlite_db_readable(db_path)
-    receipt_state = pf.handle_gemini_receipts(slots=slots, repo=clean_repo, pr_number=pr_number, head_sha=clean_sha, apply=apply, skip_record=skip_record_receipt, cfg=cfg, is_gemini_fn=is_gemini_review_provider, sha256_fn=sha256_text)
+    pf.check_gemini_receipt_head_sha_protocol(slots, head_sha=clean_sha, integration_sha=clean_int, apply=apply, skip_record=skip_record_receipt, is_gemini_fn=is_gemini_review_provider)
     payload = pf.build_submit_payload(
         schema_version=LATEST_EVIDENCE_SCHEMA_VERSION, head_sha=clean_sha, worker_session=worker_session, reviewer_1=reviewer_1, reviewer_2=reviewer_2,
         acc1=acc1, acc2=acc2, pr_body=pr_body, p1_text=slots[0][3], r1_text=slots[0][4], p2_text=slots[1][3], r2_text=slots[1][4],
         norm_p=norm_p, p1=p1, p2=p2, g1=g1, g2=g2, all_comb=all_comb, integration_commit_sha=clean_int, is_gemini_fn=is_gemini_review_provider, sha256_fn=sha256_text,
     )
     comment_body = pf.render_submit_comment(payload, clean_repo, pr_number, int(cfg["max_comment_bytes"]), render_review_evidence_marker)
-    sv = make_sqlite_session_verifier(db_path, repo=clean_repo) if (needs_sqlite and (apply or skip_record_receipt or not (g1 or g2))) else None
-    ok_ev, ev_err = verify_review_evidence([comment_body], clean_sha, session_verifier=sv, pr_number=pr_number, repo=clean_repo, integration_commit_sha=clean_int, min_schema_version=LATEST_EVIDENCE_SCHEMA_VERSION)
+    ok_ev, ev_err = verify_review_evidence([comment_body], clean_sha, session_verifier=None, pr_number=pr_number, repo=clean_repo, integration_commit_sha=clean_int, min_schema_version=LATEST_EVIDENCE_SCHEMA_VERSION)
     if not ok_ev: raise pf.EvidenceCliError(f"local verify_review_evidence failed: {ev_err}")
     if cfg["enable_target_preflight"]:
         ok_tb, tb_err = pf.run_target_boarding_preflight_check(repo_dir, payload, timeout=float(cfg["subprocess_timeout_s"]))
         if not ok_tb: raise pf.EvidenceCliError(tb_err)
+    needs_sqlite = (not (g1 and g2)) or worker_is_uuid
+    if needs_sqlite: pf.ensure_sqlite_db_readable(db_path, worker_session=worker_session if worker_is_uuid else None)
+    receipt_state = pf.handle_gemini_receipts(slots=slots, repo=clean_repo, pr_number=pr_number, head_sha=clean_sha, apply=apply, skip_record=skip_record_receipt, cfg=cfg, is_gemini_fn=is_gemini_review_provider, sha256_fn=sha256_text)
+    sv = make_sqlite_session_verifier(db_path, repo=clean_repo) if (needs_sqlite and (apply or skip_record_receipt or not (g1 or g2))) else None
+    if sv is not None:
+        ok_sv, sv_err = verify_review_evidence([comment_body], clean_sha, session_verifier=sv, pr_number=pr_number, repo=clean_repo, integration_commit_sha=clean_int, min_schema_version=LATEST_EVIDENCE_SCHEMA_VERSION)
+        if not ok_sv: raise pf.EvidenceCliError(f"local verify_review_evidence failed: {sv_err}")
     comment_url, skipped_idem, label_added = pf.publish_submit_to_github(repo=clean_repo, pr_number=pr_number, head_sha=clean_sha, payload=payload, comment_body=comment_body, pr_snap=pr_snap, force_repost=force_repost, add_ready_label=add_ready_label, cfg=cfg, find_existing_fn=_find_existing_valid_evidence_url) if apply else ("", False, False)
     return {"ok": True, "dry_run": not apply, "published": apply, "comment_skipped_idempotent": skipped_idem, "label_added": label_added, "receipt_state": receipt_state, "repo": clean_repo, "pr_number": pr_number, "head_sha": clean_sha, "comment_url": comment_url, "payload": payload, "comment_body": comment_body}

@@ -171,7 +171,7 @@ class PublishReviewEvidenceCliRealTests(unittest.TestCase):
 
             # 7. Worker session matrix
             for bad_worker in (
-                "11111111-2222-3333-4444-555555555555",  # bare UUID for non-ChatGPT worker
+                "00000000-0000-0000-0000-000000000000",  # nil UUID rejected even for ChatGPT worker
                 "flash-worker-1",
                 "gemini:colon-1",
                 "independent-coldstart-1",
@@ -184,7 +184,7 @@ class PublishReviewEvidenceCliRealTests(unittest.TestCase):
                 ])
                 self.assertNotEqual(r_bad.returncode, 0, f"Expected reject for worker {bad_worker!r}")
 
-            for good_worker in ("gemini-flash-abc123", "opencode-run-abc123"):
+            for good_worker in ("11111111-2222-3333-4444-555555555555", "gemini-flash-abc123", "opencode-run-abc123"):
                 r_good = self._run_cli([
                     "prompt-check", "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4858",
                     "--repo-dir", str(repo_ok), "--pr-body-file", str(pr_body), "--prompt-file", str(prompt),
