@@ -523,6 +523,10 @@ def _init_convergence_baseline(
         raise RuntimeError("Fail-Closed: convergence baseline git rev-parse HEAD failed")
     return True, base_had_conflict, base_conflict_set, base_head
 
+def _is_combine_replayed_item(item: Mapping[str, Any]) -> bool:
+    return bool(item.get("combine_with_commit_replay"))
+
+
 def _extract_item_source_shas(item: Mapping[str, Any]) -> Tuple[List[str], List[str]]:
     csha = _item_commit_sha(item).lower()
     raw: List[Any] = [csha, item.get("combined_bundle_anchor_sha")]
@@ -534,51 +538,65 @@ def _extract_item_source_shas(item: Mapping[str, Any]) -> Tuple[List[str], List[
         raw.extend(_HEX40_RE.findall(str(cobj.get("message") or "").lower()))
     cands = [s for v in raw if is_hex40(s := str(v or "").strip().lower())]
     msg_refs: List[str] = []
-    if raw_m or item.get("combined_bundle_replay") or item.get("combine_with_commit_replay"):
+    if _is_combine_replayed_item(item):
         msg_refs = [s for v in (item.get("replayed_sha"), csha) if is_hex40(s := str(v or "").strip().lower())]
     return cands, msg_refs
 
 
-def _collect_replayed_release_ancestors(
-    replayed: Sequence[Mapping[str, Any]], convergence_ref: str, run_git: Callable[[Sequence[str]], Any],
+def _collect_ancestors_from_items(
+    items: Sequence[Mapping[str, Any]], convergence_ref: str,
+    run_git: Callable[[Sequence[str]], Any], anc_cache: Dict[str, bool],
 ) -> List[str]:
     cands: List[str] = []
     msg_shas: List[str] = []
-    for item in replayed:
-        if not isinstance(item, Mapping):
-            continue
+    for item in items:
         ic, im = _extract_item_source_shas(item)
         cands.extend(ic); msg_shas.extend(im)
     cands, msg_shas = list(dict.fromkeys(cands)), list(dict.fromkeys(msg_shas))
     seen = set(cands)
     ancestors: List[str] = []
-    checked: Dict[str, bool] = {}
     for sha in cands:
-        checked[sha] = getattr(run_git(["merge-base", "--is-ancestor", sha, convergence_ref]), "returncode", 1) == 0
-        if checked[sha]:
+        if sha not in anc_cache:
+            anc_cache[sha] = getattr(run_git(["merge-base", "--is-ancestor", sha, convergence_ref]), "returncode", 1) == 0
+        if anc_cache[sha]:
             ancestors.append(sha)
         elif sha not in msg_shas:
             msg_shas.append(sha)
     for msha in msg_shas:
         mp = run_git(["show", "-s", "--format=%B", msha])
-        if getattr(mp, "returncode", 1) == 0:
-            for tok in _HEX40_RE.findall(str(getattr(mp, "stdout", "") or "").lower()):
-                if tok not in seen:
-                    seen.add(tok)
-                    if getattr(run_git(["merge-base", "--is-ancestor", tok, convergence_ref]), "returncode", 1) == 0:
-                        ancestors.append(tok)
+        if getattr(mp, "returncode", 1) != 0:
+            continue
+        for tok in _HEX40_RE.findall(str(getattr(mp, "stdout", "") or "").lower()):
+            if tok not in seen:
+                seen.add(tok)
+                if tok not in anc_cache:
+                    anc_cache[tok] = getattr(run_git(["merge-base", "--is-ancestor", tok, convergence_ref]), "returncode", 1) == 0
+                if anc_cache[tok]:
+                    ancestors.append(tok)
     return ancestors
+
+
+def _collect_replayed_release_ancestors(
+    replayed: Sequence[Mapping[str, Any]], convergence_ref: str, run_git: Callable[[Sequence[str]], Any],
+) -> Tuple[List[str], List[str]]:
+    valid = [it for it in replayed if isinstance(it, Mapping)]
+    combine_items = [it for it in valid if _is_combine_replayed_item(it)]
+    anc_cache: Dict[str, bool] = {}
+    all_ancs = _collect_ancestors_from_items(valid, convergence_ref, run_git, anc_cache)
+    comb_ancs = _collect_ancestors_from_items(combine_items, convergence_ref, run_git, anc_cache) if combine_items else []
+    return all_ancs, comb_ancs
 
 
 def _filter_release_ancestor_prefix_conflicts(
     conflict_files: Sequence[str], convergence_ref: str,
     replayed: Sequence[Mapping[str, Any]], run_git: Callable[[Sequence[str]], Any],
+    *, base_head: str = "",
 ) -> List[str]:
     """Fail-Closed filter: exempt only strict release-ancestor prefix evolution conflicts."""
     if not conflict_files:
         return []
-    ancestors = _collect_replayed_release_ancestors(replayed, convergence_ref, run_git)
-    if not ancestors:
+    all_ancestors, combine_ancestors = _collect_replayed_release_ancestors(replayed, convergence_ref, run_git)
+    if not all_ancestors:
         return list(conflict_files)
     mb_proc = run_git(["merge-base", convergence_ref, "HEAD"])
     mb_sha = str(getattr(mb_proc, "stdout", "") or "").strip().lower()
@@ -589,8 +607,8 @@ def _filter_release_ancestor_prefix_conflicts(
         f for f in conflict_files
         if not _is_ancestor_prefix_evolution_path(
             f, release_ref=convergence_ref, candidate_ref="HEAD",
-            merge_base_sha=mb_sha, ancestors=ancestors, run_git=run_git, parent_cache=parent_cache,
-            require_absent_in_merge_base=True,
+            merge_base_sha=mb_sha, ancestors=all_ancestors, run_git=run_git, parent_cache=parent_cache,
+            existing_file_ancestors=combine_ancestors, base_head_ref=base_head,
         )
     ]
 
@@ -599,9 +617,12 @@ def _has_unexempt_incremental_conflict(
     has_conflict: bool, conflict_files: Sequence[str], base_had_conflict: bool,
     base_conflict_set: set[str], convergence_ref: str,
     replayed: Sequence[Mapping[str, Any]], run_git: Callable[[Sequence[str]], Any],
+    *, base_head: str = "",
 ) -> Tuple[bool, List[str]]:
     raw_new = [f for f in conflict_files if f not in base_conflict_set]
-    filtered = _filter_release_ancestor_prefix_conflicts(raw_new, convergence_ref, replayed, run_git) if raw_new else []
+    filtered = _filter_release_ancestor_prefix_conflicts(
+        raw_new, convergence_ref, replayed, run_git, base_head=base_head,
+    ) if raw_new else []
     return bool(has_conflict) and (bool(filtered) if raw_new else not base_had_conflict), filtered
 
 
@@ -616,7 +637,7 @@ def _isolate_convergence_conflicts(
         return None
     has_incremental_conflict, new_conflict_files = _has_unexempt_incremental_conflict(
         bool(batch_conflict), conflict_files, base_had_conflict, base_conflict_set,
-        convergence_ref, replayed, run_git,
+        convergence_ref, replayed, run_git, base_head=base_head,
     )
     if not has_incremental_conflict:
         return replayed
@@ -662,7 +683,7 @@ def _isolate_convergence_conflicts(
                 return None
             still_has_inc, _still_new = _has_unexempt_incremental_conflict(
                 bool(still_conflict), still_files, base_had_conflict, base_conflict_set,
-                convergence_ref, surviving, run_git,
+                convergence_ref, surviving, run_git, base_head=base_head,
             )
             if still_has_inc:
                 reset_proc = run_git(["reset", "--hard", base_head])
