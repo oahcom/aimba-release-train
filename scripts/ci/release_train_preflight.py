@@ -158,9 +158,13 @@ def run_target_pr_body_claims_check(repo_dir: str, pr_body: str, *, timeout: flo
     code = (
         "import importlib.util, json, sys; "
         "spec = importlib.util.spec_from_file_location('t_claims', sys.argv[1]); "
-        "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
-        "_, viols = mod.extract_claims_and_syntax_violations(sys.stdin.read()); "
-        "print(json.dumps([getattr(v, 'code', str(v)) + ':' + getattr(v, 'raw_expr', '') for v in viols]))"
+        "mod = importlib.util.module_from_spec(spec); sys.modules[spec.name] = mod\n"
+        "try:\n"
+        " spec.loader.exec_module(mod)\n"
+        " _, viols = mod.extract_claims_and_syntax_violations(sys.stdin.read())\n"
+        " print(json.dumps([getattr(v, 'code', str(v)) + ':' + getattr(v, 'raw_expr', '') for v in viols]))\n"
+        "finally:\n"
+        " sys.modules.pop(spec.name, None)\n"
     )
     proc = run_evidence_subprocess([sys.executable, "-c", code, str(script)], input_text=pr_body, timeout=timeout)
     if proc.returncode != 0:
@@ -179,11 +183,15 @@ def run_target_boarding_preflight_check(repo_dir: str, payload: Mapping[str, Any
     if not script.is_file():
         return True, "skipped_script_absent"
     code = (
-        "import importlib.util, json, sys; sys.path.insert(0, str(__import__('pathlib').Path(sys.argv[1]).parent)); "
+        "import importlib.util, json, pathlib, sys; sys.path.insert(0, str(pathlib.Path(sys.argv[1]).parent)); "
         "spec = importlib.util.spec_from_file_location('t_board', sys.argv[1]); "
-        "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
-        "ev, err = mod.validate_evidence_payload(sys.stdin.read()); "
-        "print(json.dumps({'ok': ev is not None and err is None, 'error': err}))"
+        "mod = importlib.util.module_from_spec(spec); sys.modules[spec.name] = mod\n"
+        "try:\n"
+        " spec.loader.exec_module(mod)\n"
+        " ev, err = mod.validate_evidence_payload(sys.stdin.read())\n"
+        " print(json.dumps({'ok': ev is not None and err is None, 'error': err}))\n"
+        "finally:\n"
+        " sys.modules.pop(spec.name, None)\n"
     )
     proc = run_evidence_subprocess(
         [sys.executable, "-c", code, str(script)],
@@ -372,6 +380,8 @@ def evidence_payload_fingerprint(obj: Mapping[str, Any]) -> tuple[Any, ...]:
         str(obj.get("worker_session") or "").strip(),
         str(obj.get("reviewer_1") or "").strip(),
         str(obj.get("reviewer_2") or "").strip(),
+        str(obj.get("reviewer_1_account") or "").strip(),
+        str(obj.get("reviewer_2_account") or "").strip(),
         str(obj.get("reviewer_1_prompt_sha256") or "").strip().lower(),
         str(obj.get("reviewer_1_reply_sha256") or "").strip().lower(),
         str(obj.get("reviewer_2_prompt_sha256") or "").strip().lower(),
@@ -559,6 +569,8 @@ def main_evidence_subcommand(argv: Sequence[str]) -> int:
     elif args.subcommand == "prompt-check":
         status = "OK" if res["ok"] else "FAILED"
         print(f"prompt-check {status} for {res['repo']} PR #{res['pr_number']} ({res['head_sha'][:12]})")
+        for warn_msg in res.get("warnings", ()):
+            print(f"  WARN: {warn_msg}", file=sys.stderr)
         for err_msg in res.get("errors", ()):
             print(f"  - {err_msg}", file=sys.stderr)
     else:

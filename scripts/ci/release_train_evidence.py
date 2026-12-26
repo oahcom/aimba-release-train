@@ -496,19 +496,19 @@ def run_evidence_prompt_check(
     clean_sha = pf.resolve_cli_head_sha(head_sha, repo_dir, pr_snap, float(cfg["subprocess_timeout_s"]))
     cm_text, cm_src = pf.read_optional_commit_message(repo_dir, clean_sha, commit_message_file, timeout=float(cfg["subprocess_timeout_s"]))
     pr_comb, pr_att, errors = pf.validate_pr_body_and_commit_trailers(pr_body, cm_text, pr_title=str((pr_snap or {}).get("title") or ""), repo_dir=repo_dir, cfg=cfg)
-    prompt_items = [(f"prompt_{i + 1}", f"slot-{i + 1}", p) for i, p in enumerate(prompts)]
+    prompt_items, warnings = [(f"prompt_{i + 1}", f"slot-{i + 1}", p) for i, p in enumerate(prompts)], []
     _check_prompts_bindings(prompt_items, clean_sha, pr_number, clean_repo, pr_comb, errors)
     if worker_session is not None:
         norm_p, p1, p2, p_err = resolve_reviewer_providers(review_provider, reviewer_1_provider, reviewer_2_provider)
-        if norm_p is None:
-            errors.append(p_err)
+        if norm_p is None: errors.append(p_err)
         else:
             ok_w, w_err = validate_canonical_worker_session(worker_session, allow_chatgpt_uuid=True)
             if not ok_w: errors.append(w_err)
+            elif UUID_SESSION_RE.fullmatch(worker_session.strip()): warnings.append("pure UUID worker_session is only valid for a ChatGPT worker with a succeeded session.send record in so-mcp")
             if reviewer_1 is not None and reviewer_2 is not None:
                 ok_ids, id_err, _ = validate_session_ids(worker_session, reviewer_1, reviewer_2, review_provider=norm_p, reviewer_1_provider=p1, reviewer_2_provider=p2)
                 if not ok_ids: errors.append(id_err)
-    return {"ok": not errors, "repo": clean_repo, "pr_number": pr_number, "head_sha": clean_sha, "commit_message_source": cm_src, "combine_with_commits": list(pr_comb), "attests_commits": list(pr_att), "verified_pr_body_sha256": sha256_text(pr_body), "prompts_checked": len(prompts), "errors": errors}
+    return {"ok": not errors, "repo": clean_repo, "pr_number": pr_number, "head_sha": clean_sha, "commit_message_source": cm_src, "combine_with_commits": list(pr_comb), "attests_commits": list(pr_att), "verified_pr_body_sha256": sha256_text(pr_body), "prompts_checked": len(prompts), "warnings": warnings, "errors": errors}
 
 def _find_existing_valid_evidence_url(comments: Sequence[Any], head_sha: str, pr_number: int, repo: str, expected_payload: Mapping[str, Any]) -> Optional[str]:
     fp_fn = _pf().evidence_payload_fingerprint

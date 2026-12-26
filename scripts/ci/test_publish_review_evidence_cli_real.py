@@ -554,20 +554,35 @@ with tempfile.TemporaryDirectory() as td:
             sha = _init_git_repo(repo_dir, "docs: target preflight real scripts (#4860)\n")
             # Real check_pr_body_path_claims.py script
             (repo_dir / "scripts" / "ci" / "check_pr_body_path_claims.py").write_text(
-                """from types import SimpleNamespace
+                """from __future__ import annotations
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class _ClaimViolation:
+    code: str
+    raw_expr: str
+
 def extract_claims_and_syntax_violations(body: str):
     if "FORBIDDEN_CLAIM" in body:
-        return [], [SimpleNamespace(code="SYNTAX_FORBIDDEN", raw_expr="FORBIDDEN_CLAIM")]
+        return [], [_ClaimViolation(code="SYNTAX_FORBIDDEN", raw_expr="FORBIDDEN_CLAIM")]
     return ["ok"], []
 """,
                 encoding="utf-8",
             )
             # Real check_release_boarding_preflight.py script
             (repo_dir / "scripts" / "ci" / "check_release_boarding_preflight.py").write_text(
-                """import json
+                """from __future__ import annotations
+from dataclasses import dataclass
+import json
+
+@dataclass(frozen=True)
+class _BoardResult:
+    reviewer_1_account: str
+
 def validate_evidence_payload(raw: str):
     obj = json.loads(raw)
-    if obj.get("reviewer_1_account") == "blocked-account":
+    res = _BoardResult(reviewer_1_account=str(obj.get("reviewer_1_account") or ""))
+    if res.reviewer_1_account == "blocked-account":
         return None, "boarding rejected blocked-account"
     return obj, None
 """,
@@ -590,12 +605,28 @@ def validate_evidence_payload(raw: str):
                 "--repo-dir", str(repo_dir), "--pr-body-file", str(pr_ok), "--prompt-file", str(p1), "--json",
             ])
             self.assertEqual(res_pc_ok.returncode, 0, res_pc_ok.stderr + res_pc_ok.stdout)
+            # Pure UUID worker_session emits explicit so-mcp hint in prompt-check warnings
+            res_pc_uuid = self._run_cli([
+                "prompt-check", "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4860",
+                "--repo-dir", str(repo_dir), "--pr-body-file", str(pr_ok), "--prompt-file", str(p1),
+                "--worker-session", "11111111-2222-3333-4444-555555555555", "--json",
+            ])
+            self.assertEqual(res_pc_uuid.returncode, 0, res_pc_uuid.stderr + res_pc_uuid.stdout)
+            pc_uuid_data = json.loads(res_pc_uuid.stdout)
+            self.assertTrue(any("so-mcp" in w for w in pc_uuid_data.get("warnings", [])), pc_uuid_data)
             res_pc_bad = self._run_cli([
                 "prompt-check", "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4860",
                 "--repo-dir", str(repo_dir), "--pr-body-file", str(pr_bad), "--prompt-file", str(p1), "--json",
             ])
             self.assertNotEqual(res_pc_bad.returncode, 0)
             self.assertIn("SYNTAX_FORBIDDEN", res_pc_bad.stdout)
+            # evidence_payload_fingerprint includes reviewer_1_account and reviewer_2_account
+            import release_train_preflight as rtp
+            fp_base = {"schema_version": 2, "head_sha": sha, "reviewer_1_account": "acct-alpha", "reviewer_2_account": "acct-beta"}
+            self.assertNotEqual(
+                rtp.evidence_payload_fingerprint(fp_base),
+                rtp.evidence_payload_fingerprint({**fp_base, "reviewer_1_account": "acct-gamma"}),
+            )
 
             # 2. check_release_boarding_preflight pass & reject via submit dry-run
             submit_base = [
