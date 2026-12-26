@@ -519,10 +519,11 @@ def has_non_failing_pr_gate_rollup(pr: Mapping[str, Any]) -> bool:
     entries = [c for c in raw if isinstance(c, Mapping) and _is_pr_gate_rollup_entry(c)]
     if not entries:
         return False
-    ordered = sorted(
-        enumerate(entries),
-        key=lambda pair: (str(pair[1].get("completedAt") or pair[1].get("startedAt") or ""), pair[0]),
-    )
+    def _rollup_ts(entry: Mapping[str, Any]) -> str:
+        completed = str(entry.get("completedAt") or "").strip()
+        return completed if (completed and not completed.startswith("0001-01-01")) else str(entry.get("startedAt") or "").strip()
+
+    ordered = sorted(enumerate(entries), key=lambda pair: (_rollup_ts(pair[1]), pair[0]))
     latest_by_name: dict[str, str] = {}
     for idx, c in ordered:
         key = str(c.get("name") or c.get("context") or f"pr-gate-{idx}").strip().lower()

@@ -816,3 +816,29 @@ class TestStaleCheckIdempotentRerunAndMergeContract(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_has_non_failing_pr_gate_rollup_ignores_zero_time_completed_at_placeholder() -> None:
+    from scripts.ci._release_train_auto_merge_helpers import has_non_failing_pr_gate_rollup
+
+    pr = {
+        "statusCheckRollup": [
+            {
+                "name": "BMCP conformance suite (hard gate)",
+                "workflowName": "PR Gate",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "startedAt": "2026-12-26T12:00:00Z",
+                "completedAt": "2026-12-26T12:02:00Z",
+            },
+            {
+                "name": "BMCP conformance suite (hard gate)",
+                "workflowName": "PR Gate",
+                "status": "IN_PROGRESS",
+                "conclusion": "",
+                "startedAt": "2026-12-26T12:05:00Z",
+                "completedAt": "0001-01-01T00:00:00Z",
+            },
+        ]
+    }
+    assert has_non_failing_pr_gate_rollup(pr) is True
