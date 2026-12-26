@@ -4,7 +4,7 @@
 >
 > - **总需求 Issue**：`oahcom/aimba-release-train#496`
 > - **宿主机运行面联动 Issue**：`oahcom/vm43-ops#205`
-> - **设计状态**：【架构设计 v1.2（已完成本地 Gemini 独立对抗审稿 + 独立冷启动子代理审计与全文/跨 Issue 一致性闭环修订）/ 未合入 `main`，线上运行态零变更】
+> - **设计状态**：【架构设计 v1.3（已完成本地 Gemini 对抗审稿 + 两轮独立冷启动子代理审计，封口双模式治理路径保护与 OIDC Reusable Workflow 双语义 / SQLite `jti` 防重放）/ 未合入 `main`，线上运行态零变更】
 > - **基线锚点（2026-12-26）**：
 >   - `oahcom/aimba-release-train` `origin/main`：`75e3500036ff3e85c70f028bfdbc127a7baa7ec3`（含 `#497`、`#499`）
 >   - `oahcom/vm43-ops` `origin/main`：`de249497a930b47aac5f774ea1fb92e9a7d8afc9`
@@ -80,7 +80,7 @@ flowchart TD
 ### 信任与隔离边界
 1. **凭据层硬隔离**：`so-mcp` 仅持只读 PAT（`/etc/so-mcp/repo-baselines-sync.env`）；Owner HMAC 密钥（`/etc/aimba/owner-approval-hmac.key`）与 Ed25519 私钥（`/etc/aimba-owner-gate/signing.key`）严格 `0400/0600 root:root`，非 root 仅能通过 `aimba-pr-preflight-stamp` 白名单包装器调用；**发布列车主 `GH_TOKEN`/GitHub App 对 `oahcom/vm43-ops` 物理禁止授予 `contents:write`/`administration:write` 权限**，`vm43-ops` 只读预审必须使用独立最小权限 Token（仅 `contents:read` + `pull_requests:write` 评论），从凭据层守死 L0 单向信任链。
 2. **状态隔离与租约回收边界**：每仓独占 `lock_file`、`<lock_file>.tx.json`、`status-<slug>.json`、`attempts-<slug>.json`、`integrated-conflict-<slug>.json`、`circuit_breaker_path`（存量 `oahcom/chatgpt-session-ops` 保留既有 URL 编码路径 `circuit-open-oahcom_2fchatgpt-session-ops.json` 保障升级窗口不断开既有熔断状态；新纳管带 `deploy_service` 的仓库使用 `circuit-open-<slug>.json`，全部由 Profile 显式声明）、`mirror-<slug>.git`（跨仓唯一性由 `load_all_repo_profiles()` 启动时 Fail-Closed 校验）；所有尝试占位与全局评审并发槽强制携带 `lease_expires_at` 租约时间戳，进程被 `SIGKILL` 强杀后由服务端自动回收，杜绝永久死锁。
-3. **代码、配置与防自削弱门禁边界**：目标仓的 `release-owners.json`、Owner 提示词、必需 CI 文件一律从 `origin/<default_branch>` 可信引用读取；目标仓调用的 Reusable Workflows 一律固定 40 位 commit SHA 且**严禁信任 caller `inputs` 传入的 `repo`/`pr`/`sha`**（全部从 `github.*` 上下文自取）；同时在控制面内置**不可绕过的受保护治理路径拦截器（`protected_governance_paths`）**——任何改动 `scripts/ci/config/release-owners.json`、`.ai/owners/**`、`scripts/ci/config/main-required-contexts.json`、`.github/workflows/**`（及 `aimba-release-train` 核心调度脚本）的 PR **一律禁止自动合入**，必须管理员人工 Approve + `CODEOWNERS` 硬锁，彻底堵死“单 PR 自削弱门禁”与“控制面自举锁死”闭环。
+3. **代码、配置与防自削弱门禁边界**：目标仓的 `release-owners.json`、Owner 提示词、必需 CI 文件一律从 `origin/<default_branch>` 可信引用读取；目标仓调用的 Reusable Workflows 一律固定 40 位 commit SHA 且**严禁信任 caller `inputs` 传入的 `repo`/`pr`/`sha`**（全部从 `github.*` 上下文自取，并严格区分 `claims["sha"]` 临时合并提交 SHA `github.sha` 与 PR `head.sha`）；同时在控制面内置**不可绕过的共享受保护治理路径拦截器（`_governance_path_guard.py` / `protected_governance_paths`）**，在 **`daily_batch_ff`（`release_train_selection.py`）与 `single_pr_squash`（`release_train_single_pr.py`）双模式统一强制生效**——任何改动 `scripts/ci/config/release-owners.json`、`.ai/owners/**`、`scripts/ci/config/main-required-contexts.json`、`.github/workflows/**`（及 `aimba-release-train` 核心调度脚本）的 PR **一律禁止自动合入**，必须管理员人工 Approve + `CODEOWNERS` 硬锁，彻底堵死“单 PR 自削弱门禁”与“控制面自举锁死”闭环。
 
 ---
 
@@ -142,7 +142,15 @@ flowchart TD
     "source": "inline_checks",
     "file_path": null,
     "checks": [
-      {"context": "unit tests", "app_id": 15368}
+      {"context": "cross-repository contract (pinned MA)", "app_id": 15368},
+      {"context": "e2e against real memory-stdio (legacy v0.1; no capability coverage)", "app_id": 15368},
+      {"context": "IPv6 transition SSRF security (Python 3.11)", "app_id": 15368},
+      {"context": "IPv6 transition SSRF security (Python 3.12)", "app_id": 15368},
+      {"context": "IPv6 transition SSRF security (Python 3.14)", "app_id": 15368},
+      {"context": "real MCP SDK integration", "app_id": 15368},
+      {"context": "tools/tests guards", "app_id": 15368},
+      {"context": "unit tests", "app_id": 15368},
+      {"context": "Windows Memory Adapter client", "app_id": 15368}
     ]
   },
   "branch_protection": {
@@ -195,15 +203,15 @@ flowchart TD
 
 | 模块 / 新增子模块 | 改造内容与关键契约 |
 | :--- | :--- |
-| `repo_profile.py` + 新增 `_repo_profile_v2.py` | 拆出 v2 字段校验与跨仓路径/镜像/熔断唯一性校验；解除 `single_pr_squash` 禁 `owner_gate_and_review_evidence`；维持 `FORBIDDEN_AUTO_MERGE_REPOS` 不可配置化红线并支持 `pre_review_only`。 |
+| `repo_profile.py` + 新增 `_repo_profile_v2.py` | 拆出 v2 字段校验与跨仓路径/镜像/熔断唯一性校验（注：在途 PR `#493` 已将 `repo_profile.py` 扩至 ~909 行并新增 `main_sync_compliance`，Phase 1A 须将全部 v2 校验与防碰撞逻辑沉入 `_repo_profile_v2.py` 以保持两文件均严格 `< 1,000` 行，并完整保留 `main_sync_compliance` 兼容）；解除 `single_pr_squash` 禁 `owner_gate_and_review_evidence`；维持 `FORBIDDEN_AUTO_MERGE_REPOS` 不可配置化红线并支持 `pre_review_only`。 |
 | `owner_scope_roster.py` | 支持 `schema_version == 3`（不强求 `J`/`K`、严格校验 Owner ID 正则与 `repo` 匹配）；`build_stage1_prior_approvals_block` 标题改为动态列出该仓 Stage 1 Owner 集合而非写死 `B–K`。 |
 | `_owner_approval_hmac.py` | **升级 HMAC v2 域分离 + 建新表重建唯一键**：`owner_approval_attestations.sqlite3` 采用建新表迁移（禁止裸 `ALTER TABLE ADD COLUMN` 遗留旧主键冲突），将 `repo` 纳入复合唯一索引并新增 `hmac_version` 列，显式回填历史 AMBA 行的 `repo='oahcom/aimemorybrainarchitecture'` 与 `hmac_version=1`（v1 仅限 AMBA 历史截止时间前只读）；新写入强制 `hmac_version=2` + 非空 `norm_repo` 纳入签名载荷；开启 `WAL + busy_timeout=15000 + BEGIN IMMEDIATE`；`_OWNER_ID_RE` 放宽为 `^[A-Z][A-Z0-9_]{0,15}$`。 |
 | `owner_verdict.py` & `_owner_approval_stage.py` & `release_train_receipt_ledger.py` | 统一使用 `^[A-Z][A-Z0-9_]{0,15}$` Owner ID 识别（动态收紧至配置集合 + 保留 Unicode 同形字防绕过）；将 `_owner_approval_stage.py:211,230` 的 AMBA 噪音豁免改为参数化注入自 `profile.review_gate.non_blocking_baseline_noise`；`verify_owner_session_in_sqlite` 与 `_owner_gate_receipt_reuse.py` 强制传递并比对非空 `repo`；所有尝试占位强制写入 `lease_expires_at` 租约。 |
-| `release_train_single_pr.py` + 新增 `_single_pr_owner_gate.py` | 当 `single_pr_squash` 仓配置 `provider == "owner_gate_and_review_evidence"` 时，串联：① `protected_governance_paths` 受保护治理路径拦截（命中即拒自动合入，需人工 Approve）→ ② `AIMBA_REVIEW_EVIDENCE` V2 验签 → ③ 调用 `pr_owner_gate` 执行本仓定制 Owner Stage 1→2 盲审与 Ed25519 回执验证 → ④ 必过 CI 校验 → ⑤ 原子解锁 Squash 合入并重锁 `main` → ⑥ 可选 `svc-deploy` + 熔断保护。 |
-| `release_train_locking.py` & `release_train_selection.py` | **修复 `release_train_locking.py:415` 跨仓回退漏洞**：当 `required_ci.source == "repo_origin_main_file"` 时，必须从目标仓 `origin/<default_branch>:<file_path>` 读取（Fail-Closed，禁止回退到控制面本地 AMBA 文件或硬编码 `REQUIRED_CHECKS`）；新增 `release_train.py --ensure-locks-all` 供看门狗统一遍历 `list_watchdog_profiles()` 并跳过 `FORBIDDEN_AUTO_MERGE_REPOS`；新增 `release_train.py --run-all-single-pr` 供统一单 PR 定时巡检器逐仓运行。 |
+| `release_train_single_pr.py` + 新增 `_single_pr_owner_gate.py` + 共享 `_governance_path_guard.py` | 当 `single_pr_squash` 仓配置 `provider == "owner_gate_and_review_evidence"` 时，串联：① 调用共享 `_governance_path_guard.py`（`protected_governance_paths` 受保护治理路径拦截，命中即拒自动合入，需人工 Approve）→ ② `AIMBA_REVIEW_EVIDENCE` V2 验签 → ③ 调用 `pr_owner_gate` 执行本仓定制 Owner Stage 1→2 盲审与 Ed25519 回执验证 → ④ 必过 CI 校验 → ⑤ 原子解锁 Squash 合入并重锁 `main` → ⑥ 可选 `svc-deploy` + 熔断保护。 |
+| `release_train_locking.py` & `release_train_selection.py` | **修复 `release_train_locking.py:415` 跨仓回退漏洞**：当 `required_ci.source == "repo_origin_main_file"` 时，必须从目标仓 `origin/<default_branch>:<file_path>` 读取（Fail-Closed，禁止回退到控制面本地 AMBA 文件或硬编码 `REQUIRED_CHECKS`）；**在 `release_train_selection.py`（`daily_batch_ff` 链路，覆盖 AMBA 与 `AiMemoryBrain`）同步接入共享 `_governance_path_guard.py`**，与 `single_pr_squash` 双模式统一强制拦截受保护治理路径 PR；新增 `release_train.py --ensure-locks-all` 供看门狗统一遍历 `list_watchdog_profiles()` 并跳过 `FORBIDDEN_AUTO_MERGE_REPOS`；新增 `release_train.py --run-all-single-pr` 供统一单 PR 定时巡检器逐仓运行。 |
 | `chatgpt_eval_dispatch.py` & `release_train_turbo.py` & `release_train_preflight.py` + 新增 `_eval_concurrency_pool.py` | 支持 `baseline_mode == "repo_baseline"` 读取 `/var/lib/so-mcp/repo-baselines/<slug>/baseline_digest.json`（校验 `head_sha`、`repo`、`baseline_sha256`、`mtime <= max_age`）；**使用 SQLite 租约槽位表 `/var/lib/aimba-release-train/eval_slots.sqlite3`**（`WAL + busy_timeout=15000 + BEGIN IMMEDIATE`，支持 FIFO 公平、`lease_expires_at` 崩溃自动回收与滚动升级动态读取 `AIMBA_GLOBAL_EVAL_MAX_CONCURRENCY`，替代易发生 FD 继承泄漏的裸 `flock` 槽位文件；所有剩余 `flock` 文件描述符强制 `O_CLOEXEC` + `close_fds=True`）。 |
-| `owner_gate_http_trigger.py` | 改造为多仓独立入口：加载 `repo-profiles/*.json` 构建允许仓路由表；实现 **GitHub Actions OIDC 强绑定**（对 `pull_request` **彻底移除直连仓内 workflow 回退**，强制 `job_workflow_ref` 精确匹配 pinned 40 位 SHA 的 Reusable Workflow；独立 `aud`；绑定 `claims["sha"]` 与短 TTL `jti` 防重放表；校验 `claims["repository"] == payload.repo` 与 `workflow_ref`；与 `provenance-verifier` 共用只读 OIDC 验签模块）；接入 `ShutdownSignalGuard` 支持 `SIGTERM` 返回 `503 SERVICE_STOPPING`、有界排空、租约自动回收，进程树清零由 systemd `KillMode=control-group` 内核原子兜底（不依赖非 root 用户态 `-pgid` 跨 UID 杀树）。 |
-| 跨仓可复用 CI 套件（新增 `scripts/ci/reusable/` + `.github/workflows/reusable-*.yml`） | 从 AMBA 抽取 6 个通用门禁脚本去硬编码后入库，封装 3 个固定 40 位 SHA 调用的 Reusable Workflows：`reusable-pr-release-gate.yml`、`reusable-owner-gate-oidc.yml`、`reusable-baseline-digest.yml`（**严禁信任 caller `inputs` 传入的 `repo`/`pr`/`sha`，全部从 `github.*` 上下文自取**）。 |
+| `owner_gate_http_trigger.py` | 改造为多仓独立入口：加载 `repo-profiles/*.json` 构建允许仓路由表；实现 **GitHub Actions OIDC 强绑定**（对 `pull_request` **彻底移除直连仓内 workflow 回退**，强制 `job_workflow_ref` 精确匹配 pinned 40 位 SHA 的 Reusable Workflow；因切换后 `job_workflow_ref` 不再含 PR 号，改由 `claims["workflow_ref"]` 精确匹配 `^<repo>/<caller_workflow_path>@refs/pull/([1-9][0-9]*)/merge$` 提取 `token_pr` 并交叉校验 `claims["ref"] == f"refs/pull/{token_pr}/merge"` 及 `payload.pr_number == token_pr`；独立 `aud`；严格区分 `claims["sha"]` 为临时合并提交 SHA `github.sha` 并校验 `claims["sha"] == payload.github_sha`，权威 PR `head.sha` 经 GitHub API `_default_fetch_single_pr` 拉取并与 `payload.head_sha` 比对防陈旧触发；`jti` 防重放表落盘 SQLite `/var/lib/aimba-release-train/oidc_jti_replay.sqlite3`（`WAL + busy_timeout=15000 + BEGIN IMMEDIATE`，按 `exp` 过期清理，杜绝 `svc-deploy` 重启重放窗口）；校验 `claims["repository"] == payload.repo`；与 `provenance-verifier` 共用只读 OIDC 验签模块）；接入 `ShutdownSignalGuard` 支持 `SIGTERM` 返回 `503 SERVICE_STOPPING`、有界排空、租约自动回收，进程树清零由 systemd `KillMode=control-group` 内核原子兜底（不依赖非 root 用户态 `-pgid` 跨 UID 杀树）。 |
+| 跨仓可复用 CI 套件（新增 `scripts/ci/reusable/` + `.github/workflows/reusable-*.yml`） | 从 AMBA 抽取 6 个通用门禁脚本去硬编码后入库，封装 3 个固定 40 位 SHA 调用的 Reusable Workflows：`reusable-pr-release-gate.yml`、`reusable-owner-gate-oidc.yml`、`reusable-baseline-digest.yml`（**严禁信任 caller `inputs` 传入的 `repo`/`pr`/`sha`**，全部从 `github.*` 上下文自取；其中 `reusable-owner-gate-oidc.yml` 同时上报 `github_sha`（取自 `github.sha`）与 `head_sha`（取自 `github.event.pull_request.head.sha`））。 |
 
 ---
 
@@ -211,7 +219,7 @@ flowchart TD
 
 1. **`opt/provenance-verifier/` 多仓化**（协同 `vm43-ops#124`）：
    - `config.py` 新增 `PROVENANCE_ALLOWED_REPOSITORIES_FILE`（JSON 映射 `repo -> {allowed_caller_workflow_refs, allowed_job_workflow_prefixes}`，向后兼容旧 `PROVENANCE_ALLOWED_REPOSITORY`）。
-   - `oidc.py` 强制校验 `claims["repository"] == payload.repo`、`claims["repository_owner"] == "oahcom"`，并同时校验 `workflow_ref` 与 `job_workflow_ref`。
+   - `oidc.py` 强制校验 `claims["repository"] == payload.repo`、`claims["repository_owner"] == "oahcom"`、独立 `aud`（与 `8794` 隔离）、`workflow_ref` + 固定 40 位 SHA `job_workflow_ref`、`claims["sha"] == payload.github_sha`（与 PR `head.sha` 语义分离），并复用 SQLite `jti` 防重放持久化表（`/var/lib/aimba-release-train/oidc_jti_replay.sqlite3` 或服务专属只写表，`WAL + BEGIN IMMEDIATE` 按 `exp` 清理）。
 2. **精简 Systemd 单元与网络拓扑（从 23+ 压缩至 5 组核心单元，严守 `#353` 反过度工程）**：
    - 新增独立常驻服务 `systemd/aimba-owner-gate-trigger.service`（监听 `127.0.0.1:8794`，`KillMode=control-group`，`TimeoutStopSec=60`，`ReadWritePaths=/var/lib/aimba-release-train /var/lib/so-mcp`）；`etc/nginx/conf.d/so-mcp-domain.conf` 维持 `/v1/owner-gate/trigger` 与 `/v1/provenance/verify` 唯一入口零改动。
    - **仅 2 个 `daily_batch_ff` 大仓**使用模板单元 `systemd/aimba-release-train-turbo@.service`（AMBA、`AiMemoryBrain`）。
@@ -247,7 +255,7 @@ flowchart TD
 | **1. 忙态重启** | `aimba-owner-gate-trigger` 或 `turbo@<slug>` 正在派发 LLM 审阅或执行 `gh pr merge` 时被 `svc-deploy` 重启，或因 `TimeoutStopSec` 被 `SIGKILL` 强杀导致未落账尝试永久锁死 | OIDC 网关与 Turbo 统一挂接 `ShutdownSignalGuard`（收 `SIGTERM` 停接新请求返回 `503`、有界排空）；**所有尝试占位与并发槽强制带 `lease_expires_at` 租约**，即使遭遇 `SIGKILL` 未执行回滚也能在重启/超时后自动回收；Phase 2 检查点 `<lock>.tx.json` 按仓物理隔离，重启后优先无条件恢复重锁 `main`；`svc-deploy` 仅对当前部署单元断言 cgroup 旧进程清零 + 心跳/周期产出（不抢占 LLM 槽位防级联超时）。 |
 | **2. 并发争用** | (a) 10 仓共享 `owner_approval_attestations.sqlite3` 且仅 `ALTER TABLE` 未改主键导致同 PR/SHA 碰撞覆盖或跨仓重放；(b) 10 仓打满 Gemini Bridge / SQLite 写锁，裸 `flock` 槽位存在 FD 继承泄漏与滚动升级 `N` 漂移；(c) 多仓并发 `run_from_main.sh` 覆盖缓存 | (a) **建新表迁移重建含 `repo` 的复合唯一键 + `hmac_version` 列 + HMAC v2 域分离**（v1 仅限 AMBA 历史截止时间前只读）；(b) 用 `/var/lib/aimba-release-train/eval_slots.sqlite3`（`WAL + busy_timeout=15000 + BEGIN IMMEDIATE` + `lease_expires_at` + FIFO）替代裸 `flock` 槽位文件，并强制其余 `flock` FD 设 `O_CLOEXEC` + `close_fds=True`；(c) `run_from_main.sh` 持 `main-scripts.lock` 串行拉取后物化为只读不可变 SHA 快照。 |
 | **3. 信号与孙进程** | 4 层跨 UID 进程树（`run_from_main.sh` → `turbo`/`trigger` → `chatgpt_eval_dispatch` 降权 `so-mcp` → `git`/`gh` 孙进程）在非 root 下发 `-pgid` 返回 `EPERM`，或子进程调用 `setsid()` 脱离 pgid 残留孤儿 | **禁止依赖非 root 用户态 `-pgid` 跨 UID 杀树**：主进程由 systemd 以 `KillMode=control-group` + 有界 `TimeoutStopSec` 内核原子清零整个 cgroup（必要时单次评估走独立 transient scope `cgroup.kill`），同 UID 子进程仍用 `run_cancellable_subprocess` + `close_fds=True` 规范收割。 |
-| **4. 被绕过攻击** | (a) `pull_request` 允许直连仓内 workflow 时，PR 作者可篡改自身 workflow 伪造 OIDC 请求；(b) 缺失 `aud`/`sha`/`jti` 导致 8793/8794 跨端或旧 commit Token 重放；(c) PR 修改 `release-owners.json` 或 `required_ci` 自削弱门禁；(d) 仅靠 `pre_review_only` 软开关防护 `vm43-ops`；(e) 自定义 Owner ID 注入提示词/裁决块 | (a)(b) **彻底移除 `pull_request` 直连仓内 workflow 回退**，强制 `job_workflow_ref` 精确匹配 pinned 40 位 SHA 的 Reusable Workflow（且内部禁信 caller `inputs`，100% 从 `github.*` 自取），8793/8794 分配独立 `aud`，强校验 `claims["sha"]` + `jti` 防重放表 + `repository == payload.repo`；(c) **内置不可绕过的 `protected_governance_paths` 拦截器**，改动 `release-owners.json`/`.ai/owners/**`/`main-required-contexts.json`/`.github/workflows/**` 的 PR 禁止自动合入；(d) **凭据层硬隔离**——列车主 Token 对 `vm43-ops` 物理零写权限；(e) Owner ID 严格 `^[A-Z][A-Z0-9_]{0,15}$` 且禁保留词。 |
+| **4. 被绕过攻击** | (a) `pull_request` 允许直连仓内 workflow 时，PR 作者可篡改自身 workflow 伪造 OIDC 请求；(b) 缺失 `aud`/`sha`/`jti` 导致 8793/8794 跨端或旧 commit Token 重放，或纯内存 `jti` 在重启瞬间失效；(c) PR 修改 `release-owners.json` 或 `required_ci` 自削弱门禁（含 `daily_batch_ff` 与 `single_pr_squash` 双模式）；(d) 仅靠 `pre_review_only` 软开关防护 `vm43-ops`；(e) 自定义 Owner ID 注入提示词/裁决块 | (a)(b) **彻底移除 `pull_request` 直连仓内 workflow 回退**，强制 `job_workflow_ref` 精确匹配 pinned 40 位 SHA Reusable Workflow（且内部禁信 caller `inputs`，100% 从 `github.*` 自取），从 `claims["workflow_ref"]`/`claims["ref"]` 提取并交叉校验 `token_pr`，8793/8794 分配独立 `aud`，区分校验 `claims["sha"] == payload.github_sha`（merge SHA）与权威 GitHub API PR `head.sha`，`jti` 防重放落盘 SQLite（`/var/lib/aimba-release-train/oidc_jti_replay.sqlite3`）防重启重放；(c) **内置不可绕过的共享 `_governance_path_guard.py`（`protected_governance_paths`）拦截器**，在 `daily_batch_ff`（`release_train_selection.py`）与 `single_pr_squash`（`release_train_single_pr.py`）双模式统一禁止自动合入改动 `release-owners.json`/`.ai/owners/**`/`main-required-contexts.json`/`.github/workflows/**` 的 PR；(d) **凭据层硬隔离**——列车主 Token 对 `vm43-ops` 物理零写权限；(e) Owner ID 严格 `^[A-Z][A-Z0-9_]{0,15}$` 且禁保留词。 |
 | **5. 控制面自举死锁** | `oahcom/aimba-release-train` 开启自身 `enabled: true` 后，某次合入破坏核心启动链路导致无法借列车修复 | 改动 `scripts/ci/release_train*.py`、`repo_profile.py` 等核心引擎的 PR 命中 `protected_governance_paths` 禁止无人值守自动合入；合入前必过 `ci-contract-check` + 全量 pytest；`run_from_main.sh` 保留最近 6 个不可变历史快照并固化人工切回历史快照的逃生 SOP。 |
 
 ### 7.1 直说剩余盲区（必须显式跟踪，不可静默忽略）
@@ -264,7 +272,7 @@ flowchart TD
 1. **同 UID 真实子进程/孙进程树 `SIGTERM` 回收与 SQLite 租约槽位释放单测**：真实 `subprocess.Popen` 启动 `owner_gate_http_trigger` / 多仓调度进程并派生同 UID 睡眠孙进程，发送真实 `SIGTERM`，断言主进程与全部同 UID 孙进程（`PGID`）在宽限内彻底退出、无僵尸进程、尝试状态占位与 SQLite 租约并发槽（`eval_slots.sqlite3`）完整释放（注：生产跨 UID 降权或 `setsid()` 进程树不依赖非 root `-pgid`，统一由 systemd `KillMode=control-group` 内核原子清零并由 §8.2 `svc-deploy` cgroup PID 归零断言验收）。
 2. **忙态中断重启续跑单测**：在持锁/处理中注入 `SIGTERM` 后重启新进程，断言 Phase 2 检查点恢复或尝试状态幂等续跑成功且无重复派发。
 3. **多仓并发 `run_from_main.sh` 快照隔离单测**：并发起 4 个真实子进程同时同步并执行不同 `--repo`，断言快照目录完整无损坏、锁文件零串扰。
-4. **跨仓安全负例单测**：① 同 `release_sha` 不同 `repo` 的 HMAC v2 跨仓重放必须被拒；② OIDC Token `repository != payload.repo` 或 `workflow_ref` 篡改 PR 号或非固定 SHA 的 `job_workflow_ref` 必须返回 `403 OIDC_CLAIM_MISMATCH`；③ `load_required_checks` 在 `repo_origin_main_file` 缺失时必须 Fail-Closed 禁止回退到 AMBA 本地配置；④ `oahcom/vm43-ops` 开启 `enabled: true` 或 `watchdog_enabled: true` 或 `auto_squash_merge: true` 必须全部被拒。
+4. **跨仓安全负例单测**：① 同 `release_sha` 不同 `repo` 的 HMAC v2 跨仓重放必须被拒；② OIDC Token `repository != payload.repo`、`workflow_ref`/`ref` 与 `payload.pr_number` 不一致、非固定 40 位 SHA 的 `job_workflow_ref`、`claims["sha"] != payload.github_sha` 或 SQLite `oidc_jti_replay.sqlite3` 重放 `jti`（含跨重启）必须返回 `403 OIDC_CLAIM_MISMATCH` / `OIDC_TOKEN_REPLAYED`；③ `load_required_checks` 在 `repo_origin_main_file` 缺失时必须 Fail-Closed 禁止回退到 AMBA 本地配置；④ `oahcom/vm43-ops` 开启 `enabled: true` 或 `watchdog_enabled: true` 或 `auto_squash_merge: true` 必须全部被拒；⑤ `daily_batch_ff` 与 `single_pr_squash` 双模式下改动 `protected_governance_paths` 的 PR 均必须被 `_governance_path_guard.py` 拒绝自动合入。
 5. **既有静态护栏持续生效**：SQLite 禁裸 `os.open/os.close` AST 护栏 + 生产单文件 `< 1,000` 行护栏 + `ci-contract-check`。
 
 ### 8.2 发布脚本自动断言规范（写入 `vm43-ops:bin/svc-deploy` 与 `lib/aimba_turbo_deploy_gate.py`，不通过直接非零退出）
@@ -297,12 +305,12 @@ flowchart TD
 
 ## 10. 分阶段实施拆解与 PR 切分顺序
 
-- **与在途 PR 依赖协调**：先放行 `aimba-release-train` 现存在途 PR（`#491` 证据工具链、`#493` main_sync 合规、`#494` owner-gate 反饥饿、`#498` 跨日改基解除阻断）与 `vm43-ops` 在途 PR（`#201` deploy-gates 有界超时），再基于最新 `main` 切出本需求的 Phase 1 PR，避免大规模冲突。
+- **与在途 PR 依赖协调**：先放行 `aimba-release-train` 现存在途 PR（`#491` 证据工具链、`#493` main_sync 合规——注：其使 `repo_profile.py` 增至 ~909 行并新增 `main_sync_compliance`、`#494` owner-gate 反饥饿、`#498` 跨日改基解除阻断）与 `vm43-ops` 在途 PR（`#201` deploy-gates 有界超时），再基于最新 `main` 切出本需求的 Phase 1 PR，避免大规模冲突。
 - **Phase 1（控制面底座，预计 5 个原子 PR）**：
-  - PR 1A：`repo_profile` Schema v2 + `owner_scope_roster` Schema v3 + 修复 `load_required_checks` 跨仓回退 + 附带修复既有测试卫生问题 `scripts/ci/test_release_train_split_compat.py:26-31`（成因：commit `51ddf70` / PR `#350` 在 `pr_owner_gate.py` 超 600 行后静默插入 `if name == "pr_owner_gate.py": continue` 导致名实不符，拆分为 5 模块 `<600` 行 + `pr_owner_gate.py` 明确行预算断言，杜绝静默跳过）；
+  - PR 1A：`repo_profile` Schema v2（核心逻辑沉入 `_repo_profile_v2.py` 保持 `< 1,000` 行并兼容 `#493` `main_sync_compliance`）+ `owner_scope_roster` Schema v3 + 修复 `load_required_checks` 跨仓回退 + 共享 `_governance_path_guard.py`（双模式接入 `release_train_selection.py`）+ 附带修复既有测试卫生问题 `scripts/ci/test_release_train_split_compat.py:26-31`（成因：commit `51ddf70` / PR `#350` 在 `pr_owner_gate.py` 超 600 行后静默插入 `if name == "pr_owner_gate.py": continue` 导致名实不符，拆分为 5 模块 `<600` 行 + `pr_owner_gate.py` 明确行预算断言，杜绝静默跳过）；
   - PR 1B：`_owner_approval_hmac` v2（建新表迁移含 `repo` 复合唯一键 + `hmac_version` 域分离）+ `owner_verdict` / `_owner_approval_stage` / `receipt_ledger` 去 `A–K` 与 AMBA 噪音外置；
-  - PR 1C：`_single_pr_owner_gate.py` + `release_train_single_pr.py` 接入完整 Owner Gate + `_eval_concurrency_pool.py` SQLite 租约并发槽位表（`eval_slots.sqlite3`）+ 多仓 `repo_baseline` 摘要适配；
-  - PR 1D：`owner_gate_http_trigger.py` 多仓 OIDC 强绑定校验 + 同 UID `SIGTERM` 真实子进程回收单测 + `--ensure-locks-all` + `--run-all-single-pr`；
+  - PR 1C：`_single_pr_owner_gate.py` + `release_train_single_pr.py` 接入完整 Owner Gate（复用 `_governance_path_guard.py`）+ `_eval_concurrency_pool.py` SQLite 租约并发槽位表（`eval_slots.sqlite3`）+ 多仓 `repo_baseline` 摘要适配；
+  - PR 1D：`owner_gate_http_trigger.py` 多仓 OIDC 强绑定校验（`workflow_ref`/`ref` 提取 `token_pr`、`claims["sha"] == payload.github_sha` 与 PR `head.sha` 分离校验、SQLite `oidc_jti_replay.sqlite3` 防重放持久化）+ 同 UID `SIGTERM` 真实子进程回收单测 + `--ensure-locks-all` + `--run-all-single-pr`；
   - PR 1E：跨仓可复用 CI 脚本与 3 个 GitHub Reusable Workflows（40 位 SHA 固定，全部参数从 `github.*` 自取）。
 - **Phase 2（宿主机运行面 + 4 样板仓，联动 `oahcom/vm43-ops#205`）**：
   - `vm43-ops` 落地多仓 `provenance-verifier`、独立 `aimba-owner-gate-trigger.service`、`aimba-release-train-turbo@.service`（仅 2 大仓）+ 1 套统一 `aimba-release-train-single-pr.service/.timer`（覆盖全部 7 单 PR 仓）+ `aimba-lock-watchdog.service`（`--ensure-locks-all`）、`aimba-pr-preflight-stamp` 多仓化、`svc-deploy` 忙态重启 cgroup 清零 + 周期产出自动断言；
@@ -334,4 +342,11 @@ flowchart TD
 
 - **审查发现**：第一轮独立冷启动审查子代理实测查出 6 项 v1.1 文档内部及跨 Issue（`#496` / `vm43-ops#205`）未同步修订矛盾（残留 `flock` 并发槽、未分层 `PGID` 与 `KillMode=control-group`、`vm43-ops#205` 残留已废弃模板单元、`RepoProfile` v2 `baseline` 嵌套与平铺冲突及 `owner_gate_and_review_evidence` 旧字段残留、`chatgpt-session-ops` 熔断路径由历史 `_2f` 漂移为 `__`、样板仓 3/4 及剩余仓计数与在途 PR `#498` 遗漏）+ 2 处失实源码行号（`opt/provenance-verifier/config.py:14,41-42` 与 `bin/aimba-pr-preflight-stamp:65,68,75,103,604`）+ 1 项全库既有测试弱化（`test_release_train_split_compat.py:26-31` 于 commit `51ddf70` 静默跳过 `pr_owner_gate.py`）。
 - **根因复盘与制度闭环**：上述矛盾源于 v1.1 吸收 Gemini 审稿修订时仅更新了核心设计章节，未执行“全文关键词回扫 + 跨仓联动 Issue 同步 + 现网 Profile 原路径核验”。v1.2 已一次性闭环全部 6 项一致性缺陷与 2 处行号、将 `test_release_train_split_compat.py` 纳入 Phase 1A 必做测试卫生治理项、同步修订 `#496` 与 `vm43-ops#205` 并 rebase 至最新 `origin/main`，后续所有文档修订均强制执行“全文 + 跨 Issue 关键词一致性自动化扫描”后再提交。
+
+### 11.3 第二轮独立冷启动子代理复审与 v1.3 细部封口
+
+- **复审结论与新发现**：第二轮独立冷启动审查子代理独立复核全部 21 处跨仓源码行号与 CI Run `51951563024`（`1772+42 passed, 926 subtests, skipped=0`），确认 v1.1 的 6 项一致性缺陷与 2 处错行号已 100% 闭环，同时新挖出 2 项 P1 架构细部与 3 项 P2 细部（加源码核查确认在途 PR `#493` 使 `repo_profile.py` 扩至 ~909 行并新增 `main_sync_compliance`）：
+  1. **P1-1（`protected_governance_paths` 仅挂载 `single_pr_squash` 遗漏 `daily_batch_ff`）**：已抽离共享 `_governance_path_guard.py` 同步接入 `release_train_selection.py`（覆盖 AMBA 与 `AiMemoryBrain`）与 `release_train_single_pr.py` 双模式统一拦截。
+  2. **P1-2（pinned 40 位 SHA Reusable Workflow 下 `token_pr` 提取源与 `claims["sha"]` 语义差异）**：已明确改由 `claims["workflow_ref"]` + `claims["ref"]` 提取并交叉校验 `token_pr`（替代现网 `owner_gate_http_trigger.py:193-198` 从 `job_workflow_ref` 提取），并显式区分 `claims["sha"] == payload.github_sha`（`pull_request` 临时合并提交 SHA）与 GitHub API 权威 PR `head.sha`，避免线上 100% 误杀 `403`。
+  3. **P2-1/2/3（`jti` 持久化、`chatgpt-session-ops` 完整 9 项必过 CI、PR `#493` 协同与 `#496` 评论同步）**：已明确 `jti` 防重放落盘 SQLite（`/var/lib/aimba-release-train/oidc_jti_replay.sqlite3`）；§4.1 示例补齐现网全部 9 项 `required_ci.checks` 防迁移误降级；§5/§10 固化 `_repo_profile_v2.py` 隔离承载 v2 逻辑并兼容 `#493` `main_sync_compliance`；同步更新 `#496`、`vm43-ops#205` 与 `#496` 进度评论。
 
