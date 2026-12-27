@@ -334,9 +334,9 @@ def resolve_repo_github_token(
         raw_ro = source_env.get(PRE_REVIEW_ONLY_TOKEN_ENV)
         if not isinstance(raw_ro, str) or not raw_ro.strip():
             raise RepoProfileError(f"{PRE_REVIEW_ONLY_TOKEN_ENV} is required for readonly_comment_only repo {norm_repo!r}")
-        ro_tok = raw_ro.strip()
-        if "\r" in ro_tok or "\n" in ro_tok or "\x00" in ro_tok:
+        if "\r" in raw_ro or "\n" in raw_ro or "\x00" in raw_ro:
             raise RepoProfileError(f"{PRE_REVIEW_ONLY_TOKEN_ENV} contains forbidden control characters")
+        ro_tok = raw_ro.strip()
         for primary_var in ("GH_TOKEN", "GITHUB_TOKEN"):
             primary_val = source_env.get(primary_var)
             if isinstance(primary_val, str) and primary_val.strip():
@@ -350,10 +350,9 @@ def resolve_repo_github_token(
     for var in ("GH_TOKEN", "GITHUB_TOKEN"):
         val = source_env.get(var)
         if isinstance(val, str) and val.strip():
-            tok = val.strip()
-            if "\r" in tok or "\n" in tok or "\x00" in tok:
+            if "\r" in val or "\n" in val or "\x00" in val:
                 raise RepoProfileError(f"{var} contains forbidden control characters")
-            return tok
+            return val.strip()
     raise RepoProfileError(f"missing GitHub token for repo {norm_repo!r}")
 
 
