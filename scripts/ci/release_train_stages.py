@@ -26,7 +26,7 @@ class PreflightContext:
     today_branch: str; next_branch: str; tag_base: str; today_branch_exists: bool
     sess_verifier: Optional[Callable[..., Tuple[bool, str]]]
     integration_sess_verifier: Optional[Callable[..., Tuple[bool, str]]]
-    eligible: Tuple[Any, ...]; skipped: Tuple[Tuple[int, str], ...]
+    eligible: Tuple[Any, ...]; skipped: Tuple[Tuple[int, str], ...]; default_branch: str = "main"
 
 
 @dataclass(frozen=True)
@@ -57,6 +57,16 @@ class PromotionStageResult:
     issue_close_summary: Dict[str, Any] = field(default_factory=dict)
 
 
+def branch_name_of(unlock_guard: Any) -> str:
+    br = getattr(unlock_guard, "_default_branch", None)
+    return br if isinstance(br, str) else "main"
+
+
+def branch_kwargs_of(unlock_guard: Any) -> Dict[str, str]:
+    br = branch_name_of(unlock_guard)
+    return {"default_branch": br} if br != "main" else {}
+
+
 def _load_pre_clone_checks(rt: Any, prof: Any, def_br: str) -> Sequence[str]:
     if prof is not None and prof.required_ci.source == "inline_checks":
         return rt.load_required_checks(profile=prof, default_branch=def_br)
@@ -67,13 +77,17 @@ def _load_pre_clone_checks(rt: Any, prof: Any, def_br: str) -> Sequence[str]:
 
 class BranchUnlockGuard:
     def __init__(self, gh: Any, lp: Path, br: str, dt: date, dry: bool, rt: Any, *, profile: Any = None, default_branch: str = "main") -> None:
+        from release_train_common import validate_git_branch_name
         self._gh, self._lp, self._br, self._dt, self._dry, self._rt = gh, lp, br, dt, dry, rt
-        self._profile, self._default_branch = profile, default_branch
+        self._profile, self._default_branch = profile, validate_git_branch_name(default_branch)
         self.promoted = self.promotion_started = self.unlocked = False
         self.active_required: Optional[Sequence[str]] = None
 
     def mark_promotion_started(self) -> None:
         self.promotion_started = True
+
+    def branch_kwargs(self) -> Dict[str, str]:
+        return {"default_branch": self._default_branch} if self._default_branch != "main" else {}
 
     def unlock_if_unpromoted(self, *, propagate_errors: bool = False) -> None:
         if self.unlocked or self.promoted or self.promotion_started or self._dry:
@@ -208,7 +222,7 @@ def stage_preflight_and_branch(
         trusted_hotfix_prs=frozenset(thf),
         allowed_base_branches=(tb,) if sel.today_branch_exists else (),
     )
-    return PreflightContext(cfg, gh, sel, td, tnow, tb, nb, rt.daily_release_tag(tnow), sel.today_branch_exists, sv, isv, tuple(elig), tuple(skip)), ug
+    return PreflightContext(cfg, gh, sel, td, tnow, tb, nb, rt.daily_release_tag(tnow), sel.today_branch_exists, sv, isv, tuple(elig), tuple(skip), def_br), ug
 
 
 def build_dry_run_result(pf: PreflightContext, *, rt: Any) -> Dict[str, Any]:
@@ -230,9 +244,10 @@ def build_dry_run_result(pf: PreflightContext, *, rt: Any) -> Dict[str, Any]:
 def prepare_staging_workspace(
     pf: PreflightContext, *, tmpdir: str, unlock_guard: BranchUnlockGuard, staging_guard: Any, rt: Any,
 ) -> Tuple[str, Sequence[str], str, StagingBranchGuard]:
+    from release_train_common import validate_git_branch_name
     gh = pf.gh
     prof = getattr(unlock_guard, "_profile", None)
-    def_br = getattr(unlock_guard, "_default_branch", "main")
+    def_br = validate_git_branch_name(getattr(unlock_guard, "_default_branch", "main"))
     args = ["clone", "--no-tags", "--single-branch", "--branch", def_br]
     ref = os.environ.get("AIMBA_GIT_REFERENCE_REPO", "").strip()
     if ref and Path(ref).exists():
@@ -282,6 +297,8 @@ def stage_promotion_and_rotation(
     if pf.config.require_review_evidence or dec is None or not dec.approved or ap.last_good_sha == au.main_sha:
         return PromotionStageResult(False, None)
     phase2_meta: Dict[str, Any] = {}
+    def_br = getattr(pf, "default_branch", "main")
+    p2_kw: Dict[str, Any] = {"default_branch": def_br} if def_br != "main" else {}
     tag = rt.execute_phase2_promotion_with_toctou(
         pf.gh, pf.config.repo, au.tmpdir, pf.config.lock_path, tag_base=pf.tag_base,
         today_branch=pf.today_branch, next_branch=pf.next_branch, main_sha=au.main_sha,
@@ -291,7 +308,7 @@ def stage_promotion_and_rotation(
         format_release_notes_fn=rt.format_release_notes, run_phase2_promotion_fn=rt.run_phase2_promotion,
         retarget_open_prs_fn=rt.retarget_open_prs, write_tx_checkpoint_fn=rt._write_tx_checkpoint,
         clear_tx_checkpoint_fn=rt._clear_tx_checkpoint,
-        phase2_meta_out=phase2_meta,
+        phase2_meta_out=phase2_meta, **p2_kw,
     )
     return PromotionStageResult(
         True,

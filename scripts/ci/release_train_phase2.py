@@ -319,7 +319,8 @@ def _verify_today_snapshot_before_main_push(
     now: Optional[datetime],
 ) -> None:
     """Verify locked today_branch HEAD matches reviewed snapshot before pushing main (Fail-Closed)."""
-    gh._git_remote(["fetch", "origin", today_branch], cwd=cwd)
+    rel_br = validate_git_branch_name(today_branch, label="today_branch")
+    gh._git_remote(["fetch", "origin", f"+refs/heads/{rel_br}:refs/remotes/origin/{rel_br}"], cwd=cwd)
     live_today = gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=cwd).strip().lower()
     clean_target = target_sha.strip().lower()
     drift_reason: Optional[str] = None
@@ -499,7 +500,8 @@ def _sync_today_branch_after_main_push(
     lock_path: Optional[Path] = None,
 ) -> bool:
     """Fast-forward or merge-converge today_branch with target_sha; returns convergence status."""
-    gh._git_remote(["fetch", "origin", today_branch], cwd=cwd)
+    rel_br = validate_git_branch_name(today_branch, label="today_branch")
+    gh._git_remote(["fetch", "origin", f"+refs/heads/{rel_br}:refs/remotes/origin/{rel_br}"], cwd=cwd)
     live_today_sha = gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=cwd).strip()
     if live_today_sha == target_sha:
         return True
@@ -624,7 +626,7 @@ def run_phase2_promotion(
         else:
             write_tx_checkpoint(lock_path, tx)
             print(
-                f"WARNING: {today_branch} failed to converge with main ({target_sha[:12]}); "
+                f"WARNING: {today_branch} failed to converge with {eff_branch} ({target_sha[:12]}); "
                 "skipping today_synced stage and recording today_branch_converged=False",
                 file=sys.stderr,
             )

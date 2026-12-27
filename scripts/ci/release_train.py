@@ -112,7 +112,7 @@ from release_train_selection import (
 )
 from _release_train_batch_floor import batch_floor_result_fields, classify_run_with_batch_floor, deferred_promotion_stub, evaluate_run_batch_floor, promotion_meta_result_fields
 from release_train_stages import (
-    ApprovalStageResult, IntegrationAuditContext, RehearsalContext, TrainRunConfig,
+    ApprovalStageResult, IntegrationAuditContext, RehearsalContext, TrainRunConfig, branch_kwargs_of, branch_name_of,
     build_dry_run_result, prepare_staging_workspace, stage_preflight_and_branch, stage_promotion_and_rotation,
 )
 from release_train_signal_guard import RunCancelledError, format_cancelled_run_payload
@@ -238,11 +238,11 @@ def run_release_train(
                 gh, repo, pending_tx, lock_path, _train_status,
                 load_required_checks_fn=load_required_checks,
                 run_phase2_promotion_fn=run_phase2_promotion, retarget_open_prs_fn=retarget_open_prs,
-                write_tx_checkpoint_fn=_write_tx_checkpoint, clear_tx_checkpoint_fn=_clear_tx_checkpoint,
+                write_tx_checkpoint_fn=_write_tx_checkpoint, clear_tx_checkpoint_fn=_clear_tx_checkpoint, **branch_kwargs_of(unlock_guard),
             )
 
-        # Enforce freeze on main before starting.
-        gh.set_branch_lock("main", True)
+        # Enforce freeze on default branch before starting.
+        gh.set_branch_lock(branch_name_of(unlock_guard), True)
 
         ejected: List[Dict[str, Any]] = []
         blocking_ancestors_payload, ejection_reasons_by_sha = [], {}
@@ -345,7 +345,7 @@ def run_release_train(
                             session_verifier=sess_verifier, verify_owner_session_fn=verify_owner_session_in_sqlite,
                             run_owner_approval_gate_fn=run_owner_approval_gate, on_promotion_started=_mark_promotion_started,
                             write_tx_checkpoint_fn=_write_tx_checkpoint, clear_tx_checkpoint_fn=_clear_tx_checkpoint,
-                            run_phase2_promotion_fn=run_phase2_promotion, promote_fn=promote_approved_candidates,
+                            run_phase2_promotion_fn=run_phase2_promotion, promote_fn=promote_approved_candidates, **branch_kwargs_of(unlock_guard),
                         )
                     else:
                         last_good_sha, accepted, approval_decision, approval_diagnostics, impacted_module_owners, chief_owner = run_owner_approval_gate(
@@ -377,7 +377,7 @@ def run_release_train(
                         gh, repo, tmpdir, main_sha, today_branch, ejected, lambda sha: resolve_pr_number_by_commit_sha(repo, sha, gh._run, rate_limit_query_fn=lambda: json.loads(gh._run(["gh", "api", "rate_limit"]))),
                         lookup_cache=integration_lookup_cache,
                     )
-                converge_diverged_today_branch(gh, tmpdir, today_branch, main_sha)
+                converge_diverged_today_branch(gh, tmpdir, today_branch, main_sha, **branch_kwargs_of(unlock_guard))
                 # Normal unpromoted exit: propagate unlock failure loudly; exception unwind uses release_guard.
                 unlock_guard.unlock_if_unpromoted(propagate_errors=True)
 

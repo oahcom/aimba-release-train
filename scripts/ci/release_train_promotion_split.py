@@ -359,7 +359,7 @@ def _resolve_today_exclude_refs(
 
 
 def _bind_default_branch(fn: Callable[..., Any], branch: str) -> Callable[..., Any]:
-    return fn if branch == "main" else (lambda *a, **kw: fn(*a, default_branch=branch, **kw))
+    return fn if branch == "main" else (lambda *a, **kw: fn(*a, **{**kw, "default_branch": branch}))
 
 
 def _guard_origin_main_unchanged(

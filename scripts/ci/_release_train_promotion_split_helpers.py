@@ -443,32 +443,53 @@ def _delete_remote_branch_with_lease(
     return True, "deleted"
 
 
+def _clean_github_pair(path_str: str) -> Optional[str]:
+    if path_str.endswith(".git"):
+        path_str = path_str[:-4]
+    segs = path_str.split("/")
+    if len(segs) != 2 or not all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", s) and s not in (".", "..") for s in segs):
+        return None
+    return f"{segs[0]}/{segs[1]}".lower()
+
+
+def _parse_github_url_slug(raw: str, *, allow_credentials: bool) -> Optional[str]:
+    import urllib.parse
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if (parsed.hostname or "").lower() != "github.com" or parsed.query or parsed.fragment:
+        return None
+    if scheme == "https":
+        if port not in (None, 443) or (not allow_credentials and (parsed.username is not None or parsed.password is not None)):
+            return None
+    elif not (scheme == "ssh" and port in (None, 22) and parsed.username == "git" and parsed.password is None):
+        return None
+    if parsed.path.startswith("//") or parsed.path.endswith("//"):
+        return None
+    return _clean_github_pair(parsed.path.lstrip("/").rstrip("/"))
+
+
+def _parse_strict_github_slug(raw: str, *, allow_credentials: bool = False) -> Optional[str]:
+    """Parse strictly validated owner/repo or github.com HTTPS/SSH URL; return lowercase owner/repo or None."""
+    import unicodedata
+    if (not isinstance(raw, str) or not raw or raw != raw.strip()
+            or any(ch.isspace() or ord(ch) <= 32 or ord(ch) == 127 or unicodedata.category(ch) in ("Cc", "Cf") for ch in raw)):
+        return None
+    if "://" in raw:
+        return _parse_github_url_slug(raw, allow_credentials=allow_credentials)
+    if raw.startswith("git@github.com:"):
+        return _clean_github_pair(raw[len("git@github.com:") :].lstrip("/").rstrip("/"))
+    return None if raw.endswith(".git") else _clean_github_pair(raw)
+
+
 def _is_valid_wal_repo_field(raw_repo: Any) -> bool:
-    """Whitelist WAL repo identities: empty/None, owner/repo, or HTTPS/SSH github.com URL (no local paths or ext::)."""
+    """Whitelist WAL repo identities: empty/None, safe owner/repo (no .git), or strict credential-free github.com URL."""
     if raw_repo is None or raw_repo == "":
         return True
-    if not isinstance(raw_repo, str):
-        return False
-    import unicodedata, urllib.parse
-    if (
-        raw_repo != raw_repo.strip()
-        or any(ch.isspace() or ord(ch) <= 32 or ord(ch) == 127 or unicodedata.category(ch) in ("Cc", "Cf") for ch in raw_repo)
-    ):
-        return False
-    if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", raw_repo):
-        return all(seg not in (".", "..") for seg in raw_repo.split("/"))
-    if raw_repo.lower().startswith("https://"):
-        parsed = urllib.parse.urlsplit(raw_repo)
-        path_part = parsed.path.strip("/").removesuffix(".git")
-        return bool(parsed.hostname and parsed.hostname.lower() == "github.com" and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", path_part))
-    if raw_repo.lower().startswith("ssh://git@github.com"):
-        parsed = urllib.parse.urlsplit(raw_repo)
-        path_part = parsed.path.strip("/").removesuffix(".git")
-        return bool(parsed.hostname and parsed.hostname.lower() == "github.com" and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", path_part))
-    if raw_repo.startswith("git@github.com:"):
-        path_part = raw_repo[len("git@github.com:") :].strip("/").removesuffix(".git")
-        return bool(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", path_part))
-    return False
+    return isinstance(raw_repo, str) and _parse_strict_github_slug(raw_repo, allow_credentials=False) is not None
 
 
 def _parse_wal_record(wal_file: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
@@ -502,10 +523,11 @@ def _delete_remote_branch_ephemeral(
     *,
     git_remote_fn: Optional[Callable[[Sequence[str], str], str]] = None,
     allow_absent: bool = True,
+    allow_local_dir: bool = False,
 ) -> Tuple[bool, str]:
     remote_url = (
         repo_slug
-        if ("://" in repo_slug or repo_slug.startswith("git@") or Path(repo_slug).is_dir())
+        if ("://" in repo_slug or repo_slug.startswith("git@") or (allow_local_dir and Path(repo_slug).is_dir()))
         else f"https://github.com/{repo_slug}.git"
     )
     with tempfile.TemporaryDirectory(prefix="aimba-gc-remote-") as tmp_git_dir:
@@ -519,23 +541,12 @@ def _delete_remote_branch_ephemeral(
 
 
 def _normalize_repo_identity(raw: str) -> str:
-    import urllib.parse
     s = str(raw or "").strip()
     if not s:
         return ""
     if "://" not in s and not s.startswith("git@") and Path(s).exists():
         return os.path.normcase(os.path.realpath(s))
-    if "://" in s:
-        parsed = urllib.parse.urlsplit(s)
-        host = (parsed.hostname or "").lower()
-        path_part = parsed.path.strip("/").lower().removesuffix(".git")
-        if host == "github.com" and path_part:
-            return path_part
-        return f"{parsed.scheme.lower()}://{host}/{path_part}".rstrip("/")
-    low = s.rstrip("/").lower().removesuffix(".git")
-    if low.startswith("git@github.com:"):
-        return low[len("git@github.com:") :]
-    return low
+    return _parse_strict_github_slug(s, allow_credentials=True) or ""
 
 
 def _repo_dir_matches_target(data_repo_dir: str, target_repo: str) -> bool:
@@ -562,10 +573,12 @@ def _resolve_wal_remote_target(
 
 
 def _should_skip_wal_entry(data: Mapping[str, Any], target_repo: str) -> bool:
-    wal_repo = str(data.get("repo") or "").strip().lower()
-    exp_repo = str(target_repo or "").strip().lower()
-    if wal_repo and exp_repo and wal_repo != exp_repo:
-        return True
+    wal_repo = str(data.get("repo") or "").strip()
+    exp_repo = str(target_repo or "").strip()
+    if wal_repo and exp_repo:
+        wn, en = _normalize_repo_identity(wal_repo), _normalize_repo_identity(exp_repo)
+        if not wn or not en or wn != en:
+            return True
     if not wal_repo and exp_repo:
         data_repo_dir = str(data.get("repo_dir") or "").strip()
         if data_repo_dir and Path(data_repo_dir).is_dir() and not _repo_dir_matches_target(data_repo_dir, target_repo):
@@ -641,6 +654,7 @@ def prune_orphaned_worktrees_and_tmp(
             elif repo_slug:
                 ok, detail = _delete_remote_branch_ephemeral(
                     repo_slug, br, expected_sha, git_remote_fn=git_remote_fn, allow_absent=not unverified_owner,
+                    allow_local_dir=not bool(str(data.get("repo") or "").strip()),
                 )
             else:
                 failed.append(f"remote_no_repo:{br}")

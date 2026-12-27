@@ -211,9 +211,10 @@ def recover_phase2_checkpoint(
             clone_args.extend(["--reference-if-able", ref_repo])
         gh._git_remote([*clone_args, repo_url, rdir])
         gh._git_remote(["fetch", "origin", pending_tx["target_sha"]], cwd=rdir)
+        p2_kw: Dict[str, Any] = {"default_branch": branch} if branch != "main" else {}
         rec_tag = run_phase2_promotion_fn(
             gh, rdir, pending_tx, lock_path, load_required_checks_fn(),
-            write_tx_checkpoint_fn, clear_tx_checkpoint_fn, retarget_open_prs_fn,
+            write_tx_checkpoint_fn, clear_tx_checkpoint_fn, retarget_open_prs_fn, **p2_kw,
         )
         train_status.mark_finished(
             state="promoted", phase="recovered_phase2",
@@ -269,8 +270,9 @@ def execute_phase2_promotion_with_toctou(
     }
     write_tx_checkpoint_fn(lock_path, phase2_tx)
     on_promotion_started()
+    p2_kw: Dict[str, Any] = {"default_branch": branch} if branch != "main" else {}
     release_tag = run_phase2_promotion_fn(
-        gh, tmpdir, phase2_tx, lock_path, active_required, write_tx_checkpoint_fn, clear_tx_checkpoint_fn, retarget_open_prs_fn,
+        gh, tmpdir, phase2_tx, lock_path, active_required, write_tx_checkpoint_fn, clear_tx_checkpoint_fn, retarget_open_prs_fn, **p2_kw,
     )
     if phase2_meta_out is not None:
         phase2_meta_out["today_branch_converged"] = bool(phase2_tx.get("today_branch_converged", True))

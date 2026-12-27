@@ -80,6 +80,7 @@ def promote_approved_candidates(
     integrated_commit_shas: Optional[Dict[int, str]] = None,
     preverified_ci_shas: Optional[Sequence[str]] = None,
     convergence_ref_override: Optional[str] = None,
+    default_branch: str = "main",
 ) -> PromotionSplitResult:
     """Prepare candidates, obtain exact-target A-I approval, then execute Phase 2."""
     candidates, pr_by_sha = _build_promotion_candidates(
@@ -140,6 +141,7 @@ def promote_approved_candidates(
             partial_batch=partial_batch,
             sync_staging_ref=staging_mgr.sync_ref,
             convergence_ref_override=convergence_ref_override,
+            **({"default_branch": default_branch} if default_branch != "main" else {}),
         )
     finally:
         guard = get_active_signal_guard()
@@ -186,6 +188,7 @@ def run_decoupled_promotion_with_owner_gate(
     preverified_ci_shas: Optional[Sequence[str]] = None,
     convergence_ref_override: Optional[str] = None,
     phase2_meta_out: Optional[Dict[str, Any]] = None,
+    default_branch: str = "main",
 ) -> Tuple[str, List[int], Any, List[Dict[str, Any]], List[str], str, Optional[str], bool]:
     """Bind A-I owner approval to the exact prepared split SHA and run decoupled Phase 2."""
     approval_decision: Any = None
@@ -229,6 +232,12 @@ def run_decoupled_promotion_with_owner_gate(
         try:
             if "convergence_ref_override" in inspect.signature(promote_fn).parameters:
                 promote_extra_kwargs["convergence_ref_override"] = convergence_ref_override
+        except (TypeError, ValueError):
+            pass
+    if default_branch != "main":
+        try:
+            if "default_branch" in inspect.signature(promote_fn).parameters:
+                promote_extra_kwargs["default_branch"] = default_branch
         except (TypeError, ValueError):
             pass
     split_result = promote_fn(

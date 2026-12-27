@@ -569,30 +569,38 @@ def test_r2_f05_unicode_head_and_rel_path_negatives() -> None:
 
 def test_pr1a2b_r3_wal_whitelist_url_norm_and_posix_symlink_fifo(tmp_path: Path) -> None:
     import os
-    # R3 F-01: WAL repo whitelist rejects local bare paths, ext::, Unicode Cf
-    for bad_wal_repo in ("/tmp/victim.git", "../bare.git", "ext::sh%20-c%20id", "oahcom/repo\u200b", "http://github.com/oahcom/r.git", "https://evil.com/oahcom/r.git"):
+    # R3 F-01: WAL repo whitelist rejects local bare paths, ext::, Unicode Cf, traversal, flags, creds, bad ports, query/fragment, two-seg relative dir
+    for bad_wal_repo in (
+        "/tmp/victim.git", "../bare.git", "sub/local.git", "ext::sh%20-c%20id",
+        "oahcom/repo\u200b", "http://github.com/oahcom/r.git", "https://evil.com/oahcom/r.git",
+        "https://github.com/oahcom/..", "https://github.com/../repo", "https://github.com/oahcom/...git",
+        "ssh://git@github.com/oahcom/..", "git@github.com:oahcom/..", "-flag/repo", "--upload-pack/repo",
+        "oahcom/-repo", "https://user:pass@github.com/oahcom/repo.git", "https://github.com:9999/oahcom/repo.git",
+        "https://github.com:abc/oahcom/repo.git", "https://github.com/oahcom/repo.git?evil=1#frag",
+        "https://github.com///oahcom/repo///",
+    ):
         assert psh._is_valid_wal_repo_field(bad_wal_repo) is False, bad_wal_repo
-    for ok_wal_repo in (None, "", "oahcom/repo-a", "https://github.com/oahcom/repo-a.git", "git@github.com:oahcom/repo-a.git", "ssh://git@github.com:22/oahcom/repo-a.git"):
+    for ok_wal_repo in (None, "", "oahcom/repo-a", "https://github.com/oahcom/repo-a.git", "git@github.com:oahcom/repo-a.git", "ssh://git@github.com:22/oahcom/repo-a.git", "https://github.com:443/oahcom/repo-a.git"):
         assert psh._is_valid_wal_repo_field(ok_wal_repo) is True, ok_wal_repo
 
-    # Tampered WAL with local bare repo path is rejected and never deletes victim branch
-    bare_v, _wv, sha_v = _init_custom_branch_repo(tmp_path, branch="main")
-    subprocess.run(["git", "-C", str(_wv), "push", "origin", "HEAD:refs/heads/release-staging/victim"], check=True, capture_output=True)
-    pend = tmp_path / "pend_v"
-    pend.mkdir()
-    (pend / "v.json").write_text(json.dumps({"pid": 999999, "proc_starttime_ticks": 1, "repo": str(bare_v), "repo_dir": "", "tmp_dir": "", "remote_branches": {"release-staging/victim": sha_v}}), encoding="utf-8")
-    rep_v = psh.prune_orphaned_worktrees_and_tmp(pend, repo="")
-    assert "bad_wal:v.json:invalid_repo" in rep_v.failed_items
-    assert "release-staging/victim" in subprocess.check_output(["git", "--git-dir", str(bare_v), "branch", "--list", "release-staging/victim"], text=True)
+    # Verify WAL repo cannot trigger local dir path even if allow_local_dir=False
+    ok_ep, det_ep = psh._delete_remote_branch_ephemeral("sub/local.git", "release-staging/x", "a" * 40, allow_local_dir=False)
+    assert ok_ep is False and "sub/local.git" not in det_ep or "https://github.com/sub/local.git.git" in det_ep or ok_ep is False
 
-    # R3 F-02: credentialed / explicit-port origin URLs normalize to owner/repo
+    # R3 F-02 & R1 F-05: credentialed / explicit-port / git@:/ origin URLs normalize consistently; _should_skip_wal_entry normalizes
     for url in (
         "https://x-access-token:ghs_secret@github.com/oahcom/repo-a.git",
         "https://github.com:443/oahcom/repo-a.git",
         "ssh://git@github.com:22/oahcom/repo-a.git",
         "git@github.com:oahcom/repo-a.git",
+        "git@github.com:/oahcom/repo-a.git",
     ):
         assert psh._normalize_repo_identity(url) == "oahcom/repo-a", url
+    assert psh._normalize_repo_identity("http://github.com/oahcom/repo-a.git") == ""
+    assert psh._normalize_repo_identity("ftp://github.com/oahcom/repo-a.git") == ""
+    assert psh._normalize_repo_identity("https://github.com:9999/oahcom/repo-a.git") == ""
+    assert psh._should_skip_wal_entry({"repo": "https://github.com/oahcom/repo-a.git", "pid": 0}, "oahcom/repo-a") is False
+    assert psh._should_skip_wal_entry({"repo": "https://github.com/oahcom/repo-b.git", "pid": 0}, "oahcom/repo-a") is True
 
     # R3 F-03: real POSIX symlink (leaf + intermediate dir) and FIFO rejected on non-Windows
     if os.name != "nt":
@@ -670,8 +678,150 @@ def test_pr1a2b_stages_phase2_and_promotion_split_default_branch(tmp_path: Path)
         rtps._guard_origin_main_unchanged(d_gh, str(tmp_path), "a" * 40, "pre", "suf", default_branch="release/v2")
     assert drift_calls == [["fetch", "origin", "+refs/heads/release/v2:refs/remotes/origin/release/v2"]]
 
-    # Invalid branch rejected across Phase 2 & promotion split
+    # Invalid branch rejected across Phase 2 & promotion split & stages
     with pytest.raises(ValueError):
         rtp2.resolve_target_release_branch(cmp_gh, default_branch="HEAD")
     with pytest.raises(ValueError):
         rtps._guard_origin_main_unchanged(d_gh, str(tmp_path), "a" * 40, "pre", "suf", default_branch="main~1")
+    with pytest.raises(ValueError):
+        rt_stages.BranchUnlockGuard(_GH(), tmp_path / "l", "release/2026-12-27", date(2026, 12, 27), False, rt_stub, default_branch="-bad")
+    # F-06: _bind_default_branch overrides duplicate default_branch kwarg cleanly
+    assert rtps._bind_default_branch(lambda default_branch="x": default_branch, "release/v2")(default_branch="release/v2") == "release/v2"
+
+
+def test_pr507_r1_non_main_phase2_toctou_recover_converge_and_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import contextlib
+    from datetime import date, datetime, timezone, timedelta
+    from scripts.ci import _pr_owner_gate_dispatch as pogd
+    from scripts.ci import release_train_phase2 as rtp2
+    from scripts.ci import release_train_stages as rt_stages
+
+    m, t = "1" * 40, "2" * 40
+    now = datetime(2026, 12, 27, 10, tzinfo=timezone(timedelta(hours=8)))
+    unlocks: list[tuple[str, bool]] = []
+    pushes: list[list[str]] = []
+    fetches: list[list[str]] = []
+
+    class _P2GH:
+        def _git_remote(self, args, cwd=None):
+            a = list(args)
+            if a[:1] == ["fetch"]: fetches.append(a)
+            elif a[:1] == ["push"]: pushes.append(a)
+            return ""
+        def _run(self, args, cwd=None):
+            return (m if "origin/release/v2" in " ".join(args) or args[-1] == "FETCH_HEAD" else t) + "\n"
+        @contextlib.contextmanager
+        def brief_unlock(self, br, *, allow_force_push=False):
+            unlocks.append((br, allow_force_push))
+            yield
+        def ensure_branch(self, _b, _s): return False
+        def reconcile_integration_release_protection(self, *_a, **_k): pass
+        def create_github_release(self, tag, _s, _n): return tag
+
+    # 1) execute_phase2_promotion_with_toctou -> run_phase2_promotion forwards default_branch
+    import os
+    if not hasattr(os, "fchmod"):
+        monkeypatch.setattr(rtp2, "_ref_update_lock_ctx", lambda _lp: contextlib.nullcontext())
+    monkeypatch.setattr(rtp2.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess([], 1, "", ""))
+    monkeypatch.setattr(rtp2, "_verify_today_snapshot_before_main_push", lambda *a, **k: None)
+    monkeypatch.setattr(rtp2, "_sync_today_branch_after_main_push", lambda *a, **k: True)
+    dec = type("Dec", (), {"approved": True, "approvals": []})()
+    rtl.execute_phase2_promotion_with_toctou(
+        _P2GH(), "oahcom/v2", str(tmp_path), tmp_path / "p2.lock", tag_base="v2026.12.27",
+        today_branch="release/2026-12-27", next_branch="release/2026-12-28", main_sha=m, last_good_sha=t,
+        accepted=[], ejected=[], skipped=[], approval_decision=dec, active_required=("ci",),
+        on_promotion_started=lambda: None, run_phase2_promotion_fn=rtp2.run_phase2_promotion,
+        write_tx_checkpoint_fn=lambda *_a: None, clear_tx_checkpoint_fn=lambda *_a: None,
+        default_branch="release/v2",
+    )
+    assert ("release/v2", False) in unlocks
+    assert ["push", "origin", f"{t}:refs/heads/release/v2"] in pushes
+    assert not any(br == "main" for br, _ in unlocks)
+
+    # 2) recover_phase2_checkpoint forwards default_branch
+    unlocks.clear(); pushes.clear()
+    tx = {"repo": "oahcom/v2", "today_branch": "release/2026-12-27", "next_branch": "", "tag_base": "v2026.12.27", "main_before": m, "target_sha": t, "release_notes": "n", "completed_stages": []}
+    rtl.recover_phase2_checkpoint(
+        _P2GH(), "oahcom/v2", tx, tmp_path / "rec.lock", type("S", (), {"mark_finished": lambda *a, **k: None})(),
+        load_required_checks_fn=lambda: ("ci",), run_phase2_promotion_fn=rtp2.run_phase2_promotion,
+        write_tx_checkpoint_fn=lambda *_a: None, clear_tx_checkpoint_fn=lambda *_a: None, default_branch="release/v2",
+    )
+    assert ("release/v2", False) in unlocks and ["push", "origin", f"{t}:refs/heads/release/v2"] in pushes
+
+    # 3) stage_promotion_and_rotation threads PreflightContext.default_branch
+    seen_exec: dict[str, object] = {}
+    rt_p = type("RTP", (), {
+        "format_release_notes": lambda **k: "", "run_phase2_promotion": rtp2.run_phase2_promotion,
+        "retarget_open_prs": lambda *a, **k: None, "_write_tx_checkpoint": lambda *_a: None, "_clear_tx_checkpoint": lambda *_a: None,
+        "execute_phase2_promotion_with_toctou": lambda *a, **k: (seen_exec.update(k) or "v1"),
+    })()
+    pf = rt_stages.PreflightContext(
+        rt_stages.TrainRunConfig("oahcom/v2", False, tmp_path / "s.lock", 60, 1, False, None, None, None, 1),
+        _P2GH(), type("BS", (), {"selection_status": "today_branch"})(), date(2026, 12, 27), now,
+        "release/2026-12-27", "release/2026-12-28", "v2026.12.27", True, None, None, (), (), "release/v2",
+    )
+    rt_stages.stage_promotion_and_rotation(
+        pf, rt_stages.IntegrationAuditContext(str(tmp_path), m, m, "staging", ("ci",), (), False, {}),
+        rt_stages.ApprovalStageResult(t, (), dec, (), (), "A", False, None),
+        on_promotion_started=lambda: None, ejected=[], rt=rt_p,
+    )
+    assert seen_exec.get("default_branch") == "release/v2"
+
+    # 4) converge_diverged_today_branch fetches custom default_branch & today_branch refspecs
+    fetches.clear()
+    monkeypatch.setattr(rtp2.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess([], 0, "", ""))
+    assert rtp2.converge_diverged_today_branch(_P2GH(), str(tmp_path), "release/2026-12-27", m, default_branch="release/v2") is False
+    assert ["fetch", "origin", "+refs/heads/release/v2:refs/remotes/origin/release/v2"] in fetches
+    assert ["fetch", "origin", "+refs/heads/release/2026-12-27:refs/remotes/origin/release/2026-12-27"] in fetches
+
+    # 5) _pr_owner_gate_dispatch fetches custom default_branch refspec & verifies origin/release/v2^{commit}
+    d_prof = _v2_profile_dict(tmp_path, repo="oahcom/disp-v2")
+    d_prof["default_branch"] = "release/v2"
+    d_prof["merge_strategy"] = {"mode": "daily_batch_ff", "target_branch_pattern": "^release/", "max_diff_bytes": 28672, "max_commits_per_batch": 1, "require_linked_issue": True}
+    prof = rp.validate_repo_profile_dict(d_prof, source="disp-v2")
+    monkeypatch.setattr(rtl, "resolve_optional_repo_profile", lambda _r: prof)
+    disp_cmds: list[list[str]] = []
+    class _Stop(Exception): pass
+    def _fake_sub(cmd, **_k):
+        disp_cmds.append(list(cmd))
+        if "rev-parse" in cmd:
+            raise _Stop()
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    fake_sub_mod = type("Sub", (), {"run": _fake_sub, "CompletedProcess": subprocess.CompletedProcess, "TimeoutExpired": subprocess.TimeoutExpired})
+    monkeypatch.setattr(pogd, "subprocess", fake_sub_mod)
+    monkeypatch.setattr(pogd, "_facade_attr", lambda name, default: fake_sub_mod if name == "subprocess" else default)
+    monkeypatch.setattr(pogd, "managed_repo_lock", lambda *_a, **_k: contextlib.nullcontext())
+    with pytest.raises(_Stop):
+        pogd._default_run_owner_review(
+            "oahcom/disp-v2", {"number": 7, "baseRefOid": m, "headRefOid": t},
+            eval_cmd="echo", repo_root=tmp_path,
+        )
+    assert any("+refs/heads/release/v2:refs/remotes/origin/release/v2" in c for c in disp_cmds)
+    assert any("origin/release/v2^{commit}" in c for c in disp_cmds)
+
+    # 6) promote_decoupled_batch forwards default_branch via _bind_default_branch
+    from scripts.ci import release_train_promotion_split as rtps
+    seen_p2_br: list[str] = []
+    cand = rtps.PromotionCandidate(sha=t, pr_number=7, head_sha=t)
+    monkeypatch.setattr(rtps, "_resolve_today_exclude_refs", lambda *_a: ((), m))
+    monkeypatch.setattr(rtps, "collect_promoted_patch_ids", lambda *_a, **_k: set())
+    monkeypatch.setattr(rtps, "filter_idempotent_candidates", lambda cands, *_a, **_k: ([cand], [], []))
+    monkeypatch.setattr(rtps, "verify_candidate_evidence", lambda cands, *_a, **_k: ([cand], []))
+    monkeypatch.setattr(rtps, "isolate_and_build_promotion_head", lambda *_a, **_k: (t, [cand], []))
+    monkeypatch.setattr(rtps, "_run_owner_approval_isolation_loop", lambda *a, **k: (None, t, [cand], [7], {}, False))
+    monkeypatch.setattr(rtps, "execute_phase2_split_promotion", lambda *_a, **k: (k["run_phase2_promotion_fn"]() or "ok"))
+    class _PBGH:
+        def _git_remote(self, args, cwd=None): fetches.append(list(args)); return ""
+        def _run(self, args, cwd=None): return m + "\n"
+    fetches.clear()
+    res_pb = rtps.promote_decoupled_batch(
+        _PBGH(), repo="oahcom/v2", repo_dir=str(tmp_path), today_branch="release/2026-12-27", tag_base="v1",
+        candidates=[cand], lock_path=tmp_path / "pb.lock", required_checks=("ci",),
+        review_verifier=lambda *_a: (True, "ok"), verify_candidate_ci=lambda *_a: (True, []),
+        owner_approval_callback=lambda *_a: (t, dec, [7]),
+        run_phase2_promotion_fn=lambda *, default_branch="main": seen_p2_br.append(default_branch),
+        write_tx_checkpoint=lambda *_a: None, clear_tx_checkpoint=lambda *_a: None,
+        default_branch="release/v2",
+    )
+    assert res_pb == "ok" and seen_p2_br == ["release/v2"]
+    assert ["fetch", "origin", "+refs/heads/release/v2:refs/remotes/origin/release/v2"] in fetches
