@@ -343,6 +343,8 @@ def test_f03_convergence_custom_default_branch_end_to_end(tmp_path: Path, monkey
 
     # Hook builder forwards default_branch and fetches custom refspec
     hook_captured: dict[str, object] = {}
+    monkeypatch.setattr(rcr, "default_has_inflight_pr", lambda _r, _s: False)
+    monkeypatch.setattr(rcr, "default_escalate_convergence", lambda *_a: None)
     monkeypatch.setattr(rcr, "call_convergence_ai_cmd", lambda prompt, **_k: (hook_captured.__setitem__("prompt", prompt) or '{"action":"escalate","reason":"hook-test"}'))
     hook = rcr.build_default_turbo_convergence_hook(
         repo="oahcom/custom-svc", repo_dir=str(work), ai_cmd="echo",

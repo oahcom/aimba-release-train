@@ -394,6 +394,8 @@ def _delete_remote_branch_with_lease(
     branch: str,
     expected_sha: str,
     git_remote_fn: Optional[Callable[[Sequence[str], str], str]] = None,
+    *,
+    allow_absent: bool = True,
 ) -> Tuple[bool, str]:
     """Delete a remote staging branch ONLY if its exact live remote SHA matches expected_sha."""
     if not _is_safe_remote_branch(branch):
@@ -422,7 +424,7 @@ def _delete_remote_branch_with_lease(
         if len((parts := line.strip().split())) >= 2 and parts[1] == target_ref
     ]
     if not matched_shas:
-        return True, "already_absent"
+        return (True, "already_absent") if allow_absent else (False, "remote_unknown_repo")
     if len(matched_shas) != 1 or matched_shas[0] != clean_expected:
         return False, f"lease_mismatch: remote={matched_shas[0][:12]} expected={clean_expected[:12]}"
 
@@ -472,6 +474,7 @@ def _delete_remote_branch_ephemeral(
     expected_sha: str,
     *,
     git_remote_fn: Optional[Callable[[Sequence[str], str], str]] = None,
+    allow_absent: bool = True,
 ) -> Tuple[bool, str]:
     remote_url = (
         repo_slug
@@ -485,22 +488,21 @@ def _delete_remote_branch_ephemeral(
         rem_proc = _run_git_uncancellable(tmp_git_dir, ["remote", "add", "origin", remote_url], timeout=15)
         if rem_proc is None or rem_proc.returncode != 0:
             return False, f"ephemeral_remote_add:{rem_proc.stderr.strip() if rem_proc else 'oserror'}"
-        return _delete_remote_branch_with_lease(tmp_git_dir, branch, expected_sha, git_remote_fn=git_remote_fn)
+        return _delete_remote_branch_with_lease(tmp_git_dir, branch, expected_sha, git_remote_fn=git_remote_fn, allow_absent=allow_absent)
 
 
 def _resolve_wal_remote_target(
     data: Mapping[str, Any], target_repo: str, repo_dir_fallback: Optional[str | Path],
 ) -> Tuple[str, str, bool]:
-    """Return ``(remote_repo_dir, repo_slug, unknown_foreign_repo)`` without blaming another repo."""
+    """Return ``(remote_repo_dir, repo_slug, unverified_owner)`` for WAL remote branch GC."""
     data_repo_dir = str(data.get("repo_dir") or "").strip()
     data_dir_ok = bool(data_repo_dir and Path(data_repo_dir).is_dir())
     wal_repo = str(data.get("repo") or "").strip()
     target_norm = str(target_repo or "").strip()
-    if not wal_repo and target_norm and not data_dir_ok:
-        return "", "", True
-    remote_repo = data_repo_dir if data_dir_ok else str(repo_dir_fallback or "")
-    repo_slug = wal_repo if wal_repo else ("" if target_norm else str(os.environ.get("GITHUB_REPOSITORY") or "").strip())
-    return remote_repo, repo_slug, False
+    unverified_owner = bool(not wal_repo and target_norm and not data_dir_ok)
+    remote_repo = data_repo_dir if data_dir_ok else ("" if unverified_owner else str(repo_dir_fallback or ""))
+    repo_slug = wal_repo or target_norm or str(os.environ.get("GITHUB_REPOSITORY") or "").strip()
+    return remote_repo, repo_slug, unverified_owner
 
 
 def _should_skip_wal_entry(data: Mapping[str, Any], target_repo: str) -> bool:
@@ -566,19 +568,15 @@ def prune_orphaned_worktrees_and_tmp(
             _run_git_uncancellable(repo_dir, ["worktree", "prune", "--expire=now"], timeout=20)
 
         remaining_remotes: Dict[str, str] = {}
-        remote_repo, repo_slug, unknown_repo = _resolve_wal_remote_target(data, repo, repo_dir_fallback)
+        remote_repo, repo_slug, unverified_owner = _resolve_wal_remote_target(data, repo, repo_dir_fallback)
         for br, expected_sha in (data.get("remote_branches") or {}).items():
-            if unknown_repo and git_remote_fn is None:
-                failed.append(f"remote_unknown_repo:{br}")
-                remaining_remotes[br] = expected_sha
-                continue
             if (remote_repo and Path(remote_repo).is_dir()) or git_remote_fn is not None:
                 ok, detail = _delete_remote_branch_with_lease(
-                    remote_repo, br, expected_sha, git_remote_fn=git_remote_fn,
+                    remote_repo, br, expected_sha, git_remote_fn=git_remote_fn, allow_absent=not unverified_owner,
                 )
             elif repo_slug:
                 ok, detail = _delete_remote_branch_ephemeral(
-                    repo_slug, br, expected_sha, git_remote_fn=git_remote_fn,
+                    repo_slug, br, expected_sha, git_remote_fn=git_remote_fn, allow_absent=not unverified_owner,
                 )
             else:
                 failed.append(f"remote_no_repo:{br}")
@@ -586,6 +584,9 @@ def prune_orphaned_worktrees_and_tmp(
                 continue
             if ok:
                 deleted_remotes.append(br)
+            elif detail == "remote_unknown_repo":
+                failed.append(f"remote_unknown_repo:{br}")
+                remaining_remotes[br] = expected_sha
             elif detail.startswith(("lease_mismatch:", "invalid_branch:", "invalid_expected_sha:")):
                 failed.append(f"remote_lease_refused:{br}:{detail}")
             else:
