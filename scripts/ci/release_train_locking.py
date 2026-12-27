@@ -347,10 +347,11 @@ def _reconcile_main_with_profile(gh: Any, checks: Sequence[str], specs: Optional
     has_varkw = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
     def_br = validate_git_branch_name(getattr(p, "default_branch", "main"))
     extra_kw: Dict[str, Any] = {"allow_during_cleanup": True} if (allow_during_cleanup and ("allow_during_cleanup" in params or has_varkw)) else {}
-    if "branch" in params or has_varkw:
-        extra_kw["branch"] = def_br
-    elif def_br != "main":
-        raise RuntimeError(f"reconcile_main_protection does not support non-main default_branch {def_br!r}")
+    if def_br != "main":
+        if "branch" in params or has_varkw:
+            extra_kw["branch"] = def_br
+        else:
+            raise RuntimeError(f"reconcile_main_protection does not support non-main default_branch {def_br!r}")
     if p is None: gh.reconcile_main_protection(checks, locked=True, **extra_kw); return
     bp = p.branch_protection
     supports_full = "required_linear_history" in params

@@ -451,14 +451,16 @@ def test_r2_f02_worktree_checks_symlink_rejected(tmp_path: Path, monkeypatch: py
     d["required_ci"] = {"source": "repo_origin_main_file", "file_path": "config/custom-checks.json", "checks": []}
     prof = rp.validate_repo_profile_dict(d, source="sym-ci")
     real_lstat = os.lstat
+    cfg_res = cfg.resolve()
+    cfg_parent_res = cfg.parent.resolve()
 
     # Simulate symlink on leaf file (works uniformly across Windows/Linux)
-    monkeypatch.setattr(os, "lstat", lambda p: type("St", (), {"st_mode": stat.S_IFLNK | 0o777})() if Path(p) == cfg.resolve() else real_lstat(p))
+    monkeypatch.setattr(os, "lstat", lambda p: type("St", (), {"st_mode": stat.S_IFLNK | 0o777})() if Path(p) == cfg_res else real_lstat(p))
     with pytest.raises(rp.RepoProfileError, match="symlink rejected"):
         rts.load_required_checks(work, profile=prof)
 
     # Simulate symlink on intermediate directory 'config'
-    monkeypatch.setattr(os, "lstat", lambda p: type("St", (), {"st_mode": stat.S_IFLNK | 0o777})() if Path(p) == cfg.parent.resolve() else real_lstat(p))
+    monkeypatch.setattr(os, "lstat", lambda p: type("St", (), {"st_mode": stat.S_IFLNK | 0o777})() if Path(p) == cfg_parent_res else real_lstat(p))
     with pytest.raises(rp.RepoProfileError, match="symlink rejected"):
         rts.load_required_checks(work, profile=prof)
 
