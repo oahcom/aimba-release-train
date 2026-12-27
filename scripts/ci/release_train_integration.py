@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import inspect
+import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -24,7 +26,7 @@ except ImportError:  # pragma: no cover
     import _release_train_integration_sync as _int_sync  # type: ignore[no-redef]
 
 from release_train_git_utils import merge_tree_conflicts as _merge_tree_conflicts, replay_verified_commits
-from release_train_common import is_positive_int
+from release_train_common import is_positive_int, read_local_commit_messages
 from gh_transient_retry import (
     RateLimitExceededError,
     is_rate_limit_error,
@@ -730,6 +732,7 @@ def audit_integrated_commits(
     repo: str | None = None,
     verify_commit_trusted_fn: Callable[[str], bool] | None = None,
     sync_pr_compliance: Any = None,
+    cycle_memo: Any = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Fail-closed audit of one squash PR per integrated commit.
 
@@ -758,6 +761,51 @@ def audit_integrated_commits(
         idx: int = 0,
         order_map: Optional[Dict[str, int]] = None,
     ) -> None:
+        raw_sha = str(cand.get("sha") or "").strip().lower() if isinstance(cand, Mapping) else ""
+        memo_key = None
+        if cycle_memo is not None and _HEX40_RE.fullmatch(raw_sha):
+            memo_key = (
+                os.path.realpath(repo_dir) if repo_dir else "",
+                str(repo or "").strip().lower(),
+                str(integration_branch or ""),
+                str(main_sha or "").strip().lower(),
+                raw_sha,
+                _commit_subject(cand),
+                str(cand.get("message") or "") if isinstance(cand, Mapping) else "",
+            )
+            cached = cycle_memo.get_single_audit(memo_key)
+            if cached is not None:
+                if order_map is not None:
+                    order_map.setdefault(raw_sha, idx)
+                cv, cu, cba = cached
+                v_out.extend(cv)
+                u_out.extend(cu)
+                ba_out.extend(cba)
+                return
+        if memo_key is None:
+            _audit_single_integrated_commit(
+                cand,
+                fetch_pr_meta,
+                verify_evidence,
+                repo_dir=repo_dir,
+                fetch_prs_for_commit=fetch_prs_for_commit,
+                resolve_pr_number=resolve_pr_number,
+                integration_branch=integration_branch,
+                verify_ancestor_release_base=verify_ancestor_release_base,
+                main_sha=main_sha,
+                list_earlier_release_bases=list_earlier_release_bases,
+                verified=v_out,
+                unverified=u_out,
+                blocked_attestors=ba_out,
+                commit_order=order_map,
+                idx=idx,
+                verify_commit_trusted_fn=verify_commit_trusted_fn,
+                sync_pr_compliance=eff_compliance,
+            )
+            return
+        v_tmp: List[Dict[str, Any]] = []
+        u_tmp: List[Dict[str, Any]] = []
+        ba_tmp: List[Dict[str, Any]] = []
         _audit_single_integrated_commit(
             cand,
             fetch_pr_meta,
@@ -769,14 +817,19 @@ def audit_integrated_commits(
             verify_ancestor_release_base=verify_ancestor_release_base,
             main_sha=main_sha,
             list_earlier_release_bases=list_earlier_release_bases,
-            verified=v_out,
-            unverified=u_out,
-            blocked_attestors=ba_out,
+            verified=v_tmp,
+            unverified=u_tmp,
+            blocked_attestors=ba_tmp,
             commit_order=order_map,
             idx=idx,
             verify_commit_trusted_fn=verify_commit_trusted_fn,
             sync_pr_compliance=eff_compliance,
         )
+        if not any(is_transient_audit_record(u) or u.get("metadata_validation_error") for u in u_tmp):
+            cycle_memo.put_single_audit(memo_key, v_tmp, u_tmp, ba_tmp)
+        v_out.extend(v_tmp)
+        u_out.extend(u_tmp)
+        ba_out.extend(ba_tmp)
 
     for idx, commit in enumerate(commits):
         prev_u = len(unverified)
@@ -787,19 +840,22 @@ def audit_integrated_commits(
     verified, unverified = _int_helpers.apply_retroactive_pr_attestations(
         verified, unverified, repo_dir=repo_dir, commit_order=commit_order,
         append_verified_via_fn=_append_verified_via, blocked_attestors=blocked_attestors,
+        cycle_memo=cycle_memo,
     )
     tail_blocked: List[Dict[str, Any]] = []
     if (unverified or blocked_attestors) and tail_commit_shas and repo_dir:
         verified_shas = _valid_record_shas(verified)
         unverified_shas = _valid_record_shas(unverified) | (_valid_record_shas(blocked_attestors, skip_hard_blocked=True) - verified_shas)
         if unverified_shas:
+            if cycle_memo is not None:
+                cycle_memo.prefetch_commit_messages(repo_dir, tail_commit_shas, read_local_commit_messages)
             tail_verified: List[Dict[str, Any]] = []
             tail_unverified: List[Dict[str, Any]] = []
             for raw_tail_sha in tail_commit_shas:
                 tail_sha = str(raw_tail_sha or "").strip()
                 if _HEX40_RE.fullmatch(tail_sha) is None or tail_sha.lower() in commit_order:
                     continue
-                tail_msg = _int_helpers._read_git_commit_message(repo_dir, tail_sha)
+                tail_msg = _int_helpers._read_git_commit_message(repo_dir, tail_sha, cycle_memo=cycle_memo)
                 if not tail_msg or not (parse_retroactive_attestation_commits(tail_msg) & unverified_shas):
                     continue
                 _audit_one({"sha": tail_sha, "subject": tail_msg.splitlines()[0], "message": tail_msg}, tail_verified, tail_unverified, tail_blocked)
@@ -808,6 +864,7 @@ def audit_integrated_commits(
                     verified, unverified, repo_dir=repo_dir, commit_order=commit_order,
                     append_verified_via_fn=_append_verified_via, blocked_attestors=blocked_attestors,
                     extra_attestor_verified=tail_verified,
+                    cycle_memo=cycle_memo,
                 )
 
     def _audit_promoted_main_source(cand: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -818,10 +875,12 @@ def audit_integrated_commits(
     unverified = _int_helpers.skip_bare_commits_superseded_on_main(
         unverified, repo_dir=repo_dir, main_sha=main_sha,
         already_replayed_shas=already_replayed_shas, audit_commit_fn=_audit_promoted_main_source,
+        cycle_memo=cycle_memo,
     )
     verified, unverified = _int_helpers.promote_pr_records_attested_on_main(
         verified, unverified, repo_dir=repo_dir, main_sha=main_sha, already_replayed_shas=already_replayed_shas,
-        audit_commit_fn=_audit_promoted_main_source, append_verified_via_fn=_append_verified_via, blocked_attestors=blocked_attestors, commit_order=commit_order)
+        audit_commit_fn=_audit_promoted_main_source, append_verified_via_fn=_append_verified_via, blocked_attestors=blocked_attestors, commit_order=commit_order,
+        cycle_memo=cycle_memo)
     # Only the audited batch's own blocked attestors belong in this batch's ledger. Tail-scan rows
     # describe commits outside ``commits``; counting them here would make
     # len(verified) + len(unverified) exceed the audited commit count.
@@ -867,7 +926,12 @@ def diagnose_superseded_integrations(
     return report
 
 
-def make_rest_commit_trust_verifier(gh: Any, repo: str) -> Callable[[str], bool]:
+def make_rest_commit_trust_verifier(
+    gh: Any,
+    repo: str,
+    *,
+    cycle_memo: Any = None,
+) -> Callable[[str], bool]:
     """Build a Fail-Closed REST author/committer verifier that surfaces transient API errors."""
     try:
         from scripts.ci._release_train_locking_helpers import is_rest_commit_json_trusted, resolve_repo_trusted_logins
@@ -879,6 +943,10 @@ def make_rest_commit_trust_verifier(gh: Any, repo: str) -> Callable[[str], bool]
         norm = (commit_sha or "").strip().lower()
         if not repo or not _HEX40_RE.fullmatch(norm):
             return False
+        if cycle_memo is not None:
+            hit, cached = cycle_memo.get_rest_commit_trust(repo, norm)
+            if hit:
+                return cached
         try:
             run_fn = getattr(gh, "_run_with_transient_retry", None)
             raw = (run_fn if callable(run_fn) else gh._run)(["gh", "api", f"repos/{repo}/commits/{norm}"])
@@ -886,7 +954,15 @@ def make_rest_commit_trust_verifier(gh: Any, repo: str) -> Callable[[str], bool]
             if is_transient_error(exc) or is_rate_limit_error(exc):
                 raise
             return False
-        return is_rest_commit_json_trusted(raw, trusted_set)
+        trusted = is_rest_commit_json_trusted(raw, trusted_set)
+        if cycle_memo is not None and isinstance(raw, str):
+            try:
+                parsed = json.loads(raw)
+            except (ValueError, TypeError):
+                parsed = None
+            if isinstance(parsed, dict):
+                cycle_memo.put_rest_commit_trust(repo, norm, trusted)
+        return trusted
 
     return _verify
 
