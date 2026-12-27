@@ -682,15 +682,19 @@ class TestOpenAttestationDbPosixLockPreservation(unittest.TestCase):
                 ro_con.close()
 
             # Simulate leftover 0600 hot rollback journal from SIGKILL under UMask=0077;
-            # next root-privileged open heals cleanly and keeps DELETE mode and committed row.
+            # next root-privileged write transaction heals cleanly and keeps DELETE mode and rows.
             journal_path = Path(f"{att_db}-journal")
             journal_path.write_bytes(b"")
             os.chmod(journal_path, 0o600)
             healed = ohmac._open_attestation_db_rw(att_db)
             try:
+                healed.execute(
+                    "INSERT INTO owner_approval_attestations VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    ("s2", "AIMBA_RELEASE_APPROVAL", "C", "e" * 40, "f" * 64, "1" * 64, "chatgpt", "2026-12-27T01:00:00Z", "2" * 64, "oahcom/repo-a", 2),
+                )
                 self.assertFalse(journal_path.exists())
                 self.assertEqual(str(healed.execute("PRAGMA journal_mode").fetchone()[0]).lower(), "delete")
-                self.assertEqual(healed.execute("SELECT COUNT(*) FROM owner_approval_attestations").fetchone()[0], 1)
+                self.assertEqual(healed.execute("SELECT COUNT(*) FROM owner_approval_attestations").fetchone()[0], 2)
             finally:
                 healed.close()
 

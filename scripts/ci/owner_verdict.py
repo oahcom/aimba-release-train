@@ -1363,7 +1363,7 @@ def build_owner_review_prompt(
     spec = config["owners"][owner_id]
     exp_gp = config.get("global_contract_path")
     sv, eff_gp, fallback_gc, _rlbl, s1lbl, noise_note = resolve_prompt_contract_and_labels(config, pr_candidate_mode=pr_candidate_mode, default_legacy_contract_path=DEFAULT_GLOBAL_CONTRACT_PATH)
-    gc = load_global_contract_with_fallback(repo_root, eff_gp, control_plane_root=_CONTROL_PLANE_ROOT, read_fn=_read_repo_file, trusted_ref=trusted_ref, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn, fallback_gc=fallback_gc, explicit=exp_gp is not None, not_found_errors=(FileNotFoundError, subprocess.CalledProcessError))
+    gc = load_global_contract_with_fallback(repo_root, eff_gp, control_plane_root=_CONTROL_PLANE_ROOT, read_fn=_read_repo_file, trusted_ref=trusted_ref, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn, fallback_gc=fallback_gc, explicit=exp_gp is not None, not_found_errors=(FileNotFoundError, subprocess.CalledProcessError), allow_control_plane_fallback=(sv >= 3))
     gc = strip_leading_yaml_frontmatter(gc).strip()
     if config.get("schema_version", 1) >= 2 and _is_stale_ai_only_global_contract(gc):
         try:

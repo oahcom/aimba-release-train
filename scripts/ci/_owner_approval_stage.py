@@ -99,14 +99,17 @@ def load_global_contract_with_fallback(
     repo_root: Any, eff_gp: str, *, control_plane_root: Any, read_fn: Any,
     trusted_ref: Optional[str], deadline_monotonic: Optional[float], clock_fn: Any,
     fallback_gc: str, explicit: bool, not_found_errors: tuple[type[BaseException], ...],
+    allow_control_plane_fallback: bool = True,
 ) -> str:
-    """Read global contract from target repo; if implicit and missing, fall back to control-plane root before stub."""
+    """Read global contract from target repo; if implicit and missing, fall back to control-plane root (v3) before stub."""
     if explicit:
         return str(read_fn(repo_root, eff_gp, trusted_ref=trusted_ref, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn)).strip()
     try:
         return str(read_fn(repo_root, eff_gp, trusted_ref=trusted_ref, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn)).strip()
     except not_found_errors:
         pass
+    if not allow_control_plane_fallback:
+        return fallback_gc
     try:
         return str(read_fn(control_plane_root, eff_gp)).strip()
     except (*not_found_errors, OSError, ValueError):
