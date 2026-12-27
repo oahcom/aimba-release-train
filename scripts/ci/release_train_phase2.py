@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import time
+from release_train_common import validate_git_branch_name
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -206,8 +207,10 @@ def resolve_target_release_branch(
     release_date: Optional[date] = None,
     now: Optional[datetime] = None,
     daily_release_branches_fn: Callable[[Optional[datetime]], Tuple[str, str]] = daily_release_branches,
+    default_branch: str = "main",
 ) -> BranchSelection:
     """Resolve active release branch with bounded cross-midnight carryover and multi-branch Fail-Closed."""
+    eff_branch = validate_git_branch_name(default_branch)
     if now is not None and (now.tzinfo is None or now.utcoffset() is None):
         raise ValueError("now must be timezone-aware")
     lookback_days = resolve_carryover_lookback_days()
@@ -234,10 +237,10 @@ def resolve_target_release_branch(
         b_name = f"release/{b_date.isoformat()}"
         if not gh.branch_exists(b_name):
             continue
-        cmp = gh.compare_branches("main", b_name)
+        cmp = gh.compare_branches(eff_branch, b_name)
         ahead_by = cmp.get("ahead_by") if isinstance(cmp, dict) else None
         if isinstance(ahead_by, bool) or not isinstance(ahead_by, int) or ahead_by < 0:
-            raise RuntimeError(f"Fail-Closed: compare_branches('main', {b_name!r}) returned invalid ahead_by={ahead_by!r}")
+            raise RuntimeError(f"Fail-Closed: compare_branches({eff_branch!r}, {b_name!r}) returned invalid ahead_by={ahead_by!r}")
         if ahead_by > 0:
             pending.append((b_date, b_name, ahead_by, cmp))
     if len(pending) >= 2:
@@ -443,14 +446,18 @@ def converge_diverged_today_branch(
     cwd: str,
     today_branch: str,
     main_sha: str,
+    *,
+    default_branch: str = "main",
 ) -> bool:
-    """Best-effort merge of main into today_branch when diverged, even with 0 promoted PRs."""
+    """Best-effort merge of default branch into today_branch when diverged, even with 0 promoted PRs."""
     if not today_branch or not main_sha or len(main_sha.strip()) < 7:
         return False
+    eff_branch = validate_git_branch_name(default_branch)
+    rel_br = validate_git_branch_name(today_branch, label="today_branch")
     try:
-        gh._git_remote(["fetch", "origin", "main"], cwd=cwd)
+        gh._git_remote(["fetch", "origin", f"+refs/heads/{eff_branch}:refs/remotes/origin/{eff_branch}"], cwd=cwd)
         live_main_sha = gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=cwd).strip() or main_sha
-        gh._git_remote(["fetch", "origin", today_branch], cwd=cwd)
+        gh._git_remote(["fetch", "origin", f"+refs/heads/{rel_br}:refs/remotes/origin/{rel_br}"], cwd=cwd)
         live_today_sha = gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=cwd).strip()
     except Exception as exc:
         print(f"WARNING: converge_diverged_today_branch fetch failed for {today_branch}: {type(exc).__name__}: {exc}", file=sys.stderr)
@@ -539,12 +546,14 @@ def run_phase2_promotion(
     retarget_open_prs: Optional[Callable[[Any, str, str], Any]] = None,
     *,
     now: Optional[datetime] = None,
+    default_branch: str = "main",
 ) -> str:
-    """Promote main, sync today's branch, publish release, and restore today's branch unlocked.
+    """Promote default branch, sync today's branch, publish release, and restore today's branch unlocked.
 
     ``retarget_open_prs`` is accepted for positional signature compatibility and is not
     invoked under same-day multi-promotion (PRs stay on ``today_branch``).
     """
+    eff_branch = validate_git_branch_name(default_branch)
     target_sha = str(tx["target_sha"])
     main_before = str(tx["main_before"])
     today_branch = str(tx["today_branch"])
@@ -559,7 +568,7 @@ def run_phase2_promotion(
         tx["completed_stages"] = sorted(completed)
         write_tx_checkpoint(lock_path, tx)
 
-    gh._git_remote(["fetch", "origin", "main"], cwd=cwd)
+    gh._git_remote(["fetch", "origin", f"+refs/heads/{eff_branch}:refs/remotes/origin/{eff_branch}"], cwd=cwd)
     live_main = gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=cwd).strip()
     today_locked_in_precheck = False
     if live_main != target_sha:
@@ -572,12 +581,12 @@ def run_phase2_promotion(
         elif ancestor.returncode == 1:
             if live_main != main_before:
                 raise RuntimeError(
-                    f"Phase 2 aborted: main diverged ({live_main[:12]} does not "
+                    f"Phase 2 aborted: {eff_branch} diverged ({live_main[:12]} does not "
                     f"contain target {target_sha[:12]} and is not main_before "
                     f"{main_before[:12]})"
                 )
             # Acquire today_branch physical lock strictly for the Phase 2 critical section
-            # and verify remote today_branch HEAD before mutating main.
+            # and verify remote today_branch HEAD before mutating default branch.
             gh.ensure_branch(today_branch, main_before)
             gh.reconcile_integration_release_protection(today_branch, required_checks, locked=True)
             today_locked_in_precheck = True
@@ -592,11 +601,11 @@ def run_phase2_promotion(
                 now=now,
             )
             with _ref_update_lock_ctx(lock_path):
-                with gh.brief_unlock("main", allow_force_push=False):
-                    gh._git_remote(["push", "origin", f"{target_sha}:refs/heads/main"], cwd=cwd)
+                with gh.brief_unlock(eff_branch, allow_force_push=False):
+                    gh._git_remote(["push", "origin", f"{target_sha}:refs/heads/{eff_branch}"], cwd=cwd)
         else:
             raise RuntimeError(
-                "Phase 2 aborted: cannot verify target ancestry in origin/main "
+                f"Phase 2 aborted: cannot verify target ancestry in origin/{eff_branch} "
                 f"(returncode={ancestor.returncode}; stderr={ancestor.stderr.strip()})"
             )
     if "main_pushed" not in completed:

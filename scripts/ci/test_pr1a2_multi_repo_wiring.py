@@ -563,3 +563,115 @@ def test_r2_f05_unicode_head_and_rel_path_negatives() -> None:
     # F-06: main_sync line uses explicit refspec for active_release_branch too
     ms_src = (Path(__file__).resolve().parent / "release_train_main_sync.py").read_text(encoding="utf-8")
     assert '["fetch", "origin", active_release_branch]' not in ms_src
+    # R3 F-04: rel_br validated before if fetch_remote:
+    assert ms_src.index("rel_br = validate_git_branch_name(active_release_branch") < ms_src.index("if fetch_remote:")
+
+
+def test_pr1a2b_r3_wal_whitelist_url_norm_and_posix_symlink_fifo(tmp_path: Path) -> None:
+    import os
+    # R3 F-01: WAL repo whitelist rejects local bare paths, ext::, Unicode Cf
+    for bad_wal_repo in ("/tmp/victim.git", "../bare.git", "ext::sh%20-c%20id", "oahcom/repo\u200b", "http://github.com/oahcom/r.git", "https://evil.com/oahcom/r.git"):
+        assert psh._is_valid_wal_repo_field(bad_wal_repo) is False, bad_wal_repo
+    for ok_wal_repo in (None, "", "oahcom/repo-a", "https://github.com/oahcom/repo-a.git", "git@github.com:oahcom/repo-a.git", "ssh://git@github.com:22/oahcom/repo-a.git"):
+        assert psh._is_valid_wal_repo_field(ok_wal_repo) is True, ok_wal_repo
+
+    # Tampered WAL with local bare repo path is rejected and never deletes victim branch
+    bare_v, _wv, sha_v = _init_custom_branch_repo(tmp_path, branch="main")
+    subprocess.run(["git", "-C", str(_wv), "push", "origin", "HEAD:refs/heads/release-staging/victim"], check=True, capture_output=True)
+    pend = tmp_path / "pend_v"
+    pend.mkdir()
+    (pend / "v.json").write_text(json.dumps({"pid": 999999, "proc_starttime_ticks": 1, "repo": str(bare_v), "repo_dir": "", "tmp_dir": "", "remote_branches": {"release-staging/victim": sha_v}}), encoding="utf-8")
+    rep_v = psh.prune_orphaned_worktrees_and_tmp(pend, repo="")
+    assert "bad_wal:v.json:invalid_repo" in rep_v.failed_items
+    assert "release-staging/victim" in subprocess.check_output(["git", "--git-dir", str(bare_v), "branch", "--list", "release-staging/victim"], text=True)
+
+    # R3 F-02: credentialed / explicit-port origin URLs normalize to owner/repo
+    for url in (
+        "https://x-access-token:ghs_secret@github.com/oahcom/repo-a.git",
+        "https://github.com:443/oahcom/repo-a.git",
+        "ssh://git@github.com:22/oahcom/repo-a.git",
+        "git@github.com:oahcom/repo-a.git",
+    ):
+        assert psh._normalize_repo_identity(url) == "oahcom/repo-a", url
+
+    # R3 F-03: real POSIX symlink (leaf + intermediate dir) and FIFO rejected on non-Windows
+    if os.name != "nt":
+        outside = tmp_path / "outside.json"
+        outside.write_text('{"inventories":[{"effective_until":null,"contexts":["weak"]}]}', encoding="utf-8")
+        w_leaf = tmp_path / "w_leaf"
+        (w_leaf / "config").mkdir(parents=True)
+        (w_leaf / "config" / "custom-checks.json").symlink_to(outside)
+        with pytest.raises(rp.RepoProfileError, match="symlink rejected"):
+            rp2._read_worktree_checks_nofollow(w_leaf, "config/custom-checks.json", "t")
+        w_dir = tmp_path / "w_dir"
+        w_dir.mkdir()
+        ext_dir = tmp_path / "ext_dir"
+        ext_dir.mkdir()
+        (ext_dir / "custom-checks.json").write_text("{}", encoding="utf-8")
+        (w_dir / "config").symlink_to(ext_dir)
+        with pytest.raises(rp.RepoProfileError, match="symlink rejected"):
+            rp2._read_worktree_checks_nofollow(w_dir, "config/custom-checks.json", "t")
+        w_fifo = tmp_path / "w_fifo"
+        (w_fifo / "config").mkdir(parents=True)
+        os.mkfifo(w_fifo / "config" / "custom-checks.json")
+        with pytest.raises(rp.RepoProfileError, match="unsafe worktree"):
+            rp2._read_worktree_checks_nofollow(w_fifo, "config/custom-checks.json", "t")
+
+
+def test_pr1a2b_stages_phase2_and_promotion_split_default_branch(tmp_path: Path) -> None:
+    import contextlib
+    from datetime import date, datetime
+    from scripts.ci import release_train_phase2 as rtp2
+    from scripts.ci import release_train_promotion_split as rtps
+    from scripts.ci import release_train_stages as rt_stages
+
+    # Stages: prepare_staging_workspace clones & protects custom default_branch
+    d = _v2_profile_dict(tmp_path, repo="oahcom/stage-v2")
+    d["default_branch"] = "release/v2"
+    d["merge_strategy"] = {"mode": "daily_batch_ff", "target_branch_pattern": "^release/", "max_diff_bytes": 28672, "max_commits_per_batch": 1, "require_linked_issue": True}
+    prof = rp.validate_repo_profile_dict(d, source="stage-v2")
+    gh_calls: list[tuple[str, object]] = []
+
+    class _GH:
+        def _git_remote(self, args, cwd=None):
+            gh_calls.append(("git_remote", list(args)))
+            return ""
+        def _run(self, args, cwd=None):
+            gh_calls.append(("run", list(args)))
+            return "a" * 40
+        def reconcile_main_protection(self, req, *, locked=True, branch="main"):
+            gh_calls.append(("protect", (tuple(req), locked, branch)))
+
+    rt_stub = type("RT", (), {"load_required_checks": lambda p, *, profile=None, default_branch="main": ("v2-ci",), "datetime": datetime, "CST": None})
+    ug = rt_stages.BranchUnlockGuard(_GH(), tmp_path / "l", "release/2026-12-27", date(2026, 12, 27), False, rt_stub, profile=prof, default_branch="release/v2")
+    pf = type("PF", (), {"gh": _GH(), "config": type("C", (), {"repo": "oahcom/stage-v2"})(), "today_branch": "release/2026-12-27"})()
+    with contextlib.ExitStack() as sg:
+        rt_stages.prepare_staging_workspace(pf, tmpdir=str(tmp_path), unlock_guard=ug, staging_guard=sg, rt=rt_stub)
+    assert ("git_remote", ["clone", "--no-tags", "--single-branch", "--branch", "release/v2", "https://github.com/oahcom/stage-v2.git", str(tmp_path)]) in gh_calls
+    assert ("protect", (("v2-ci",), True, "release/v2")) in gh_calls
+
+    # Phase 2: resolve_target_release_branch passes custom default_branch to compare_branches
+    seen_cmp: list[tuple[str, str]] = []
+    cmp_gh = type("CGH", (), {
+        "branch_exists": lambda self, br: br == "release/2026-12-26",
+        "compare_branches": lambda self, a, b: (seen_cmp.append((a, b)) or {"ahead_by": 1}),
+    })()
+    from datetime import timezone, timedelta
+    sel = rtp2.resolve_target_release_branch(cmp_gh, now=datetime(2026, 12, 27, 10, tzinfo=timezone(timedelta(hours=8))), default_branch="release/v2")
+    assert sel.today_branch == "release/2026-12-26" and seen_cmp == [("release/v2", "release/2026-12-26")]
+
+    # Promotion split: _guard_origin_main_unchanged fetches explicit custom refspec
+    drift_calls: list[list[str]] = []
+    d_gh = type("DGH", (), {
+        "_git_remote": lambda self, args, cwd=None: (drift_calls.append(list(args)) or ""),
+        "_run": lambda self, args, cwd=None: "b" * 40,
+    })()
+    with pytest.raises(rtps.BaselineDriftError, match="origin/release/v2 moved"):
+        rtps._guard_origin_main_unchanged(d_gh, str(tmp_path), "a" * 40, "pre", "suf", default_branch="release/v2")
+    assert drift_calls == [["fetch", "origin", "+refs/heads/release/v2:refs/remotes/origin/release/v2"]]
+
+    # Invalid branch rejected across Phase 2 & promotion split
+    with pytest.raises(ValueError):
+        rtp2.resolve_target_release_branch(cmp_gh, default_branch="HEAD")
+    with pytest.raises(ValueError):
+        rtps._guard_origin_main_unchanged(d_gh, str(tmp_path), "a" * 40, "pre", "suf", default_branch="main~1")

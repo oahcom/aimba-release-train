@@ -568,7 +568,7 @@ def validate_git_branch_name(branch: object, *, label: str = "default_branch") -
 
 
 def validate_safe_rel_path(rel_path: object, *, label: str = "rel_path") -> str:
-    """Validate a safe POSIX relative path (no abs, traversal, flags, spaces, or control chars)."""
+    """Validate a safe POSIX relative path (no abs, traversal, flags, leading/trailing or non-ASCII spaces, or Cc/Cf)."""
     if (not isinstance(rel_path, str) or not rel_path or rel_path != rel_path.strip() or rel_path.startswith(("-", "/")) or rel_path.endswith("/")
             or "\\" in rel_path or ":" in rel_path or any(ord(ch) < 32 or ord(ch) == 127 or (ch.isspace() and ch != " ") or unicodedata.category(ch) in ("Cc", "Cf") for ch in rel_path)
             or any(not seg or seg != seg.strip() or seg in (".", "..") or seg.startswith("-") for seg in rel_path.split("/"))):

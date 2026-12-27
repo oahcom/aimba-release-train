@@ -444,15 +444,31 @@ def _delete_remote_branch_with_lease(
 
 
 def _is_valid_wal_repo_field(raw_repo: Any) -> bool:
+    """Whitelist WAL repo identities: empty/None, owner/repo, or HTTPS/SSH github.com URL (no local paths or ext::)."""
     if raw_repo is None or raw_repo == "":
         return True
     if not isinstance(raw_repo, str):
         return False
-    return not (
-        raw_repo != raw_repo.strip() or raw_repo.startswith("-")
-        or raw_repo.lower().startswith("file://")
-        or any(ch.isspace() or ord(ch) <= 32 or ord(ch) == 127 for ch in raw_repo)
-    )
+    import unicodedata, urllib.parse
+    if (
+        raw_repo != raw_repo.strip()
+        or any(ch.isspace() or ord(ch) <= 32 or ord(ch) == 127 or unicodedata.category(ch) in ("Cc", "Cf") for ch in raw_repo)
+    ):
+        return False
+    if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", raw_repo):
+        return all(seg not in (".", "..") for seg in raw_repo.split("/"))
+    if raw_repo.lower().startswith("https://"):
+        parsed = urllib.parse.urlsplit(raw_repo)
+        path_part = parsed.path.strip("/").removesuffix(".git")
+        return bool(parsed.hostname and parsed.hostname.lower() == "github.com" and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", path_part))
+    if raw_repo.lower().startswith("ssh://git@github.com"):
+        parsed = urllib.parse.urlsplit(raw_repo)
+        path_part = parsed.path.strip("/").removesuffix(".git")
+        return bool(parsed.hostname and parsed.hostname.lower() == "github.com" and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", path_part))
+    if raw_repo.startswith("git@github.com:"):
+        path_part = raw_repo[len("git@github.com:") :].strip("/").removesuffix(".git")
+        return bool(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", path_part))
+    return False
 
 
 def _parse_wal_record(wal_file: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
@@ -503,17 +519,22 @@ def _delete_remote_branch_ephemeral(
 
 
 def _normalize_repo_identity(raw: str) -> str:
+    import urllib.parse
     s = str(raw or "").strip()
     if not s:
         return ""
     if "://" not in s and not s.startswith("git@") and Path(s).exists():
         return os.path.normcase(os.path.realpath(s))
-    low = s.rstrip("/").lower()
-    if low.endswith(".git"):
-        low = low[:-4]
-    for prefix in ("https://github.com/", "http://github.com/", "ssh://git@github.com/", "git@github.com:"):
-        if low.startswith(prefix):
-            return low[len(prefix) :]
+    if "://" in s:
+        parsed = urllib.parse.urlsplit(s)
+        host = (parsed.hostname or "").lower()
+        path_part = parsed.path.strip("/").lower().removesuffix(".git")
+        if host == "github.com" and path_part:
+            return path_part
+        return f"{parsed.scheme.lower()}://{host}/{path_part}".rstrip("/")
+    low = s.rstrip("/").lower().removesuffix(".git")
+    if low.startswith("git@github.com:"):
+        return low[len("git@github.com:") :]
     return low
 
 
