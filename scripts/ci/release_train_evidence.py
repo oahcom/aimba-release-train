@@ -31,6 +31,8 @@ for _k in (
 ALLOWED_REVIEW_PROVIDERS, CHATGPT_REVIEW_PROVIDERS, GEMINI_REVIEW_PROVIDERS = _ledger.ALLOWED_REVIEW_PROVIDERS, _ledger.CHATGPT_REVIEW_PROVIDERS, _ledger.GEMINI_REVIEW_PROVIDERS
 HEX40_RE, HEX_SHA_RE, SHA256_HEX_RE, UUID_SESSION_RE = _ledger.HEX40_RE, _ledger.HEX_SHA_RE, _ledger.SHA256_HEX_RE, _ledger.UUID_SESSION_RE
 NON_CHATGPT_WORKER_RE, GEMINI_REVIEWER_RE, REVIEW_PROMPT_INTENT_RE = _ledger.NON_CHATGPT_WORKER_RE, _ledger.GEMINI_REVIEWER_RE, _ledger.REVIEW_PROMPT_INTENT_RE
+CANONICAL_NON_CHATGPT_WORKER_RE, WORKER_PLACEHOLDER_SUFFIX_RE = _common.CANONICAL_NON_CHATGPT_WORKER_RE, _common.WORKER_PLACEHOLDER_SUFFIX_RE
+validate_canonical_worker_session = _common.validate_canonical_worker_session
 _REVIEW_PROMPT_INTENT_RE, sha256_text, validate_repo_slug = REVIEW_PROMPT_INTENT_RE, _ledger.sha256_text, _ledger.validate_repo_slug
 normalize_review_provider, is_gemini_review_provider, resolve_reviewer_providers = _ledger.normalize_review_provider, _ledger.is_gemini_review_provider, _ledger.resolve_reviewer_providers
 validate_session_ids, open_readonly_sqlite = _ledger.validate_session_ids, _ledger.open_readonly_sqlite
@@ -161,8 +163,6 @@ def iter_review_evidence_markers(body: str, *, pattern: re.Pattern[str] = REVIEW
             continue
         if isinstance(obj, dict):
             yield match.group(0), obj
-def format_review_evidence_marker(payload: Mapping[str, Any]) -> str:
-    return f"<!-- AIMBA_REVIEW_EVIDENCE: {json.dumps(dict(payload), ensure_ascii=False)} -->"
 def render_review_evidence_marker(payload: Mapping[str, Any]) -> str:
     encoded = json.dumps(dict(payload), ensure_ascii=False, separators=(",", ":")).replace("-->", "--\\u003e")
     return f"<!-- AIMBA_REVIEW_EVIDENCE: {encoded} -->"
@@ -453,7 +453,7 @@ def verify_rebased_review_evidence(
                 seen.add(raw_sha.lower())
             for k in ("tree_identical_rebase_from", "tree_identical_merge_from"):
                 if isinstance(p := marker.get(k), str) and HEX40_RE.fullmatch(p) and p.lower() not in seen:
-                    cands.append((format_review_evidence_marker({**marker, "head_sha": p.lower()}), p.lower()))
+                    cands.append((render_review_evidence_marker({**marker, "head_sha": p.lower()}), p.lower()))
                     seen.add(p.lower())
     head_failure = str(reason or "") if any(evidence_sha_matches(str(head_sha or ""), s, case_insensitive=True) for _, s in cands) else ""
     for marker, raw_sha in cands:
@@ -465,3 +465,4 @@ def verify_rebased_review_evidence(
         reason = r_reason
     final_reason = str(reason or "no valid review evidence")
     return False, (f"head_sha review failed: {head_failure}; fallback failed: {final_reason}" if head_failure and head_failure not in final_reason else final_reason), ""
+

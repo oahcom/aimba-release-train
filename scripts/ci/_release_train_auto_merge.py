@@ -39,6 +39,7 @@ from scripts.ci._release_train_auto_merge_helpers import (
     _is_aborted,
     _should_retry_unknown_mergeable,
     _sleep_for_unknown_retry,
+    resolve_default_session_verifier,
     resolve_gh_merge_timeout_seconds,
     resolve_gh_read_retries,
     resolve_gh_read_timeout_seconds,
@@ -55,6 +56,7 @@ from scripts.ci._release_train_integration_helpers import (
     parse_retroactive_attestation_commits,
 )
 from scripts.ci.owner_gate_state import _GITHUB_WRITE_LOCK, RELEASE_BRANCH_RE, _normalize_graphql_pr
+from scripts.ci.release_train_phase2 import RefUpdateLockBusyError, narrow_ref_update_lock_for_merge
 from scripts.ci._release_train_diff_fingerprint import (
     MAX_OWNER_GATE_RUNS,
     check_pr_receipt_inheritance,
@@ -111,36 +113,17 @@ def is_auto_squash_merge_enabled(
     default: bool = True,
 ) -> bool:
     """Return whether auto-squash-merge is enabled via env toggle (Fail-Closed on invalid values)."""
-    src = os.environ if env is None else env
-    raw = str(src.get(AUTO_SQUASH_MERGE_ENV) or "").strip().lower()
-    if not raw:
-        return bool(default)
-    if raw in _FALSE_VALUES:
-        return False
-    if raw in _TRUE_VALUES:
-        return True
-    return False
-
-
-def resolve_default_session_verifier(
-    repo: str,
-    *,
-    session_db: Path | str | None = None,
-    env: Mapping[str, str] | None = None,
-) -> Callable[[dict[str, str], str], tuple[bool, str]] | None:
-    """Resolve read-only SQLite provenance verifier for production auto-merge (None if DB absent -> Fail-Closed)."""
-    src = os.environ if env is None else env
-    raw_db = (
-        str(session_db).strip()
-        if (session_db is not None and str(session_db).strip())
-        else str(src.get("AIMBA_SESSION_DB") or DEFAULT_SESSION_DB).strip()
+    try:
+        from scripts.ci.release_train_common import parse_bool_env
+    except ImportError:  # pragma: no cover
+        from release_train_common import parse_bool_env  # type: ignore[no-redef]
+    return parse_bool_env(
+        AUTO_SQUASH_MERGE_ENV,
+        default=default,
+        env=env,
+        on_invalid="false",
+        log_prefix="[auto-merge]",
     )
-    if not raw_db:
-        return None
-    db_path = Path(raw_db)
-    if not db_path.is_file():
-        return None
-    return make_sqlite_session_verifier(db_path, repo=repo)
 
 
 def _is_transient_error(exc: BaseException | str) -> bool:
@@ -630,6 +613,14 @@ def _check_stop_or_deadline(
     return None
 
 
+def _invoke_run_merge_fn(run_merge_fn: Callable[..., Any], cmd: tuple[str, ...], merge_body: str) -> Any:
+    sig = inspect.signature(run_merge_fn)
+    accepts_input = "input_text" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+    return run_merge_fn(cmd, input_text=merge_body) if accepts_input else run_merge_fn(cmd)
+
+
 def maybe_auto_squash_merge(
     repo: str,
     pr: Mapping[str, Any],
@@ -653,6 +644,7 @@ def maybe_auto_squash_merge(
     cycle_deadline: float | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
+    ref_update_lock_path: Path | str | None = None,
 ) -> AutoMergeResult:
     """Execute Fail-Closed head-SHA-pinned non-admin squash merge when ALL live gates pass."""
     _ = comments  # Fail-Closed: always refresh live comments via get_comments_fn.
@@ -826,10 +818,6 @@ def maybe_auto_squash_merge(
 
     lock_ctx = write_lock if write_lock is not None else contextlib.nullcontext()
     try:
-        sig = inspect.signature(run_merge_fn)
-        accepts_input = "input_text" in sig.parameters or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-        )
         with lock_ctx:
             stop_res = _check_stop_or_deadline(
                 pr_number, head_sha, "after acquiring GitHub write lock",
@@ -875,7 +863,11 @@ def maybe_auto_squash_merge(
             )
             if stop_res is not None:
                 return stop_res
-            proc = run_merge_fn(cmd, input_text=locked_merge_body) if accepts_input else run_merge_fn(cmd)
+            with narrow_ref_update_lock_for_merge(repo, ref_update_lock_path=ref_update_lock_path, env=env, is_default_merge_fn=(run_merge_fn is _default_run_merge)):
+                proc = _invoke_run_merge_fn(run_merge_fn, cmd, locked_merge_body)
+    except RefUpdateLockBusyError as exc:
+        print(f"[owner-gate] INFO: PR #{pr_number} auto-merge skipped skip_reason=ref_update_lock_busy detail={exc}", file=sys.stderr)
+        return AutoMergeResult(pr_number, head_sha, "skipped", False, f"skip_reason=ref_update_lock_busy ({exc})", cmd)
     except Exception as exc:
         status = "transient_error" if _is_transient_error(exc) else "error"
         print(f"[owner-gate] WARNING: PR #{pr_number} auto-merge execution failed ({status}): {exc}", file=sys.stderr)
@@ -909,6 +901,7 @@ def apply_auto_squash_merge_for_action(
     abort_event: threading.Event | None = None,
     cycle_deadline: float | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
+    ref_update_lock_path: Path | str | None = None,
 ) -> Any:
     """Invoke auto-squash-merge for an `already_passed`/`already_bypassed` PRGateAction with fault isolation."""
     if _is_aborted(stop_requested_fn, abort_event):
@@ -936,6 +929,7 @@ def apply_auto_squash_merge_for_action(
             ("cycle_deadline", cycle_deadline),
             ("clock_fn", clock_fn),
             ("get_comments_fn", get_comments_fn),
+            ("ref_update_lock_path", ref_update_lock_path),
         ):
             if opt_val is not None and (has_var_kw or opt_key in sig.parameters):
                 call_kwargs[opt_key] = opt_val

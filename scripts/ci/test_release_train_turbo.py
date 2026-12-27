@@ -1020,12 +1020,30 @@ class TestReleaseTrainTurboSupervisor(unittest.TestCase):
         )
         try:
             self.assertFalse(hasattr(sup, "_stop_event"))
+            self.assertFalse(hasattr(sup, "_active_bg_wake_event"))
             self.assertIs(sup._stop_requested, False)
+            # Static AST guard: signal-handling chain must never acquire Python locks or call threading.Event.
+            import ast as _ast
+            import inspect as _inspect
+            import textwrap as _textwrap
+
+            for fn_name in ("request_stop", "_wake_owner_gate_bg", "_finish_owner_gate_bg_cycle"):
+                src = _textwrap.dedent(_inspect.getsource(getattr(turbo.TurboSupervisor, fn_name)))
+                tree = _ast.parse(src)
+                for node in _ast.walk(tree):
+                    if isinstance(node, _ast.With):
+                        self.fail(f"{fn_name} must not use lock context managers in signal path")
+                    if isinstance(node, _ast.Attribute) and node.attr in {"set", "acquire", "release", "Event", "Lock", "RLock"}:
+                        self.fail(f"{fn_name} must not call .{node.attr} in signal path")
             if os.name == "posix":
                 self.assertIsInstance(sup._wakeup_rfd, int)
                 self.assertIsInstance(sup._wakeup_wfd, int)
                 self.assertFalse(os.get_blocking(sup._wakeup_rfd))
                 self.assertFalse(os.get_blocking(sup._wakeup_wfd))
+                self.assertIsInstance(sup._bg_wakeup_rfd, int)
+                self.assertIsInstance(sup._bg_wakeup_wfd, int)
+                self.assertFalse(os.get_blocking(sup._bg_wakeup_rfd))
+                self.assertFalse(os.get_blocking(sup._bg_wakeup_wfd))
 
                 # Spurious byte on pipe without _stop_requested is drained and sleep finishes normally.
                 os.write(sup._wakeup_wfd, b"\x01")
@@ -1051,12 +1069,15 @@ class TestReleaseTrainTurboSupervisor(unittest.TestCase):
             self.assertTrue(sup._stop_requested)
 
             old_rfd, old_wfd = sup._wakeup_rfd, sup._wakeup_wfd
+            old_bg_rfd, old_bg_wfd = sup._bg_wakeup_rfd, sup._bg_wakeup_wfd
             sup.close()
             sup.close()  # idempotent
             self.assertIsNone(sup._wakeup_rfd)
             self.assertIsNone(sup._wakeup_wfd)
+            self.assertIsNone(sup._bg_wakeup_rfd)
+            self.assertIsNone(sup._bg_wakeup_wfd)
             if os.name == "posix":
-                for fd in (old_rfd, old_wfd):
+                for fd in (old_rfd, old_wfd, old_bg_rfd, old_bg_wfd):
                     with self.assertRaises(OSError):
                         os.fstat(fd)
 

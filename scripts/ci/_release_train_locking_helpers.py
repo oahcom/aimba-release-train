@@ -1,11 +1,12 @@
 """Private helpers for release_train_locking branch-lock reconciliation and emergency revert."""
 from __future__ import annotations
 
+import json
 import re
 import sys
 from datetime import date
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 
 def resolve_today_branch_base_ref(
@@ -239,3 +240,44 @@ def reconcile_historical_release_branches(
             historical_list_clean = False
             errors.append(f"historical release locks: {exc}")
     return historical_branches, historical_list_clean
+
+
+def is_rest_commit_json_trusted(raw_json: str, trusted_logins: frozenset[str]) -> bool:
+    """Return True iff GitHub REST commit JSON has trusted author and trusted/web-flow committer."""
+    try:
+        data = json.loads(raw_json or "{}")
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(data, Mapping):
+        return False
+    author = data.get("author")
+    committer = data.get("committer")
+    a_login = str(author.get("login") or "").strip().lower() if isinstance(author, Mapping) else ""
+    c_login = str(committer.get("login") or "").strip().lower() if isinstance(committer, Mapping) else ""
+    return bool(a_login and a_login in trusted_logins and c_login and c_login in (trusted_logins | {"web-flow"}))
+
+
+def resolve_repo_trusted_logins(
+    repo: str,
+    explicit_logins: Optional[Sequence[str]] = None,
+    *,
+    profile: Any = None,
+    profiles_dir: Optional[Path] = None,
+) -> frozenset[str]:
+    """Resolve trusted logins from explicit override or defaults + env + repo profile."""
+    try:
+        from scripts.ci.owner_gate_state import resolve_trusted_logins
+        from scripts.ci.repo_profile import DEFAULT_REPO_PROFILES_DIR, load_all_repo_profiles
+    except ImportError:
+        from owner_gate_state import resolve_trusted_logins  # type: ignore[no-redef]
+        from repo_profile import DEFAULT_REPO_PROFILES_DIR, load_all_repo_profiles  # type: ignore[no-redef]
+    if explicit_logins is not None:
+        return resolve_trusted_logins(explicit_logins)
+    trusted = resolve_trusted_logins(None)
+    prof = profile
+    if prof is None and repo and repo.strip():
+        norm = repo.strip().lower()
+        prof = next((c for c in load_all_repo_profiles(profiles_dir or DEFAULT_REPO_PROFILES_DIR) if c.repo.lower() == norm), None)
+    if prof is not None:
+        trusted = trusted | resolve_trusted_logins(prof.review_gate.trusted_logins)
+    return trusted

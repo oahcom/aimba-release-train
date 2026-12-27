@@ -25,7 +25,6 @@ EXPECTED_BASELINE_DIGEST_PATH = "/var/lib/aimba/baseline_digest.md"
 EXPECTED_LOCK_FILE = "/var/lib/aimba-release-train/release-train.lock"
 EXPECTED_SESSION_DB = "/var/lib/so-mcp/work-items.sqlite3"
 
-
 class PreflightContractError(RuntimeError):
     pass
 

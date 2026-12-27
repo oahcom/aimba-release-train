@@ -53,7 +53,13 @@ from scripts.ci._owner_approval_stage import (
     normalize_approval_tag,
     resolve_expected_approval_tag,
 )
-from scripts.ci.release_train_common import make_outcome_unknown_retry_resolver as _make_outcome_unknown_retry_resolver
+from scripts.ci.release_train_common import (
+    effective_run_dt as _effective_run_dt,
+    make_outcome_unknown_retry_resolver as _make_outcome_unknown_retry_resolver,
+    parse_iso_utc as _parse_iso_utc,
+    resolve_owner_gate_lock_timeout_seconds as _resolve_owner_gate_lock_timeout_seconds,
+    save_json_atomic as _save_attempt_state_atomic,
+)
 from scripts.ci.release_train_drift_gate import normalize_repo_id
 from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
 from scripts.ci.release_train_status import _is_pid_alive
@@ -200,32 +206,20 @@ def _normalize_graphql_pr(raw: Mapping[str, Any]) -> dict[str, Any]:
         "mergeable": raw.get("mergeable"), "mergeable_state": merge_state, "mergeStateStatus": merge_state,
     }
 
-def _parse_iso_utc(ts: str) -> dt.datetime | None:
-    raw = (ts or "").strip()
-    if not raw:
-        return None
-    try:
-        parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        return parsed.replace(tzinfo=dt.timezone.utc) if parsed.tzinfo is None else parsed.astimezone(dt.timezone.utc)
-    except ValueError:
-        return None
-
-def _effective_run_dt(run: Mapping[str, Any]) -> dt.datetime | None:
-    return _parse_iso_utc(str(run.get("startedAt") or "")) or _parse_iso_utc(str(run.get("createdAt") or ""))
-
 def _safe_rerun_pr_gate(
     rerun_fn: Callable[..., int], repo: str, head_sha: str, pr_number: int,
-    *, only_before_created_at: str | None = None,
+    *, only_before_created_at: str | None = None, attempt_state_path: Path | None = None,
 ) -> int:
+    from scripts.ci._release_train_auto_merge_helpers import is_stale_rerun_enabled
+    if not is_stale_rerun_enabled():  # [P2-6] Rollback kill-switch: =0 disables ALL pr-gate.yml auto-reruns.
+        return 0
     try:
-        sig = inspect.signature(rerun_fn)
-        if "only_before_created_at" in sig.parameters or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-        ):
-            return int(rerun_fn(repo, head_sha, only_before_created_at=only_before_created_at))
-        if only_before_created_at is not None:
+        params = inspect.signature(rerun_fn).parameters
+        has_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if only_before_created_at is not None and "only_before_created_at" not in params and not has_kw:
             return 0
-        return int(rerun_fn(repo, head_sha))
+        kw = {k: v for k, v in (("only_before_created_at", only_before_created_at), ("pr_number", pr_number), ("attempt_state_path", attempt_state_path)) if k in params or has_kw}
+        return int(rerun_fn(repo, head_sha, **kw))
     except Exception as exc:
         print(f"[owner-gate] WARNING: PR #{pr_number} pr-gate rerun failed safely: {exc}", file=sys.stderr)
         return 0
@@ -568,9 +562,6 @@ def _is_transient_outcome_unknown(stderr: str) -> bool:
 def _resolve_owner_eval_timeout(explicit_timeout: int | None) -> int:
     return parse_bounded_int_env("AIMBA_OWNER_EVAL_TIMEOUT_SECONDS", 2400, min_value=60, max_value=7200, explicit=explicit_timeout)
 
-def _resolve_owner_gate_lock_timeout_seconds(env: Mapping[str, Any] | None = None) -> float:
-    return parse_bounded_float_env("AIMBA_OWNER_GATE_LOCK_TIMEOUT_SECONDS", 15.0, min_value=1.0, max_value=300.0, strict_min=False, env=env)
-
 def dispatch_chatgpt_owner_eval_with_session(
     eval_cmd: Sequence[str], prompt: str, *, timeout_seconds: int | None = None, require_session_id: bool = True,
     max_outcome_unknown_retries: int | None = None, retry_delay_seconds: float = 5.0,
@@ -859,22 +850,6 @@ def _entry_run_int(val: Any) -> int:
         return int(val)
     except (TypeError, ValueError):
         return 0
-
-def _save_attempt_state_atomic(path: Path, data: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, sort_keys=True)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, path)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
 
 def try_reserve_attempt_with_lock(
     path: Path | None, repo: str, pr_number: int, run_number: int, head_sha: str,
@@ -1199,6 +1174,7 @@ class PRGateAction:
     is_bug: bool = False
     bug_code: str = ""
     bug_diagnostics: tuple[dict[str, Any], ...] = ()
+    stale_reruns: int = 0
 
 def _needs_live_dispatch(plan: Mapping[str, Any], reusable_receipts: Mapping[str, Mapping[str, Any]] | None) -> bool:
     chief_owner = str(plan.get("chief_owner") or "A").strip().upper()
@@ -1277,11 +1253,7 @@ def _make_transient_rollback_action(
         verdict="", verdict_classification=VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK, is_bug=False,
     )
 
-# ---------------------------------------------------------------------------
 # 5. Dual-DB (Gemini + ChatGPT chatgpt_jobs) Canonical / Scope / Per-PR Reuse
-#    (Extracted to scripts/ci/_owner_gate_receipt_reuse.py; re-exported here)
-# ---------------------------------------------------------------------------
-
 from scripts.ci._owner_gate_receipt_reuse import (  # noqa: E402, F401
     DEFAULT_DOMAIN_SCOPE_MAX_AGE_SECONDS,
     EPHEMERAL_STAGING_BRANCH_RE,

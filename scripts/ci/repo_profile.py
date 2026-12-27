@@ -9,7 +9,7 @@ import stat
 import sys
 from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 _MOD = sys.modules[__name__]
 for _k in ("repo_profile", "scripts.ci.repo_profile"):
@@ -25,6 +25,7 @@ SCHEMA_VERSION = 1
 MAX_REPO_PROFILE_BYTES = 256 * 1024
 REPO_PATTERN = re.compile(r"^(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?$)[A-Za-z0-9_.-]+$")
 DEPLOY_SERVICE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@-]*$")
+_FORBIDDEN_AUDIT_PREFIXES = ("crates/", "scripts/", ".github/", "src/", "deploy/", ".git/", "cargo.toml", "cargo.lock")
 FORBIDDEN_AUTO_MERGE_REPOS = frozenset({"oahcom/vm43-ops"})
 
 MERGE_MODES = frozenset({"daily_batch_ff", "single_pr_squash"})
@@ -109,6 +110,18 @@ class HotfixPriority:
 
 
 @dataclass(frozen=True)
+class ZeroDiffAuditFile:
+    path_template: str
+    allowed_path_prefix: str
+
+
+@dataclass(frozen=True)
+class SyncPrCompliance:
+    enabled: bool
+    zero_diff_audit_files: tuple[ZeroDiffAuditFile, ...]
+
+
+@dataclass(frozen=True)
 class RepoProfile:
     schema_version: int
     repo: str
@@ -121,6 +134,7 @@ class RepoProfile:
     post_merge_deploy: PostMergeDeploy
     state_isolation: StateIsolation
     hotfix_priority: HotfixPriority
+    sync_pr_compliance: SyncPrCompliance | None = None
     source_path: Path | None = None
 
 
@@ -128,7 +142,8 @@ def _keys(cls: type, exclude: frozenset[str] = frozenset()) -> frozenset[str]:
     return frozenset(f.name for f in fields(cls)) - exclude
 
 
-_TOP_KEYS = _keys(RepoProfile, frozenset({"source_path"}))
+_TOP_OPT_KEYS = frozenset({"sync_pr_compliance"})
+_TOP_KEYS = _keys(RepoProfile, frozenset({"source_path", "sync_pr_compliance"}))
 _MERGE_KEYS = _keys(MergeStrategy)
 _REVIEW_OPT_KEYS = frozenset({"allow_chatgpt_fallback"})
 _REVIEW_KEYS = _keys(ReviewGate, _REVIEW_OPT_KEYS)
@@ -138,6 +153,9 @@ _BP_KEYS = _keys(BranchProtection)
 _DEPLOY_KEYS = _keys(PostMergeDeploy)
 _STATE_KEYS = _keys(StateIsolation)
 _HOTFIX_KEYS = _keys(HotfixPriority)
+_COMPLIANCE_OPT_KEYS = frozenset({"enabled"})
+_COMPLIANCE_KEYS = _keys(SyncPrCompliance, _COMPLIANCE_OPT_KEYS)
+_AUDIT_FILE_KEYS = _keys(ZeroDiffAuditFile)
 
 
 def _reject_symlink(path: Path, label: str) -> os.stat_result:
@@ -212,6 +230,90 @@ def _str_list(val: Any, ctx: str, min_len: int = 0) -> tuple[str, ...]:
     return tuple(_str(v, f"{ctx}[{i}]", min_len) for i, v in enumerate(val))
 
 
+def _validate_safe_rel_posix_path(raw: str, ctx: str, *, check_forbidden_code: bool = False) -> str:
+    s = _str(raw, ctx, 1).strip()
+    if s.startswith("/") or "\\" in s or any(ord(ch) < 32 for ch in s):
+        raise RepoProfileError(f"{ctx}: unsafe relative path: {raw!r}")
+    parts = Path(s).parts
+    if not parts or any(p in {".", "..", ""} for p in parts):
+        raise RepoProfileError(f"{ctx}: path traversal rejected: {raw!r}")
+    if check_forbidden_code:
+        low = s.lower()
+        if any(low == pref or low.startswith(pref) for pref in _FORBIDDEN_AUDIT_PREFIXES):
+            raise RepoProfileError(f"{ctx}: forbidden code path prefix: {raw!r}")
+    return s
+
+
+def _parse_audit_file_entry(item: Any, ctx: str) -> ZeroDiffAuditFile:
+    obj = _obj(item, _AUDIT_FILE_KEYS, ctx)
+    path_tpl = _validate_safe_rel_posix_path(obj["path_template"], f"{ctx}.path_template", check_forbidden_code=True)
+    prefix = _validate_safe_rel_posix_path(obj["allowed_path_prefix"], f"{ctx}.allowed_path_prefix", check_forbidden_code=True)
+    if not path_tpl.startswith(prefix):
+        raise RepoProfileError(f"{ctx}.path_template must start with allowed_path_prefix {prefix!r}")
+    return ZeroDiffAuditFile(path_template=path_tpl, allowed_path_prefix=prefix)
+
+
+def _parse_sync_pr_compliance(raw: Any, ctx: str) -> SyncPrCompliance | None:
+    if raw is None:
+        return None
+    obj = _obj(raw, _COMPLIANCE_KEYS, ctx, opt_keys=_COMPLIANCE_OPT_KEYS)
+    enabled = _bool(obj["enabled"], f"{ctx}.enabled") if "enabled" in obj else True
+    files_raw = obj["zero_diff_audit_files"]
+    if not isinstance(files_raw, list):
+        raise RepoProfileError(f"{ctx}.zero_diff_audit_files: expected array")
+    audit_files = tuple(
+        _parse_audit_file_entry(item, f"{ctx}.zero_diff_audit_files[{i}]")
+        for i, item in enumerate(files_raw)
+    )
+    return SyncPrCompliance(enabled=enabled, zero_diff_audit_files=audit_files)
+
+
+def resolve_sync_pr_compliance(
+    repo: str,
+    *,
+    profile: RepoProfile | None = None,
+    profiles_dir: Path | None = None,
+    explicit_compliance: SyncPrCompliance | None = None,
+) -> SyncPrCompliance | None:
+    if explicit_compliance is not None:
+        return explicit_compliance if explicit_compliance.enabled else None
+    prof = profile
+    if prof is None and repo and repo.strip():
+        target = repo.strip().lower()
+        prof = next((c for c in load_all_repo_profiles(profiles_dir or DEFAULT_REPO_PROFILES_DIR) if c.repo.lower() == target), None)
+    if prof is None or prof.sync_pr_compliance is None or not prof.sync_pr_compliance.enabled:
+        return None
+    return prof.sync_pr_compliance
+
+
+def _audit_path_pattern(path_template: str) -> re.Pattern[str]:
+    parts = re.split(r"(\{main_short\}|\{release_slug\}|\{release_date\})", path_template)
+    mapping = {
+        "{main_short}": r"[0-9a-f]{12}",
+        "{release_slug}": r"release-\d{4}-\d{2}-\d{2}",
+        "{release_date}": r"\d{4}-\d{2}-\d{2}",
+    }
+    return re.compile("^" + "".join(mapping.get(p, re.escape(p)) for p in parts) + "$")
+
+
+def matches_compliance_audit_paths(changed_paths: Sequence[str], compliance: SyncPrCompliance | None) -> bool:
+    if not changed_paths:
+        return True
+    if compliance is None or not compliance.enabled or not compliance.zero_diff_audit_files:
+        return False
+    rules = [(entry.allowed_path_prefix, _audit_path_pattern(entry.path_template)) for entry in compliance.zero_diff_audit_files]
+    for raw in changed_paths:
+        path = str(raw or "").strip()
+        low = path.lower()
+        if not path or path.startswith("/") or "\\" in path or ".." in Path(path).parts:
+            return False
+        if any(low == pref or low.startswith(pref) for pref in _FORBIDDEN_AUDIT_PREFIXES):
+            return False
+        if not any(path.startswith(pref) and pat.fullmatch(path) for pref, pat in rules):
+            return False
+    return True
+
+
 def validate_single_pr_squash_profile(
     profile: RepoProfile,
     *,
@@ -256,7 +358,7 @@ def validate_repo_profile_dict(
     data: Any, *, source: str = "<memory>", source_path: Path | None = None
 ) -> RepoProfile:
     """Validate a raw parsed JSON object against the Fail-Closed Repo Profile schema."""
-    root = _obj(data, _TOP_KEYS, source)
+    root = _obj(data, _TOP_KEYS, source, opt_keys=_TOP_OPT_KEYS)
     ver = _int(root["schema_version"], f"{source}.schema_version")
     if ver != SCHEMA_VERSION:
         raise RepoProfileError(f"{source}.schema_version: expected {SCHEMA_VERSION}, got {ver}")
@@ -366,6 +468,7 @@ def validate_repo_profile_dict(
             _str(hp["label"], f"{p_hp}.label", 1),
             _bool(hp["trusted_only"], f"{p_hp}.trusted_only"),
         ),
+        sync_pr_compliance=_parse_sync_pr_compliance(root.get("sync_pr_compliance"), f"{source}.sync_pr_compliance"),
         source_path=source_path,
     )
     validate_single_pr_squash_profile(profile, source=source)

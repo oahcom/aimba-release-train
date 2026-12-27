@@ -297,3 +297,58 @@ def test_allow_chatgpt_fallback_defaults_false_and_enforces_eval_provider() -> N
     prof_ok = validate_repo_profile_dict(ok)
     assert prof_ok.review_gate.allow_chatgpt_fallback is True
     assert prof_ok.review_gate.eval_provider == "gemini_with_chatgpt_fallback"
+
+
+def _sample_sync_compliance() -> dict[str, object]:
+    return {
+        "enabled": True,
+        "zero_diff_audit_files": [
+            {
+                "path_template": "14-ai-development/reports/main-sync-{main_short}-to-{release_slug}.md",
+                "allowed_path_prefix": "14-ai-development/reports/main-sync-",
+            },
+            {
+                "path_template": "docs/en/14-ai-development/reports/main-sync-{main_short}-to-{release_slug}.md",
+                "allowed_path_prefix": "docs/en/14-ai-development/reports/main-sync-",
+            },
+            {
+                "path_template": "docs/zh-CN/14-ai-development/reports/main-sync-{main_short}-to-{release_slug}.md",
+                "allowed_path_prefix": "docs/zh-CN/14-ai-development/reports/main-sync-",
+            },
+        ],
+    }
+
+
+def test_amba_profile_loads_sync_pr_compliance_audit_path_whitelist() -> None:
+    import repo_profile as rp
+
+    prof = rp.get_repo_profile("oahcom/AiMemoryBrainArchitecture")
+    comp = prof.sync_pr_compliance
+    assert comp is not None
+    assert comp.enabled is True
+    assert len(comp.zero_diff_audit_files) == 3
+
+    paths = [
+        "14-ai-development/reports/main-sync-b6790cd40106-to-release-2026-12-26.md",
+        "docs/en/14-ai-development/reports/main-sync-b6790cd40106-to-release-2026-12-26.md",
+        "docs/zh-CN/14-ai-development/reports/main-sync-b6790cd40106-to-release-2026-12-26.md",
+    ]
+    assert rp.matches_compliance_audit_paths(paths, comp) is True
+    assert rp.matches_compliance_audit_paths([*paths, "crates/foo.rs"], comp) is False
+    assert rp.matches_compliance_audit_paths(["../14-ai-development/reports/main-sync-b6790cd40106-to-release-2026-12-26.md"], comp) is False
+    assert rp.matches_compliance_audit_paths([], comp) is True
+
+
+def test_sync_pr_compliance_rejects_unsafe_paths() -> None:
+    bad_prefix = _sample("oahcom/repo-bad-prefix")
+    bad_prefix["sync_pr_compliance"] = _sample_sync_compliance()
+    bad_prefix["sync_pr_compliance"]["zero_diff_audit_files"][0]["path_template"] = "crates/main-sync-{main_short}.md"
+    bad_prefix["sync_pr_compliance"]["zero_diff_audit_files"][0]["allowed_path_prefix"] = "crates/main-sync-"
+    with pytest.raises(RepoProfileError, match="forbidden"):
+        validate_repo_profile_dict(bad_prefix)
+
+    bad_trav = _sample("oahcom/repo-bad-trav")
+    bad_trav["sync_pr_compliance"] = _sample_sync_compliance()
+    bad_trav["sync_pr_compliance"]["zero_diff_audit_files"][0]["path_template"] = "../etc/passwd"
+    with pytest.raises(RepoProfileError, match="traversal|relative"):
+        validate_repo_profile_dict(bad_trav)

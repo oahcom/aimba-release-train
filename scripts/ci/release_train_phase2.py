@@ -1,15 +1,18 @@
 """Idempotent Phase 2 promotion shared by normal execution and recovery."""
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import inspect
 import os
 import re
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 _CI_DIR = str(Path(__file__).resolve().parent)
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
@@ -28,6 +31,135 @@ from release_train_issue_close import (
     fetch_pr_closing_issues,
 )
 from release_train_selection import CST, daily_release_branches, may_unlock_release_date
+
+REF_UPDATE_LOCK_SUFFIX = ".ref-update.lock"
+REF_UPDATE_LOCK_FILE_ENV = "AIMBA_REF_UPDATE_LOCK_FILE"
+RELEASE_TRAIN_LOCK_FILE_ENV = "AIMBA_RELEASE_TRAIN_LOCK_FILE"
+DEFAULT_RELEASE_TRAIN_LOCK_FILE = "/var/lib/aimba-release-train/release-train.lock"
+
+
+class RefUpdateLockBusyError(BlockingIOError):
+    """Raised when the narrow-scope cross-process ref-update lock is held by another process."""
+
+
+def derive_ref_update_lock_path(lock_file: Path | str) -> Path:
+    return Path(f"{os.fspath(lock_file)}{REF_UPDATE_LOCK_SUFFIX}")
+
+
+def resolve_ref_update_lock_path_for_repo(
+    repo: str,
+    *,
+    lock_file: Path | str | None = None,
+    ref_update_lock_path: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    if ref_update_lock_path is not None and str(ref_update_lock_path).strip():
+        return Path(ref_update_lock_path)
+    if lock_file is not None and str(lock_file).strip():
+        return derive_ref_update_lock_path(lock_file)
+    src = os.environ if env is None else env
+    if raw_ref := str(src.get(REF_UPDATE_LOCK_FILE_ENV) or "").strip():
+        return Path(raw_ref)
+    if raw_main := str(src.get(RELEASE_TRAIN_LOCK_FILE_ENV) or "").strip():
+        return derive_ref_update_lock_path(raw_main)
+    try:
+        from scripts.ci.repo_profile import get_repo_profile
+        prof_lock = str(getattr(getattr(get_repo_profile(repo), "state_isolation", None), "lock_file", "") or "").strip()
+        if prof_lock:
+            return derive_ref_update_lock_path(prof_lock)
+    except Exception:
+        pass
+    return derive_ref_update_lock_path(DEFAULT_RELEASE_TRAIN_LOCK_FILE)
+
+
+@contextlib.contextmanager
+def acquire_ref_update_lock(
+    lock_path: Path | str,
+    *,
+    blocking: bool = True,
+    timeout_seconds: float = 120.0,
+    poll_interval_seconds: float = 0.05,
+) -> Iterator[int]:
+    """Acquire narrow-scope cross-process flock on `lock_path` (CLOEXEC, guaranteed release).
+
+    Strict lock order: release-train.lock -> <lock_file>.ref-update.lock.
+    owner-gate-bg only tries ref-update.lock non-blocking and never acquires release-train.lock.
+    """
+    try:
+        from scripts.ci._release_train_state_io import open_nofollow_lock_file
+    except ImportError:
+        from _release_train_state_io import open_nofollow_lock_file  # type: ignore[no-redef]
+    target = Path(lock_path)
+    fd = open_nofollow_lock_file(target)
+    os.set_inheritable(fd, False)
+    locked = False
+    try:
+        if not blocking:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except BlockingIOError as exc:
+                raise RefUpdateLockBusyError(f"ref-update lock busy: {target}") from exc
+        else:
+            deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except BlockingIOError as exc:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        raise RefUpdateLockBusyError(f"ref-update lock busy after {timeout_seconds:.1f}s: {target}") from exc
+                    time.sleep(min(max(0.005, float(poll_interval_seconds)), remaining))
+        yield fd
+    finally:
+        if locked:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+@contextlib.contextmanager
+def narrow_ref_update_lock_for_merge(
+    repo: str,
+    *,
+    ref_update_lock_path: Path | str | None,
+    env: Mapping[str, str] | None,
+    is_default_merge_fn: bool,
+) -> Iterator[Optional[int]]:
+    """Try narrow-scope ref-update.lock non-blocking around `gh pr merge`."""
+    src_env = os.environ if env is None else env
+    explicit = bool(
+        (ref_update_lock_path is not None and str(ref_update_lock_path).strip())
+        or str(src_env.get(REF_UPDATE_LOCK_FILE_ENV) or "").strip()
+        or str(src_env.get(RELEASE_TRAIN_LOCK_FILE_ENV) or "").strip()
+    )
+    target = resolve_ref_update_lock_path_for_repo(repo, ref_update_lock_path=ref_update_lock_path, env=env)
+    try:
+        ctx = acquire_ref_update_lock(target, blocking=False)
+        fd = ctx.__enter__()
+    except PermissionError:
+        if is_default_merge_fn or explicit:
+            raise
+        yield None
+        return
+    try:
+        yield fd
+    finally:
+        ctx.__exit__(None, None, None)
+
+
+def _ref_update_lock_ctx(lock_path: Optional[Path]) -> Any:
+    """Return narrow-scope ref-update lock context for branch push critical sections."""
+    if lock_path is None:
+        return contextlib.nullcontext()
+    return acquire_ref_update_lock(derive_ref_update_lock_path(lock_path), blocking=True)
 
 
 class TodayBranchSnapshotDriftError(RuntimeError):
@@ -239,6 +371,8 @@ def _merge_main_into_today_branch(
     today_branch: str,
     live_today_sha: str,
     target_sha: str,
+    *,
+    lock_path: Optional[Path] = None,
 ) -> bool:
     """Converge a diverged release branch by merging main (target_sha) into today_branch."""
     prev_head = subprocess.run(
@@ -288,8 +422,9 @@ def _merge_main_into_today_branch(
             ["git", "rev-parse", "HEAD"],
             cwd=cwd, capture_output=True, text=True, check=True, timeout=60,
         ).stdout.strip()
-        with _brief_unlock_for_merge(gh, today_branch):
-            gh._git_remote(["push", "origin", f"{merged_sha}:refs/heads/{today_branch}"], cwd=cwd)
+        with _ref_update_lock_ctx(lock_path):
+            with _brief_unlock_for_merge(gh, today_branch):
+                gh._git_remote(["push", "origin", f"{merged_sha}:refs/heads/{today_branch}"], cwd=cwd)
         print(
             f"[release-train] converged diverged {today_branch} via merge main ({target_sha[:12]}) -> {merged_sha[:12]}",
             file=sys.stderr,
@@ -353,6 +488,8 @@ def _sync_today_branch_after_main_push(
     cwd: str,
     today_branch: str,
     target_sha: str,
+    *,
+    lock_path: Optional[Path] = None,
 ) -> bool:
     """Fast-forward or merge-converge today_branch with target_sha; returns convergence status."""
     gh._git_remote(["fetch", "origin", today_branch], cwd=cwd)
@@ -364,10 +501,11 @@ def _sync_today_branch_after_main_push(
         cwd=cwd, capture_output=True, text=True, timeout=120,
     )
     if ancestor.returncode == 0:
-        with gh.brief_unlock(today_branch, allow_force_push=False):
-            gh._git_remote(
-                ["push", "origin", f"{target_sha}:refs/heads/{today_branch}"], cwd=cwd,
-            )
+        with _ref_update_lock_ctx(lock_path):
+            with gh.brief_unlock(today_branch, allow_force_push=False):
+                gh._git_remote(
+                    ["push", "origin", f"{target_sha}:refs/heads/{today_branch}"], cwd=cwd,
+                )
         return True
     if ancestor.returncode != 1:
         raise RuntimeError(
@@ -381,7 +519,9 @@ def _sync_today_branch_after_main_push(
     if reverse_ancestor.returncode == 0:
         return True  # today_branch already contains target_sha; never move it backwards.
     if reverse_ancestor.returncode == 1:
-        return _merge_main_into_today_branch(gh, cwd, today_branch, live_today_sha, target_sha)
+        return _merge_main_into_today_branch(
+            gh, cwd, today_branch, live_today_sha, target_sha, lock_path=lock_path,
+        )
     raise RuntimeError(
         f"Phase 2 aborted: cannot verify reverse {today_branch} ancestry "
         f"(returncode={reverse_ancestor.returncode}; stderr={reverse_ancestor.stderr.strip()})"
@@ -451,8 +591,9 @@ def run_phase2_promotion(
                 clear_tx_checkpoint=clear_tx_checkpoint,
                 now=now,
             )
-            with gh.brief_unlock("main", allow_force_push=False):
-                gh._git_remote(["push", "origin", f"{target_sha}:refs/heads/main"], cwd=cwd)
+            with _ref_update_lock_ctx(lock_path):
+                with gh.brief_unlock("main", allow_force_push=False):
+                    gh._git_remote(["push", "origin", f"{target_sha}:refs/heads/main"], cwd=cwd)
         else:
             raise RuntimeError(
                 "Phase 2 aborted: cannot verify target ancestry in origin/main "
@@ -465,7 +606,9 @@ def run_phase2_promotion(
         gh.ensure_branch(today_branch, main_before)
         gh.reconcile_integration_release_protection(today_branch, required_checks, locked=True)
     if "today_synced" not in completed:
-        today_converged = _sync_today_branch_after_main_push(gh, cwd, today_branch, target_sha)
+        today_converged = _sync_today_branch_after_main_push(
+            gh, cwd, today_branch, target_sha, lock_path=lock_path,
+        )
         tx["today_branch_converged"] = today_converged
         if today_converged:
             finish("today_synced")

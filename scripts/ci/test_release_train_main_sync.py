@@ -974,6 +974,218 @@ class TestMainSyncLogic(unittest.TestCase):
         finally:
             _git(self.work, "worktree", "remove", "--force", str(wt_dir))
 
+    def test_phase0_structural_skip_strict_fail_closed(self) -> None:
+        import release_train_integration as rti
+
+        _git(self.work, "checkout", "main")
+        _git(self.work, "commit", "--allow-empty", "-m", "chore: main target")
+        _git(self.work, "push", "origin", "main")
+        main_sha = _git(self.work, "rev-parse", "origin/main")
+        main_short = main_sha[:12]
+
+        _git(self.work, "checkout", "release/2026-12-13")
+        base_sha = _git(self.work, "rev-parse", "HEAD")
+        audit_paths = [
+            f"14-ai-development/reports/main-sync-{main_short}-to-release-2026-12-13.md",
+            f"docs/en/14-ai-development/reports/main-sync-{main_short}-to-release-2026-12-13.md",
+            f"docs/zh-CN/14-ai-development/reports/main-sync-{main_short}-to-release-2026-12-13.md",
+        ]
+        for rel_path in audit_paths:
+            p = self.work / rel_path
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("# Historical Main Sync Record\n", encoding="utf-8", newline="\n")
+        _git(self.work, "add", "--", *audit_paths)
+        _git(self.work, "commit", "-m", f"chore(release-train): sync main\n\nSynced-Main-SHA: {main_sha}")
+        good_sync_sha = _git(self.work, "rev-parse", "HEAD")
+        good_commits = [{"sha": good_sync_sha, "subject": "chore(release-train): sync main"}]
+
+        verified, unverified = rti.audit_integrated_commits(
+            good_commits,
+            fetch_pr_meta=lambda _n: {},
+            verify_evidence=lambda _p: (False, "no_evidence"),
+            repo_dir=str(self.work),
+            integration_branch="release/2026-12-13",
+            main_sha=main_sha,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            verify_commit_trusted_fn=lambda _s: True,
+        )
+        self.assertEqual(verified, [])
+        self.assertEqual(len(unverified), 1)
+        self.assertTrue(unverified[0].get("structural_skip"))
+        self.assertEqual(unverified[0].get("reason"), "trusted_main_sync_commit:structural_skip")
+
+        v_u, u_u = rti.audit_integrated_commits(
+            good_commits,
+            fetch_pr_meta=lambda _n: {},
+            verify_evidence=lambda _p: (False, "no_evidence"),
+            repo_dir=str(self.work),
+            integration_branch="release/2026-12-13",
+            main_sha=main_sha,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            verify_commit_trusted_fn=lambda _s: False,
+        )
+        self.assertEqual(v_u, [])
+        self.assertEqual(len(u_u), 1)
+        self.assertFalse(u_u[0].get("structural_skip", False))
+
+        def _raise_transient(_sha: str) -> bool:
+            raise RuntimeError("503 rate limit")
+
+        v_e, u_e = rti.audit_integrated_commits(
+            good_commits,
+            fetch_pr_meta=lambda _n: {},
+            verify_evidence=lambda _p: (False, "no_evidence"),
+            repo_dir=str(self.work),
+            integration_branch="release/2026-12-13",
+            main_sha=main_sha,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            verify_commit_trusted_fn=_raise_transient,
+        )
+        self.assertEqual(v_e, [])
+        self.assertEqual(len(u_e), 1)
+        self.assertIn("503 rate limit", str(u_e[0].get("metadata_validation_error") or ""))
+
+        _git(self.work, "checkout", "-B", "release/2026-12-13", base_sha)
+        for rel_path in audit_paths:
+            p = self.work / rel_path
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("# Historical Main Sync Record\n", encoding="utf-8", newline="\n")
+        smuggled = self.work / "crates" / "foo.rs"
+        smuggled.parent.mkdir(parents=True, exist_ok=True)
+        smuggled.write_text("pub fn smuggled() {}\n", encoding="utf-8")
+        _git(self.work, "add", "--", *audit_paths, "crates/foo.rs")
+        _git(self.work, "commit", "-m", f"chore(release-train): sync main\n\nSynced-Main-SHA: {main_sha}")
+        bad_sync_sha = _git(self.work, "rev-parse", "HEAD")
+        bad_commits = [{"sha": bad_sync_sha, "subject": "chore(release-train): sync main"}]
+
+        v_s, u_s = rti.audit_integrated_commits(
+            bad_commits,
+            fetch_pr_meta=lambda _n: {},
+            verify_evidence=lambda _p: (False, "no_evidence"),
+            repo_dir=str(self.work),
+            integration_branch="release/2026-12-13",
+            main_sha=main_sha,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            verify_commit_trusted_fn=lambda _s: True,
+        )
+        self.assertEqual(v_s, [])
+        self.assertEqual(len(u_s), 1)
+        self.assertFalse(u_s[0].get("structural_skip", False))
+
+        # Zero-diff single-parent Synced-Main-SHA commit on AMBA must pass structural_skip,
+        # while a repo without sync_pr_compliance configured must stay 100% Fail-Closed.
+        _git(self.work, "checkout", "-B", "release/2026-12-13", base_sha)
+        _git(self.work, "commit", "--allow-empty", "-m", f"chore(release-train): sync main\n\nSynced-Main-SHA: {main_sha}")
+        zero_diff_sync_sha = _git(self.work, "rev-parse", "HEAD")
+        v_z, u_z = rti.audit_integrated_commits(
+            [{"sha": zero_diff_sync_sha, "subject": "chore(release-train): sync main"}],
+            fetch_pr_meta=lambda _n: {},
+            verify_evidence=lambda _p: (False, "no_evidence"),
+            repo_dir=str(self.work),
+            integration_branch="release/2026-12-13",
+            main_sha=main_sha,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            verify_commit_trusted_fn=lambda _s: True,
+        )
+        self.assertEqual(v_z, [])
+        self.assertTrue(u_z[0].get("structural_skip"))
+        self.assertEqual(u_z[0].get("reason"), "trusted_main_sync_commit:structural_skip")
+
+        # Non-single-parent merge commit must fail closed even with Synced-Main-SHA trailer.
+        _git(self.work, "checkout", "-B", "release/2026-12-13", base_sha)
+        _git(self.work, "merge", "--no-ff", "origin/main", "-m", f"merge main\n\nSynced-Main-SHA: {main_sha}")
+        merge_sync_sha = _git(self.work, "rev-parse", "HEAD")
+        import repo_profile as rp
+
+        self.assertFalse(
+            rti._is_trusted_main_sync_commit(
+                merge_sync_sha,
+                repo_dir=str(self.work),
+                main_sha=main_sha,
+                verify_commit_trusted_fn=lambda _s: True,
+                compliance=rp.get_repo_profile("oahcom/AiMemoryBrainArchitecture").sync_pr_compliance,
+            )
+        )
+
+        self.assertFalse(
+            rti._is_trusted_main_sync_commit(
+                zero_diff_sync_sha,
+                repo_dir=str(self.work),
+                main_sha=main_sha,
+                verify_commit_trusted_fn=lambda _s: True,
+                compliance=None,
+            )
+        )
+        v_n, u_n = rti.audit_integrated_commits(
+            [{"sha": zero_diff_sync_sha, "subject": "chore(release-train): sync main"}],
+            fetch_pr_meta=lambda _n: {},
+            verify_evidence=lambda _p: (False, "no_evidence"),
+            repo_dir=str(self.work),
+            integration_branch="release/2026-12-13",
+            main_sha=main_sha,
+            repo="oahcom/unconfigured-repo",
+            verify_commit_trusted_fn=lambda _s: True,
+        )
+        self.assertEqual(v_n, [])
+        self.assertEqual(len(u_n), 1)
+        self.assertFalse(u_n[0].get("structural_skip", False))
+
+    def test_make_rest_commit_trust_verifier_uses_profile_trusted_logins_and_fail_closes(self) -> None:
+        import release_train_integration as rti
+
+        sha = "a" * 40
+
+        class _FakeGh:
+            def __init__(self, payload: str | Exception) -> None:
+                self.payload = payload
+
+            def _run(self, _argv: list[str]) -> str:
+                if isinstance(self.payload, Exception):
+                    raise self.payload
+                return self.payload
+
+        # 1. Profile review_gate.trusted_logins ("oahcom0831-design") must be honored.
+        ok_payload = json.dumps({"author": {"login": "oahcom0831-design"}, "committer": {"login": "web-flow"}})
+        verifier_ok = rti.make_rest_commit_trust_verifier(_FakeGh(ok_payload), "oahcom/AiMemoryBrainArchitecture")
+        self.assertTrue(verifier_ok(sha))
+
+        # 2. Untrusted author or untrusted committer must Fail-Closed to False.
+        bad_author = json.dumps({"author": {"login": "random-stranger"}, "committer": {"login": "web-flow"}})
+        self.assertFalse(rti.make_rest_commit_trust_verifier(_FakeGh(bad_author), "oahcom/AiMemoryBrainArchitecture")(sha))
+        bad_committer = json.dumps({"author": {"login": "oahcom0831-design"}, "committer": {"login": "random-stranger"}})
+        self.assertFalse(rti.make_rest_commit_trust_verifier(_FakeGh(bad_committer), "oahcom/AiMemoryBrainArchitecture")(sha))
+
+        # 3. REST 5xx / rate limit / transient errors must propagate (never swallowed as False).
+        for err_msg in ("HTTP 503 Service Unavailable", "API rate limit exceeded", "connection reset by peer"):
+            verifier_err = rti.make_rest_commit_trust_verifier(_FakeGh(RuntimeError(err_msg)), "oahcom/AiMemoryBrainArchitecture")
+            with self.assertRaises(RuntimeError):
+                verifier_err(sha)
+
+        # 4. P2-1: prefer gh._run_with_transient_retry when available, falling back to gh._run.
+        class _RetryGh:
+            def __init__(self, payload: str | Exception) -> None:
+                self.payload = payload
+                self.retry_calls = 0
+                self.raw_calls = 0
+
+            def _run_with_transient_retry(self, _argv: list[str]) -> str:
+                self.retry_calls += 1
+                if isinstance(self.payload, Exception):
+                    raise self.payload
+                return self.payload
+
+            def _run(self, _argv: list[str]) -> str:
+                self.raw_calls += 1
+                return self.payload if isinstance(self.payload, str) else ""
+
+        retry_ok = _RetryGh(ok_payload)
+        self.assertTrue(rti.make_rest_commit_trust_verifier(retry_ok, "oahcom/AiMemoryBrainArchitecture")(sha))
+        self.assertEqual((retry_ok.retry_calls, retry_ok.raw_calls), (1, 0))
+        retry_err = _RetryGh(RuntimeError("HTTP 503 Service Unavailable"))
+        with self.assertRaises(RuntimeError):
+            rti.make_rest_commit_trust_verifier(retry_err, "oahcom/AiMemoryBrainArchitecture")(sha)
+        self.assertEqual((retry_err.retry_calls, retry_err.raw_calls), (1, 0))
+
 
 if __name__ == "__main__":
     unittest.main()
