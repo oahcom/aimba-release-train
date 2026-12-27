@@ -257,13 +257,18 @@ def has_bare_issue_reference(text: str) -> bool:
 
 
 def is_sync_pr_compliance_enabled(env: Mapping[str, str] | None = None) -> bool:
-    em = os.environ if env is None else env
-    raw = (em.get(SYNC_PR_COMPLIANCE_ENV) or "").strip().lower()
-    if not raw or raw in {"1", "true"}:
-        return True
-    if raw in {"0", "false"}:
-        return False
-    raise ValueError(f"invalid {SYNC_PR_COMPLIANCE_ENV}={raw!r}: expected 0/1/false/true")
+    try:
+        from scripts.ci.release_train_common import parse_bool_env
+    except ImportError:  # pragma: no cover
+        from release_train_common import parse_bool_env  # type: ignore[no-redef]
+    return parse_bool_env(
+        SYNC_PR_COMPLIANCE_ENV,
+        default=True,
+        env=env,
+        allowed_true=frozenset({"1", "true"}),
+        allowed_false=frozenset({"0", "false"}),
+        on_invalid="raise",
+    )
 
 
 def resolve_sync_pr_compliance_limits(env: Mapping[str, str] | None = None) -> tuple[int, int, int]:

@@ -33,9 +33,10 @@ from scripts.ci._release_train_turbo_runtime import parse_bounded_int_env
 from scripts.ci.release_train_common import parse_ordered_status_check_rollup
 from scripts.ci.release_train_git_utils import _HEX40_RE, _is_git_ancestor, has_synced_main_trailer, managed_repo_lock
 from scripts.ci.release_train_github import build_github_git_env
-from scripts.ci._release_train_locking_helpers import (
+from scripts.ci._release_train_locking_helpers import is_rest_commit_json_trusted
+from scripts.ci.release_train_conflict_helpers import (
     ConflictContext, _extract_json_object, build_conflict_resolution_prompt,
-    build_revert_conflict_resolution_prompt, default_ai_conflict_resolver, is_rest_commit_json_trusted,
+    build_revert_conflict_resolution_prompt, default_ai_conflict_resolver,
 )
 from scripts.ci.release_train_locking import resolve_repo_trusted_logins
 from scripts.ci.release_train_selection import load_required_checks
@@ -785,7 +786,10 @@ def _cleanup_wt_parent(wt_parent: Path | None) -> None:
 
 def _ledger_corrupt_result(active_release_branch: str, sync_branch: str, *, main_sha: str = "", release_sha: str = "", open_pr: Mapping[str, Any] | None = None, pr_number: int | None = None, had_conflicts: bool = False, exc: BaseException) -> MainSyncResult:
     pr_num = pr_number if pr_number is not None else (int(open_pr["number"]) if open_pr is not None else None)
-    return MainSyncResult(action="compliance_ledger_corrupt", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, pr_number=pr_num, had_conflicts=had_conflicts, detail=f"compliance repair ledger corrupt or unreadable: {exc}", blocked=True, wait_mode="permanent")
+    return MainSyncResult(
+        action="compliance_ledger_corrupt", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha,
+        release_sha=release_sha, pr_number=pr_num, had_conflicts=had_conflicts,
+        detail=f"compliance repair ledger corrupt or unreadable: {exc}", blocked=True, wait_mode="permanent")
 
 
 def _handle_existing_open_sync_pr(
@@ -926,7 +930,11 @@ def sync_main_to_active_release(
 
     if handle_open_pr_outside_lock:
         assert open_pr is not None
-        return _handle_existing_open_sync_pr(open_pr, repo=repo, repo_path=repo_path, active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, req_checks=req_checks, compliance=eff_compliance, max_repairs=max_repairs, merge_sync_pr_fn=merge_sync_pr_fn, create_or_update_pr_fn=create_or_update_pr_fn, gh_run_fn=gh_run_fn)
+        return _handle_existing_open_sync_pr(
+            open_pr, repo=repo, repo_path=repo_path, active_release_branch=active_release_branch, sync_branch=sync_branch,
+            main_sha=main_sha, release_sha=release_sha, req_checks=req_checks, compliance=eff_compliance, max_repairs=max_repairs, merge_sync_pr_fn=merge_sync_pr_fn,
+            create_or_update_pr_fn=create_or_update_pr_fn, gh_run_fn=gh_run_fn,
+        )
 
     had_conflicts = False
     try:
@@ -976,7 +984,10 @@ def sync_main_to_active_release(
         existing_num = int(open_pr["number"]) if (open_pr is not None and not bool(open_pr.get("isCrossRepository")) and _pr_author_login(open_pr) in trusted) else None
         pr_kw = _sync_pr_extra_kwargs(create_or_update_pr_fn, gh_run_fn=gh_run_fn, compliance=eff_compliance, audit_paths=audit_paths, open_pr=open_pr)
         pr_num = create_or_update_pr_fn(repo, sync_branch=sync_branch, active_release_branch=active_release_branch, main_sha=main_sha, had_conflicts=had_conflicts, existing_pr_number=existing_num, **pr_kw)
-        return MainSyncResult(action="pr_updated" if existing_num is not None else "pr_created", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, pr_number=pr_num, had_conflicts=had_conflicts, detail=_sync_result_detail(pending_commit_repair_pr, audit_paths))
+        return MainSyncResult(
+            action="pr_updated" if existing_num is not None else "pr_created", active_release_branch=active_release_branch, sync_branch=sync_branch,
+            main_sha=main_sha, release_sha=release_sha, pr_number=pr_num, had_conflicts=had_conflicts, detail=_sync_result_detail(pending_commit_repair_pr, audit_paths),
+        )
     finally:
         if wt_dir is not None:
             try:

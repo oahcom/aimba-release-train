@@ -29,10 +29,10 @@ except ImportError:  # pragma: no cover
     import _release_train_turbo_helpers as _turbo_helpers  # type: ignore[no-redef]
 try:
     from scripts.ci.release_train_github import GitHubCLI
-    from scripts.ci.release_train_phase2 import resolve_target_release_branch
+    from scripts.ci.release_train_phase2 import derive_ref_update_lock_path, resolve_target_release_branch
 except ImportError:  # pragma: no cover
     from release_train_github import GitHubCLI  # type: ignore[no-redef]
-    from release_train_phase2 import resolve_target_release_branch  # type: ignore[no-redef]
+    from release_train_phase2 import derive_ref_update_lock_path, resolve_target_release_branch  # type: ignore[no-redef]
 
 CST_TZ = ZoneInfo("Asia/Shanghai")
 DEFAULT_LOCK_FILE = "/var/lib/aimba-release-train/release-train.lock"
@@ -51,16 +51,17 @@ def resolve_owner_gate_bg_loop_enabled(
 ) -> bool:
     if explicit is not None:
         return bool(explicit)
-    raw_val = (os.environ if env is None else env).get(OWNER_GATE_BG_LOOP_ENABLED_ENV)
-    if raw_val is None or not str(raw_val).strip():
-        return True
-    raw = str(raw_val).strip().lower()
-    if raw in {"1", "true", "yes", "on"}:
-        return True
-    if raw in {"0", "false", "no", "off"}:
-        return False
-    print(f"[turbo] WARNING: invalid {OWNER_GATE_BG_LOOP_ENABLED_ENV}={raw_val!r}; failing closed (disabled)", file=sys.stderr)
-    return False
+    try:
+        from scripts.ci.release_train_common import parse_bool_env
+    except ImportError:  # pragma: no cover
+        from release_train_common import parse_bool_env  # type: ignore[no-redef]
+    return parse_bool_env(
+        OWNER_GATE_BG_LOOP_ENABLED_ENV,
+        default=True,
+        env=env,
+        on_invalid="false",
+        log_prefix="[turbo]",
+    )
 
 
 def resolve_owner_gate_bg_interval_seconds(
@@ -676,6 +677,7 @@ def run_turbo_cli(
             allow_rollover_retarget=False,
             active_release_branch=active_branch,
             auto_squash_merge=auto_squash_merge,
+            ref_update_lock_path=derive_ref_update_lock_path(sup.lock_file),
             stop_requested_fn=lambda: sup._stop_requested,
             gh_cli_factory=lambda repo, dry_run=False: sup._build_interruptible_gh_cli(dry_run=dry_run),
             gh_run_fn=lambda argv_gh, timeout=30: sup._run_interruptible_gh(argv_gh, timeout_seconds=timeout),

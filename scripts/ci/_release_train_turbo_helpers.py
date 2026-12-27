@@ -749,6 +749,7 @@ def run_pre_cycle_governance_hooks(
     session_verifier: Optional[Callable[[dict[str, str], str], tuple[bool, str]]] = None,
     gh_cli_factory: Optional[Callable[..., Any]] = None,
     gh_run_fn: Optional[Callable[..., subprocess.CompletedProcess[str]]] = None,
+    ref_update_lock_path: Path | str | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Run Module B (main->release sync) then Module A (initial-PR Owner gate) with fault isolation."""
@@ -928,6 +929,8 @@ def run_pre_cycle_governance_hooks(
                     gate_kwargs["dry_run"] = True
             if stop_requested_fn is not None and ("stop_requested_fn" in sig.parameters or has_var_kw):
                 gate_kwargs["stop_requested_fn"] = stop_requested_fn
+            if ref_update_lock_path is not None and ("ref_update_lock_path" in sig.parameters or has_var_kw):
+                gate_kwargs["ref_update_lock_path"] = ref_update_lock_path
             from scripts.ci.owner_gate_state import VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK
             gate_actions = list(owner_gate_fn(**gate_kwargs))
             gate_items: list[dict[str, Any]] = []

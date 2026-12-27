@@ -495,6 +495,7 @@ def scan_release_prs_for_owner_gate(
     submit_stagger_seconds: float | int | None = None, session_db: Path | str | None = None,
     abort_grace_seconds: float = DEFAULT_ABORT_SHUTDOWN_GRACE_SECONDS,
     hotfix_verifier_fn: Callable[[str, int, str, frozenset[str]], tuple[bool, str]] | None = None,
+    ref_update_lock_path: Path | str | None = None,
 ) -> list[PRGateAction]:
     from scripts.ci.release_train_locking import resolve_optional_repo_profile, resolve_repo_trusted_logins
     cleanup_stale_inflight_locks(attempt_state_path)
@@ -590,7 +591,7 @@ def scan_release_prs_for_owner_gate(
                     trusted_logins=trusted, repo_root=repo_root, dry_run=dry_run, session_verifier=session_verifier,
                     auto_merge_fn=auto_merge_fn, action_cls=PRGateAction, get_comments_fn=get_comments_fn,
                     stop_requested_fn=_effective_stop_requested, abort_event=abort_ctrl.event,
-                    cycle_deadline=cycle_deadline, clock_fn=clock_fn,
+                    cycle_deadline=cycle_deadline, clock_fn=clock_fn, ref_update_lock_path=ref_update_lock_path,
                 )
                 consumed = getattr(res, "action", "") in ("auto_merged", "auto_merge_dry_run")
                 return _preserve_stale_reruns(res, act)

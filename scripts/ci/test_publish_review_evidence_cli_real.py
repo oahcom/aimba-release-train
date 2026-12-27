@@ -629,7 +629,7 @@ def validate_evidence_payload(raw: str):
             self.assertNotEqual(res_pc_bad.returncode, 0)
             self.assertIn("SYNTAX_FORBIDDEN", res_pc_bad.stdout)
             # evidence_payload_fingerprint includes reviewer_1_account and reviewer_2_account
-            import release_train_preflight as rtp
+            import release_train_evidence_cli as rtp
             fp_base = {"schema_version": 2, "head_sha": sha, "reviewer_1_account": "acct-alpha", "reviewer_2_account": "acct-beta"}
             self.assertNotEqual(
                 rtp.evidence_payload_fingerprint(fp_base),

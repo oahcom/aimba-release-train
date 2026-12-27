@@ -112,15 +112,17 @@ def is_auto_squash_merge_enabled(
     default: bool = True,
 ) -> bool:
     """Return whether auto-squash-merge is enabled via env toggle (Fail-Closed on invalid values)."""
-    src = os.environ if env is None else env
-    raw = str(src.get(AUTO_SQUASH_MERGE_ENV) or "").strip().lower()
-    if not raw:
-        return bool(default)
-    if raw in _FALSE_VALUES:
-        return False
-    if raw in _TRUE_VALUES:
-        return True
-    return False
+    try:
+        from scripts.ci.release_train_common import parse_bool_env
+    except ImportError:  # pragma: no cover
+        from release_train_common import parse_bool_env  # type: ignore[no-redef]
+    return parse_bool_env(
+        AUTO_SQUASH_MERGE_ENV,
+        default=default,
+        env=env,
+        on_invalid="false",
+        log_prefix="[auto-merge]",
+    )
 
 
 def resolve_default_session_verifier(
@@ -631,6 +633,14 @@ def _check_stop_or_deadline(
     return None
 
 
+def _invoke_run_merge_fn(run_merge_fn: Callable[..., Any], cmd: tuple[str, ...], merge_body: str) -> Any:
+    sig = inspect.signature(run_merge_fn)
+    accepts_input = "input_text" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+    return run_merge_fn(cmd, input_text=merge_body) if accepts_input else run_merge_fn(cmd)
+
+
 def maybe_auto_squash_merge(
     repo: str,
     pr: Mapping[str, Any],
@@ -828,10 +838,6 @@ def maybe_auto_squash_merge(
 
     lock_ctx = write_lock if write_lock is not None else contextlib.nullcontext()
     try:
-        sig = inspect.signature(run_merge_fn)
-        accepts_input = "input_text" in sig.parameters or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-        )
         with lock_ctx:
             stop_res = _check_stop_or_deadline(
                 pr_number, head_sha, "after acquiring GitHub write lock",
@@ -878,7 +884,7 @@ def maybe_auto_squash_merge(
             if stop_res is not None:
                 return stop_res
             with narrow_ref_update_lock_for_merge(repo, ref_update_lock_path=ref_update_lock_path, env=env, is_default_merge_fn=(run_merge_fn is _default_run_merge)):
-                proc = run_merge_fn(cmd, input_text=locked_merge_body) if accepts_input else run_merge_fn(cmd)
+                proc = _invoke_run_merge_fn(run_merge_fn, cmd, locked_merge_body)
     except RefUpdateLockBusyError as exc:
         print(f"[owner-gate] INFO: PR #{pr_number} auto-merge skipped skip_reason=ref_update_lock_busy detail={exc}", file=sys.stderr)
         return AutoMergeResult(pr_number, head_sha, "skipped", False, f"skip_reason=ref_update_lock_busy ({exc})", cmd)

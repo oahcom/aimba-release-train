@@ -536,16 +536,17 @@ def has_non_failing_pr_gate_rollup(pr: Mapping[str, Any]) -> bool:
 
 def is_stale_rerun_enabled(*, env: Mapping[str, str] | None = None) -> bool:
     """Return whether stale pr-gate auto-rerun is enabled (Fail-Closed on invalid values)."""
-    raw_val = (os.environ if env is None else env).get(OWNER_GATE_STALE_RERUN_ENABLED_ENV)
-    if raw_val is None or not str(raw_val).strip():
-        return True
-    raw = str(raw_val).strip().lower()
-    if raw in {"1", "true", "yes", "on"}:
-        return True
-    if raw in {"0", "false", "no", "off"}:
-        return False
-    print(f"[owner-gate] WARNING: invalid {OWNER_GATE_STALE_RERUN_ENABLED_ENV}={raw_val!r}; failing closed (disabled)", file=sys.stderr)
-    return False
+    try:
+        from scripts.ci.release_train_common import parse_bool_env
+    except ImportError:  # pragma: no cover
+        from release_train_common import parse_bool_env  # type: ignore[no-redef]
+    return parse_bool_env(
+        OWNER_GATE_STALE_RERUN_ENABLED_ENV,
+        default=True,
+        env=env,
+        on_invalid="false",
+        log_prefix="[owner-gate]",
+    )
 
 
 def resolve_stale_rerun_max_per_head(

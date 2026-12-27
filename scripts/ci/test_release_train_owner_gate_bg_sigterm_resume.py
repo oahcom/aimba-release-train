@@ -79,6 +79,7 @@ class TestOwnerGateBgRealSubprocessSigtermAndResume(unittest.TestCase):
             supervisor_runner = write_script(
                 tmp / "run_supervisor.py",
                 """
+                from datetime import datetime, timezone
                 import json, os, pathlib, signal, subprocess, sys
                 from scripts.ci import _release_train_auto_merge_helpers as am_helpers
                 from scripts.ci import release_train_turbo as turbo
@@ -141,6 +142,7 @@ class TestOwnerGateBgRealSubprocessSigtermAndResume(unittest.TestCase):
                     lock_file=lock_file,
                     baseline_digest_path=digest_path,
                     bg_join_timeout_seconds=8.0,
+                    now_utc_fn=lambda: datetime(2026, 12, 25, 20, 0, 0, tzinfo=timezone.utc),
                     fetch_work_identity_fn=lambda _d: identity,
                     health_check_fn=lambda: turbo.HealthCheckResult(healthy=True, reason="ok"),
                     owner_gate_bg_fn=_bg_fn,
@@ -210,6 +212,7 @@ class TestOwnerGateBgRealSubprocessSigtermAndResume(unittest.TestCase):
             runner = write_script(
                 tmp / "run_wait.py",
                 """
+                from datetime import datetime, timezone
                 import json, pathlib, signal, sys, time
                 from scripts.ci import release_train_turbo as turbo
 
@@ -231,6 +234,7 @@ class TestOwnerGateBgRealSubprocessSigtermAndResume(unittest.TestCase):
                     lock_file=lock_file,
                     baseline_digest_path=digest_path,
                     bg_join_timeout_seconds=5.0,
+                    now_utc_fn=lambda: datetime(2026, 12, 25, 20, 0, 0, tzinfo=timezone.utc),
                     fetch_work_identity_fn=lambda _d: identity,
                     health_check_fn=lambda: turbo.HealthCheckResult(healthy=True, reason="ok"),
                     owner_gate_bg_fn=_bg_fn,

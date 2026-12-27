@@ -27,15 +27,17 @@ def parse_rollover_bool_env(
     env_name: str, *, default: bool = True, env: Optional[Mapping[str, str]] = None
 ) -> bool:
     """Parse a rollover boolean env toggle (Fail-Closed to False on invalid values)."""
-    raw = str((os.environ if env is None else env).get(env_name) or "").strip().lower()
-    if not raw:
-        return bool(default)
-    if raw in _BOOL_TRUE_VALUES:
-        return True
-    if raw in _BOOL_FALSE_VALUES:
-        return False
-    print(f"[release-train] WARNING: invalid {env_name}={raw!r}; failing closed to False", file=sys.stderr)
-    return False
+    try:
+        from scripts.ci.release_train_common import parse_bool_env
+    except ImportError:  # pragma: no cover
+        from release_train_common import parse_bool_env  # type: ignore[no-redef]
+    return parse_bool_env(
+        env_name,
+        default=default,
+        env=env,
+        on_invalid="false",
+        log_prefix="[release-train]",
+    )
 
 
 def resolve_rollover_retarget_max_prs(env: Optional[Mapping[str, str]] = None) -> int:

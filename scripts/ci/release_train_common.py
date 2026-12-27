@@ -751,6 +751,8 @@ _DOMAIN_REJECTED_FAIL_CLOSED_SUFFIX_RE = re.compile(r"^[ \t]+fail[- \t]+closed(?
 _TECH_INPUT_REJECTED_PREFIX_RE = re.compile(r"\b(?:inputs?|payloads?|tokens?|headers?|request_body|arguments?|args?|configs?|schemas?|retry-after|timeouts?|values?|fields?|params?|parameters?|entries|entry|records?|queries|query|options?|flags?)\b(?:[^.\n]{0,32}?\b(?:is|are|was|were|be|been))?[ \t]+$", re.IGNORECASE)
 _DECISION_SUBJECT_REJECTED_PREFIX_RE = re.compile(r"\b(?:pr|pull[ \t]+request|changes?|patch(?:es)?|merge[sd]?|reviews?|reviewers?|submissions?|verdicts?|decisions?|requests?|releases?|owners?)\b", re.IGNORECASE)
 VERDICT_RELAX_HYPHEN_TECH_TERMS_ENV = "AIMBA_VERDICT_RELAX_HYPHEN_TECH_TERMS"
+_DEFAULT_BOOL_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_DEFAULT_BOOL_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 # Fail-Closed whitelist: only allow full safe compound identifiers/phrases for
 # owner-reject isolation checks; never allow bare `owner-reject` or `owner-rejected`.
 _HYPHEN_TECH_REJECT_WHITELIST_RE = re.compile(
@@ -760,14 +762,45 @@ _HYPHEN_TECH_REJECT_WHITELIST_RE = re.compile(
 )
 
 
-def _is_verdict_relax_hyphen_tech_terms_enabled() -> bool:
-    raw = os.environ.get(VERDICT_RELAX_HYPHEN_TECH_TERMS_ENV)
-    if raw is None or not raw.strip():
+def parse_bool_env(
+    env_name: str,
+    *,
+    default: bool = True,
+    env: Mapping[str, str] | None = None,
+    allowed_true: frozenset[str] = _DEFAULT_BOOL_TRUE_VALUES,
+    allowed_false: frozenset[str] = _DEFAULT_BOOL_FALSE_VALUES,
+    on_invalid: str = "false",
+    log_prefix: str = "",
+) -> bool:
+    """Parse a boolean environment variable with explicit Fail-Closed invalid handling."""
+    if on_invalid not in ("false", "raise"):
+        raise ValueError(f"on_invalid must be 'false' or 'raise', got {on_invalid!r}")
+    src = os.environ if env is None else env
+    raw_val = src.get(env_name)
+    if raw_val is None or not str(raw_val).strip():
+        return bool(default)
+    norm = str(raw_val).strip().lower()
+    if norm in allowed_true:
         return True
-    val = raw.strip()
-    if val not in ("0", "1"):
-        raise ValueError(f"{VERDICT_RELAX_HYPHEN_TECH_TERMS_ENV} must be '0' or '1', got {raw!r}")
-    return val == "1"
+    if norm in allowed_false:
+        return False
+    if on_invalid == "raise":
+        allowed_desc = "/".join(sorted(allowed_false | allowed_true))
+        raise ValueError(f"invalid {env_name}={raw_val!r}: expected {allowed_desc}")
+    prefix = f"{log_prefix} " if log_prefix else ""
+    print(f"{prefix}WARNING: invalid {env_name}={raw_val!r}; failing closed to False", file=sys.stderr)
+    return False
+
+
+def _is_verdict_relax_hyphen_tech_terms_enabled(env: Mapping[str, str] | None = None) -> bool:
+    return parse_bool_env(
+        VERDICT_RELAX_HYPHEN_TECH_TERMS_ENV,
+        default=True,
+        env=env,
+        allowed_true=frozenset({"1"}),
+        allowed_false=frozenset({"0"}),
+        on_invalid="raise",
+    )
 
 
 def _is_hyphen_tech_reject_term(verdict_block: str, match: re.Match[str], prefix: str) -> bool:

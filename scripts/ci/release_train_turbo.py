@@ -35,6 +35,11 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
+
+def _rollover_retarget_succeeded(hook_res: Any) -> bool:
+    rr = hook_res.get("rollover_retarget") if isinstance(hook_res, Mapping) else None
+    return isinstance(rr, Mapping) and str(rr.get("status") or "").strip().lower() != "error"
+
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 _CI_DIR = str(Path(__file__).resolve().parent)
 for _p in (_CI_DIR, _REPO_ROOT):
@@ -576,7 +581,7 @@ class TurboSupervisor:
                 return "stop_requested", 0.0
             if isinstance(hook_res, Mapping) and hook_res.get("active_release_branch"):
                 resolved_hook_branch = str(hook_res["active_release_branch"]).strip() or None
-            if isinstance(hook_res, Mapping) and hook_res.get("rollover_retarget") is not None:
+            if _rollover_retarget_succeeded(hook_res):
                 pre_cycle_rollover_branch = resolved_hook_branch or f"release/{cst_date}"
             if self._stop_requested:
                 _turbo_helpers.log_turbo_event("cycle_end", cst_date=cst_date, action="stop_requested", retry_class="none", blocker_kind="none", sleep_seconds=0.0, exit_code="none")
