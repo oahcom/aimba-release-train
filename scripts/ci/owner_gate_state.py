@@ -42,24 +42,9 @@ from scripts.ci._release_train_turbo_runtime import parse_bounded_float_env, par
 
 from scripts.ci._release_train_auto_merge_helpers import _resolve_bounded_float, _resolve_bounded_int
 from scripts.ci.owner_scope_roster import collect_disjoint_pr_owner_scopes
-from scripts.ci.owner_verdict import (
-    OwnerApproval, VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED, VERDICT_CLASSIFICATION_BUG,
-    VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN, build_unknown_bug_diagnostic,
-    classify_unknown_bug_code, classify_verdict, parse_owner_approval, parse_owner_approval_tristate,
-)
-from scripts.ci._owner_approval_stage import (
-    MAIN_PROMOTION_APPROVAL_TAG,
-    infer_approval_tag_from_prompt,
-    normalize_approval_tag,
-    resolve_expected_approval_tag,
-)
-from scripts.ci.release_train_common import (
-    effective_run_dt as _effective_run_dt,
-    make_outcome_unknown_retry_resolver as _make_outcome_unknown_retry_resolver,
-    parse_iso_utc as _parse_iso_utc,
-    resolve_owner_gate_lock_timeout_seconds as _resolve_owner_gate_lock_timeout_seconds,
-    save_json_atomic as _save_attempt_state_atomic,
-)
+from scripts.ci.owner_verdict import OwnerApproval, VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED, VERDICT_CLASSIFICATION_BUG, VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN, build_unknown_bug_diagnostic, classify_unknown_bug_code, classify_verdict, parse_owner_approval, parse_owner_approval_tristate
+from scripts.ci._owner_approval_stage import MAIN_PROMOTION_APPROVAL_TAG, infer_approval_tag_from_prompt, normalize_approval_tag, resolve_expected_approval_tag
+from scripts.ci.release_train_common import effective_run_dt as _effective_run_dt, make_outcome_unknown_retry_resolver as _make_outcome_unknown_retry_resolver, parse_iso_utc as _parse_iso_utc, resolve_owner_gate_lock_timeout_seconds as _resolve_owner_gate_lock_timeout_seconds, save_json_atomic as _save_attempt_state_atomic
 from scripts.ci.release_train_drift_gate import normalize_repo_id
 from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
 from scripts.ci.release_train_status import _is_pid_alive
@@ -1289,43 +1274,7 @@ def _make_transient_rollback_action(
     )
 
 # 5. Dual-DB (Gemini + ChatGPT chatgpt_jobs) Canonical / Scope / Per-PR Reuse
-from scripts.ci._owner_gate_receipt_reuse import (  # noqa: E402, F401
-    DEFAULT_DOMAIN_SCOPE_MAX_AGE_SECONDS,
-    EPHEMERAL_STAGING_BRANCH_RE,
-    _CANDIDATE_HEAD_SHA_RE,
-    _CORE_FOOTER_ANCHOR,
-    _DOMAIN_SCOPE_FP_RE,
-    _EXACT_DIFF_RANGE_RE,
-    _HEX40_RE,
-    _HEX64_RE,
-    _OWNER_ID_RE,
-    _STAGE1_HEADER_ANCHOR,
-    _ScopeMatchSpec,
-    _TARGET_REPO_MENTION_RE,
-    _TARGET_REPO_RE,
-    _TRUNCATION_NOTICE_ANCHOR,
-    _VerdictRecord,
-    _collect_approval_session_ids,
-    _evaluate_chatgpt_job_row,
-    _extract_domain_scope_binding,
-    _extract_target_repo,
-    _find_domain_scope_approval,
-    _is_reject_blocking_approve,
-    _match_prompt_for_reuse,
-    _parse_chatgpt_job_payload,
-    _parse_utc_timestamp,
-    _resolve_reuse_expected_tag,
-    _scan_chatgpt_jobs_canonical,
-    _scan_dual_db,
-    _scan_gemini_receipts_canonical,
-    _select_unblocked_approve,
-    _validate_reuse_lookup_inputs,
-    canonical_prompt_sha256,
-    canonicalize_owner_prompt_for_reuse,
-    find_per_pr_owner_scope_approval_in_receipts,
-    find_reusable_owner_approval_in_receipts,
-    prompt_core_spec_sha256,
-)
+from scripts.ci._owner_gate_receipt_reuse import DEFAULT_DOMAIN_SCOPE_MAX_AGE_SECONDS, EPHEMERAL_STAGING_BRANCH_RE, _CANDIDATE_HEAD_SHA_RE, _CORE_FOOTER_ANCHOR, _DOMAIN_SCOPE_FP_RE, _EXACT_DIFF_RANGE_RE, _HEX40_RE, _HEX64_RE, _OWNER_ID_RE, _STAGE1_HEADER_ANCHOR, _ScopeMatchSpec, _TARGET_REPO_MENTION_RE, _TARGET_REPO_RE, _TRUNCATION_NOTICE_ANCHOR, _VerdictRecord, _collect_approval_session_ids, _evaluate_chatgpt_job_row, _extract_domain_scope_binding, _extract_target_repo, _find_domain_scope_approval, _is_reject_blocking_approve, _match_prompt_for_reuse, _parse_chatgpt_job_payload, _parse_utc_timestamp, _resolve_reuse_expected_tag, _scan_chatgpt_jobs_canonical, _scan_dual_db, _scan_gemini_receipts_canonical, _select_unblocked_approve, _validate_reuse_lookup_inputs, canonical_prompt_sha256, canonicalize_owner_prompt_for_reuse, find_per_pr_owner_scope_approval_in_receipts, find_reusable_owner_approval_in_receipts, prompt_core_spec_sha256  # noqa: E402, F401
 
 # ---------------------------------------------------------------------------
 # 6. Stage 1 Parallel Owner Evaluation Dispatch & Reuse Orchestration

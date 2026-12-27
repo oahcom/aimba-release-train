@@ -169,6 +169,37 @@ def parse_clamped_env(
     return clamped
 
 
+def _resolve_baseline_digest_wait_settings() -> tuple[int, float, int]:
+    """Bound Owner Gate digest waits with warning fallback and clamping."""
+    return (
+        int(parse_clamped_env(TURBO_DIGEST_WAIT_TIMEOUT_SECONDS_ENV, DEFAULT_TURBO_DIGEST_WAIT_TIMEOUT_SECONDS, min_value=1, max_value=3600, as_int=True, log_prefix="[owner-gate]")),
+        float(parse_clamped_env(TURBO_DIGEST_POLL_INTERVAL_SECONDS_ENV, DEFAULT_TURBO_DIGEST_POLL_INTERVAL_SECONDS, min_value=0.05, max_value=300.0, log_prefix="[owner-gate]")),
+        int(parse_clamped_env(TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS_ENV, DEFAULT_TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS, min_value=60, max_value=86400, as_int=True, log_prefix="[owner-gate]")),
+    )
+
+
+def wait_for_owner_gate_baseline_digest(
+    wait_fn: Callable[..., Any], error_cls: type[Exception], expected_sha: str, *,
+    cycle_deadline: float | None, clock_fn: Callable[[], float],
+    stop_requested_fn: Callable[[], bool] | None,
+) -> None:
+    """Wait for a fresh fetched-main digest without holding the managed repo lock."""
+    if stop_requested_fn is not None and stop_requested_fn():
+        raise InterruptedError("stop requested before baseline digest preflight")
+    timeout, poll, max_age = _resolve_baseline_digest_wait_settings()
+    if cycle_deadline is not None:
+        timeout = min(timeout, max(0, int(cycle_deadline - clock_fn())))
+    digest_path = Path((os.environ.get("AIMBA_BASELINE_DIGEST_PATH") or "/var/lib/aimba/baseline_digest.md").strip())
+    result = wait_fn(digest_path, expected_main_sha=expected_sha, timeout_seconds=timeout,
+                     poll_interval_seconds=poll, max_age_seconds=max_age,
+                     stop_requested_fn=stop_requested_fn or (lambda: False))
+    if stop_requested_fn is not None and stop_requested_fn():
+        raise InterruptedError("stop requested during baseline digest preflight")
+    if not result.ready:
+        raise error_cls(expected_sha=expected_sha, observed_sha=result.head_sha,
+                        reason=result.reason, wait_timeout_seconds=timeout)
+
+
 def resolve_stop_grace_seconds(explicit: Optional[float] = None) -> float:
     """Resolve turbo stop grace seconds: env enforces [5.0, 120.0]; explicit allows >= 0.0 for unit tests."""
     if explicit is not None:

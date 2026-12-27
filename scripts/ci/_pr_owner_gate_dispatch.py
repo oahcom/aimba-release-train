@@ -21,114 +21,22 @@ except ImportError:  # pragma: no cover
 from scripts.ci import pr_preflight_cli
 from scripts.ci._release_train_integration_helpers import parse_retroactive_attestation_commits
 from scripts.ci._release_train_turbo_helpers import wait_for_baseline_digest
-from scripts.ci._release_train_turbo_runtime import (
-    DEFAULT_TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS,
-    DEFAULT_TURBO_DIGEST_POLL_INTERVAL_SECONDS,
-    DEFAULT_TURBO_DIGEST_WAIT_TIMEOUT_SECONDS,
-    TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS_ENV,
-    TURBO_DIGEST_POLL_INTERVAL_SECONDS_ENV,
-    TURBO_DIGEST_WAIT_TIMEOUT_SECONDS_ENV,
-    parse_clamped_env,
-)
+from scripts.ci._release_train_turbo_runtime import DEFAULT_TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS, DEFAULT_TURBO_DIGEST_POLL_INTERVAL_SECONDS, DEFAULT_TURBO_DIGEST_WAIT_TIMEOUT_SECONDS, TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS_ENV, TURBO_DIGEST_POLL_INTERVAL_SECONDS_ENV, TURBO_DIGEST_WAIT_TIMEOUT_SECONDS_ENV, _resolve_baseline_digest_wait_settings, wait_for_owner_gate_baseline_digest
 from scripts.ci.gh_transient_retry import RateLimitExceededError
-from scripts.ci._release_train_diff_fingerprint import (
-    MAX_OWNER_GATE_RUNS, RECEIPT_RE as _RECEIPT_RE,
-    parse_trusted_receipts,
-    resolve_pr_diff_fingerprint,
-)
-from scripts.ci.owner_gate_state import (
-    DEFAULT_ABORT_SHUTDOWN_GRACE_SECONDS,
-    DEFAULT_OWNER_MAX_WORKERS,
-    DEFAULT_OWNER_RETRY_ATTEMPTS,
-    BaselineDigestDriftError,
-    resolve_max_transient_rollbacks_per_attempt,
-    P0_HOTFIX_LABEL,
-    RETRY_LABEL,
-    OwnerReviewOutcome,
-    OwnerReviewProtocolBugError,
-    PreDispatchBudgetExhaustedError,
-    TransientOwnerReviewError,
-    _OPEN_PRS_GRAPHQL_QUERY,
-    _READY_FOR_RELEASE_LABEL,
-    _TRANSIENT_DISPATCH_ERROR_RE,
-    _comment_author_login,
-    _effective_run_dt,
-    _entry_run_int,
-    _needs_live_dispatch,
-    _normalize_graphql_pr,
-    _parse_iso_utc,
-    _pr_has_conflict,
-    dispatch_stage1_module_owners,
-    eval_owner_via_cmd,
-    has_explicit_retry_trigger,
-    is_transient_dispatch_result as _is_transient_dispatch_result,
-    mark_attempt_outcome_with_lock,
-    release_reserved_attempt_on_transient_error_with_lock,
-    release_reserved_attempt_with_lock,
-    resolve_owner_gate_dispatch_timeout,
-    resolve_owner_max_workers, run_github_write_with_retry as _run_github_write_with_retry, strip_markdown_non_prose,
-    try_reserve_attempt_with_lock,
-)
-from scripts.ci.owner_scope_roster import (
-    load_release_owners_from_git as _default_load_release_owners_from_git,
-    resolve_impacted_owners as _default_resolve_impacted_owners,
-)
-from scripts.ci.owner_verdict import (
-    BUG_CODE_EXPLICIT_UNKNOWN_VERDICT,
-    VERDICT_APPROVE,
-    VERDICT_CLASSIFICATION_APPROVED,
-    VERDICT_CLASSIFICATION_BUG,
-    VERDICT_CLASSIFICATION_BUSINESS_REJECT,
-    VERDICT_REJECT,
-    VERDICT_UNKNOWN,
-    build_owner_review_prompt as _default_build_owner_review_prompt,
-    build_unknown_bug_diagnostic,
-    classify_unknown_bug_code,
-    classify_verdict,
-    parse_owner_approval_tristate,
-)
+from scripts.ci._release_train_diff_fingerprint import MAX_OWNER_GATE_RUNS, RECEIPT_RE as _RECEIPT_RE, parse_trusted_receipts, resolve_pr_diff_fingerprint
+from scripts.ci.owner_gate_state import DEFAULT_ABORT_SHUTDOWN_GRACE_SECONDS, DEFAULT_OWNER_MAX_WORKERS, DEFAULT_OWNER_RETRY_ATTEMPTS, BaselineDigestDriftError, resolve_max_transient_rollbacks_per_attempt, P0_HOTFIX_LABEL, RETRY_LABEL, OwnerReviewOutcome, OwnerReviewProtocolBugError, PreDispatchBudgetExhaustedError, TransientOwnerReviewError, _OPEN_PRS_GRAPHQL_QUERY, _READY_FOR_RELEASE_LABEL, _TRANSIENT_DISPATCH_ERROR_RE, _comment_author_login, _effective_run_dt, _entry_run_int, _needs_live_dispatch, _normalize_graphql_pr, _parse_iso_utc, _pr_has_conflict, dispatch_stage1_module_owners, eval_owner_via_cmd, has_explicit_retry_trigger, is_transient_dispatch_result as _is_transient_dispatch_result, mark_attempt_outcome_with_lock, release_reserved_attempt_on_transient_error_with_lock, release_reserved_attempt_with_lock, resolve_owner_gate_dispatch_timeout, resolve_owner_max_workers, run_github_write_with_retry as _run_github_write_with_retry, strip_markdown_non_prose, try_reserve_attempt_with_lock
+from scripts.ci.owner_scope_roster import load_release_owners_from_git as _default_load_release_owners_from_git, resolve_impacted_owners as _default_resolve_impacted_owners
+from scripts.ci.owner_verdict import BUG_CODE_EXPLICIT_UNKNOWN_VERDICT, VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED, VERDICT_CLASSIFICATION_BUG, VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN, build_owner_review_prompt as _default_build_owner_review_prompt, build_unknown_bug_diagnostic, classify_unknown_bug_code, classify_verdict, parse_owner_approval_tristate
 from scripts.ci.release_train_git_utils import _HEX40_RE, managed_repo_lock
 from scripts.ci.release_train_github import build_github_git_env
 from scripts.ci.release_train_selection import BLOCKING_LABELS
-from scripts.ci._pr_owner_gate_release_approval import (
-    _append_diag_dict,
-    _expand_approval_session_ids,
-    _record_approval_diag,
-    collect_pr_worker_sessions,
-)
+from scripts.ci._pr_owner_gate_release_approval import _append_diag_dict, _expand_approval_session_ids, _record_approval_diag, collect_pr_worker_sessions
 
 
 def _facade_attr(name: str, default: Any) -> Any:
     mod = sys.modules.get("scripts.ci.pr_owner_gate") or sys.modules.get("pr_owner_gate")
     return getattr(mod, name, default) if mod is not None else default
 
-
-def _resolve_baseline_digest_wait_settings() -> tuple[int, float, int]:
-    """Resolve Owner Gate digest wait parameters with warning + bounded fallback/clamping."""
-    timeout_seconds = int(parse_clamped_env(
-        TURBO_DIGEST_WAIT_TIMEOUT_SECONDS_ENV,
-        DEFAULT_TURBO_DIGEST_WAIT_TIMEOUT_SECONDS,
-        min_value=1,
-        max_value=3600,
-        as_int=True,
-        log_prefix="[owner-gate]",
-    ))
-    poll_interval_seconds = float(parse_clamped_env(
-        TURBO_DIGEST_POLL_INTERVAL_SECONDS_ENV,
-        DEFAULT_TURBO_DIGEST_POLL_INTERVAL_SECONDS,
-        min_value=0.05,
-        max_value=300.0,
-        log_prefix="[owner-gate]",
-    ))
-    max_age_seconds = int(parse_clamped_env(
-        TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS_ENV,
-        DEFAULT_TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS,
-        min_value=60,
-        max_value=86400,
-        as_int=True,
-        log_prefix="[owner-gate]",
-    ))
-    return timeout_seconds, poll_interval_seconds, max_age_seconds
 
 
 READY_FOR_RELEASE_LABEL = _READY_FOR_RELEASE_LABEL
@@ -566,30 +474,11 @@ def _default_run_owner_review(
             main_sha = (main_res.stdout or "").strip().lower()
             if main_res.returncode != 0 or not _HEX40_RE.fullmatch(main_sha):
                 raise RuntimeError(f"PR #{pr_number} unable to resolve origin/main SHA in {repo_root}")
-        if stop_requested_fn is not None and stop_requested_fn():
-            raise InterruptedError("stop requested before baseline digest preflight")
-        digest_path = Path((os.environ.get("AIMBA_BASELINE_DIGEST_PATH") or "/var/lib/aimba/baseline_digest.md").strip())
-        configured_wait_timeout, poll_interval, max_age = _resolve_baseline_digest_wait_settings()
-        wait_timeout = configured_wait_timeout
-        if cycle_deadline is not None:
-            wait_timeout = min(configured_wait_timeout, max(0, int(cycle_deadline - clock_fn())))
-        digest_result = wait_for_baseline_digest(
-            digest_path,
-            expected_main_sha=main_sha,
-            timeout_seconds=wait_timeout,
-            poll_interval_seconds=poll_interval,
-            max_age_seconds=max_age,
-            stop_requested_fn=stop_requested_fn or (lambda: False),
+        wait_for_owner_gate_baseline_digest(
+            wait_for_baseline_digest, BaselineDigestDriftError,
+            main_sha, cycle_deadline=cycle_deadline, clock_fn=clock_fn,
+            stop_requested_fn=stop_requested_fn,
         )
-        if stop_requested_fn is not None and stop_requested_fn():
-            raise InterruptedError("stop requested during baseline digest preflight")
-        if not digest_result.ready:
-            raise BaselineDigestDriftError(
-                expected_sha=main_sha,
-                observed_sha=digest_result.head_sha,
-                reason=digest_result.reason,
-                wait_timeout_seconds=wait_timeout,
-            )
         with managed_repo_lock(repo_root, timeout_seconds=_prep_timeout(60.0)):
             files = _facade_attr('_gh_api_paginate_list', _gh_api_paginate_list)(f"repos/{repo}/pulls/{pr_number}/files?per_page=100", timeout=_prep_timeout(45.0))
             changed_files = [str(f["filename"]) for f in files if f.get("filename")]
