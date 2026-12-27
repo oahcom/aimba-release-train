@@ -29,7 +29,7 @@ sys.modules.setdefault("scripts.ci.release_train_main_sync", sys.modules[__name_
 from scripts.ci._release_train_integration_helpers import _is_valid_release_branch_date
 from scripts.ci._release_train_git_probes import _is_ancestor_prefix_evolution_path, _ls_tree_entry_z
 from scripts.ci._release_train_turbo_runtime import parse_bounded_int_env
-from scripts.ci.release_train_common import parse_ordered_status_check_rollup
+from scripts.ci.release_train_common import parse_ordered_status_check_rollup, validate_git_branch_name
 from scripts.ci.release_train_git_utils import _HEX40_RE, _is_git_ancestor, has_synced_main_trailer, managed_repo_lock
 from scripts.ci.release_train_github import build_github_git_env
 from scripts.ci._release_train_locking_helpers import is_rest_commit_json_trusted
@@ -792,7 +792,7 @@ def _default_push_sync_branch(wt_dir: Path, *, sync_branch: str, commit_sha: str
 
 
 def _norm_default_branch(default_branch: str) -> str:
-    return str(default_branch or "main").strip() or "main"
+    return validate_git_branch_name(default_branch)
 
 
 def _resolve_sync_required_checks(repo_path: Path, required_checks: Sequence[str] | None, eff_branch: str) -> list[str]:
@@ -831,7 +831,7 @@ def sync_main_to_active_release(
     try:
         with managed_repo_lock(repo_path):
             if fetch_remote:
-                fm = _run_git(["fetch", "origin", eff_branch], cwd=repo_path, timeout=git_timeout, auth=True)
+                fm = _run_git(["fetch", "origin", f"+refs/heads/{eff_branch}:refs/remotes/origin/{eff_branch}"], cwd=repo_path, timeout=git_timeout, auth=True)
                 if fm.returncode != 0:
                     return MainSyncResult(action="fetch_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, detail=fm.stderr.strip()[:300])
                 ls_rel = _run_git(["ls-remote", "--heads", "origin", f"refs/heads/{active_release_branch}"], cwd=repo_path, timeout=git_timeout, auth=True)
@@ -915,7 +915,7 @@ def sync_main_to_active_release(
         try:
             with managed_repo_lock(repo_path):
                 if fetch_remote:
-                    fm2 = _run_git(["fetch", "origin", eff_branch, active_release_branch], cwd=repo_path, timeout=git_timeout, auth=True)
+                    fm2 = _run_git(["fetch", "origin", f"+refs/heads/{eff_branch}:refs/remotes/origin/{eff_branch}", f"+refs/heads/{active_release_branch}:refs/remotes/origin/{active_release_branch}"], cwd=repo_path, timeout=git_timeout, auth=True)
                     if fm2.returncode != 0:
                         return MainSyncResult(action="fetch_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, had_conflicts=had_conflicts, detail=fm2.stderr.strip()[:300])
                 cur_m = _run_git(["rev-parse", "--verify", f"origin/{eff_branch}^{{commit}}"], cwd=repo_path, timeout=git_timeout)

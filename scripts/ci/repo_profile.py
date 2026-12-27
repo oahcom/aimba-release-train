@@ -17,8 +17,10 @@ for _k in ("repo_profile", "scripts.ci.repo_profile"):
 
 try:
     from scripts.ci._release_train_state_io import StateIOError, read_json_object_nofollow
+    from scripts.ci.release_train_common import validate_git_branch_name
 except ImportError:
     from _release_train_state_io import StateIOError, read_json_object_nofollow  # type: ignore[no-redef]
+    from release_train_common import validate_git_branch_name  # type: ignore[no-redef]
 
 DEFAULT_REPO_PROFILES_DIR = Path(__file__).resolve().parent / "config" / "repo-profiles"
 SCHEMA_VERSION = 1
@@ -480,7 +482,7 @@ def validate_repo_profile_dict(
         schema_version=ver,
         repo=repo,
         enabled=enabled,
-        default_branch=_str(root["default_branch"], f"{source}.default_branch", 1),
+        default_branch=_validated_default_branch(root["default_branch"], f"{source}.default_branch"),
         merge_strategy=merge_strategy,
         review_gate=review_gate,
         required_ci=RequiredCI(ci_src, ci_fp, checks),
@@ -503,6 +505,14 @@ def validate_repo_profile_dict(
     )
     validate_single_pr_squash_profile(profile, source=source)
     return profile
+
+
+def _validated_default_branch(raw: Any, ctx: str) -> str:
+    branch = _str(raw, ctx, 1)
+    try:
+        return validate_git_branch_name(branch, label=ctx)
+    except ValueError as exc:
+        raise RepoProfileError(f"{ctx} must be a valid git branch name: {branch!r}") from exc
 
 
 def load_repo_profile(path: str | Path) -> RepoProfile:

@@ -92,7 +92,7 @@ def promote_approved_candidates(
 
     staging_prefix = today_branch.replace("release/", "release-staging/split-", 1)
     local_staging_branch = f"{staging_prefix}-{uuid.uuid4().hex[:10]}"
-    wal = CleanupWAL(resolve_pending_cleanup_dir(lock_file=lock_path), repo_dir=repo_dir)
+    wal = CleanupWAL(resolve_pending_cleanup_dir(lock_file=lock_path), repo_dir=repo_dir, repo=repo)
     staging_mgr = _StagingRefManager(
         gh, repo_dir=repo_dir, staging_prefix=staging_prefix, required_checks=required_checks,
         timeout_per_pr=timeout_per_pr, wait_for_checks=wait_for_checks, preverified_ci_shas=preverified_ci_shas,

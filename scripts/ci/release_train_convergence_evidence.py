@@ -18,6 +18,7 @@ try:
         is_hex40,
         is_positive_int,
         owner_reject_isolation_comment_state,
+        validate_git_branch_name,
     )
     from scripts.ci._release_train_tree_prefix_skip import _find_tree_equivalent_squash_prefix_shas
     from scripts.ci.release_train_signal_guard import get_active_signal_guard, run_cancellable_subprocess
@@ -29,6 +30,7 @@ except ImportError:  # pragma: no cover
         is_hex40,
         is_positive_int,
         owner_reject_isolation_comment_state,
+        validate_git_branch_name,
     )
     from _release_train_tree_prefix_skip import _find_tree_equivalent_squash_prefix_shas  # type: ignore[no-redef]
     from release_train_signal_guard import get_active_signal_guard, run_cancellable_subprocess  # type: ignore[no-redef]
@@ -129,7 +131,7 @@ def default_downstream_context(
 
 
 def _verify_origin_main_ref(repo_dir: str, *, default_branch: str = "main") -> Tuple[bool, str]:
-    branch = str(default_branch or "main").strip() or "main"
+    branch = validate_git_branch_name(default_branch)
     proc, err = _run_subprocess(
         ["git", "rev-parse", "--verify", f"refs/remotes/origin/{branch}^{{commit}}"],
         cwd=repo_dir,
@@ -211,9 +213,10 @@ def _fetch_ancestor_pr_and_issues(
 
 
 def _scan_main_path_history(
-    repo_dir: str, sha: str,
+    repo_dir: str, sha: str, *, default_branch: str = "main",
 ) -> Tuple[List[str], List[str], bool]:
-    """Scan origin/main commits touching the same paths as ``sha``."""
+    """Scan origin/<default_branch> commits touching the same paths as ``sha``."""
+    branch = validate_git_branch_name(default_branch)
     changed, err = _run_subprocess(
         ["git", "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames", "-r", "-m", sha],
         cwd=repo_dir,
@@ -229,10 +232,10 @@ def _scan_main_path_history(
     if not paths:
         return [], [
             "ancestor changed-path scan returned no paths; path-history coverage unavailable",
-            "Ancestor changed paths scanned on main: []",
+            f"Ancestor changed paths scanned on {branch}: []",
         ], False
     history, hist_err = _run_subprocess(
-        ["git", "log", "origin/main", "--max-count=100", "--format=%H%x09%s", "--", *paths],
+        ["git", "log", f"origin/{branch}", "--max-count=100", "--format=%H%x09%s", "--", *paths],
         cwd=repo_dir,
         timeout=30,
     )
@@ -240,19 +243,19 @@ def _scan_main_path_history(
     candidates: List[str] = []
     if history is None:
         complete = False
-        chunks.append(f"main path-history scan error: {hist_err}")
+        chunks.append(f"{branch} path-history scan error: {hist_err}")
     elif history.returncode != 0:
         complete = False
-        chunks.append(f"main path-history scan incomplete rc={history.returncode}: {(history.stderr or '').strip()[:300]}")
+        chunks.append(f"{branch} path-history scan incomplete rc={history.returncode}: {(history.stderr or '').strip()[:300]}")
     else:
         path_lines = history.stdout.splitlines()
         if len(path_lines) >= 100:
             complete = False
-            chunks.append("main path-history scan reached its 100-commit bound")
+            chunks.append(f"{branch} path-history scan reached its 100-commit bound")
         candidates.extend(
             f"changed-path: {line}" for line in path_lines if line.split("\t", 1)[0].strip() != sha
         )
-    chunks.append(f"Ancestor changed paths scanned on main: {paths}")
+    chunks.append(f"Ancestor changed paths scanned on {branch}: {paths}")
     return candidates, chunks, complete
 
 
@@ -263,34 +266,34 @@ def _scan_main_replacements(
     chunks: List[str] = []
     candidates: List[str] = []
     complete = True
-    branch = str(default_branch or "main").strip() or "main"
+    branch = validate_git_branch_name(default_branch)
     grep_cmd = ["git", "log", f"origin/{branch}", "--max-count=100", "--format=%H%x09%s", "--grep", f"#{pr_number}"]
     for issue in issue_refs[:20]:
         grep_cmd.extend(["--grep", f"#{issue}"])
     rep_proc, rep_err = _run_subprocess(grep_cmd, cwd=repo_dir, timeout=30)
     if rep_proc is None:
         complete = False
-        chunks.append(f"main PR/Issue replacement scan error: {rep_err}")
+        chunks.append(f"{branch} PR/Issue replacement scan error: {rep_err}")
     elif rep_proc.returncode != 0:
         complete = False
         chunks.append(
-            f"main PR/Issue replacement scan incomplete rc={rep_proc.returncode}: {(rep_proc.stderr or '').strip()[:300]}"
+            f"{branch} PR/Issue replacement scan incomplete rc={rep_proc.returncode}: {(rep_proc.stderr or '').strip()[:300]}"
         )
     else:
         rep_lines = rep_proc.stdout.splitlines()
         if len(rep_lines) >= 100:
             complete = False
-            chunks.append("main PR/Issue replacement scan reached its 100-commit bound")
+            chunks.append(f"{branch} PR/Issue replacement scan reached its 100-commit bound")
         candidates.extend(
             f"PR/Issue ref: {line}" for line in rep_lines if line.split("\t", 1)[0].strip() != sha
         )
-    path_candidates, path_chunks, path_ok = _scan_main_path_history(repo_dir, sha)
+    path_candidates, path_chunks, path_ok = _scan_main_path_history(repo_dir, sha, default_branch=branch)
     candidates.extend(path_candidates)
     chunks.extend(path_chunks)
     complete = complete and path_ok
     deduped = list(dict.fromkeys(candidates))
     chunks.append(
-        f"Potential replacement commits on origin/main for PR #{pr_number} "
+        f"Potential replacement commits on origin/{branch} for PR #{pr_number} "
         f"(PR/Issue/path-history scans, max 100 commits per query): {deduped[:30] or 'none found'}"
     )
     return chunks, complete
@@ -298,11 +301,13 @@ def _scan_main_replacements(
 
 def default_ancestor_context(
     repo: str, ancestor: object, *, ejection_reason: str, repo_dir: str, max_chars: int = 10000,
+    default_branch: str = "main",
 ) -> Tuple[str, bool]:
-    """Collect fail-closed evidence about ancestor A, linked issues and main replacements."""
+    """Collect fail-closed evidence about ancestor A, linked issues and default-branch replacements."""
+    branch = validate_git_branch_name(default_branch)
     pr_number = getattr(ancestor, "pr_number", None)
     sha = str(getattr(ancestor, "sha", "") or "").strip()
-    main_ok, main_chunk = _verify_origin_main_ref(repo_dir)
+    main_ok, main_chunk = _verify_origin_main_ref(repo_dir, default_branch=branch)
     if not is_positive_int(pr_number):
         chunks = [
             f"Original ejection reason: {ejection_reason or 'MISSING'}",
@@ -317,12 +322,12 @@ def default_ancestor_context(
     chunks = [pr_chunks[0], main_chunk, *pr_chunks[1:]]
     complete = main_ok and pr_ok
     if main_ok:
-        rep_chunks, rep_ok = _scan_main_replacements(repo_dir, sha, pr_number, issue_refs)
+        rep_chunks, rep_ok = _scan_main_replacements(repo_dir, sha, pr_number, issue_refs, default_branch=branch)
         chunks.extend(rep_chunks)
         complete = complete and rep_ok
     else:
         complete = False
-        chunks.append("main replacement scan skipped because origin/main ref is not verified")
+        chunks.append(f"{branch} replacement scan skipped because origin/{branch} ref is not verified")
     text = "\n\n".join(chunks)
     if len(text) > max_chars:
         return text[:max_chars], False

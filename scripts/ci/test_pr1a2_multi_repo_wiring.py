@@ -12,6 +12,12 @@ from scripts.ci import _governance_path_guard as gpg
 from scripts.ci import _release_train_promotion_split_helpers as psh
 from scripts.ci import _repo_profile_v2 as rp2
 from scripts.ci import owner_scope_roster as osr
+from scripts.ci import release_train_common as rtc
+from scripts.ci import release_train_convergence as rtconv
+from scripts.ci import release_train_convergence_evidence as rce
+from scripts.ci import release_train_convergence_runner as rcr
+from scripts.ci import release_train_locking as rtl
+from scripts.ci import release_train_main_sync as rtms
 from scripts.ci import release_train_preflight as rtp
 from scripts.ci import release_train_selection as rts
 from scripts.ci import repo_profile as rp
@@ -207,3 +213,191 @@ def test_ci_contract_check_and_global_contract_constant() -> None:
         verdict = "APPROVE"
     rendered = osr.build_stage1_prior_approvals_block([_Ap()], stage1_label="CORE, API_1")
     assert "（CORE, API_1）" in rendered
+
+
+def _init_custom_branch_repo(tmp_path: Path, branch: str = "custom", checks_rel: str = "scripts/ci/config/main-required-contexts.json", contexts: list[str] | None = None) -> tuple[Path, Path, str]:
+    bare = tmp_path / f"{branch}-remote.git"
+    work = tmp_path / f"{branch}-work"
+    subprocess.run(["git", "init", "--bare", "-b", branch, str(bare)], check=True, capture_output=True)
+    subprocess.run(["git", "init", "-b", branch, str(work)], check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=str(work), check=True)
+    subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=str(work), check=True)
+    cfg = work / checks_rel
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text(json.dumps({"inventories": [{"effective_until": None, "contexts": contexts or ["custom-gate"]}]}), encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=str(work), check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(work), check=True)
+    sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(work), check=True, capture_output=True, text=True).stdout.strip()
+    subprocess.run(["git", "remote", "add", "origin", str(bare)], cwd=str(work), check=True)
+    subprocess.run(["git", "push", "-u", "origin", branch], cwd=str(work), check=True)
+    subprocess.run(["git", "fetch", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}"], cwd=str(work), check=True)
+    return bare, work, sha
+
+
+@pytest.mark.parametrize(
+    "bad_branch",
+    ["", " ", "--upload-pack=sh -c id", "main~1", "main^{tree}", "main\nfoo", "main\x7f", "a..b", "a@{1}", "/main", "main/", "main.lock", "a//b", ".hidden"],
+)
+def test_f01_invalid_default_branch_rejected_everywhere(tmp_path: Path, bad_branch: str) -> None:
+    with pytest.raises(ValueError):
+        rtc.validate_git_branch_name(bad_branch)
+    d = _v2_profile_dict(tmp_path, repo="oahcom/bad-br")
+    d["default_branch"] = bad_branch
+    with pytest.raises(rp.RepoProfileError):
+        rp.validate_repo_profile_dict(d, source="bad-br")
+    with pytest.raises(RuntimeError, match="Invalid default_branch"):
+        rts.load_required_checks(tmp_path, default_branch=bad_branch)
+    with pytest.raises(ValueError):
+        rtms._norm_default_branch(bad_branch)
+    with pytest.raises(ValueError):
+        rce._verify_origin_main_ref(str(tmp_path), default_branch=bad_branch)
+    with pytest.raises(ValueError):
+        rcr.build_default_turbo_convergence_hook(repo="oahcom/x", repo_dir=str(tmp_path), ai_cmd="echo", default_branch=bad_branch)
+    with pytest.raises(ValueError):
+        rtl.recover_phase2_checkpoint(
+            object(), "oahcom/x", {"target_sha": "a" * 40, "today_branch": "release/2026-12-27", "main_before": "b" * 40},
+            tmp_path / "train.lock", type("S", (), {"mark_finished": lambda *a, **k: None})(),
+            load_required_checks_fn=lambda: (), default_branch=bad_branch,
+        )
+
+
+def test_f01_rev_expression_cannot_downgrade_required_checks(tmp_path: Path) -> None:
+    _bare, work, _sha = _init_custom_branch_repo(tmp_path, branch="main", contexts=["old-weak-check"])
+    cfg = work / "scripts" / "ci" / "config" / "main-required-contexts.json"
+    cfg.write_text(json.dumps({"inventories": [{"effective_until": None, "contexts": ["strong-check"]}]}), encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=str(work), check=True)
+    subprocess.run(["git", "commit", "-m", "harden"], cwd=str(work), check=True)
+    subprocess.run(["git", "push", "origin", "main"], cwd=str(work), check=True)
+    subprocess.run(["git", "fetch", "origin", "main"], cwd=str(work), check=True)
+    assert rts.load_required_checks(work, default_branch="main") == ("strong-check",)
+    with pytest.raises(RuntimeError, match="Invalid default_branch"):
+        rts.load_required_checks(work, default_branch="main~1")
+
+
+def test_f02_f05_untagged_wal_and_corrupt_repo_type_safe_isolation(tmp_path: Path) -> None:
+    bare_a = tmp_path / "bare-a.git"
+    bare_b = tmp_path / "bare-b.git"
+    work_a = tmp_path / "work-a"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare_a)], check=True, capture_output=True)
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare_b)], check=True, capture_output=True)
+    subprocess.run(["git", "init", "-b", "main", str(work_a)], check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=str(work_a), check=True)
+    subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=str(work_a), check=True)
+    (work_a / "f.txt").write_text("hi", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=str(work_a), check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(work_a), check=True)
+    sha_a = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(work_a), check=True, capture_output=True, text=True).stdout.strip()
+    subprocess.run(["git", "remote", "add", "origin", str(bare_a)], cwd=str(work_a), check=True)
+    subprocess.run(["git", "push", "origin", "HEAD:refs/heads/release-staging/orphan-a"], cwd=str(work_a), check=True)
+
+    pending = tmp_path / "pending"
+    pending.mkdir()
+    wal_a = pending / "untagged_a.json"
+    wal_a.write_text(
+        json.dumps({
+            "pid": 999999, "proc_starttime_ticks": 1, "repo": "",
+            "repo_dir": str(tmp_path / "deleted-work-a"), "tmp_dir": "",
+            "remote_branches": {"release-staging/orphan-a": sha_a},
+        }),
+        encoding="utf-8",
+    )
+    bad_wal = pending / "corrupt_repo.json"
+    bad_wal.write_text(json.dumps({"pid": 999999, "proc_starttime_ticks": 1, "repo": ["oahcom/repo-a"], "tmp_dir": ""}), encoding="utf-8")
+
+    rep = psh.prune_orphaned_worktrees_and_tmp(pending, repo=str(bare_b))
+    assert wal_a.exists()
+    assert "remote_unknown_repo:release-staging/orphan-a" in rep.failed_items
+    assert "bad_wal:corrupt_repo.json:invalid_repo" in rep.failed_items
+    assert "corrupt_repo.json" not in rep.skipped_live_wals
+    ls_out = subprocess.run(["git", "--git-dir", str(bare_a), "branch", "--list", "release-staging/orphan-a"], check=True, capture_output=True, text=True).stdout
+    assert "release-staging/orphan-a" in ls_out
+
+    # Production entrypoints must pass repo=repo to CleanupWAL
+    ci_dir = Path(__file__).resolve().parent
+    assert "CleanupWAL(resolve_pending_cleanup_dir(lock_file=lock_path), repo=repo)" in (ci_dir / "release_train.py").read_text(encoding="utf-8")
+    assert "CleanupWAL(resolve_pending_cleanup_dir(lock_file=lock_path), repo_dir=repo_dir, repo=repo)" in (ci_dir / "release_train_promotion_entry.py").read_text(encoding="utf-8")
+
+
+def test_f03_convergence_custom_default_branch_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _bare, work, sha = _init_custom_branch_repo(tmp_path, branch="custom")
+    monkeypatch.setattr(
+        rce, "_fetch_ancestor_pr_and_issues",
+        lambda repo, pr_num, reason: (["Original ejection reason: test", f"PR #{pr_num}", "Issues: []"], [], True, False),
+    )
+    ctx, complete = rce.default_ancestor_context("oahcom/custom-svc", rtconv.BlockingAncestor(sha=sha, pr_number=42, subject="s", downstream_prs=(), overlapping_files=()), ejection_reason="test", repo_dir=str(work), default_branch="custom")
+    assert complete is True and "origin/custom" in ctx and "origin/main" not in ctx
+    captured: dict[str, object] = {}
+
+    def _capture_eval(prompt: str) -> str:
+        captured["prompt"] = prompt
+        return '{"action":"escalate","reason":"unit-test"}'
+
+    res = rcr.run_transient_convergence_hook(
+        repo="oahcom/custom-svc", release_branch="release/2026-12-27", repo_dir=str(work),
+        blocking_ancestors=[rtconv.BlockingAncestor(sha=sha, pr_number=42, subject="s", downstream_prs=(), overlapping_files=())],
+        ai_eval_fn=_capture_eval, inflight_pr_fn=lambda _r, _s: False,
+        downstream_context_fn=lambda _r, _p: ("ok", True), state_path=tmp_path / "conv.json",
+        escalate_fn=lambda *_a: None, default_branch="custom",
+    )
+    assert len(res) == 1 and "origin/custom" in str(captured["prompt"]) and "bad revision 'origin/main'" not in str(captured["prompt"])
+
+    # Hook builder forwards default_branch and fetches custom refspec
+    hook_captured: dict[str, object] = {}
+    monkeypatch.setattr(rcr, "call_convergence_ai_cmd", lambda prompt, **_k: (hook_captured.__setitem__("prompt", prompt) or '{"action":"escalate","reason":"hook-test"}'))
+    hook = rcr.build_default_turbo_convergence_hook(
+        repo="oahcom/custom-svc", repo_dir=str(work), ai_cmd="echo",
+        downstream_context_fn=lambda _r, _p: ("ok", True), state_path=tmp_path / "conv2.json", default_branch="custom",
+    )
+    assert hook is not None
+    out = type("O", (), {"summary": {"blocking_ancestors": [{"sha": sha, "pr_number": 42, "subject": "s", "downstream_prs": (), "overlapping_files": ()}]}})()
+    ident = type("I", (), {"today_branch": "custom"})()
+    hook_res = hook(out, ident)
+    assert len(hook_res) == 1 and "origin/custom" in str(hook_captured["prompt"]) and "origin/main" not in str(hook_captured["prompt"])
+
+
+def test_f04_f06_custom_file_path_no_amba_fallback_and_profile_negatives(tmp_path: Path) -> None:
+    # Custom file_path on origin/<default_branch>
+    _bare, work, _sha = _init_custom_branch_repo(tmp_path, branch="custom", checks_rel="config/custom-checks.json", contexts=["svc-ci"])
+    d = _v2_profile_dict(tmp_path, repo="oahcom/custom-ci")
+    d["default_branch"] = "custom"
+    d["merge_strategy"] = {"mode": "daily_batch_ff", "target_branch_pattern": "^release/", "max_diff_bytes": 28672, "max_commits_per_batch": 1, "require_linked_issue": True}
+    d["required_ci"] = {"source": "repo_origin_main_file", "file_path": "config/custom-checks.json", "checks": []}
+    prof = rp.validate_repo_profile_dict(d, source="custom-ci")
+    assert rts.load_required_checks(work, profile=prof) == ("svc-ci",)
+    assert psh.resolve_pending_cleanup_dir(lock_file=tmp_path / "other.lock", profile=prof) == Path(str(d["state_isolation"]["pending_cleanup_dir"]))  # type: ignore[index]
+
+    # Missing config with profile must fail closed (never fall back to AMBA defaults)
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    with pytest.raises(rp.RepoProfileError, match="missing required checks config"):
+        rts.load_required_checks(empty_dir, profile=prof)
+
+    # Unsafe file_path rejected (both via validator and direct resolve_required_checks_for_repo)
+    bad_rel = _v2_profile_dict(tmp_path, repo="oahcom/bad-fp")
+    bad_rel["merge_strategy"] = {"mode": "daily_batch_ff", "target_branch_pattern": "^release/", "max_diff_bytes": 28672, "max_commits_per_batch": 1, "require_linked_issue": True}
+    bad_rel["required_ci"] = {"source": "repo_origin_main_file", "file_path": "../escape.json", "checks": []}
+    with pytest.raises(rp.RepoProfileError):
+        bad_prof = rp.validate_repo_profile_dict(bad_rel, source="bad-fp")
+        rts.load_required_checks(empty_dir, profile=bad_prof)
+    import dataclasses
+    mutated = dataclasses.replace(prof, required_ci=dataclasses.replace(prof.required_ci, file_path="../escape.json"))
+    with pytest.raises(rp.RepoProfileError, match="safe POSIX relative path"):
+        rts.load_required_checks(empty_dir, profile=mutated)
+
+    # v1 containing v2 key rejected; v2 missing required v2 key rejected
+    v1_bad = {
+        "schema_version": 1, "repo": "oahcom/v1-bad", "enabled": True, "pre_review_only": False, "default_branch": "main",
+        "merge_strategy": {"mode": "daily_batch_ff", "target_branch_pattern": "^release/", "max_diff_bytes": 1000, "max_commits_per_batch": 1, "require_linked_issue": True},
+        "review_gate": {"provider": "gemini_receipts", "owners_config_path": None, "eval_provider": None, "require_review_evidence": True, "clean_review_rounds": 1, "reviews_per_round": 2, "gemini_hmac_key_path": None, "baseline_mode": "none", "trusted_logins": ["oahcom"], "allow_chatgpt_fallback": False},
+        "required_ci": {"source": "inline_checks", "file_path": None, "checks": [{"context": "ci", "app_id": 15368}]},
+        "branch_protection": {"lock_main": True, "watchdog_enabled": True, "strict_status_checks": True, "enforce_admins": True, "allow_force_pushes": False, "allow_deletions": False, "required_linear_history": True, "required_conversation_resolution": True, "reconcile_daily_release_branches": False},
+        "post_merge_deploy": {"deploy_service": None, "circuit_breaker_path": str(tmp_path / "cb.json"), "deploy_unit_globs": [], "lockfile_globs": []},
+        "state_isolation": {"lock_file": str(tmp_path / "l"), "status_file": str(tmp_path / "s"), "attempt_state_file": str(tmp_path / "a")},
+        "hotfix_priority": {"enabled": True, "label": "priority:p0-hotfix", "trusted_only": True},
+    }
+    with pytest.raises(rp.RepoProfileError):
+        rp.validate_repo_profile_dict(v1_bad, source="v1-bad")
+    v2_missing = _v2_profile_dict(tmp_path, repo="oahcom/v2-miss")
+    del v2_missing["oidc_trigger"]
+    with pytest.raises(rp.RepoProfileError):
+        rp.validate_repo_profile_dict(v2_missing, source="v2-miss")

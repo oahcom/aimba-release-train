@@ -556,16 +556,39 @@ def parse_required_checks_json(raw: str, source_label: str) -> Tuple[str, ...]:
     return tuple(str(c) for c in chosen["contexts"])
 
 
-def read_origin_main_required_checks_raw(repo_root: Path, *, default_branch: str = "main") -> Optional[str]:
-    """Read main-required-contexts.json from origin/<default_branch> when repo_root is a git repo with that ref.
+def validate_git_branch_name(branch: object, *, label: str = "default_branch") -> str:
+    """Validate a git branch name strictly (git check-ref-format --branch subset, Fail-Closed)."""
+    if not isinstance(branch, str):
+        raise ValueError(f"Invalid {label}: {branch!r}")
+    if (
+        not branch or branch != branch.strip() or branch == "@"
+        or branch.startswith(("-", "/")) or branch.endswith(("/", "."))
+        or ".." in branch or "//" in branch or "@{" in branch
+        or any(ord(ch) <= 32 or ord(ch) == 127 or ch in "~^:?*[\\" for ch in branch)
+    ):
+        raise ValueError(f"Invalid {label}: {branch!r}")
+    for seg in branch.split("/"):
+        if not seg or seg in (".", "..") or seg.startswith(".") or seg.endswith(".lock"):
+            raise ValueError(f"Invalid {label}: {branch!r}")
+    return branch
 
-    Returns None only when repo_root is not a git repository or refs/remotes/origin/<default_branch>
-    is absent in a healthy git repository. Any git timeout, OSError, repository/ownership
-    error, or git show failure raises RuntimeError (Fail-Closed).
-    """
-    branch = str(default_branch or "main").strip()
-    if not branch or branch.startswith("-") or any(ch.isspace() or ord(ch) < 32 for ch in branch):
-        raise RuntimeError(f"Invalid default_branch for required checks lookup: {default_branch!r}")
+
+def validate_safe_rel_path(rel_path: object, *, label: str = "rel_path") -> str:
+    """Validate a safe POSIX relative path (no abs, traversal, backslash, colon, or control chars)."""
+    if (not isinstance(rel_path, str) or not rel_path or rel_path.startswith("/") or rel_path.endswith("/")
+            or "\\" in rel_path or ":" in rel_path or any(ord(ch) < 32 or ord(ch) == 127 for ch in rel_path)
+            or any(seg in ("", ".", "..") for seg in rel_path.split("/"))):
+        raise ValueError(f"Invalid {label}: {rel_path!r}")
+    return rel_path
+
+
+def read_origin_main_required_checks_raw(repo_root: Path, *, default_branch: str = "main", rel_path: str = REQUIRED_CHECKS_REL_PATH) -> Optional[str]:
+    """Read required checks JSON from origin/<default_branch>:<rel_path>; fail closed on errors."""
+    try:
+        branch = validate_git_branch_name(default_branch, label="default_branch")
+        rel_path = validate_safe_rel_path(rel_path, label="required checks rel_path")
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
     ref_name = f"refs/remotes/origin/{branch}"
     git_timeout = parse_bounded_float_env("AIMBA_REQUIRED_CHECKS_GIT_TIMEOUT_SECONDS", 15.0, min_value=1.0, max_value=120.0, strict_min=False)
     try:
@@ -593,22 +616,22 @@ def read_origin_main_required_checks_raw(repo_root: Path, *, default_branch: str
         )
     try:
         show = _run_guard_safe_subprocess(
-            ["git", "-C", str(repo_root), "show", f"origin/{branch}:{REQUIRED_CHECKS_REL_PATH}"],
+            ["git", "-C", str(repo_root), "show", f"origin/{branch}:{rel_path}"],
             timeout=git_timeout,
         )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(
-            f"Failed to read origin/{branch}:{REQUIRED_CHECKS_REL_PATH} in {repo_root}: "
+            f"Failed to read origin/{branch}:{rel_path} in {repo_root}: "
             f"git show timed out after {exc.timeout}s"
         ) from exc
     except OSError as exc:
         raise RuntimeError(
-            f"Failed to read origin/{branch}:{REQUIRED_CHECKS_REL_PATH} in {repo_root}: {exc}"
+            f"Failed to read origin/{branch}:{rel_path} in {repo_root}: {exc}"
         ) from exc
     if show.returncode != 0:
         detail = (show.stderr or show.stdout or "").strip() or f"exit_code={show.returncode}"
         raise RuntimeError(
-            f"Failed to read origin/{branch}:{REQUIRED_CHECKS_REL_PATH} in {repo_root} "
+            f"Failed to read origin/{branch}:{rel_path} in {repo_root} "
             f"(rc={show.returncode}): {detail}"
         )
     return show.stdout

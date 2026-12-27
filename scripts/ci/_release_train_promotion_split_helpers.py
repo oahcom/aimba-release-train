@@ -458,6 +458,9 @@ def _parse_wal_record(wal_file: Path) -> Tuple[Optional[Dict[str, Any]], Optiona
         raw_rems = data.get("remote_branches") or {}
         if not isinstance(raw_rems, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in raw_rems.items()):
             return None, f"bad_wal:{wal_file.name}:invalid_remote_branches"
+        raw_repo = data.get("repo")
+        if raw_repo is not None and not isinstance(raw_repo, str):
+            return None, f"bad_wal:{wal_file.name}:invalid_repo"
         return data, None
     except Exception as exc:
         return None, f"bad_wal:{wal_file.name}:{exc}"
@@ -483,6 +486,21 @@ def _delete_remote_branch_ephemeral(
         if rem_proc is None or rem_proc.returncode != 0:
             return False, f"ephemeral_remote_add:{rem_proc.stderr.strip() if rem_proc else 'oserror'}"
         return _delete_remote_branch_with_lease(tmp_git_dir, branch, expected_sha, git_remote_fn=git_remote_fn)
+
+
+def _resolve_wal_remote_target(
+    data: Mapping[str, Any], target_repo: str, repo_dir_fallback: Optional[str | Path],
+) -> Tuple[str, str, bool]:
+    """Return ``(remote_repo_dir, repo_slug, unknown_foreign_repo)`` without blaming another repo."""
+    data_repo_dir = str(data.get("repo_dir") or "").strip()
+    data_dir_ok = bool(data_repo_dir and Path(data_repo_dir).is_dir())
+    wal_repo = str(data.get("repo") or "").strip()
+    target_norm = str(target_repo or "").strip()
+    if not wal_repo and target_norm and not data_dir_ok:
+        return "", "", True
+    remote_repo = data_repo_dir if data_dir_ok else str(repo_dir_fallback or "")
+    repo_slug = wal_repo if wal_repo else ("" if target_norm else str(os.environ.get("GITHUB_REPOSITORY") or "").strip())
+    return remote_repo, repo_slug, False
 
 
 def _should_skip_wal_entry(data: Mapping[str, Any], target_repo: str) -> bool:
@@ -548,9 +566,12 @@ def prune_orphaned_worktrees_and_tmp(
             _run_git_uncancellable(repo_dir, ["worktree", "prune", "--expire=now"], timeout=20)
 
         remaining_remotes: Dict[str, str] = {}
-        remote_repo = repo_dir if (repo_dir and Path(repo_dir).is_dir()) else str(repo_dir_fallback or "")
-        repo_slug = str(data.get("repo") or repo or os.environ.get("GITHUB_REPOSITORY") or "").strip()
+        remote_repo, repo_slug, unknown_repo = _resolve_wal_remote_target(data, repo, repo_dir_fallback)
         for br, expected_sha in (data.get("remote_branches") or {}).items():
+            if unknown_repo and git_remote_fn is None:
+                failed.append(f"remote_unknown_repo:{br}")
+                remaining_remotes[br] = expected_sha
+                continue
             if (remote_repo and Path(remote_repo).is_dir()) or git_remote_fn is not None:
                 ok, detail = _delete_remote_branch_with_lease(
                     remote_repo, br, expected_sha, git_remote_fn=git_remote_fn,

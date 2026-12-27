@@ -534,6 +534,17 @@ def strip_v2_keys_for_base(data: Mapping[str, Any], ctx: str) -> dict[str, Any]:
     return base
 
 
+def _validate_checks_rel_path(raw: object, ctx: str) -> str:
+    try:
+        from scripts.ci.release_train_common import validate_safe_rel_path
+    except ImportError:
+        from release_train_common import validate_safe_rel_path  # type: ignore[no-redef]
+    try:
+        return validate_safe_rel_path(raw, label=ctx)
+    except ValueError as exc:
+        raise RepoProfileError(f"{ctx} must be a safe POSIX relative path: {raw!r}") from exc
+
+
 def resolve_required_checks_for_repo(
     repo_root: Path | None,
     *,
@@ -545,27 +556,36 @@ def resolve_required_checks_for_repo(
     local_config_path: Path,
     fallback_checks: tuple[str, ...],
 ) -> tuple[str, ...]:
-    """Resolve required CI check contexts honoring inline_checks profiles and custom default_branch without AMBA fallback."""
+    """Resolve required CI check contexts honoring inline_checks profiles, custom file_path, and default_branch."""
     if profile is not None and profile.required_ci.source == "inline_checks":
         checks = tuple(c.context for c in profile.required_ci.checks)
         if not checks:
             raise RepoProfileError(f"{profile.repo}: required_ci.source='inline_checks' has empty checks")
         return checks
-    eff_branch = (profile.default_branch if profile is not None else default_branch) or "main"
+    eff_branch = profile.default_branch if profile is not None else default_branch
+    eff_rel_path = (
+        _validate_checks_rel_path(profile.required_ci.file_path, f"{profile.repo}.required_ci.file_path")
+        if (profile is not None and profile.required_ci.file_path)
+        else _validate_checks_rel_path(rel_path, "rel_path")
+    )
     if repo_root is not None:
-        origin_raw = read_origin_fn(repo_root, default_branch=eff_branch)
+        origin_raw = (
+            read_origin_fn(repo_root, default_branch=eff_branch, rel_path=eff_rel_path)
+            if eff_rel_path != rel_path
+            else read_origin_fn(repo_root, default_branch=eff_branch)
+        )
         if origin_raw is not None:
-            return parse_json_fn(origin_raw, f"{repo_root} (origin/{eff_branch}:{rel_path})")
+            return parse_json_fn(origin_raw, f"{repo_root} (origin/{eff_branch}:{eff_rel_path})")
     candidates: list[Path] = []
     if repo_root is not None:
-        candidates.append(repo_root / "scripts" / "ci" / "config" / "main-required-contexts.json")
+        candidates.append(repo_root / eff_rel_path)
     if profile is None:
         candidates.append(local_config_path)
     for cfg_path in candidates:
         if cfg_path.is_file():
             return parse_json_fn(cfg_path.read_text(encoding="utf-8"), str(cfg_path))
     if profile is not None:
-        raise RepoProfileError(f"{profile.repo}: missing required checks config on origin/{eff_branch}:{rel_path}")
+        raise RepoProfileError(f"{profile.repo}: missing required checks config on origin/{eff_branch}:{eff_rel_path}")
     return fallback_checks
 
 

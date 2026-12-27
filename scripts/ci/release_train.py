@@ -246,7 +246,7 @@ def run_release_train(
 
         ejected: List[Dict[str, Any]] = []
         blocking_ancestors_payload, ejection_reasons_by_sha = [], {}
-        with managed_temp_workspace(prefix="aimba-release-train-", wal=CleanupWAL(resolve_pending_cleanup_dir(lock_file=lock_path))) as tmpdir, contextlib.ExitStack() as staging_guard:
+        with managed_temp_workspace(prefix="aimba-release-train-", wal=CleanupWAL(resolve_pending_cleanup_dir(lock_file=lock_path), repo=repo)) as tmpdir, contextlib.ExitStack() as staging_guard:
             main_sha, active_required, staging_branch, staging_lease = prepare_staging_workspace(
                 preflight, tmpdir=tmpdir, unlock_guard=unlock_guard, staging_guard=staging_guard, rt=_THIS_MODULE,
             )

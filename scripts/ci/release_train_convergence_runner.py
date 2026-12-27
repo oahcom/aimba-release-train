@@ -32,10 +32,12 @@ try:
         BlockingAncestor, ConvergenceDecision, DEFAULT_MAX_CONVERGENCE_ATTEMPTS,
         HARD_NON_CONVERGEABLE_LABELS, build_convergence_attestation_block, check_convergence_guardrails,
     )
+    from scripts.ci.release_train_common import validate_git_branch_name
     from scripts.ci.release_train_convergence_evidence import (
         collect_convergence_context, default_ancestor_context, default_downstream_context,
     )
 except ImportError:  # pragma: no cover
+    from release_train_common import validate_git_branch_name  # type: ignore[no-redef]
     from _release_train_convergence_git import (  # type: ignore[no-redef]
         _JSON_BLOCK_RE, WorktreeCleanupError, _build_convergence_pr_texts, _default_run_git, _isolated_worktree,
         _prepare_revert_commit, _read_unmerged_files, build_convergence_prompt,
@@ -376,8 +378,10 @@ def run_transient_convergence_hook(
     ejection_reasons_by_sha: Optional[Mapping[str, str]] = None,
     downstream_context_fn: Optional[Callable[[str, Sequence[int]], Tuple[str, bool]]] = None,
     ancestor_context_fn: Optional[Callable[..., Tuple[str, bool]]] = None,
+    default_branch: str = "main",
 ) -> List[ConvergenceExecutionResult]:
     """Evaluate and execute up to `max_per_cycle` blocking ancestors on `transient_replay_blocked`."""
+    branch = validate_git_branch_name(default_branch)
     eval_fn = ai_eval_fn or ((lambda p: call_convergence_ai_cmd(p, ai_cmd=ai_cmd)) if ai_cmd else None)
     if eval_fn is None or not blocking_ancestors:
         return []
@@ -393,7 +397,12 @@ def run_transient_convergence_hook(
     eff_escalate = escalate_fn or (lambda pr_num, sha, rsn: default_escalate_convergence(repo, pr_num, sha, rsn))
     eff_inflight = inflight_pr_fn or default_has_inflight_pr
     downstream_fn = downstream_context_fn or default_downstream_context
-    ancestor_fn = ancestor_context_fn or default_ancestor_context
+    raw_anc_fn = ancestor_context_fn or default_ancestor_context
+    ancestor_fn = (
+        (lambda *a, **kw: raw_anc_fn(*a, default_branch=branch, **kw))
+        if (branch != "main" and raw_anc_fn is default_ancestor_context)
+        else raw_anc_fn
+    )
     budget = max(1, int(max_per_cycle))
     results: List[ConvergenceExecutionResult] = []
     executed = 0
@@ -422,6 +431,7 @@ def build_default_turbo_convergence_hook(
     default_branch: str = "main",
 ) -> Optional[Callable[[Any, Any], List[ConvergenceExecutionResult]]]:
     """Build the production TurboSupervisor convergence_hook_fn when configured."""
+    branch = validate_git_branch_name(default_branch)
     eff_repo_dir = (
         repo_dir or os.environ.get("AIMBA_CONVERGENCE_REPO_DIR") or os.environ.get("AIMBA_GIT_REFERENCE_REPO") or ""
     ).strip()
@@ -439,7 +449,6 @@ def build_default_turbo_convergence_hook(
         if not ancestors:
             return []
         release_branch = str(getattr(identity, "today_branch", "") or "")
-        branch = str(default_branch or "main").strip() or "main"
         fetch_specs = [(f"+refs/heads/{branch}:refs/remotes/origin/{branch}", branch)]
         if release_branch and release_branch != branch:
             fetch_specs.append((f"+refs/heads/{release_branch}:refs/remotes/origin/{release_branch}", release_branch))
@@ -453,6 +462,7 @@ def build_default_turbo_convergence_hook(
             blocking_ancestors=ancestors, ai_cmd=eff_ai_cmd, state_path=state_path,
             ejection_reasons_by_sha=raw_reasons if isinstance(raw_reasons, Mapping) else None,
             downstream_context_fn=downstream_context_fn, ancestor_context_fn=ancestor_context_fn,
+            default_branch=branch,
         )
 
     return _hook

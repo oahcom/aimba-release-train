@@ -10,6 +10,7 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
+from release_train_common import validate_git_branch_name
 from release_train_integration import retarget_open_prs, should_keep_release_branch_locked, sync_release_branch_to_main
 from release_train_selection import CST, format_release_notes, may_unlock_release_date
 
@@ -201,7 +202,7 @@ def recover_phase2_checkpoint(
     """Resume an unfinished Phase 2 promotion checkpoint after cross-process crash recovery."""
     if run_phase2_promotion_fn is None:
         from release_train_phase2 import run_phase2_promotion as run_phase2_promotion_fn
-    branch = str(default_branch or "main").strip() or "main"
+    branch = validate_git_branch_name(default_branch)
     with tempfile.TemporaryDirectory(prefix="aimba-release-recover-") as rdir:
         repo_url = f"https://github.com/{repo}.git"
         ref_repo = os.environ.get("AIMBA_GIT_REFERENCE_REPO", "").strip()
@@ -243,7 +244,7 @@ def execute_phase2_promotion_with_toctou(
     """Verify origin/<default_branch> TOCTOU guard, persist Phase 2 tx checkpoint, and promote official branches."""
     if run_phase2_promotion_fn is None:
         from release_train_phase2 import run_phase2_promotion as run_phase2_promotion_fn
-    branch = str(default_branch or "main").strip() or "main"
+    branch = validate_git_branch_name(default_branch)
     notes = format_release_notes_fn(
         tag=tag_base, today_branch=today_branch, next_branch=next_branch,
         main_before=main_sha, main_after=last_good_sha,
@@ -253,7 +254,7 @@ def execute_phase2_promotion_with_toctou(
     approval_lines.extend(f"- Owner `{ap.owner}`: `{ap.verdict}` (session `{ap.session_id}`) — {ap.summary}" for ap in approval_decision.approvals)
     full_notes = notes + "\n".join(approval_lines) + "\n"
     # TOCTOU guard: verify default branch has not moved during approval
-    gh._git_remote(["fetch", "origin", branch], cwd=tmpdir)
+    gh._git_remote(["fetch", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}"], cwd=tmpdir)
     live_main_sha = gh._run(["git", "rev-parse", f"origin/{branch}"], cwd=tmpdir).strip()
     if live_main_sha not in (main_sha, last_good_sha):
         raise RuntimeError(
@@ -401,12 +402,13 @@ def _ensure_branch_locks_impl(
         errors: List[str] = []
         sync_results: List[Dict[str, Any]] = []
         warnings: List[str] = []
+        def_br = validate_git_branch_name(getattr(rp, "default_branch", "main"))
         if rp is not None and not rp.branch_protection.reconcile_daily_release_branches:
             try:
                 _reconcile_main_with_profile(gh, required_checks, check_specs, rp)
-                if rp.branch_protection.lock_main: locked.append("main")
+                if rp.branch_protection.lock_main: locked.append(def_br)
             except Exception as exc:
-                raise RuntimeError(f"Watchdog reconciliation failed: main: {exc}") from exc
+                raise RuntimeError(f"Watchdog reconciliation failed: {def_br}: {exc}") from exc
             return {"mode": "ensure_locks", "repo": repo, "status": "reconciled", "active_phase": "idle", "has_phase2_checkpoint": False, "checkpoint_branch": None, "locked_branches": locked, "reconciled_main_checks": list(required_checks), "branch_sync": sync_results, "warnings": warnings}
         anchor_now = (now or datetime.now(CST)).astimezone(CST)
         today_branch, next_branch = daily_release_branches_fn(anchor_now)
@@ -417,10 +419,10 @@ def _ensure_branch_locks_impl(
         main_protection_ok = False
         try:
             _reconcile_main_with_profile(gh, required_checks, check_specs, rp)
-            if rp is None or rp.branch_protection.lock_main: locked.append("main")
+            if rp is None or rp.branch_protection.lock_main: locked.append(def_br)
             main_protection_ok = True
         except Exception as exc:
-            errors.append(f"main: {exc}")
+            errors.append(f"{def_br}: {exc}")
 
         today_exists = reconcile_daily_branches(
             gh, today_branch, next_branch, required_checks,
@@ -490,7 +492,7 @@ def _emergency_revert_tag_impl(
     """Forward-revert a released tag without rewriting default branch history."""
     from repo_profile import FORBIDDEN_AUTO_MERGE_REPOS
     if repo.strip().lower() in FORBIDDEN_AUTO_MERGE_REPOS: raise RuntimeError(f"forbidden repo: {repo}")
-    branch = str(default_branch or "main").strip() or "main"
+    branch = validate_git_branch_name(default_branch)
     lock_path = Path(lock_file)
     lock_fd = _open_lock_file(lock_path)
     with os.fdopen(lock_fd, "r+", encoding="utf-8") as lf:
