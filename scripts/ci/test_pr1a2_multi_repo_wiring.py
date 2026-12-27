@@ -403,3 +403,161 @@ def test_f04_f06_custom_file_path_no_amba_fallback_and_profile_negatives(tmp_pat
     del v2_missing["oidc_trigger"]
     with pytest.raises(rp.RepoProfileError):
         rp.validate_repo_profile_dict(v2_missing, source="v2-miss")
+
+
+def test_r2_f01_permission_error_not_misclassified_as_symlink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import errno, os, stat
+    restricted = tmp_path / "restricted" / "child.lock"
+    restricted.parent.mkdir()
+    real_lstat = os.lstat
+
+    def _fake_lstat(p):
+        if str(p) == str(restricted):
+            raise PermissionError(errno.EACCES, "Permission denied", str(p))
+        return real_lstat(p)
+
+    monkeypatch.setattr(os, "lstat", _fake_lstat)
+    assert rp2._has_symlink_component(restricted) is False
+
+    # Other OSError (e.g. EIO) remains Fail-Closed True
+    def _fake_eio(p):
+        if str(p) == str(restricted):
+            raise OSError(errno.EIO, "I/O error")
+        return real_lstat(p)
+
+    monkeypatch.setattr(os, "lstat", _fake_eio)
+    assert rp2._has_symlink_component(restricted) is True
+
+    # Real symlink ancestor above restricted child is still rejected
+    def _fake_ancestor_lnk(p):
+        if str(p) == str(restricted):
+            raise PermissionError(errno.EACCES, "Permission denied", str(p))
+        if str(p) == str(restricted.parent):
+            return type("St", (), {"st_mode": stat.S_IFLNK | 0o777})()
+        return real_lstat(p)
+
+    monkeypatch.setattr(os, "lstat", _fake_ancestor_lnk)
+    assert rp2._has_symlink_component(restricted) is True
+
+
+def test_r2_f02_worktree_checks_symlink_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os, stat
+    work = tmp_path / "work"
+    cfg = work / "config" / "custom-checks.json"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(json.dumps({"inventories": [{"effective_until": None, "contexts": ["weak"]}]}), encoding="utf-8")
+    d = _v2_profile_dict(tmp_path, repo="oahcom/sym-ci")
+    d["merge_strategy"] = {"mode": "daily_batch_ff", "target_branch_pattern": "^release/", "max_diff_bytes": 28672, "max_commits_per_batch": 1, "require_linked_issue": True}
+    d["required_ci"] = {"source": "repo_origin_main_file", "file_path": "config/custom-checks.json", "checks": []}
+    prof = rp.validate_repo_profile_dict(d, source="sym-ci")
+    real_lstat = os.lstat
+
+    # Simulate symlink on leaf file (works uniformly across Windows/Linux)
+    monkeypatch.setattr(os, "lstat", lambda p: type("St", (), {"st_mode": stat.S_IFLNK | 0o777})() if Path(p) == cfg.resolve() else real_lstat(p))
+    with pytest.raises(rp.RepoProfileError, match="symlink rejected"):
+        rts.load_required_checks(work, profile=prof)
+
+    # Simulate symlink on intermediate directory 'config'
+    monkeypatch.setattr(os, "lstat", lambda p: type("St", (), {"st_mode": stat.S_IFLNK | 0o777})() if Path(p) == cfg.parent.resolve() else real_lstat(p))
+    with pytest.raises(rp.RepoProfileError, match="symlink rejected"):
+        rts.load_required_checks(work, profile=prof)
+
+
+def test_r2_f03_wal_probes_4a_4b_4c_and_file_uri(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bare_a, work_a, sha_a = _init_custom_branch_repo(tmp_path, branch="main")
+    bare_b = tmp_path / "bare-b.git"
+    work_b = tmp_path / "work-b"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare_b)], check=True, capture_output=True)
+    subprocess.run(["git", "init", "-b", "main", str(work_b)], check=True, capture_output=True)
+    subprocess.run(["git", "remote", "add", "origin", str(bare_b)], cwd=str(work_b), check=True)
+    subprocess.run(["git", "push", "origin", "HEAD:refs/heads/release-staging/orphan-a"], cwd=str(work_a), check=True)
+
+    # Probe 4a: repo="" + deleted repo_dir + foreign repo_dir_fallback must NOT delete WAL
+    p4a = tmp_path / "p4a"
+    p4a.mkdir()
+    wal4a = p4a / "w4a.json"
+    wal4a.write_text(json.dumps({"pid": 999999, "proc_starttime_ticks": 1, "repo": "", "repo_dir": str(tmp_path / "gone"), "tmp_dir": "", "remote_branches": {"release-staging/orphan-a": sha_a}}), encoding="utf-8")
+    rep4a = psh.prune_orphaned_worktrees_and_tmp(p4a, repo="", repo_dir_fallback=work_b)
+    assert wal4a.exists() and "remote_unknown_repo:release-staging/orphan-a" in rep4a.failed_items
+
+    # Probe 4b: repo="" + LIVE work_a + foreign target repo="oahcom/repo-b" must skip WAL
+    p4b = tmp_path / "p4b"
+    p4b.mkdir()
+    wal4b = p4b / "w4b.json"
+    wal4b.write_text(json.dumps({"pid": 999999, "proc_starttime_ticks": 1, "repo": "", "repo_dir": str(work_a), "tmp_dir": "", "remote_branches": {"release-staging/orphan-a": sha_a}}), encoding="utf-8")
+    rep4b = psh.prune_orphaned_worktrees_and_tmp(p4b, repo="oahcom/repo-b")
+    assert wal4b.exists() and "w4b.json" in rep4b.skipped_live_wals
+    assert "release-staging/orphan-a" in subprocess.check_output(["git", "--git-dir", str(bare_a), "branch", "--list", "release-staging/orphan-a"], text=True)
+
+    # Probe 4c: file:// URI rejected in _parse_wal_record; git_remote_fn not called with ""
+    p4c = tmp_path / "p4c"
+    p4c.mkdir()
+    (p4c / "evil.json").write_text(json.dumps({"pid": 999999, "repo": "file:///tmp/evil.git", "tmp_dir": ""}), encoding="utf-8")
+    (p4c / "unk.json").write_text(json.dumps({"pid": 999999, "proc_starttime_ticks": 1, "repo": "", "repo_dir": str(tmp_path / "gone"), "tmp_dir": "", "remote_branches": {"release-staging/orphan-a": sha_a}}), encoding="utf-8")
+    called = []
+    rep4c = psh.prune_orphaned_worktrees_and_tmp(p4c, repo="oahcom/repo-b", git_remote_fn=lambda args, cwd: called.append(cwd) or "")
+    assert "bad_wal:evil.json:invalid_repo" in rep4c.failed_items
+    assert "remote_unknown_repo:release-staging/orphan-a" in rep4c.failed_items
+    assert called == []
+
+    # Polluted GITHUB_REPOSITORY with unverified WAL must not delete WAL
+    monkeypatch.setenv("GITHUB_REPOSITORY", str(bare_b))
+    p4d = tmp_path / "p4d"
+    p4d.mkdir()
+    wal4d = p4d / "w4d.json"
+    wal4d.write_text(json.dumps({"pid": 999999, "proc_starttime_ticks": 1, "repo": "", "repo_dir": str(tmp_path / "gone"), "tmp_dir": "", "remote_branches": {"release-staging/orphan-a": sha_a}}), encoding="utf-8")
+    rep4d = psh.prune_orphaned_worktrees_and_tmp(p4d, repo="")
+    assert wal4d.exists() and "remote_unknown_repo:release-staging/orphan-a" in rep4d.failed_items
+
+
+def test_r2_f04_ensure_locks_uses_custom_default_branch_end_to_end(tmp_path: Path) -> None:
+    d = _v2_profile_dict(tmp_path, repo="oahcom/custom-lock")
+    d["default_branch"] = "release/v2"
+    d["merge_strategy"] = {"mode": "daily_batch_ff", "target_branch_pattern": "^release/", "max_diff_bytes": 28672, "max_commits_per_batch": 1, "require_linked_issue": True}
+    d["required_ci"] = {"source": "repo_origin_main_file", "file_path": "scripts/ci/config/main-required-contexts.json", "checks": []}
+    prof = rp.validate_repo_profile_dict(d, source="custom-lock")
+    seen: dict[str, object] = {}
+
+    class _FakeGH:
+        def __init__(self, repo: str, dry_run: bool = False) -> None:
+            self.repo = repo
+            self.dry_run = dry_run
+
+        def reconcile_main_protection(self, checks, *, locked=True, branch="main", **kw):
+            seen["branch"] = branch
+            seen["checks"] = tuple(checks)
+
+    def _fake_load(*, profile=None, default_branch="main"):
+        seen["load_branch"] = default_branch
+        seen["load_profile"] = profile
+        return ("v2-gate",)
+
+    res = rtl._ensure_branch_locks_impl(
+        "oahcom/custom-lock", profile=prof, github_cli_cls=_FakeGH,
+        load_required_checks_fn=_fake_load,
+        daily_release_branches_fn=lambda _n: ("release/2026-12-27", "release/2026-12-28"),
+        daily_release_tag_fn=lambda _n: "v2026.12.27",
+    )
+    assert res["locked_branches"] == ["release/v2"]
+    assert seen["branch"] == "release/v2" and seen["load_branch"] == "release/v2" and seen["load_profile"] is prof
+    assert seen["checks"] == ("v2-gate",)
+    # Verify real GitHubCLI targets URL-encoded non-main branch protection endpoint
+    from scripts.ci import release_train_github as rtg
+    api_calls: list[list[str]] = []
+    real_gh = rtg.GitHubCLI("oahcom/custom-lock", dry_run=False)
+    real_gh._run_with_transient_retry = lambda args, **_k: api_calls.append(list(args))  # type: ignore[method-assign]
+    real_gh.reconcile_main_protection(("v2-gate",), branch="release/v2")
+    assert api_calls and "repos/oahcom/custom-lock/branches/release%2Fv2/protection" in api_calls[0]
+
+
+def test_r2_f05_unicode_head_and_rel_path_negatives() -> None:
+    for bad_br in ("HEAD", "main\u00a0foo", "main\u200bfoo", "main\x85foo", "main\u3000foo"):
+        with pytest.raises(ValueError):
+            rtc.validate_git_branch_name(bad_br)
+    for bad_rel in ("   ", " config/a.json ", "-evil.json", "a/-b.json", "a\u200bb.json", "a\u00a0b.json"):
+        with pytest.raises(ValueError):
+            rtc.validate_safe_rel_path(bad_rel)
+    assert rtc.validate_safe_rel_path("config/custom-checks.json") == "config/custom-checks.json"
+    # F-06: main_sync line uses explicit refspec for active_release_branch too
+    ms_src = (Path(__file__).resolve().parent / "release_train_main_sync.py").read_text(encoding="utf-8")
+    assert '["fetch", "origin", active_release_branch]' not in ms_src

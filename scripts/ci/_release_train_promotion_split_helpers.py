@@ -443,6 +443,18 @@ def _delete_remote_branch_with_lease(
     return True, "deleted"
 
 
+def _is_valid_wal_repo_field(raw_repo: Any) -> bool:
+    if raw_repo is None or raw_repo == "":
+        return True
+    if not isinstance(raw_repo, str):
+        return False
+    return not (
+        raw_repo != raw_repo.strip() or raw_repo.startswith("-")
+        or raw_repo.lower().startswith("file://")
+        or any(ch.isspace() or ord(ch) <= 32 or ord(ch) == 127 for ch in raw_repo)
+    )
+
+
 def _parse_wal_record(wal_file: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     try:
         data = json.loads(wal_file.read_text(encoding="utf-8"))
@@ -460,8 +472,7 @@ def _parse_wal_record(wal_file: Path) -> Tuple[Optional[Dict[str, Any]], Optiona
         raw_rems = data.get("remote_branches") or {}
         if not isinstance(raw_rems, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in raw_rems.items()):
             return None, f"bad_wal:{wal_file.name}:invalid_remote_branches"
-        raw_repo = data.get("repo")
-        if raw_repo is not None and not isinstance(raw_repo, str):
+        if not _is_valid_wal_repo_field(data.get("repo")):
             return None, f"bad_wal:{wal_file.name}:invalid_repo"
         return data, None
     except Exception as exc:
@@ -491,6 +502,30 @@ def _delete_remote_branch_ephemeral(
         return _delete_remote_branch_with_lease(tmp_git_dir, branch, expected_sha, git_remote_fn=git_remote_fn, allow_absent=allow_absent)
 
 
+def _normalize_repo_identity(raw: str) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if "://" not in s and not s.startswith("git@") and Path(s).exists():
+        return os.path.normcase(os.path.realpath(s))
+    low = s.rstrip("/").lower()
+    if low.endswith(".git"):
+        low = low[:-4]
+    for prefix in ("https://github.com/", "http://github.com/", "ssh://git@github.com/", "git@github.com:"):
+        if low.startswith(prefix):
+            return low[len(prefix) :]
+    return low
+
+
+def _repo_dir_matches_target(data_repo_dir: str, target_repo: str) -> bool:
+    proc = _run_git_uncancellable(data_repo_dir, ["remote", "get-url", "origin"], timeout=10)
+    if proc is None or proc.returncode != 0:
+        return False
+    norm_origin = _normalize_repo_identity(proc.stdout)
+    norm_target = _normalize_repo_identity(target_repo)
+    return bool(norm_origin and norm_target and norm_origin == norm_target)
+
+
 def _resolve_wal_remote_target(
     data: Mapping[str, Any], target_repo: str, repo_dir_fallback: Optional[str | Path],
 ) -> Tuple[str, str, bool]:
@@ -499,8 +534,8 @@ def _resolve_wal_remote_target(
     data_dir_ok = bool(data_repo_dir and Path(data_repo_dir).is_dir())
     wal_repo = str(data.get("repo") or "").strip()
     target_norm = str(target_repo or "").strip()
-    unverified_owner = bool(not wal_repo and target_norm and not data_dir_ok)
-    remote_repo = data_repo_dir if data_dir_ok else ("" if unverified_owner else str(repo_dir_fallback or ""))
+    unverified_owner = bool(not wal_repo and not data_dir_ok)
+    remote_repo = data_repo_dir if data_dir_ok else str(repo_dir_fallback or "")
     repo_slug = wal_repo or target_norm or str(os.environ.get("GITHUB_REPOSITORY") or "").strip()
     return remote_repo, repo_slug, unverified_owner
 
@@ -510,6 +545,10 @@ def _should_skip_wal_entry(data: Mapping[str, Any], target_repo: str) -> bool:
     exp_repo = str(target_repo or "").strip().lower()
     if wal_repo and exp_repo and wal_repo != exp_repo:
         return True
+    if not wal_repo and exp_repo:
+        data_repo_dir = str(data.get("repo_dir") or "").strip()
+        if data_repo_dir and Path(data_repo_dir).is_dir() and not _repo_dir_matches_target(data_repo_dir, target_repo):
+            return True
     pid = int(data.get("pid") or 0)
     return pid == os.getpid() or (pid > 0 and is_process_instance_alive(pid, data.get("proc_starttime_ticks")))
 
@@ -570,6 +609,10 @@ def prune_orphaned_worktrees_and_tmp(
         remaining_remotes: Dict[str, str] = {}
         remote_repo, repo_slug, unverified_owner = _resolve_wal_remote_target(data, repo, repo_dir_fallback)
         for br, expected_sha in (data.get("remote_branches") or {}).items():
+            if unverified_owner and not remote_repo and git_remote_fn is not None:
+                failed.append(f"remote_unknown_repo:{br}")
+                remaining_remotes[br] = expected_sha
+                continue
             if (remote_repo and Path(remote_repo).is_dir()) or git_remote_fn is not None:
                 ok, detail = _delete_remote_branch_with_lease(
                     remote_repo, br, expected_sha, git_remote_fn=git_remote_fn, allow_absent=not unverified_owner,

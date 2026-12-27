@@ -839,7 +839,8 @@ def sync_main_to_active_release(
                     return MainSyncResult(action="fetch_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, detail=ls_rel.stderr.strip()[:300])
                 if not ls_rel.stdout.strip():
                     return MainSyncResult(action="branch_missing", active_release_branch=active_release_branch, sync_branch=sync_branch, detail=f"origin/{active_release_branch} does not exist yet")
-                fr = _run_git(["fetch", "origin", active_release_branch], cwd=repo_path, timeout=git_timeout, auth=True)
+                rel_br = validate_git_branch_name(active_release_branch, label="active_release_branch")
+                fr = _run_git(["fetch", "origin", f"+refs/heads/{rel_br}:refs/remotes/origin/{rel_br}"], cwd=repo_path, timeout=git_timeout, auth=True)
                 if fr.returncode != 0:
                     return MainSyncResult(action="fetch_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, detail=fr.stderr.strip()[:300])
             main_res = _run_git(["rev-parse", "--verify", f"origin/{eff_branch}^{{commit}}"], cwd=repo_path, timeout=git_timeout)

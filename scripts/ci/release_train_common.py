@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -558,26 +559,19 @@ def parse_required_checks_json(raw: str, source_label: str) -> Tuple[str, ...]:
 
 def validate_git_branch_name(branch: object, *, label: str = "default_branch") -> str:
     """Validate a git branch name strictly (git check-ref-format --branch subset, Fail-Closed)."""
-    if not isinstance(branch, str):
+    if (not isinstance(branch, str) or not branch or branch != branch.strip() or branch in ("@", "HEAD")
+            or branch.startswith(("-", "/")) or branch.endswith(("/", ".")) or ".." in branch or "//" in branch or "@{" in branch
+            or any(ord(ch) <= 32 or ord(ch) == 127 or ch.isspace() or unicodedata.category(ch) in ("Cc", "Cf") or ch in "~^:?*[\\" for ch in branch)
+            or any(not seg or seg in (".", "..") or seg.startswith(".") or seg.endswith(".lock") for seg in branch.split("/"))):
         raise ValueError(f"Invalid {label}: {branch!r}")
-    if (
-        not branch or branch != branch.strip() or branch == "@"
-        or branch.startswith(("-", "/")) or branch.endswith(("/", "."))
-        or ".." in branch or "//" in branch or "@{" in branch
-        or any(ord(ch) <= 32 or ord(ch) == 127 or ch in "~^:?*[\\" for ch in branch)
-    ):
-        raise ValueError(f"Invalid {label}: {branch!r}")
-    for seg in branch.split("/"):
-        if not seg or seg in (".", "..") or seg.startswith(".") or seg.endswith(".lock"):
-            raise ValueError(f"Invalid {label}: {branch!r}")
     return branch
 
 
 def validate_safe_rel_path(rel_path: object, *, label: str = "rel_path") -> str:
-    """Validate a safe POSIX relative path (no abs, traversal, backslash, colon, or control chars)."""
-    if (not isinstance(rel_path, str) or not rel_path or rel_path.startswith("/") or rel_path.endswith("/")
-            or "\\" in rel_path or ":" in rel_path or any(ord(ch) < 32 or ord(ch) == 127 for ch in rel_path)
-            or any(seg in ("", ".", "..") for seg in rel_path.split("/"))):
+    """Validate a safe POSIX relative path (no abs, traversal, flags, spaces, or control chars)."""
+    if (not isinstance(rel_path, str) or not rel_path or rel_path != rel_path.strip() or rel_path.startswith(("-", "/")) or rel_path.endswith("/")
+            or "\\" in rel_path or ":" in rel_path or any(ord(ch) < 32 or ord(ch) == 127 or (ch.isspace() and ch != " ") or unicodedata.category(ch) in ("Cc", "Cf") for ch in rel_path)
+            or any(not seg or seg != seg.strip() or seg in (".", "..") or seg.startswith("-") for seg in rel_path.split("/"))):
         raise ValueError(f"Invalid {label}: {rel_path!r}")
     return rel_path
 

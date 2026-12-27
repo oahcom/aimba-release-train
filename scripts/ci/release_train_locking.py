@@ -345,13 +345,32 @@ def _reconcile_main_with_profile(gh: Any, checks: Sequence[str], specs: Optional
     try: params = inspect.signature(gh.reconcile_main_protection).parameters
     except (TypeError, ValueError): params = {}
     has_varkw = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
-    cleanup_kw: Dict[str, Any] = {"allow_during_cleanup": True} if (allow_during_cleanup and ("allow_during_cleanup" in params or has_varkw)) else {}
-    if p is None: gh.reconcile_main_protection(checks, locked=True, **cleanup_kw); return
+    def_br = validate_git_branch_name(getattr(p, "default_branch", "main"))
+    extra_kw: Dict[str, Any] = {"allow_during_cleanup": True} if (allow_during_cleanup and ("allow_during_cleanup" in params or has_varkw)) else {}
+    if "branch" in params or has_varkw:
+        extra_kw["branch"] = def_br
+    elif def_br != "main":
+        raise RuntimeError(f"reconcile_main_protection does not support non-main default_branch {def_br!r}")
+    if p is None: gh.reconcile_main_protection(checks, locked=True, **extra_kw); return
     bp = p.branch_protection
     supports_full = "required_linear_history" in params
     if supports_full or specs is not None or not bp.strict_status_checks or not bp.enforce_admins or bp.allow_force_pushes or bp.allow_deletions or bp.required_linear_history or bp.required_conversation_resolution:
-        gh.reconcile_main_protection(checks, locked=bp.lock_main, strict=bp.strict_status_checks, enforce_admins=bp.enforce_admins, allow_force_pushes=bp.allow_force_pushes, allow_deletions=bp.allow_deletions, required_linear_history=bp.required_linear_history, required_conversation_resolution=bp.required_conversation_resolution, check_specs=specs, **cleanup_kw)
-    else: gh.reconcile_main_protection(checks, locked=bp.lock_main, **cleanup_kw)
+        gh.reconcile_main_protection(checks, locked=bp.lock_main, strict=bp.strict_status_checks, enforce_admins=bp.enforce_admins, allow_force_pushes=bp.allow_force_pushes, allow_deletions=bp.allow_deletions, required_linear_history=bp.required_linear_history, required_conversation_resolution=bp.required_conversation_resolution, check_specs=specs, **extra_kw)
+    else: gh.reconcile_main_protection(checks, locked=bp.lock_main, **extra_kw)
+
+
+def _load_checks_for_profile(fn: Callable[..., Any], rp: Optional[RepoProfile], def_br: str) -> Sequence[str]:
+    if rp is None:
+        return fn()
+    import inspect
+    try: params = inspect.signature(fn).parameters
+    except (TypeError, ValueError): params = {}
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if "profile" in params or has_varkw:
+        return fn(profile=rp, default_branch=def_br)
+    if def_br != "main" and "default_branch" not in params:
+        raise RuntimeError(f"load_required_checks_fn does not support non-main default_branch {def_br!r}")
+    return fn(default_branch=def_br) if ("default_branch" in params or def_br != "main") else fn()
 
 
 def _ensure_branch_locks_impl(
@@ -392,17 +411,17 @@ def _ensure_branch_locks_impl(
             return skipped
 
         gh = github_cli_cls(repo, dry_run=False)
+        def_br = validate_git_branch_name(getattr(rp, "default_branch", "main"))
         if rp is not None and rp.required_ci.source == "inline_checks":
             check_specs: Optional[List[Tuple[str, int]]] = [(c.context, c.app_id) for c in rp.required_ci.checks]
             required_checks: Sequence[str] = [c.context for c in rp.required_ci.checks]
         else:
             check_specs = None
-            required_checks = load_required_checks_fn()
+            required_checks = _load_checks_for_profile(load_required_checks_fn, rp, def_br)
         locked: List[str] = []
         errors: List[str] = []
         sync_results: List[Dict[str, Any]] = []
         warnings: List[str] = []
-        def_br = validate_git_branch_name(getattr(rp, "default_branch", "main"))
         if rp is not None and not rp.branch_protection.reconcile_daily_release_branches:
             try:
                 _reconcile_main_with_profile(gh, required_checks, check_specs, rp)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hmac
 import json
 import os
@@ -154,7 +155,21 @@ def _has_symlink_component(path: Path) -> bool:
             descended = True
             cur = parent
             continue
-        except OSError:
+        except PermissionError:
+            parent = cur.parent
+            if parent == cur:
+                return False
+            descended = True
+            cur = parent
+            continue
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EPERM):
+                parent = cur.parent
+                if parent == cur:
+                    return False
+                descended = True
+                cur = parent
+                continue
             return True
         if stat.S_ISLNK(st.st_mode) or (descended and not stat.S_ISDIR(st.st_mode)):
             return True
@@ -172,7 +187,13 @@ def _resolve_canonical_path(raw_path: str) -> str:
     while not os.path.lexists(cur) and cur != cur.parent:
         missing.append(cur.name)
         cur = cur.parent
-    base = Path(os.path.realpath(cur))
+    try:
+        base = Path(os.path.realpath(cur))
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            base = cur
+        else:
+            raise
     for seg in reversed(missing):
         base = base / seg
     return os.path.normcase(os.path.normpath(str(base)))
@@ -545,6 +566,36 @@ def _validate_checks_rel_path(raw: object, ctx: str) -> str:
         raise RepoProfileError(f"{ctx} must be a safe POSIX relative path: {raw!r}") from exc
 
 
+def _read_worktree_checks_nofollow(repo_root: Path, eff_rel_path: str, ctx: str) -> str | None:
+    root_res = repo_root.resolve()
+    cur = root_res
+    parts = eff_rel_path.split("/")
+    for idx, seg in enumerate(parts):
+        cur = cur / seg
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(st.st_mode):
+            raise RepoProfileError(f"{ctx}: symlink rejected in worktree checks path {cur}")
+        is_last = idx == len(parts) - 1
+        if (is_last and not stat.S_ISREG(st.st_mode)) or (not is_last and not stat.S_ISDIR(st.st_mode)):
+            raise RepoProfileError(f"{ctx}: unsafe worktree checks path {cur}")
+    if not cur.resolve().is_relative_to(root_res):
+        raise RepoProfileError(f"{ctx}: worktree checks path escapes repo root: {cur}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(cur), flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise RepoProfileError(f"{ctx}: worktree checks path is not a regular file: {cur}")
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            return fh.read(262145)[:262144]
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def resolve_required_checks_for_repo(
     repo_root: Path | None,
     *,
@@ -576,14 +627,11 @@ def resolve_required_checks_for_repo(
         )
         if origin_raw is not None:
             return parse_json_fn(origin_raw, f"{repo_root} (origin/{eff_branch}:{eff_rel_path})")
-    candidates: list[Path] = []
-    if repo_root is not None:
-        candidates.append(repo_root / eff_rel_path)
-    if profile is None:
-        candidates.append(local_config_path)
-    for cfg_path in candidates:
-        if cfg_path.is_file():
-            return parse_json_fn(cfg_path.read_text(encoding="utf-8"), str(cfg_path))
+        wt_raw = _read_worktree_checks_nofollow(repo_root, eff_rel_path, f"{profile.repo if profile else repo_root}:{eff_rel_path}")
+        if wt_raw is not None:
+            return parse_json_fn(wt_raw, str(repo_root / eff_rel_path))
+    if profile is None and local_config_path.is_file():
+        return parse_json_fn(local_config_path.read_text(encoding="utf-8"), str(local_config_path))
     if profile is not None:
         raise RepoProfileError(f"{profile.repo}: missing required checks config on origin/{eff_branch}:{eff_rel_path}")
     return fallback_checks
