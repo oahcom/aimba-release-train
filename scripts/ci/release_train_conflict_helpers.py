@@ -92,4 +92,13 @@ def default_ai_conflict_resolver(
     )
     if proc.returncode != 0:
         raise RuntimeError(f"AI conflict resolver exited {proc.returncode}: {proc.stderr.strip()[:300]}")
-    return {str(k): str(v) for k, v in _extract_json_object(proc.stdout)["files"].items()}
+    try:
+        parsed = _extract_json_object(proc.stdout)
+    except ValueError as exc:
+        stdout_prefix = (proc.stdout or "").strip()[:200]
+        stderr_prefix = (proc.stderr or "").strip()[:200]
+        raise ValueError(
+            f"AI conflict resolver output rejected: {exc}; "
+            f"stdout_prefix={stdout_prefix!r}; stderr_prefix={stderr_prefix!r}"
+        ) from exc
+    return {str(k): str(v) for k, v in parsed["files"].items()}

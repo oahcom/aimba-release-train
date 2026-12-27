@@ -54,6 +54,8 @@ REGULAR_FILE_MODES = frozenset({"100644", "100755"})
 MAX_CONFLICT_FILE_CHARS = 20000
 DEFAULT_SYNC_GIT_NAME = "oahcom"
 DEFAULT_SYNC_GIT_EMAIL = "81014746+oahcom@users.noreply.github.com"
+_RELEASE_TRAIN_BOT_LOGIN = "aimba-release-train"
+_RELEASE_TRAIN_BOT_EMAIL = "release-train@aimba.local"
 MAIN_SYNC_GIT_TIMEOUT_ENV = "AIMBA_MAIN_SYNC_GIT_TIMEOUT_SECONDS"
 MIN_MAIN_SYNC_GIT_TIMEOUT_SECONDS = 5
 DEFAULT_MAIN_SYNC_GIT_TIMEOUT_SECONDS = 60
@@ -173,6 +175,52 @@ def is_trusted_sync_pr_for_main(
     return norm in _extract_synced_shas(last_text)
 
 
+def _rest_commit_identity_trusted(
+    data: Mapping[str, Any], side: str, allowed_logins: frozenset[str],
+) -> bool:
+    """Trust a GitHub login, or the canonical release-train bot identity when unmapped.
+
+    GitHub REST returns author/committer=null for commits whose git identity uses
+    the release-train bot's unmapped email. That identity is trusted only when its
+    login is already in allowed_logins and both git name and email match exactly;
+    any mapped GitHub login is still checked strictly.
+    """
+    account = data.get(side)
+    if account is not None and not isinstance(account, Mapping):
+        return False
+    login = str(account.get("login") or "").strip().lower() if isinstance(account, Mapping) else ""
+    if login:
+        return login in allowed_logins
+    if _RELEASE_TRAIN_BOT_LOGIN not in allowed_logins:
+        return False
+    commit = data.get("commit")
+    identity = commit.get(side) if isinstance(commit, Mapping) else None
+    if not isinstance(identity, Mapping):
+        return False
+    name = str(identity.get("name") or "").strip()
+    email = str(identity.get("email") or "").strip().lower()
+    return name == _RELEASE_TRAIN_BOT_LOGIN and email == _RELEASE_TRAIN_BOT_EMAIL
+
+
+def _is_rest_commit_json_trusted_with_release_train_bot(
+    raw_json: str, trusted_logins: frozenset[str],
+) -> bool:
+    """Strict REST trust plus the unmapped release-train bot identity fallback."""
+    if is_rest_commit_json_trusted(raw_json, trusted_logins):
+        return True
+    try:
+        data = json.loads(raw_json or "{}")
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(data, Mapping):
+        return False
+    allowed_committers = trusted_logins | frozenset({"web-flow"})
+    return (
+        _rest_commit_identity_trusted(data, "author", trusted_logins)
+        and _rest_commit_identity_trusted(data, "committer", allowed_committers)
+    )
+
+
 def _default_verify_commit_trusted(
     repo: str, commit_sha: str, trusted_logins: frozenset[str],
     *, gh_run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
@@ -183,7 +231,7 @@ def _default_verify_commit_trusted(
     proc = _run_gh_with(gh_run_fn, ["api", f"repos/{repo}/commits/{norm}"], timeout=20)
     if proc.returncode != 0:
         return False
-    return is_rest_commit_json_trusted(proc.stdout, trusted_logins)
+    return _is_rest_commit_json_trusted_with_release_train_bot(proc.stdout, trusted_logins)
 
 
 def is_main_already_synced(
