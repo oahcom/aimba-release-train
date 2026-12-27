@@ -365,7 +365,9 @@ def _open_attestation_db_rw(att_db: Path) -> sqlite3.Connection:
     try:
         _ensure_db_mode(att_db)
         con.execute("PRAGMA busy_timeout=15000")
-        con.execute("PRAGMA journal_mode=DELETE")
+        cur_jm = con.execute("PRAGMA journal_mode").fetchone()
+        if str(cur_jm[0] if cur_jm else "").lower() != "delete":
+            con.execute("PRAGMA journal_mode=DELETE")
         ensure_owner_approval_attestations_schema(con)
         _ensure_db_mode(att_db)
     except Exception:
@@ -499,8 +501,26 @@ def _rebuild_attestations_table_v2(con: sqlite3.Connection) -> None:
         con.execute(ddl)
 
 
+def _schema_is_current_v2(con: sqlite3.Connection) -> bool:
+    row = con.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name = ?",
+        (OWNER_APPROVAL_ATTESTATIONS_TABLE,),
+    ).fetchone()
+    if row is None or _schema_needs_v2_rebuild(con):
+        return False
+    trgs = {
+        str(r[0]) for r in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name = ?",
+            (OWNER_APPROVAL_ATTESTATIONS_TABLE,),
+        ).fetchall()
+    }
+    return {"trg_owner_approval_attestations_immutable", "trg_owner_approval_attestations_no_delete"}.issubset(trgs)
+
+
 def ensure_owner_approval_attestations_schema(con: sqlite3.Connection) -> None:
     """Create or atomically rebuild owner_approval_attestations (v2 + CHECK + immutable triggers) inside BEGIN IMMEDIATE."""
+    if _schema_is_current_v2(con):
+        return
     owns_tx = not con.in_transaction
     if owns_tx:
         con.execute("BEGIN IMMEDIATE")
