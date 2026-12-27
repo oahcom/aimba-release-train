@@ -455,7 +455,7 @@ def converge_diverged_today_branch(
     eff_branch = validate_git_branch_name(default_branch)
     rel_br = validate_git_branch_name(today_branch, label="today_branch")
     try:
-        gh._git_remote(["fetch", "origin", f"+refs/heads/{eff_branch}:refs/remotes/origin/{eff_branch}"], cwd=cwd)
+        gh._git_remote(["fetch", "origin", "main" if eff_branch == "main" else f"+refs/heads/{eff_branch}:refs/remotes/origin/{eff_branch}"], cwd=cwd)
         live_main_sha = gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=cwd).strip() or main_sha
         gh._git_remote(["fetch", "origin", f"+refs/heads/{rel_br}:refs/remotes/origin/{rel_br}"], cwd=cwd)
         live_today_sha = gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=cwd).strip()
@@ -568,7 +568,7 @@ def run_phase2_promotion(
         tx["completed_stages"] = sorted(completed)
         write_tx_checkpoint(lock_path, tx)
 
-    gh._git_remote(["fetch", "origin", f"+refs/heads/{eff_branch}:refs/remotes/origin/{eff_branch}"], cwd=cwd)
+    gh._git_remote(["fetch", "origin", "main" if eff_branch == "main" else f"+refs/heads/{eff_branch}:refs/remotes/origin/{eff_branch}"], cwd=cwd)
     live_main = gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=cwd).strip()
     today_locked_in_precheck = False
     if live_main != target_sha:

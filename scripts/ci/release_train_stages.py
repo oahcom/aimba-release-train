@@ -57,6 +57,14 @@ class PromotionStageResult:
     issue_close_summary: Dict[str, Any] = field(default_factory=dict)
 
 
+def _load_pre_clone_checks(rt: Any, prof: Any, def_br: str) -> Sequence[str]:
+    if prof is not None and prof.required_ci.source == "inline_checks":
+        return rt.load_required_checks(profile=prof, default_branch=def_br)
+    if def_br == "main":
+        return rt.load_required_checks()
+    return rt.load_required_checks(profile=prof, default_branch=def_br)
+
+
 class BranchUnlockGuard:
     def __init__(self, gh: Any, lp: Path, br: str, dt: date, dry: bool, rt: Any, *, profile: Any = None, default_branch: str = "main") -> None:
         self._gh, self._lp, self._br, self._dt, self._dry, self._rt = gh, lp, br, dt, dry, rt
@@ -73,12 +81,7 @@ class BranchUnlockGuard:
         if self._rt._tx_checkpoint_path(self._lp).exists() or not self._rt._may_unlock_unpromoted_release(self._dt):
             return
         try:
-            if self.active_required is not None:
-                req = self.active_required
-            elif self._profile is None and self._default_branch == "main":
-                req = self._rt.load_required_checks()
-            else:
-                req = self._rt.load_required_checks(profile=self._profile, default_branch=self._default_branch)
+            req = self.active_required if self.active_required is not None else _load_pre_clone_checks(self._rt, self._profile, self._default_branch)
             try:
                 self._gh.reconcile_integration_release_protection(self._br, req, locked=False, allow_during_cleanup=True)
             except TypeError as type_exc:
@@ -158,7 +161,7 @@ def stage_preflight_and_branch(
     )
     from owner_gate_state import P0_HOTFIX_LABEL, verify_trusted_p0_hotfix_actor
     from release_train_common import validate_git_branch_name
-    from release_train_locking import _load_checks_for_profile, resolve_optional_repo_profile, resolve_repo_trusted_logins
+    from release_train_locking import resolve_optional_repo_profile, resolve_repo_trusted_logins
     prof = resolve_optional_repo_profile(cfg.repo)
     def_br = validate_git_branch_name(getattr(prof, "default_branch", "main"))
     sel_kw: Dict[str, Any] = {"default_branch": def_br} if def_br != "main" else {}
@@ -174,7 +177,7 @@ def stage_preflight_and_branch(
             raise RuntimeError("Auditing pre-integrated release commits requires --session-db; the strict 2/2 evidence gate cannot be bypassed")
         isv = rt.make_sqlite_session_verifier(Path(str(cfg.session_db)), repo=cfg.repo)
         if not cfg.dry_run:
-            ug.active_required = _load_checks_for_profile(rt.load_required_checks, prof, def_br)
+            ug.active_required = _load_pre_clone_checks(rt, prof, def_br)
             release_guard.callback(ug.unlock_if_unpromoted)
     if sel.today_branch_exists and sel.selection_status == "today_branch" and not cfg.dry_run:
         _run_stage_rollover_retarget(rt, gh, tb, dry_run=cfg.dry_run)
