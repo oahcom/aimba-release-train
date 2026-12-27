@@ -53,7 +53,6 @@ _ATTESTATION_DIR_MODE = 0o755
 _ATTESTATION_DB_MODE = 0o644
 _ATTESTATION_WRITE_LOCK = threading.Lock()
 
-_OWNER_ID_RE = _stage.OWNER_ID_RE
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _REQUIRED_ATTESTATION_COLS = (
@@ -348,6 +347,8 @@ def _validate_dir_fd_and_entries(att_db: Path, *, euid: int) -> None:
                 raise RuntimeError(f"refusing symlink in owner attestation path: {att_db.parent / fname}")
             if not stat.S_ISREG(st.st_mode):
                 raise RuntimeError(f"owner attestation file path must be a regular file: {att_db.parent / fname}")
+            if euid == 0 and st.st_uid != 0:
+                raise RuntimeError(f"owner approval attestation path {att_db.parent / fname} owner uid {st.st_uid} untrusted (expected 0)")
     finally:
         os.close(dir_fd)
 
@@ -406,13 +407,20 @@ def _check_v1_allowed(
     if for_write:
         if datetime.now(timezone.utc) >= cutoff_dt:
             return False, f"new v1 owner approval attestation disabled past {OWNER_HMAC_V1_AMBA_CUTOFF_ISO_ENV}={cutoff_raw}; explicit repo required for v2"
+        if created_at_iso is not None:
+            try:
+                created_dt = _parse_strict_utc_iso(created_at_iso, label="attestation created_at")
+            except ValueError as exc:
+                return False, f"{exc} (Fail-Closed)"
+            if created_dt >= cutoff_dt:
+                return False, f"v1 owner approval attestation created_at {created_at_iso!r} reaches/exceeds {OWNER_HMAC_V1_AMBA_CUTOFF_ISO_ENV}={cutoff_raw}"
         return True, "ok"
     try:
         created_dt = _parse_strict_utc_iso(str(created_at_iso or ""), label="attestation created_at")
     except ValueError as exc:
         return False, f"{exc} (Fail-Closed)"
-    if created_dt > cutoff_dt:
-        return False, f"v1 owner approval attestation created_at {created_at_iso!r} exceeds {OWNER_HMAC_V1_AMBA_CUTOFF_ISO_ENV}={cutoff_raw}"
+    if created_dt >= cutoff_dt:
+        return False, f"v1 owner approval attestation created_at {created_at_iso!r} reaches/exceeds {OWNER_HMAC_V1_AMBA_CUTOFF_ISO_ENV}={cutoff_raw}"
     return True, "ok"
 
 
@@ -608,8 +616,9 @@ def record_owner_approval_attestation(
     norm_ver = (2 if norm_repo else 1) if hmac_version is None else hmac_version
     if isinstance(norm_ver, bool) or norm_ver not in (1, 2) or (norm_ver == 1 and norm_repo) or (norm_ver == 2 and not norm_repo):
         raise ValueError(f"hmac_version={hmac_version!r} incompatible with repo={repo!r}")
+    ts = str(created_at or "").strip() or ledger._now_iso()
     if norm_ver == 1:
-        ok_v1, err_v1 = _check_v1_allowed(expected_repo=None, created_at_iso=None, env=env, for_write=True)
+        ok_v1, err_v1 = _check_v1_allowed(expected_repo=None, created_at_iso=ts, env=env, for_write=True)
         if not ok_v1:
             raise ValueError(err_v1)
     db_path = Path(session_db)
@@ -619,7 +628,6 @@ def record_owner_approval_attestation(
     hmac_key, key_err = load_owner_approval_hmac_key(hmac_key_file, env=env)
     if hmac_key is None:
         raise ValueError(key_err)
-    ts = str(created_at or "").strip() or ledger._now_iso()
     norm_provider = str(provider or "unknown").strip() or "unknown"
     sig = compute_owner_approval_hmac(
         key=hmac_key, approval_tag=norm_tag, session_id=norm_sid, owner=norm_owner,

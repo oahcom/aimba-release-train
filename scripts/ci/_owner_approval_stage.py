@@ -95,6 +95,24 @@ def resolve_prompt_contract_and_labels(
     return sv, eff_gp, fallback_gc, rlbl, s1lbl, noise_note
 
 
+def load_global_contract_with_fallback(
+    repo_root: Any, eff_gp: str, *, control_plane_root: Any, read_fn: Any,
+    trusted_ref: Optional[str], deadline_monotonic: Optional[float], clock_fn: Any,
+    fallback_gc: str, explicit: bool, not_found_errors: tuple[type[BaseException], ...],
+) -> str:
+    """Read global contract from target repo; if implicit and missing, fall back to control-plane root before stub."""
+    if explicit:
+        return str(read_fn(repo_root, eff_gp, trusted_ref=trusted_ref, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn)).strip()
+    try:
+        return str(read_fn(repo_root, eff_gp, trusted_ref=trusted_ref, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn)).strip()
+    except not_found_errors:
+        pass
+    try:
+        return str(read_fn(control_plane_root, eff_gp)).strip()
+    except (*not_found_errors, OSError, ValueError):
+        return fallback_gc
+
+
 def normalize_approval_tag(tag: Optional[str], *, default: str = MAIN_PROMOTION_APPROVAL_TAG) -> str:
     """Validate and return a canonical approval tag (Fail-Closed on unknown tags)."""
     raw = default if tag is None else str(tag).strip().rstrip(":").upper()

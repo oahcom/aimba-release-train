@@ -36,7 +36,7 @@ from _owner_approval_stage import (
     _is_stale_ai_only_global_contract,
     _validate_owner_item_bindings,
     approval_block_re_for_tag, approval_tag_for_mode, build_v4_mission_block, build_v4_review_protocol_block,
-    infer_approval_tag_from_prompt, inner_approval_header_re_for_tag, normalize_approval_tag, resolve_expected_approval_tag, resolve_prompt_contract_and_labels,
+    infer_approval_tag_from_prompt, inner_approval_header_re_for_tag, load_global_contract_with_fallback, normalize_approval_tag, resolve_expected_approval_tag, resolve_prompt_contract_and_labels,
 )
 from owner_scope_roster import (
     _CONTROL_PLANE_ROOT, _read_repo_file,
@@ -1363,13 +1363,7 @@ def build_owner_review_prompt(
     spec = config["owners"][owner_id]
     exp_gp = config.get("global_contract_path")
     sv, eff_gp, fallback_gc, _rlbl, s1lbl, noise_note = resolve_prompt_contract_and_labels(config, pr_candidate_mode=pr_candidate_mode, default_legacy_contract_path=DEFAULT_GLOBAL_CONTRACT_PATH)
-    if exp_gp is not None:
-        gc = _read_repo_file(repo_root, eff_gp, trusted_ref=trusted_ref, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn).strip()
-    else:
-        try:
-            gc = _read_repo_file(repo_root, eff_gp, trusted_ref=trusted_ref, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn).strip()
-        except (FileNotFoundError, subprocess.CalledProcessError):
-            gc = fallback_gc
+    gc = load_global_contract_with_fallback(repo_root, eff_gp, control_plane_root=_CONTROL_PLANE_ROOT, read_fn=_read_repo_file, trusted_ref=trusted_ref, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn, fallback_gc=fallback_gc, explicit=exp_gp is not None, not_found_errors=(FileNotFoundError, subprocess.CalledProcessError))
     gc = strip_leading_yaml_frontmatter(gc).strip()
     if config.get("schema_version", 1) >= 2 and _is_stale_ai_only_global_contract(gc):
         try:

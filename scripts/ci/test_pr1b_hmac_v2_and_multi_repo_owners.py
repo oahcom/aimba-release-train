@@ -308,15 +308,130 @@ def test_v3_build_owner_review_prompt_uses_multi_repo_contract_and_no_amba_noise
     assert "oahcom/AiMemoryBrainArchitecture" not in prompt_text
     assert re.search(r"目标仓库：`oahcom/demo-svc`", prompt_text)
 
-    # Fallback contract when global_contract_path is omitted on v3 uses multi-repo contract, never AMBA v2
+    # Fallback contract when global_contract_path is omitted on v3 loads the REAL control-plane contract, never the 4-line stub
     cfg_no_gc = {k: v for k, v in cfg.items() if k != "global_contract_path"}
     fb_prompt = ov.build_owner_review_prompt(
         tmp_path, "SEC_OPS", cfg_no_gc, release_branch="release/2026-12-27", release_sha="5" * 40,
         pr_numbers=[12], changed_files=["src/auth.py"], diff_summary="diff",
         repo="oahcom/demo-svc", pr_candidate_mode=True,
     )
-    assert "session-contract-multi-repo-v1.zh-CN.md" in fb_prompt
+    assert "AIMBA-MULTI-REPO-GLOBAL-001" in fb_prompt
     assert "Owner A–K" not in fb_prompt
+    assert "目标仓配置真相源" in fb_prompt
+
+
+def test_r1_f02_f03_gemini_fallback_and_find_enforce_repo_binding(tmp_path: Path) -> None:
+    db = tmp_path / "work-items.sqlite3"
+    con = sqlite3.connect(str(db))
+    con.execute(
+        "CREATE TABLE chatgpt_jobs ("
+        "conversation_id TEXT, operation TEXT, status TEXT, "
+        "arguments_json TEXT, result_json TEXT, created_at TEXT, updated_at TEXT)"
+    )
+    con.commit()
+    con.close()
+    key = create_test_hmac_key_file(tmp_path, name="gem.key", secret=b"pr1b-gemini-fallback-secret-0001")
+    sha = "6" * 40
+    sid_b = "66666666-6666-4666-8666-6666666666bb"
+    sid_v1 = "77777777-7777-4777-8777-7777777777cc"
+    prompt_b = _make_v1_prompt("SEC_OPS", sha, repo="oahcom/repo-b")
+    reply_b = _make_reply("SEC_OPS", sha, sid_b)
+    prompt_v1 = _make_v1_prompt("B", sha, repo=None)
+    reply_v1 = _make_reply("B", sha, sid_v1)
+    env = {ohmac.OWNER_APPROVAL_HMAC_KEY_FILE_ENV: str(key)}
+
+    # Seed Gemini owner receipt DB rows directly + valid HMAC attestations
+    r_db = ledger.receipts_db_path_for(db)
+    r_db.parent.mkdir(parents=True, exist_ok=True)
+    arch_dir = r_db.parent / "archives"
+    arch_dir.mkdir(parents=True, exist_ok=True)
+    rcon = sqlite3.connect(str(r_db))
+    rcon.execute(
+        "CREATE TABLE gemini_owner_receipts (session_id TEXT PRIMARY KEY NOT NULL, prompt_text TEXT NOT NULL, "
+        "prompt_sha256 TEXT NOT NULL, reply_sha256 TEXT NOT NULL, archive_path TEXT NOT NULL, archive_sha256 TEXT NOT NULL, "
+        "archive_size INTEGER NOT NULL, provider TEXT NOT NULL DEFAULT 'gemini', model TEXT NOT NULL, "
+        "mode TEXT NOT NULL, bridge_url TEXT NOT NULL, bridge_chat_id TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)"
+    )
+    for sid, prm, rep in ((sid_b, prompt_b, reply_b), (sid_v1, prompt_v1, reply_v1)):
+        af = arch_dir / f"reply-{sid}.md"
+        af.write_text(rep, encoding="utf-8")
+        raw = rep.encode("utf-8")
+        rcon.execute(
+            "INSERT INTO gemini_owner_receipts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (sid, prm, _sha256(prm), _sha256(rep), str(af), _sha256(rep), len(raw), "gemini", "Neon", "task", "http://127.0.0.1:3399", "c1", "2026-12-27T08:00:00Z"),
+        )
+    rcon.commit()
+    rcon.close()
+    ohmac.record_owner_approval_attestation(
+        db, session_id=sid_b, approval_tag=stage.PR_CANDIDATE_APPROVAL_TAG, owner="SEC_OPS",
+        release_sha=sha, prompt_sha256=_sha256(prompt_b), reply_sha256=_sha256(reply_b),
+        hmac_key_file=key, env=env, repo="oahcom/repo-b", created_at="2026-12-27T08:00:00Z",
+    )
+    ohmac.record_owner_approval_attestation(
+        db, session_id=sid_v1, approval_tag=stage.PR_CANDIDATE_APPROVAL_TAG, owner="B",
+        release_sha=sha, prompt_sha256=_sha256(prompt_v1), reply_sha256=_sha256(reply_v1),
+        hmac_key_file=key, env=env, repo="", created_at="2026-12-20T08:00:00Z",
+    )
+    ap_b = ov.OwnerApproval(owner="SEC_OPS", release_sha=sha, session_id=sid_b, verdict="APPROVE", summary="ok", approval_tag=stage.PR_CANDIDATE_APPROVAL_TAG)
+    ap_v1 = ov.OwnerApproval(owner="B", release_sha=sha, session_id=sid_v1, verdict="APPROVE", summary="ok", approval_tag=stage.PR_CANDIDATE_APPROVAL_TAG)
+
+    with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(ledger, "_check_receipts_trust_boundary", return_value=(True, "ok")), mock.patch.object(ledger, "_read_verified_archive", side_effect=lambda _r, ap, _rs, _u: (Path(ap).read_text(encoding="utf-8"), "ok")):
+        # F-02A: cross-repo Gemini v2 replay blocked when caller specifies repo-a
+        ok_cross, err_cross = ledger.verify_owner_session_in_sqlite(
+            db, sid_b, sha, expected_owner="SEC_OPS", expected_approval=ap_b,
+            comment_body=reply_b, expected_prompt_sha256=_sha256(prompt_b), repo="oahcom/repo-a",
+        )
+        assert not ok_cross and "mismatch" in err_cross
+        # Same repo succeeds
+        ok_same, err_same = ledger.verify_owner_session_in_sqlite(
+            db, sid_b, sha, expected_owner="SEC_OPS", expected_approval=ap_b,
+            comment_body=reply_b, expected_prompt_sha256=_sha256(prompt_b), repo="oahcom/repo-b",
+        )
+        assert ok_same, err_same
+        # F-02B: headless v1 Gemini receipt rejected for non-AMBA repo
+        ok_v1_non_amba, err_v1_non_amba = ledger.verify_owner_session_in_sqlite(
+            db, sid_v1, sha, expected_owner="B", expected_approval=ap_v1,
+            comment_body=reply_v1, expected_prompt_sha256=_sha256(prompt_v1), repo="oahcom/other-repo",
+        )
+        assert not ok_v1_non_amba and "non-AMBA" in err_v1_non_amba
+        # F-03: find_verified_owner_session_in_sqlite filters strictly by repo
+        assert ledger.find_verified_owner_session_in_sqlite(
+            db, sha, expected_owner="SEC_OPS", expected_prompt_sha256=_sha256(prompt_b), repo="oahcom/repo-a",
+        ) is None
+        found_b = ledger.find_verified_owner_session_in_sqlite(
+            db, sha, expected_owner="SEC_OPS", expected_prompt_sha256=_sha256(prompt_b), repo="oahcom/repo-b",
+        )
+        assert found_b is not None and found_b.session_id == sid_b
+
+
+def test_r1_f07_cutoff_symmetric_boundary_and_write_created_at(tmp_path: Path) -> None:
+    db = tmp_path / "work-items.sqlite3"
+    db.write_bytes(b"")
+    key = create_test_hmac_key_file(tmp_path, name="cut.key", secret=b"pr1b-cutoff-sym-secret-key-00001")
+    sha = "7" * 40
+    cutoff = "2099-01-01T00:00:00Z"
+    env = {ohmac.OWNER_HMAC_V1_AMBA_CUTOFF_ISO_ENV: cutoff}
+    # Write with created_at == cutoff rejected symmetrically
+    with pytest.raises(ValueError, match="reaches/exceeds"):
+        ohmac.record_owner_approval_attestation(
+            db, session_id="88888888-8888-4888-8888-8888888888dd",
+            approval_tag=stage.PR_CANDIDATE_APPROVAL_TAG, owner="B", release_sha=sha,
+            prompt_sha256=_sha256("p"), reply_sha256=_sha256("r"),
+            hmac_key_file=key, env=env, created_at=cutoff,
+        )
+    # Write with naive created_at rejected
+    with pytest.raises(ValueError, match="UTC/timezone offset"):
+        ohmac.record_owner_approval_attestation(
+            db, session_id="99999999-9999-4999-8999-9999999999ee",
+            approval_tag=stage.PR_CANDIDATE_APPROVAL_TAG, owner="B", release_sha=sha,
+            prompt_sha256=_sha256("p"), reply_sha256=_sha256("r"),
+            hmac_key_file=key, env=env, created_at="2026-12-27T00:00:00",
+        )
+    # Read with created_at == cutoff rejected symmetrically
+    ok_eq, err_eq = ohmac._check_v1_allowed(
+        expected_repo=ohmac.DEFAULT_AMBA_REPO, created_at_iso=cutoff, env=env, for_write=False,
+    )
+    assert not ok_eq and "reaches/exceeds" in err_eq
 
 
 def test_parent_dir_root_check_rejects_untrusted_uid_and_world_writable_on_posix(tmp_path: Path) -> None:

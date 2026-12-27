@@ -302,7 +302,7 @@ def verify_owner_session_in_sqlite(
                 ok_g, r_g = verify_gemini_owner_session_in_receipts(
                     db_path, session_id, release_sha, expected_owner=expected_owner,
                     expected_approval=expected_approval, owner_prompt_matcher=owner_prompt_matches,
-                    expected_prompt_sha256=expected_prompt_sha256,
+                    expected_prompt_sha256=expected_prompt_sha256, repo=repo,
                 )
                 return (True, "ok") if ok_g else (False, f"owner session {session_id} lacks cold-start session.create in so-mcp ({r_g})")
             q_cnt = "SELECT COUNT(*) FROM chatgpt_jobs WHERE conversation_id = ? AND operation = 'session.send'"
@@ -338,10 +338,33 @@ def verify_owner_session_in_sqlite(
             return _verify_prompt_attestation(db_path, session_id=session_id, approval_tag=real.approval_tag, owner=expected_owner, release_sha=release_sha, prompt_text=latest_prompt, prompt_sha256=sha256_text(latest_prompt), reply_sha256=sha256_text(reply_text), caller_repo=repo)
     except sqlite3.Error as exc:
         return False, f"owner session DB read error: {exc}"
+def _call_verify_owner_session(
+    fn: Callable[..., Tuple[bool, str]], db_path: Path, sid: str, release_sha: str, *,
+    expected_owner: str, expected_approval: ra.OwnerApproval, comment_body: str,
+    expected_prompt_sha256: str, repo: Optional[str],
+) -> Tuple[bool, str]:
+    import inspect
+    kw: Dict[str, Any] = {
+        "expected_owner": expected_owner, "expected_approval": expected_approval,
+        "comment_body": comment_body, "expected_prompt_sha256": expected_prompt_sha256,
+    }
+    if repo is not None:
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "repo" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            kw["repo"] = repo
+        else:
+            return False, f"verify_owner_session_fn does not accept repo binding {repo!r} (Fail-Closed)"
+    return fn(db_path, sid, release_sha, **kw)
+
+
 def find_verified_owner_session_in_sqlite(
     db_path: Path, release_sha: str, *, expected_owner: str, expected_prompt_sha256: str,
     forbidden_sessions: Sequence[str] = (),
     verify_owner_session_fn: Callable[..., Tuple[bool, str]] = verify_owner_session_in_sqlite,
+    repo: Optional[str] = None,
 ) -> Optional[ra.OwnerApproval]:
     oid, prompt_sha = (expected_owner or "").strip().upper(), (expected_prompt_sha256 or "").strip().lower()
     if not (release_sha and oid and prompt_sha and db_path and db_path.is_file()):
@@ -376,14 +399,14 @@ def find_verified_owner_session_in_sqlite(
                 parsed, reply_text, _ = _parse_durable_owner_reply(con, db_path, sid, release_sha, oid, prompt_text, res_obj)
                 if parsed is None or reply_text is None:
                     return None
-                ok_os, _ = verify_owner_session_fn(db_path, sid, release_sha, expected_owner=oid, expected_approval=parsed, comment_body=reply_text, expected_prompt_sha256=prompt_sha)
+                ok_os, _ = _call_verify_owner_session(verify_owner_session_fn, db_path, sid, release_sha, expected_owner=oid, expected_approval=parsed, comment_body=reply_text, expected_prompt_sha256=prompt_sha, repo=repo)
                 if not ok_os or parsed.verdict != "APPROVE":
                     return None
                 if sid.lower() not in forbidden:
                     return parsed
             return find_verified_gemini_owner_session_in_receipts(
                 db_path, release_sha, expected_owner=oid, expected_prompt_sha256=prompt_sha,
-                owner_prompt_matcher=owner_prompt_matches, forbidden_sessions=forbidden,
+                owner_prompt_matcher=owner_prompt_matches, forbidden_sessions=forbidden, repo=repo,
             )
     except (sqlite3.Error, OSError):
         return None

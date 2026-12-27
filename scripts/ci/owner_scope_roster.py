@@ -61,12 +61,9 @@ def _validate_repo_relative_path(raw_path: str, *, repo_root: Path | None = None
             raise ValueError(f"Path escapes repository root: {raw_path!r}")
     return rel
 
-_V3_OWNER_ID_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,15}$")
-_V3_RESERVED_OWNER_IDS = frozenset(
-    {
-        "APPROVE", "APPROVED", "REJECT", "REJECTED", "UNKNOWN",
-        "BLOCKED", "PENDING", "VERIFIED", "ALL", "NONE", "NULL", "TRUE", "FALSE",
-    }
+from _owner_approval_stage import (
+    OWNER_ID_RE as _V3_OWNER_ID_RE,
+    RESERVED_OWNER_IDS as _V3_RESERVED_OWNER_IDS,
 )
 
 

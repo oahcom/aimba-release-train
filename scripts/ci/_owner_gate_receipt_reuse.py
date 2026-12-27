@@ -25,6 +25,8 @@ sys.modules.setdefault("scripts.ci._owner_gate_receipt_reuse", sys.modules[__nam
 from scripts.ci._owner_approval_stage import (
     MAIN_PROMOTION_APPROVAL_TAG,
     OWNER_ID_RE as _OWNER_ID_RE,
+    _TARGET_REPO_MENTION_RE,
+    _TARGET_REPO_RE,
     extract_prompt_target_repo as _extract_target_repo,
     infer_approval_tag_from_prompt,
     is_valid_owner_id,
@@ -38,8 +40,6 @@ from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_que
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 EPHEMERAL_STAGING_BRANCH_RE = re.compile(r"\brelease-staging/split-(\d{4}-\d{2}-\d{2})-[0-9a-f]{6,16}\b")
-_TARGET_REPO_MENTION_RE = re.compile(r"(?im)^\s*[-*]?\s*(?:target\s+repository|目标仓库)\b")
-_TARGET_REPO_RE = re.compile(r"^-\s*(?:Target Repository:|目标仓库：)\s*`([^`\n]+)`$", re.MULTILINE)
 _EXACT_DIFF_RANGE_RE = re.compile(
     r"^-\s*(?:Exact Diff Range \(`base\.\.head`\):|精确 Diff 范围（`base\.\.head`）：)\s*`([0-9a-f]{40})\.\.([0-9a-f]{40})`$",
     re.MULTILINE,

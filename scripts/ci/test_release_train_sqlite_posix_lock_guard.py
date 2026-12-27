@@ -237,6 +237,22 @@ def _collect_scope_taints(
         if _name_suggests_sqlite_path(pname):
             tainted.add(pname)
 
+    def _collect_sqlite_connect_args(node: ast.AST) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(child, ast.Call) and _dotted_name(child.func) in ("sqlite3.connect", "connect"):
+                arg = _first_arg_or_kw(child, ("database",))
+                while isinstance(arg, ast.Call) and _dotted_name(arg.func) in _PATH_WRAPPER_CALLS and arg.args:
+                    arg = arg.args[0]
+                if isinstance(arg, ast.Name) and "lock" not in arg.id.lower():
+                    tainted.add(arg.id)
+                elif isinstance(arg, ast.Attribute) and isinstance(arg.value, ast.Name) and "lock" not in arg.attr.lower():
+                    tainted.add(arg.attr)
+            _collect_sqlite_connect_args(child)
+
+    _collect_sqlite_connect_args(scope_node)
+
     changed = True
     while changed:
         changed = False
@@ -544,6 +560,14 @@ class TestSqlitePosixLockAstGuard(unittest.TestCase):
             "    fd = os.open(str(att_db), os.O_RDWR | os.O_CREAT, 0o644)\n"
             "    os.close(fd)\n"
         )
+        bad_cases["sqlite3_connect_arbitrary_var"] = (
+            "import os, sqlite3\n"
+            "def open_any(ledger_path):\n"
+            "    con = sqlite3.connect(str(ledger_path))\n"
+            "    fd = os.open(str(ledger_path), os.O_RDWR)\n"
+            "    os.close(fd)\n"
+            "    con.close()\n"
+        )
         for label, snippet in good_cases.items():
             with self.subTest(good_case=label):
                 found = scan_source_for_sqlite_raw_opens(snippet, filename=f"{label}.py")
@@ -633,6 +657,11 @@ class TestOpenAttestationDbPosixLockPreservation(unittest.TestCase):
             finally:
                 first_con.close()
 
+            # Hold a real active SQLite read transaction (SHARED_LOCK) + POSIX fcntl(F_SETLK) lock
+            # on the DB inode in this process (mirroring TestInitReceiptsDbPosixLockPreservation).
+            ro_con = sqlite3.connect(f"file:{att_db}?mode=ro", uri=True, timeout=5.0, isolation_level=None)
+            ro_con.execute("BEGIN")
+            self.assertEqual(ro_con.execute("SELECT COUNT(*) FROM owner_approval_attestations").fetchone()[0], 1)
             lock_fd = os.open(str(att_db), os.O_RDWR)
             reopen_con: sqlite3.Connection | None = None
             try:
@@ -650,6 +679,7 @@ class TestOpenAttestationDbPosixLockPreservation(unittest.TestCase):
                 if reopen_con is not None:
                     reopen_con.close()
                 os.close(lock_fd)
+                ro_con.close()
 
             # Simulate leftover 0600 hot rollback journal from SIGKILL under UMask=0077;
             # next root-privileged open heals cleanly and keeps DELETE mode and committed row.
