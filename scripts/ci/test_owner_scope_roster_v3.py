@@ -58,8 +58,9 @@ def test_v3_rejects_invalid_or_reserved_owner_ids(bad_id: str) -> None:
 
 
 def test_v3_rejects_bad_repo_and_missing_chief_and_legacy_v2_preserved() -> None:
-    with pytest.raises(ValueError, match="repo"):
-        osr._validate_release_owners_config(_sample_v3(repo="invalid-repo"), "bad-repo")
+    for bad_repo in ("invalid-repo", " /oahcom/sample-svc.git/ ", "oahcom/sample-svc.git"):
+        with pytest.raises(ValueError, match="repo"):
+            osr._validate_release_owners_config(_sample_v3(repo=bad_repo), f"bad-{bad_repo}")
     with pytest.raises(ValueError, match="chief_owner"):
         osr._validate_release_owners_config(_sample_v3(chief_owner="MISSING"), "bad-chief")
     with pytest.raises(ValueError, match="chief_owner"):

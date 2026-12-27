@@ -16,6 +16,7 @@ try:
     from scripts.ci._governance_path_guard import compile_governance_glob
     from scripts.ci.repo_profile import (
         FORBIDDEN_AUTO_MERGE_REPOS,
+        REPO_PATTERN,
         BranchProtection,
         RepoProfile,
         RepoProfileError,
@@ -26,6 +27,7 @@ except ImportError:
     from _governance_path_guard import compile_governance_glob  # type: ignore[no-redef]
     from repo_profile import (  # type: ignore[no-redef]
         FORBIDDEN_AUTO_MERGE_REPOS,
+        REPO_PATTERN,
         BranchProtection,
         RepoProfile,
         RepoProfileError,
@@ -268,13 +270,20 @@ def _enforce_v2_permission_matrix(
     required_ci: RequiredCI | None,
     ctx: str,
 ) -> None:
-    if pre_review_only and (enabled or github_auth_mode != "readonly_comment_only" or governance_flags.auto_squash_merge):
+    if pre_review_only and (
+        enabled
+        or github_auth_mode != "readonly_comment_only"
+        or governance_flags.auto_squash_merge
+        or branch_protection.watchdog_enabled
+    ):
         raise RepoProfileError(
-            f"{ctx}: pre_review_only=true requires enabled=false, github_auth_mode='readonly_comment_only', auto_squash_merge=false"
+            f"{ctx}: pre_review_only=true requires enabled=false, github_auth_mode='readonly_comment_only', auto_squash_merge=false, watchdog_enabled=false"
         )
-    if github_auth_mode == "readonly_comment_only" and (enabled or governance_flags.auto_squash_merge or branch_protection.lock_main):
+    if github_auth_mode == "readonly_comment_only" and (
+        enabled or governance_flags.auto_squash_merge or branch_protection.lock_main or branch_protection.watchdog_enabled
+    ):
         raise RepoProfileError(
-            f"{ctx}: readonly_comment_only requires enabled=false, auto_squash_merge=false, and branch_protection.lock_main=false"
+            f"{ctx}: readonly_comment_only requires enabled=false, auto_squash_merge=false, lock_main=false, and watchdog_enabled=false"
         )
     _validate_forbidden_repo_invariants(repo, enabled, github_auth_mode, governance_flags, branch_protection, ctx)
     if review_gate is not None and review_gate.provider == "owner_gate_and_review_evidence":
@@ -386,8 +395,10 @@ def assert_readonly_comment_token_permissions(
     *,
     fetch_repo_fn: Callable[[str, str], tuple[Mapping[str, Any], Mapping[str, str]]] | None = None,
 ) -> None:
-    """Verify server-side GitHub permissions refuse write/admin Classic PAT scopes and push/admin/maintain grants."""
+    """Verify server-side GitHub permissions refuse write/admin Classic PAT scopes, redirects, and push/admin/maintain grants."""
     norm_repo = _require_str(repo, "repo").strip().lower()
+    if not REPO_PATTERN.fullmatch(norm_repo):
+        raise RepoProfileError(f"invalid repo slug for permission probe: {repo!r}")
     fetcher = fetch_repo_fn or _default_fetch_repo_metadata
     try:
         data, headers = fetcher(norm_repo, token)
@@ -395,6 +406,9 @@ def assert_readonly_comment_token_permissions(
         raise RepoProfileError(f"readonly token permission probe failed for {norm_repo!r}: {type(exc).__name__}") from exc
     if not isinstance(data, Mapping) or not isinstance(headers, Mapping):
         raise RepoProfileError(f"readonly token permission probe returned malformed payload for {norm_repo!r}")
+    resp_full = str(data.get("full_name") or "").strip().lower()
+    if resp_full != norm_repo:
+        raise RepoProfileError(f"readonly token permission probe repo mismatch/redirect: expected {norm_repo!r}, got {resp_full!r}")
     lower_headers = {str(k).lower(): str(v) for k, v in headers.items()}
     oauth_scopes = lower_headers.get("x-oauth-scopes", "")
     for raw_scope in oauth_scopes.split(","):
@@ -427,6 +441,8 @@ def resolve_repo_github_token(
     auth_mode = "default" if raw_mode is _UNSET else raw_mode
     if not isinstance(auth_mode, str) or auth_mode not in GITHUB_AUTH_MODES:
         raise RepoProfileError(f"unsupported github_auth_mode {auth_mode!r} for repo {norm_repo!r}")
+    if norm_repo in FORBIDDEN_AUTO_MERGE_REPOS and auth_mode != "readonly_comment_only":
+        raise RepoProfileError(f"forbidden repo {norm_repo!r} requires github_auth_mode='readonly_comment_only'")
     if auth_mode == "readonly_comment_only":
         ro_tok = _validate_token_string(source_env.get(PRE_REVIEW_ONLY_TOKEN_ENV), PRE_REVIEW_ONLY_TOKEN_ENV)
         for primary_var in ("GH_TOKEN", "GITHUB_TOKEN"):
@@ -461,7 +477,10 @@ def _extract_isolation_records(item: RepoProfile | Mapping[str, Any]) -> list[tu
             raise RepoProfileError("isolation check item missing required 'repo' or 'state_isolation' object")
         repo = _require_str(item["repo"], "repo")
         si = item["state_isolation"]
-        cb = (item.get("post_merge_deploy") or {}).get("circuit_breaker_path")
+        dp = item.get("post_merge_deploy")
+        if dp is not None and not isinstance(dp, Mapping):
+            raise RepoProfileError(f"{repo}.post_merge_deploy: expected object or null")
+        cb = None if dp is None else dp.get("circuit_breaker_path")
         for k in ALL_STATE_ISOLATION_KEYS:
             if k in si and si[k] is not None:
                 out.append((repo, f"state_isolation.{k}", _resolve_canonical_path(_require_safe_abs_path(si[k], f"{repo}.state_isolation.{k}"))))

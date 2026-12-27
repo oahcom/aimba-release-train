@@ -160,9 +160,58 @@ def test_dir_symlink_gitlink_rename_delete_case_and_dot_seg(tmp_path: Path) -> N
     del_hits = gpg.match_protected_governance_paths(gpg.collect_pr_governance_diff_entries(repo, h6, h7), PATTERNS)
     assert any(h.path == "docs/prot_link.yml" and h.change_type == "SYMLINK" for h in del_hits)
 
-    # F7: non-.github case bypass and /./ segment folding
+    # F7: non-.github case bypass and /./ segment folding (both tuple and GovernanceDiffEntry)
     case_dot_hits = gpg.match_protected_governance_paths(
-        [("A", ".AI/owners/chief.md"), ("M", ".github/./workflows/ci.yml")],
+        [
+            ("A", ".AI/owners/chief.md"),
+            ("M", ".github/./workflows/ci.yml"),
+            gpg.GovernanceDiffEntry(path=".github/./workflows/ci2.yml", change_type="M"),
+        ],
         PATTERNS,
     )
-    assert len(case_dot_hits) == 2
+    assert len(case_dot_hits) == 3
+
+    # F-01: ancestor-directory symlinks (.ai -> evil_ai, docs/gh_root -> ../.github, docs/root -> ..) and gitlinks
+    h8 = _commit_symlink(repo, ".ai", "evil_ai")
+    h9 = _commit_symlink(repo, "docs/gh_root", "../.github")
+    h10 = _commit_symlink(repo, "docs/repo_root_link", "..")
+    for a, b, link in ((h7, h8, ".ai"), (h8, h9, "docs/gh_root"), (h9, h10, "docs/repo_root_link")):
+        anc_hits = gpg.match_protected_governance_paths(gpg.collect_pr_governance_diff_entries(repo, a, b), PATTERNS)
+        assert any(h.path == link and h.change_type == "SYMLINK" for h in anc_hits), (link, anc_hits)
+    anc_gl_hits = gpg.match_protected_governance_paths(
+        [
+            gpg.GovernanceDiffEntry(path=".github", change_type="A", new_mode="160000"),
+            gpg.GovernanceDiffEntry(path="scripts/ci/config", change_type="A", new_mode="160000"),
+        ],
+        PATTERNS,
+    )
+    assert len(anc_gl_hits) == 2
+
+    # F-02: T (symlink -> regular file) and M (protected symlink -> harmless symlink) both hit old side
+    h11 = _commit_symlink(repo, "docs/type_chg.yml", "../.github/workflows/ci.yml")
+    reg_blob = subprocess.run(
+        ["git", "hash-object", "-w", "--stdin"], cwd=str(repo), input=b"benign\n", capture_output=True, check=True,
+    ).stdout.decode("ascii").strip()
+    _git(repo, "update-index", "--add", "--cacheinfo", f"100644,{reg_blob},docs/type_chg.yml")
+    _git(repo, "commit", "-m", "T symlink to regular")
+    h12 = _git(repo, "rev-parse", "HEAD")
+    t_hits = gpg.match_protected_governance_paths(gpg.collect_pr_governance_diff_entries(repo, h11, h12), PATTERNS)
+    assert any(h.path == "docs/type_chg.yml" and h.change_type == "SYMLINK" for h in t_hits), t_hits
+
+    h13 = _commit_symlink(repo, "docs/retarget.yml", "../.github/workflows/ci.yml")
+    harmless_blob = subprocess.run(
+        ["git", "hash-object", "-w", "--stdin"], cwd=str(repo), input=b"../src/app.py", capture_output=True, check=True,
+    ).stdout.decode("ascii").strip()
+    _git(repo, "update-index", "--add", "--cacheinfo", f"120000,{harmless_blob},docs/retarget.yml")
+    _git(repo, "commit", "-m", "M retarget symlink")
+    h14 = _git(repo, "rev-parse", "HEAD")
+    m_hits = gpg.match_protected_governance_paths(gpg.collect_pr_governance_diff_entries(repo, h13, h14), PATTERNS)
+    assert any(h.path == "docs/retarget.yml" and h.change_type == "SYMLINK" for h in m_hits), m_hits
+
+    # F-04: backslash-absolute, UNC, and Windows drive-letter symlink targets caught as <symlink-escape>
+    for win_target in (r"\etc\passwd", r"\\server\share\x", r"C:\Windows\win.ini"):
+        esc_hits = gpg.match_protected_governance_paths(
+            [gpg.GovernanceDiffEntry(path="docs/win_link", change_type="A", new_mode="120000", symlink_target=win_target)],
+            PATTERNS,
+        )
+        assert len(esc_hits) == 1 and esc_hits[0].matched_pattern == "<symlink-escape>", (win_target, esc_hits)
