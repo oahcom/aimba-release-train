@@ -173,17 +173,25 @@ def is_trusted_sync_pr_for_main(
     return norm in _extract_synced_shas(last_text)
 
 
+def _rest_commit_identity_trusted(data: Mapping[str, Any], side: str, allowed: frozenset[str]) -> bool:
+    # Mapped GitHub logins are strict; only the canonical unmapped release-train bot identity may fall back.
+    account = data.get(side); login = str(account.get("login") or "").strip().lower() if isinstance(account, Mapping) else ""
+    if login: return login in allowed
+    commit = data.get("commit"); ident = commit.get(side) if isinstance(commit, Mapping) else None
+    return "aimba-release-train" in allowed and isinstance(ident, Mapping) and str(ident.get("name") or "").strip() == "aimba-release-train" and str(ident.get("email") or "").strip().lower() == "release-train@aimba.local"
+
+
 def _default_verify_commit_trusted(
     repo: str, commit_sha: str, trusted_logins: frozenset[str],
     *, gh_run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> bool:
     norm = (commit_sha or "").strip().lower()
-    if not repo or not _HEX40_RE.fullmatch(norm):
-        return False
+    if not repo or not _HEX40_RE.fullmatch(norm): return False
     proc = _run_gh_with(gh_run_fn, ["api", f"repos/{repo}/commits/{norm}"], timeout=20)
-    if proc.returncode != 0:
-        return False
-    return is_rest_commit_json_trusted(proc.stdout, trusted_logins)
+    if proc.returncode != 0: return False
+    try: data = json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError: return False
+    return isinstance(data, Mapping) and _rest_commit_identity_trusted(data, "author", trusted_logins) and _rest_commit_identity_trusted(data, "committer", trusted_logins | frozenset({"web-flow"}))
 
 
 def is_main_already_synced(
@@ -577,10 +585,7 @@ def _resolve_worktree_conflicts(
     ai_conflict_resolver: Callable[[ConflictContext], Mapping[str, str]] | None,
     verify_commit_trusted_fn: Callable[[str], bool] | None = None, theirs_ref: str = "",
 ) -> tuple[bool, MainSyncResult | None]:
-    fail_kw: dict[str, Any] = {
-        "active_release_branch": active_release_branch, "sync_branch": sync_branch,
-        "main_sha": main_sha, "release_sha": release_sha, "mode": abort_mode,
-    }
+    fail_kw: dict[str, Any] = {"active_release_branch": active_release_branch, "sync_branch": sync_branch, "main_sha": main_sha, "release_sha": release_sha, "mode": abort_mode}
     u_proc = _run_git(["diff", "-z", "--name-only", "--diff-filter=U"], cwd=wt_dir)
     if u_proc.returncode != 0:
         return True, _abort_and_fail(wt_dir, detail=f"git diff --diff-filter=U failed (rc={u_proc.returncode}): {u_proc.stderr.strip()[:200]}", **fail_kw)
@@ -629,10 +634,7 @@ def _commit_replay_step(
     wt_dir: Path, *, commit_sha: str, git_name: str, git_email: str, release_sha: str,
     main_sha: str, active_release_branch: str, sync_branch: str, had_conflicts: bool,
 ) -> MainSyncResult | None:
-    fail_kw: dict[str, Any] = {
-        "active_release_branch": active_release_branch, "sync_branch": sync_branch,
-        "main_sha": main_sha, "release_sha": release_sha, "mode": "cherry-pick", "had_conflicts": had_conflicts,
-    }
+    fail_kw: dict[str, Any] = {"active_release_branch": active_release_branch, "sync_branch": sync_branch, "main_sha": main_sha, "release_sha": release_sha, "mode": "cherry-pick", "had_conflicts": had_conflicts}
     cached_diff = _run_git(["diff", "--cached", "--quiet"], cwd=wt_dir)
     if cached_diff.returncode not in (0, 1):
         return _abort_and_fail(wt_dir, detail=f"git diff --cached --quiet failed (rc={cached_diff.returncode}) on {commit_sha[:12]}: {cached_diff.stderr.strip()[:200]}", **fail_kw)
@@ -658,10 +660,7 @@ def _replay_incremental_main_commits(
     ai_conflict_resolver: Callable[[ConflictContext], Mapping[str, str]] | None,
     verify_commit_trusted_fn: Callable[[str], bool] | None = None,
 ) -> tuple[bool, MainSyncResult | None]:
-    fail_kw: dict[str, Any] = {
-        "active_release_branch": active_release_branch, "sync_branch": sync_branch,
-        "main_sha": main_sha, "release_sha": release_sha, "mode": "cherry-pick",
-    }
+    fail_kw: dict[str, Any] = {"active_release_branch": active_release_branch, "sync_branch": sync_branch, "main_sha": main_sha, "release_sha": release_sha, "mode": "cherry-pick"}
     rev = _run_git(["rev-list", "--reverse", "--first-parent", f"{prev_sha}..{main_sha}"], cwd=wt_dir)
     if rev.returncode != 0:
         return False, _abort_and_fail(wt_dir, detail=f"rev-list failed for {prev_sha[:12]}..{main_sha[:12]}: {rev.stderr.strip()[:200]}", **fail_kw)

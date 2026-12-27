@@ -263,6 +263,59 @@ class TestMainSyncLogic(unittest.TestCase):
         self.assertEqual(out, {"a.txt": "clean\n"})
         self.assertEqual(captured_env.get("AIMBA_EXPECTED_MAIN_SHA"), "a" * 40)
 
+    def test_default_verify_commit_trusted_release_train_bot_identity_boundaries(self) -> None:
+        sha = "a" * 40
+        trusted = frozenset({"oahcom0831-design", "aimba-release-train"})
+        bot = {"name": "aimba-release-train", "email": "release-train@aimba.local"}
+        trusted_human = {"name": "oahcom0831", "email": "oahcom0831@gmail.com"}
+
+        def _payload(author: Any, committer: Any, commit_author: Any, commit_committer: Any) -> str:
+            return json.dumps({
+                "author": author, "committer": committer,
+                "commit": {"author": commit_author, "committer": commit_committer},
+            })
+
+        def _verify(raw: str, allowed: frozenset[str] = trusted) -> bool:
+            proc = subprocess.CompletedProcess(["gh", "api"], 0, raw, "")
+            return msync._default_verify_commit_trusted(
+                "oahcom/AiMemoryBrainArchitecture", sha, allowed,
+                gh_run_fn=lambda _argv, timeout=None: proc,
+            )
+
+        # GitHub REST returns committer=null for the release-train bot's unmapped email.
+        self.assertTrue(_verify(_payload({"login": "oahcom0831-design"}, None, trusted_human, bot)))
+        # Bot-authored combine commits have author=null and committer=null.
+        self.assertTrue(_verify(_payload(None, None, bot, bot)))
+        # Bot fallback is gated on "aimba-release-train" remaining in trusted logins.
+        self.assertFalse(_verify(_payload({"login": "oahcom0831-design"}, None, trusted_human, bot),
+                                 frozenset({"oahcom0831-design"})))
+        self.assertFalse(_verify(_payload(None, None, bot, bot), frozenset({"oahcom"})))
+        # Forged bot name/email, and mapped untrusted logins, stay fail-closed.
+        self.assertFalse(_verify(_payload(None, None, {"name": "aimba-release-train", "email": "attacker@example.com"}, bot)))
+        self.assertFalse(_verify(_payload(None, None, {"name": "oahcom0831", "email": "release-train@aimba.local"}, bot)))
+        self.assertFalse(_verify(_payload(None, None, {"name": "aimba-release-train", "email": "release-train@aimba.local"}, trusted_human)))
+        self.assertFalse(_verify(_payload({"login": "attacker"}, None, bot, bot)))
+        self.assertFalse(_verify(_payload(None, {"login": "attacker"}, bot, bot)))
+        # Strict GitHub-login path is unchanged.
+        self.assertTrue(_verify(_payload({"login": "oahcom0831-design"}, {"login": "web-flow"}, None, None)))
+        self.assertFalse(_verify(_payload({"login": "oahcom0831-design"}, {"login": "attacker"}, None, None)))
+        self.assertFalse(_verify(json.dumps({"author": None, "committer": None})))
+
+    def test_default_ai_conflict_resolver_invalid_json_error_includes_stdout_prefix_and_stderr(self) -> None:
+        ctx = msync.ConflictContext(
+            repo="oahcom/AiMemoryBrainArchitecture", active_release_branch="release/2026-12-13",
+            main_sha="a" * 40, release_sha="b" * 40, conflict_files={"a.txt": "conflict"}, main_hotfix_diff="diff",
+        )
+        bad = '{"files": {"a.txt": "---\\nsteward: "Architecture Governance"\\n"}}'
+        proc = subprocess.CompletedProcess(["fake"], 0, bad, "warn: stderr-tail\n")
+        with mock.patch("subprocess.run", return_value=proc):
+            with self.assertRaises(ValueError) as cm:
+                msync.default_ai_conflict_resolver(ctx, eval_cmd="fake-eval")
+        msg = str(cm.exception)
+        self.assertIn("AI conflict resolver output rejected", msg)
+        self.assertIn("steward: ", msg)
+        self.assertIn("stderr-tail", msg)
+
 
     def test_ensure_managed_target_repo_cold_clone_and_rev_parse_guard(self) -> None:
         # P0-1: Real cold clone from local bare repo via run_git_clone_with_retry MUST succeed end-to-end!

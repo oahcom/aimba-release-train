@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 import hashlib
+import json
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Sequence
 
@@ -332,6 +333,85 @@ class TestMainSyncAncestorPrefixConvergence(unittest.TestCase):
             self.assertEqual(res_hotfix.action, "conflict_file_too_large")
             self.assertTrue(res_hotfix.had_conflicts)
             self.assertEqual(ai_calls, [])
+
+    def test_e_release_train_bot_committer_null_trusted_deterministic_ours(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, work, _ = _init_repo_with_origin(Path(tmp))
+            rel_branch = "release/2026-12-26"
+            evidence_v1 = "---\nsteward: NOT_ASSIGNED\n---\n# evidence\n"
+            evidence_v2 = '---\nsteward: "Architecture Governance"\n---\n# evidence\n'
+
+            _git(work, "checkout", rel_branch)
+            (work / "evidence.md").write_text(evidence_v1, encoding="utf-8")
+            _git(work, "add", "evidence.md")
+            _git(work, "commit", "-m", "docs: add evidence")
+            (work / "evidence.md").write_text(evidence_v2, encoding="utf-8")
+            _git(work, "add", "evidence.md")
+            _git(work, "commit", "-m", "docs: evolve evidence")
+            rel_tip = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", rel_branch)
+
+            _git(work, "checkout", "main")
+            (work / "evidence.md").write_text(evidence_v1, encoding="utf-8")
+            _git(work, "add", "evidence.md")
+            _git(work, "commit", "-m", "docs: add evidence main")
+            main_sha = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "main")
+
+            canonical_payload = json.dumps({
+                "author": {"login": "oahcom0831-design"},
+                "committer": None,
+                "commit": {
+                    "author": {"name": "oahcom0831", "email": "oahcom0831@gmail.com"},
+                    "committer": {"name": "aimba-release-train", "email": "release-train@aimba.local"},
+                },
+            })
+            forged_payload = json.dumps({
+                "author": None,
+                "committer": None,
+                "commit": {
+                    "author": {"name": "aimba-release-train", "email": "attacker@evil.example"},
+                    "committer": {"name": "aimba-release-train", "email": "release-train@aimba.local"},
+                },
+            })
+            pushed: Dict[str, str] = {}
+
+            def _run(payload: str, ai_calls: List[int]) -> Any:
+                gh_run = lambda argv, timeout=None: subprocess.CompletedProcess(argv, 0, payload, "")
+                return msync.sync_main_to_active_release(
+                    "oahcom/AiMemoryBrainArchitecture", work,
+                    active_release_branch=rel_branch, required_checks=REQUIRED_CHECKS,
+                    trusted_logins=("oahcom0831-design", "aimba-release-train"),
+                    find_open_sync_pr_fn=lambda *_a: None,
+                    push_sync_branch_fn=lambda _wt, *, sync_branch, commit_sha: pushed.update(sha=commit_sha),
+                    create_or_update_pr_fn=lambda *_a, **_kw: 888,
+                    gh_run_fn=gh_run,
+                    ai_conflict_resolver=lambda _c: (ai_calls.append(1), {})[1],
+                )
+
+            # Forged/unmapped non-canonical bot email is still untrusted -> falls through to AI.
+            ai_calls: List[int] = []
+            res_forged = _run(forged_payload, ai_calls)
+            self.assertEqual(res_forged.action, "conflict_resolution_failed")
+            self.assertEqual(ai_calls, [1])
+            self.assertNotIn("sha", pushed)
+
+            # Canonical release-train committer (GitHub committer=null) is trusted -> --ours, 0 AI calls.
+            ai_calls.clear()
+            res = _run(canonical_payload, ai_calls)
+            self.assertEqual(res.action, "pr_created")
+            self.assertEqual(res.pr_number, 888)
+            self.assertFalse(res.had_conflicts)
+            self.assertEqual(ai_calls, [])
+            sha = pushed["sha"]
+            self.assertEqual(_git(work, "rev-list", "--parents", "-n", "1", sha).split(), [sha, rel_tip])
+            self.assertEqual(_git(work, "show", f"{sha}:evidence.md") + "\n", evidence_v2)
+            self.assertEqual(
+                _git(work, "rev-parse", f"{sha}^{{tree}}"),
+                _git(work, "rev-parse", f"{rel_tip}^{{tree}}"),
+            )
+            self.assertIn(f"Synced-Main-SHA: {main_sha}", _git(work, "show", "-s", "--format=%B", sha))
+            self.assertTrue(_git(work, "show", "-s", "--format=%ae", sha).endswith("@users.noreply.github.com"))
 
 
 class TestStage0B6bCombineExistingFileAncestorConvergence(unittest.TestCase):
