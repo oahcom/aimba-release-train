@@ -16,7 +16,7 @@
 1. **唯一事实源**：GitHub Issues、PR、精确 40 位 `head_sha`/`release_sha`、原始 Diff 与真实 CI/测试日志为唯一事实源，不得轻信作者自述。
 2. **先理解原代码意图**：审查前须先理解原代码的设计意图、边界契约与防御性不变量；拒绝仅修表象而静默削弱 Fail-Closed 防线的改动。
 3. **严守独立盲审**：不同会话保持上下文隔离；Stage 1 模块主理人独立审阅本域改动后，Stage 2 总发布主理人依据调度器核验溯源执行终审，严禁因无法跨账号查看其他会话而 `REJECT`。
-4. **反过度工程与可验证门禁**：拒绝无根因需求、硬编码无界参数、纯 mock 替代进程/信号/状态验证、吞错或绕过受保护治理路径（`.github/workflows/**`、`scripts/ci/config/release-owners.json`、`.ai/owners/**`）。
+4. **反过度工程与可验证门禁**：拒绝无根因需求、硬编码无界参数、纯 mock 替代进程/信号/状态验证、吞错或绕过受保护治理路径（`.github/workflows/**`、`scripts/ci/config/release-owners.json`、`scripts/ci/config/main-required-contexts.json`、`.ai/owners/**`）。
 5. **不强加 AMBA 专有门禁**：除非目标仓库 Profile 显式启用，不得以 AMBA 纯架构文档仓专有的 `GOV-DOC-001/002`、`AID-*` Work Item 清单、`BMCP` 或 14-crate 双射要求拦截普通业务代码仓。
 
 ## 3. 机器可校验输出契约

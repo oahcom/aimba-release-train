@@ -124,3 +124,45 @@ def test_clean_app_edit_passes_and_empty_patterns_fail_closed(tmp_path: Path) ->
     assert gpg.match_protected_governance_paths(entries, PATTERNS) == ()
     with pytest.raises(ValueError, match="non-empty"):
         gpg.match_protected_governance_paths(entries, ())
+
+
+def test_dir_symlink_gitlink_rename_delete_case_and_dot_seg(tmp_path: Path) -> None:
+    repo, base_sha = _init_repo(tmp_path)
+    # F1: directory symlinks pointing to protected dirs (with and without trailing /)
+    h1 = _commit_symlink(repo, "docs/wf_dir_slash", "../.github/workflows/")
+    h2 = _commit_symlink(repo, "docs/wf_dir_noslash", "../.github/workflows")
+    h3 = _commit_symlink(repo, "docs/owners_dir", "../.ai/owners")
+    for a, b, link in ((base_sha, h1, "docs/wf_dir_slash"), (h1, h2, "docs/wf_dir_noslash"), (h2, h3, "docs/owners_dir")):
+        hits = gpg.match_protected_governance_paths(gpg.collect_pr_governance_diff_entries(repo, a, b), PATTERNS)
+        assert any(h.path == link and h.change_type == "SYMLINK" for h in hits), (link, hits)
+
+    # F1: gitlink (160000) occupying protected directory prefix
+    gl_hits = gpg.match_protected_governance_paths(
+        [gpg.GovernanceDiffEntry(path=".github/workflows", change_type="A", new_mode="160000")],
+        PATTERNS,
+    )
+    assert any(h.path == ".github/workflows" and h.matched_pattern == ".github/workflows/**" for h in gl_hits)
+
+    # F2: harmless symlink rename returns () instead of false <symlink-escape>
+    h4 = _commit_symlink(repo, "src/ok_link", "app.py")
+    ok_blob = _git(repo, "rev-parse", f"{h4}:src/ok_link")
+    _git(repo, "rm", "--cached", "src/ok_link")
+    _git(repo, "update-index", "--add", "--cacheinfo", f"120000,{ok_blob},src/ok_link_renamed")
+    _git(repo, "commit", "-m", "rename harmless symlink")
+    h5 = _git(repo, "rev-parse", "HEAD")
+    assert gpg.match_protected_governance_paths(gpg.collect_pr_governance_diff_entries(repo, h4, h5), PATTERNS) == ()
+
+    # F2: deleting symlink pointing at protected file hits
+    h6 = _commit_symlink(repo, "docs/prot_link.yml", "../.github/workflows/ci.yml")
+    _git(repo, "rm", "--cached", "docs/prot_link.yml")
+    _git(repo, "commit", "-m", "delete protected symlink")
+    h7 = _git(repo, "rev-parse", "HEAD")
+    del_hits = gpg.match_protected_governance_paths(gpg.collect_pr_governance_diff_entries(repo, h6, h7), PATTERNS)
+    assert any(h.path == "docs/prot_link.yml" and h.change_type == "SYMLINK" for h in del_hits)
+
+    # F7: non-.github case bypass and /./ segment folding
+    case_dot_hits = gpg.match_protected_governance_paths(
+        [("A", ".AI/owners/chief.md"), ("M", ".github/./workflows/ci.yml")],
+        PATTERNS,
+    )
+    assert len(case_dot_hits) == 2

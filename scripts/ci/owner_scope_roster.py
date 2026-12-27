@@ -62,7 +62,10 @@ def _validate_repo_relative_path(raw_path: str, *, repo_root: Path | None = None
 
 _V3_OWNER_ID_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,15}$")
 _V3_RESERVED_OWNER_IDS = frozenset(
-    {"APPROVE", "REJECT", "UNKNOWN", "BLOCKED", "PENDING", "VERIFIED", "ALL", "NONE", "NULL", "TRUE", "FALSE"}
+    {
+        "APPROVE", "APPROVED", "REJECT", "REJECTED", "UNKNOWN",
+        "BLOCKED", "PENDING", "VERIFIED", "ALL", "NONE", "NULL", "TRUE", "FALSE",
+    }
 )
 
 
@@ -73,7 +76,7 @@ def _validate_v3_release_owners_config(data: Mapping[str, Any], owners: Mapping[
     for oid in owners:
         if not isinstance(oid, str) or not _V3_OWNER_ID_RE.fullmatch(oid) or oid in _V3_RESERVED_OWNER_IDS:
             raise ValueError(f"Invalid v3 owner ID {oid!r} ({source}): must match ^[A-Z][A-Z0-9_]{{0,15}}$ and not be reserved")
-    if chief.strip() not in owners:
+    if chief not in owners:
         raise ValueError(f"Invalid v3 release owners config ({source}): chief_owner {chief!r} not in owners")
 
 
@@ -192,7 +195,7 @@ def sanitize_path_for_prompt(path: str) -> str:
 def map_changed_paths_to_owners(
     changed_paths: Sequence[str], config: Mapping[str, Any],
 ) -> tuple[dict[str, list[str]], str]:
-    owners_map, chief = config["owners"], str(config["chief_owner"]).upper()
+    owners_map, chief = config["owners"], str(config["chief_owner"]).strip().upper()
     matched: dict[str, set[str]] = {}
     for raw_path in changed_paths:
         norm = normalize_changed_path(raw_path)
