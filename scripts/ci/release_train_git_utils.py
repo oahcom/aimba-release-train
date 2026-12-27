@@ -501,11 +501,35 @@ def _replay_commit_into(
         ejected.append(err)
     return status
 
+def _resolve_baseline_sha(
+    ref: str, run_git: Callable[[Sequence[str]], Any],
+) -> Optional[str]:
+    proc = run_git(["rev-parse", "--verify", f"{ref}^{{commit}}"])
+    val = str(getattr(proc, "stdout", "") or "").strip().lower()
+    if getattr(proc, "returncode", 1) != 0 or not is_hex40(val):
+        return None
+    return val
+
+
 def _init_convergence_baseline(
-    convergence_ref: Optional[str], run_git: Callable[[Sequence[str]], Any],
+    convergence_ref: Optional[str],
+    run_git: Callable[[Sequence[str]], Any],
+    *,
+    baseline_cache: Optional[Dict[Tuple[str, str], Tuple[bool, frozenset[str]]]] = None,
+    baseline_cache_max_entries: Optional[int] = None,
 ) -> Tuple[bool, bool, set[str], str]:
     if not convergence_ref:
         return False, False, set(), ""
+    cache_key: Optional[Tuple[str, str]] = None
+    if baseline_cache is not None:
+        conv_sha = _resolve_baseline_sha(convergence_ref, run_git)
+        head_sha = _resolve_baseline_sha("HEAD", run_git)
+        if conv_sha and head_sha:
+            cache_key = (conv_sha, head_sha)
+            cached = baseline_cache.get(cache_key)
+            if cached is not None:
+                had_conflict, conflict_files = cached
+                return True, bool(had_conflict), set(conflict_files), head_sha
     base_conflict, base_files = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
     if base_conflict is None:
         raise RuntimeError("Fail-Closed: convergence baseline merge-tree probe failed")
@@ -517,10 +541,23 @@ def _init_convergence_baseline(
             "checking incremental merge-tree conflicts beyond baseline",
             file=sys.stderr,
         )
-    head_proc = run_git(["rev-parse", "HEAD"])
-    base_head = str(getattr(head_proc, "stdout", "") or "").strip()
-    if getattr(head_proc, "returncode", 1) != 0 or not base_head:
-        raise RuntimeError("Fail-Closed: convergence baseline git rev-parse HEAD failed")
+    if cache_key is not None:
+        base_head = cache_key[1]
+        if baseline_cache_max_entries is None:
+            try:
+                from scripts.ci._release_train_cycle_memo import resolve_cycle_memo_max_entries
+            except ImportError:  # pragma: no cover
+                from _release_train_cycle_memo import resolve_cycle_memo_max_entries  # type: ignore[no-redef]
+            eff_max = resolve_cycle_memo_max_entries()
+        else:
+            eff_max = max(1, int(baseline_cache_max_entries))
+        if baseline_cache is not None and (cache_key in baseline_cache or len(baseline_cache) < eff_max):
+            baseline_cache[cache_key] = (base_had_conflict, frozenset(base_conflict_set))
+    else:
+        head_proc = run_git(["rev-parse", "HEAD"])
+        base_head = str(getattr(head_proc, "stdout", "") or "").strip()
+        if getattr(head_proc, "returncode", 1) != 0 or not base_head:
+            raise RuntimeError("Fail-Closed: convergence baseline git rev-parse HEAD failed")
     return True, base_had_conflict, base_conflict_set, base_head
 
 def _is_combine_replayed_item(item: Mapping[str, Any]) -> bool:
@@ -735,6 +772,7 @@ def replay_verified_commits(
     external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
     cap_deferred_out: Optional[List[str]] = None,
     commit_order: Optional[Mapping[str, int]] = None,
+    baseline_cache: Optional[Dict[Tuple[str, str], Tuple[bool, frozenset[str]]]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Cherry-pick audited commits in order; isolate conflicts and keep later commits eligible."""
     replayed: List[Dict[str, Any]] = []
@@ -745,7 +783,7 @@ def replay_verified_commits(
         else None
     )
     check_convergence, base_had_conflict, base_conflict_set, base_head = _init_convergence_baseline(
-        convergence_ref, run_git
+        convergence_ref, run_git, baseline_cache=baseline_cache,
     )
     if not base_head:
         base_head = _read_head_hex40(run_git)

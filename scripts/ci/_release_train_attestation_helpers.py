@@ -66,17 +66,41 @@ def parse_retroactive_attestation_commits(carrier: Any) -> frozenset[str]:
     return frozenset(attested)
 
 
-def _is_strict_git_ancestor(repo_dir: str, ancestor_sha: str, descendant_sha: str) -> bool:
+def _is_strict_git_ancestor(
+    repo_dir: str,
+    ancestor_sha: str,
+    descendant_sha: str,
+    *,
+    cycle_memo: Any = None,
+) -> bool:
     if ancestor_sha == descendant_sha:
         return False
+    if cycle_memo is not None:
+        hit, val = cycle_memo.get_is_strict_ancestor(repo_dir, ancestor_sha, descendant_sha)
+        if hit:
+            return val
     try:
         proc = subprocess.run(["git", "merge-base", "--is-ancestor", ancestor_sha, descendant_sha], cwd=repo_dir, capture_output=True, text=True, check=False, timeout=60)
     except (subprocess.TimeoutExpired, OSError):
         return False
-    return proc.returncode == 0
+    if proc.returncode in (0, 1):
+        res = proc.returncode == 0
+        if cycle_memo is not None:
+            cycle_memo.put_is_strict_ancestor(repo_dir, ancestor_sha, descendant_sha, res)
+        return res
+    return False
 
 
-def _read_git_commit_message(repo_dir: str, commit_sha: str) -> Optional[str]:
+def _read_git_commit_message(
+    repo_dir: str,
+    commit_sha: str,
+    *,
+    cycle_memo: Any = None,
+) -> Optional[str]:
+    if cycle_memo is not None:
+        hit, cached = cycle_memo.get_commit_message(repo_dir, commit_sha)
+        if hit:
+            return cached
     try:
         proc = subprocess.run(["git", "show", "-s", "--format=%B", commit_sha], cwd=repo_dir, capture_output=True, text=True, check=False, timeout=60)
     except (subprocess.TimeoutExpired, OSError) as exc:
@@ -85,6 +109,8 @@ def _read_git_commit_message(repo_dir: str, commit_sha: str) -> Optional[str]:
     if proc.returncode != 0:
         print(f"WARNING: git show exited with rc={proc.returncode} for {commit_sha[:12]}: {(proc.stderr or proc.stdout or '').strip()[:200]}", file=sys.stderr)
         return None
+    if cycle_memo is not None:
+        cycle_memo.put_commit_message(repo_dir, commit_sha, proc.stdout)
     return proc.stdout
 
 
@@ -92,7 +118,12 @@ def _is_retroactively_promoted(item: Mapping[str, Any]) -> bool:
     return item.get("attested_by_pr") is not None or "retroactive_pr_attestation" in {p.strip().lower() for p in str(item.get("verified_via") or "").split("+") if p.strip()}
 
 
-def _collect_verified_attestors(verified: Sequence[Mapping[str, Any]], *, repo_dir: Optional[str] = None) -> List[Tuple[int, str, frozenset[str]]]:
+def _collect_verified_attestors(
+    verified: Sequence[Mapping[str, Any]],
+    *,
+    repo_dir: Optional[str] = None,
+    cycle_memo: Any = None,
+) -> List[Tuple[int, str, frozenset[str]]]:
     attestors: List[Tuple[int, str, frozenset[str]]] = []
     for item in verified:
         if _is_retroactively_promoted(item):
@@ -111,7 +142,7 @@ def _collect_verified_attestors(verified: Sequence[Mapping[str, Any]], *, repo_d
         if isinstance(raw_message, str) and raw_message.strip():
             commit_message: Optional[str] = raw_message
         elif repo_dir:
-            commit_message = _read_git_commit_message(repo_dir, v_sha)
+            commit_message = _read_git_commit_message(repo_dir, v_sha, cycle_memo=cycle_memo)
         else:
             commit_message = None
         attested = parse_retroactive_attestation_commits(commit_message)
@@ -126,16 +157,29 @@ def _has_hard_non_convergeable_label(rec: Mapping[str, Any]) -> bool:
     return labels is None or any(n in _HARD_NON_CONVERGEABLE_LABELS for n in labels) or (_owner_reject_isolation_comment_state(meta) is not False)
 
 
-def _match_verified_attestor(target_sha: str, attestors: Sequence[Tuple[int, str, frozenset[str]]], repo_dir: str) -> Optional[int]:
+def _match_verified_attestor(
+    target_sha: str,
+    attestors: Sequence[Tuple[int, str, frozenset[str]]],
+    repo_dir: str,
+    *,
+    cycle_memo: Any = None,
+) -> Optional[int]:
     if not is_hex40(target_sha):
         return None
     for pr_num, attest_sha, attested_set in attestors:
-        if target_sha in attested_set and _is_strict_git_ancestor(repo_dir, target_sha, attest_sha):
+        if target_sha in attested_set and _is_strict_git_ancestor(repo_dir, target_sha, attest_sha, cycle_memo=cycle_memo):
             return pr_num
     return None
 
 
-def _promote_attested_blocked_records(blocked_attestors: Sequence[Dict[str, Any]], attestors: Sequence[Tuple[int, str, frozenset[str]]], *, repo_dir: str, append_verified_via_fn: Callable[[Dict[str, Any], str], None]) -> List[Dict[str, Any]]:
+def _promote_attested_blocked_records(
+    blocked_attestors: Sequence[Dict[str, Any]],
+    attestors: Sequence[Tuple[int, str, frozenset[str]]],
+    *,
+    repo_dir: str,
+    append_verified_via_fn: Callable[[Dict[str, Any], str], None],
+    cycle_memo: Any = None,
+) -> List[Dict[str, Any]]:
     """Promote blocked/ejected commits explicitly converged by a later verified PR attestation."""
     if not (blocked_attestors and attestors):
         return []
@@ -147,7 +191,7 @@ def _promote_attested_blocked_records(blocked_attestors: Sequence[Dict[str, Any]
             continue
         commit = rec.get("commit")
         b_sha = str(commit.get("sha") or "").strip().lower() if isinstance(commit, Mapping) else ""
-        matched_pr = _match_verified_attestor(b_sha, attestors, repo_dir)
+        matched_pr = _match_verified_attestor(b_sha, attestors, repo_dir, cycle_memo=cycle_memo)
         if matched_pr is None:
             continue
         upgraded = dict(rec)
@@ -160,18 +204,28 @@ def _promote_attested_blocked_records(blocked_attestors: Sequence[Dict[str, Any]
     return promoted
 
 
-def apply_retroactive_pr_attestations(verified: Sequence[Dict[str, Any]], unverified: Sequence[Dict[str, Any]], *, repo_dir: Optional[str], commit_order: Mapping[str, int], append_verified_via_fn: Callable[[Dict[str, Any], str], None], blocked_attestors: Sequence[Dict[str, Any]] = (), extra_attestor_verified: Sequence[Mapping[str, Any]] = ()) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+def apply_retroactive_pr_attestations(
+    verified: Sequence[Dict[str, Any]],
+    unverified: Sequence[Dict[str, Any]],
+    *,
+    repo_dir: Optional[str],
+    commit_order: Mapping[str, int],
+    append_verified_via_fn: Callable[[Dict[str, Any], str], None],
+    blocked_attestors: Sequence[Dict[str, Any]] = (),
+    extra_attestor_verified: Sequence[Mapping[str, Any]] = (),
+    cycle_memo: Any = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Promote unverified historical commits covered by a later verified merged PR attestation."""
     has_attestors = bool(verified or extra_attestor_verified)
     if not (repo_dir and ((unverified and (has_attestors or blocked_attestors)) or (blocked_attestors and has_attestors))):
         return list(verified), list(unverified)
-    ejected_attestors = _collect_verified_attestors(blocked_attestors, repo_dir=repo_dir) if blocked_attestors else []
-    attestors = _collect_verified_attestors((*verified, *extra_attestor_verified), repo_dir=repo_dir) if has_attestors else []
+    ejected_attestors = _collect_verified_attestors(blocked_attestors, repo_dir=repo_dir, cycle_memo=cycle_memo) if blocked_attestors else []
+    attestors = _collect_verified_attestors((*verified, *extra_attestor_verified), repo_dir=repo_dir, cycle_memo=cycle_memo) if has_attestors else []
     if not attestors and not ejected_attestors:
         return list(verified), list(unverified)
     verified_shas = {sha for rec in verified if isinstance(rec.get("commit"), Mapping) and (sha := str(rec["commit"].get("sha") or "").strip().lower())}
     pending_blocked = [rec for rec in blocked_attestors if not (isinstance(rec.get("commit"), Mapping) and str(rec["commit"].get("sha") or "").strip().lower() in verified_shas)]
-    promoted: List[Dict[str, Any]] = _promote_attested_blocked_records(pending_blocked, attestors, repo_dir=repo_dir, append_verified_via_fn=append_verified_via_fn)
+    promoted: List[Dict[str, Any]] = _promote_attested_blocked_records(pending_blocked, attestors, repo_dir=repo_dir, append_verified_via_fn=append_verified_via_fn, cycle_memo=cycle_memo)
     remaining: List[Dict[str, Any]] = []
     for rec in unverified:
         if rec.get("metadata_validation_error") or rec.get("structural_skip"):
@@ -185,11 +239,12 @@ def apply_retroactive_pr_attestations(verified: Sequence[Dict[str, Any]], unveri
         commit = rec.get("commit")
         u_sha = str(commit.get("sha") or "").strip().lower() if isinstance(commit, Mapping) else ""
         if rec.get("pr_number") is None and ejected_attestors and is_hex40(u_sha):
-            ejected_by = _match_verified_attestor(u_sha, ejected_attestors, repo_dir)
+            ejected_by = _match_verified_attestor(u_sha, ejected_attestors, repo_dir, cycle_memo=cycle_memo)
             if ejected_by is not None:
-                print(f"INFO: skipping bare commit {u_sha[:12]} retroactively attested by blocked/ejected PR #{ejected_by}", file=sys.stderr)
+                if cycle_memo is None or cycle_memo.should_log_once(("skip_bare_ejected", u_sha, str(ejected_by))):
+                    print(f"INFO: skipping bare commit {u_sha[:12]} retroactively attested by blocked/ejected PR #{ejected_by}", file=sys.stderr)
                 continue
-        matched_pr = _match_verified_attestor(u_sha, attestors, repo_dir)
+        matched_pr = _match_verified_attestor(u_sha, attestors, repo_dir, cycle_memo=cycle_memo)
         if matched_pr is None:
             remaining.append(rec)
             continue
@@ -228,48 +283,106 @@ def _extract_main_verified_commit_refs(message: Optional[str]) -> frozenset[str]
     ) if isinstance(message, str) and message else frozenset()
 
 
-def _compute_git_patch_id(repo_dir: str, commit_sha: str) -> Optional[str]:
+def _compute_git_patch_id(
+    repo_dir: str,
+    commit_sha: str,
+    *,
+    cycle_memo: Any = None,
+) -> Optional[str]:
     if not is_hex40(commit_sha):
         return None
+    if cycle_memo is not None:
+        hit, cached = cycle_memo.get_patch_id(repo_dir, commit_sha)
+        if hit:
+            return cached
     try:
         sp = subprocess.run(["git", "show", "--no-color", commit_sha], cwd=repo_dir, capture_output=True, text=True, check=False, timeout=60)
-        if sp.returncode != 0 or not sp.stdout:
+        if sp.returncode != 0:
+            return None
+        if not sp.stdout:
+            if cycle_memo is not None:
+                cycle_memo.put_patch_id(repo_dir, commit_sha, None)
             return None
         pp = subprocess.run(["git", "patch-id", "--stable"], input=sp.stdout, cwd=repo_dir, capture_output=True, text=True, check=False, timeout=60)
     except (subprocess.TimeoutExpired, OSError):
         return None
-    first = pp.stdout.strip().splitlines()[0].split() if pp.returncode == 0 and pp.stdout.strip() else []
-    return first[0].lower() if first and is_hex40(first[0].lower()) else None
+    if pp.returncode != 0:
+        return None
+    first = pp.stdout.strip().splitlines()[0].split() if pp.stdout.strip() else []
+    pid = first[0].lower() if first and is_hex40(first[0].lower()) else None
+    if cycle_memo is not None:
+        cycle_memo.put_patch_id(repo_dir, commit_sha, pid)
+    return pid
 
 
-def _find_main_commits_mentioning_sha(repo_dir: str, main_sha: str, target_sha: str) -> List[str]:
+def _find_main_commits_mentioning_sha(
+    repo_dir: str,
+    main_sha: str,
+    target_sha: str,
+    *,
+    cycle_memo: Any = None,
+) -> List[str]:
     if not (is_hex40(main_sha) and is_hex40(target_sha)):
         return []
+    if cycle_memo is not None:
+        hit, cached = cycle_memo.get_main_mentions(repo_dir, main_sha, target_sha)
+        if hit:
+            return cached
     try:
         proc = subprocess.run(["git", "log", "--format=%H", f"--grep={target_sha}", main_sha], cwd=repo_dir, capture_output=True, text=True, check=False, timeout=60)
     except (subprocess.TimeoutExpired, OSError):
         return []
-    return [ln.strip().lower() for ln in proc.stdout.splitlines() if is_hex40(ln.strip().lower())] if proc.returncode == 0 else []
+    if proc.returncode != 0:
+        return []
+    matches = [ln.strip().lower() for ln in proc.stdout.splitlines() if is_hex40(ln.strip().lower())]
+    if cycle_memo is not None:
+        cycle_memo.put_main_mentions(repo_dir, main_sha, target_sha, matches)
+    return matches
 
 
-def _matching_replayed_sources(u_sha: str, m_sha: str, repo_dir: str, replayed_pool: Sequence[str], patch_cache: Dict[str, Optional[str]], *, ref_extractor: Callable[[Optional[str]], frozenset[str]] = _extract_main_verified_commit_refs) -> List[str]:
-    if _is_strict_git_ancestor(repo_dir, u_sha, m_sha):
+def _matching_replayed_sources(
+    u_sha: str,
+    m_sha: str,
+    repo_dir: str,
+    replayed_pool: Sequence[str],
+    patch_cache: Dict[str, Optional[str]],
+    *,
+    ref_extractor: Callable[[Optional[str]], frozenset[str]] = _extract_main_verified_commit_refs,
+    cycle_memo: Any = None,
+) -> List[str]:
+    if _is_strict_git_ancestor(repo_dir, u_sha, m_sha, cycle_memo=cycle_memo):
         return [m_sha]
     if not replayed_pool:
         return []
-    m_pid = patch_cache.setdefault(m_sha, _compute_git_patch_id(repo_dir, m_sha))
+    if m_sha not in patch_cache:
+        m_pid = _compute_git_patch_id(repo_dir, m_sha, cycle_memo=cycle_memo)
+        patch_cache[m_sha] = m_pid
+    else:
+        m_pid = patch_cache[m_sha]
     if not m_pid:
         return []
-    return [
-        s_sha for s_sha in replayed_pool
-        if _is_strict_git_ancestor(repo_dir, u_sha, s_sha)
-        and u_sha in ref_extractor(_read_git_commit_message(repo_dir, s_sha))
-        and patch_cache.setdefault(s_sha, _compute_git_patch_id(repo_dir, s_sha)) == m_pid
-    ]
+    out: List[str] = []
+    for s_sha in replayed_pool:
+        if not (
+            _is_strict_git_ancestor(repo_dir, u_sha, s_sha, cycle_memo=cycle_memo)
+            and u_sha in ref_extractor(_read_git_commit_message(repo_dir, s_sha, cycle_memo=cycle_memo))
+        ):
+            continue
+        if s_sha not in patch_cache:
+            patch_cache[s_sha] = _compute_git_patch_id(repo_dir, s_sha, cycle_memo=cycle_memo)
+        if patch_cache[s_sha] == m_pid:
+            out.append(s_sha)
+    return out
 
 
-def _verify_promoted_source_pr(s_sha: str, repo_dir: str, audit_commit_fn: Callable[[Dict[str, Any]], List[Dict[str, Any]]]) -> Optional[int]:
-    msg = _read_git_commit_message(repo_dir, s_sha) or ""
+def _verify_promoted_source_pr(
+    s_sha: str,
+    repo_dir: str,
+    audit_commit_fn: Callable[[Dict[str, Any]], List[Dict[str, Any]]],
+    *,
+    cycle_memo: Any = None,
+) -> Optional[int]:
+    msg = _read_git_commit_message(repo_dir, s_sha, cycle_memo=cycle_memo) or ""
     for item in audit_commit_fn({"sha": s_sha, "subject": msg.splitlines()[0] if msg else "", "message": msg}):
         meta, commit, pr_num = item.get("pr_meta"), item.get("commit"), item.get("pr_number")
         v_sha = str(commit.get("sha") or "").strip().lower() if isinstance(commit, Mapping) else ""
@@ -279,7 +392,15 @@ def _verify_promoted_source_pr(s_sha: str, repo_dir: str, audit_commit_fn: Calla
     return None
 
 
-def skip_bare_commits_superseded_on_main(unverified: Sequence[Dict[str, Any]], *, repo_dir: Optional[str], main_sha: Optional[str], already_replayed_shas: Sequence[str] | set[str] = (), audit_commit_fn: Optional[Callable[[Dict[str, Any]], List[Dict[str, Any]]]] = None) -> List[Dict[str, Any]]:
+def skip_bare_commits_superseded_on_main(
+    unverified: Sequence[Dict[str, Any]],
+    *,
+    repo_dir: Optional[str],
+    main_sha: Optional[str],
+    already_replayed_shas: Sequence[str] | set[str] = (),
+    audit_commit_fn: Optional[Callable[[Dict[str, Any]], List[Dict[str, Any]]]] = None,
+    cycle_memo: Any = None,
+) -> List[Dict[str, Any]]:
     """Fail-closed skip for bare commits superseded/attested by a verified PR on main."""
     norm_main = str(main_sha or "").strip().lower()
     if not (unverified and repo_dir and is_hex40(norm_main) and audit_commit_fn is not None):
@@ -294,21 +415,37 @@ def skip_bare_commits_superseded_on_main(unverified: Sequence[Dict[str, Any]], *
             remaining.append(rec)
             continue
         matched = next(
-            ((pr, s_sha, m_sha) for m_sha in _find_main_commits_mentioning_sha(repo_dir, norm_main, u_sha) if u_sha in _extract_main_verified_commit_refs(_read_git_commit_message(repo_dir, m_sha)) for s_sha in _matching_replayed_sources(u_sha, m_sha, repo_dir, replayed_pool, patch_cache) if (pr := _verify_promoted_source_pr(s_sha, repo_dir, audit_commit_fn)) is not None),
+            (
+                (pr, s_sha, m_sha)
+                for m_sha in _find_main_commits_mentioning_sha(repo_dir, norm_main, u_sha, cycle_memo=cycle_memo)
+                if u_sha in _extract_main_verified_commit_refs(_read_git_commit_message(repo_dir, m_sha, cycle_memo=cycle_memo))
+                for s_sha in _matching_replayed_sources(u_sha, m_sha, repo_dir, replayed_pool, patch_cache, cycle_memo=cycle_memo)
+                if (pr := _verify_promoted_source_pr(s_sha, repo_dir, audit_commit_fn, cycle_memo=cycle_memo)) is not None
+            ),
             None,
         )
         if matched is None:
             remaining.append(rec)
             continue
-        print(f"INFO: skipping bare commit {u_sha[:12]} already superseded/attested on main by verified PR #{matched[0]} ({matched[1][:12]} -> {matched[2][:12]})", file=sys.stderr)
+        if cycle_memo is None or cycle_memo.should_log_once(("skip_bare_main", u_sha, str(matched[0]), matched[1], matched[2])):
+            print(f"INFO: skipping bare commit {u_sha[:12]} already superseded/attested on main by verified PR #{matched[0]} ({matched[1][:12]} -> {matched[2][:12]})", file=sys.stderr)
     return remaining
 
 
-def _find_promoted_main_attestor(u_sha: str, repo_dir: str, norm_main: str, replayed_pool: Sequence[str], patch_cache: Dict[str, Optional[str]], audit_commit_fn: Callable[[Dict[str, Any]], List[Dict[str, Any]]]) -> Optional[Tuple[int, str]]:
-    for m_sha in _find_main_commits_mentioning_sha(repo_dir, norm_main, u_sha):
-        if u_sha in parse_retroactive_attestation_commits(_read_git_commit_message(repo_dir, m_sha)):
-            for s_sha in _matching_replayed_sources(u_sha, m_sha, repo_dir, replayed_pool, patch_cache, ref_extractor=parse_retroactive_attestation_commits):
-                if (pr := _verify_promoted_source_pr(s_sha, repo_dir, audit_commit_fn)) is not None:
+def _find_promoted_main_attestor(
+    u_sha: str,
+    repo_dir: str,
+    norm_main: str,
+    replayed_pool: Sequence[str],
+    patch_cache: Dict[str, Optional[str]],
+    audit_commit_fn: Callable[[Dict[str, Any]], List[Dict[str, Any]]],
+    *,
+    cycle_memo: Any = None,
+) -> Optional[Tuple[int, str]]:
+    for m_sha in _find_main_commits_mentioning_sha(repo_dir, norm_main, u_sha, cycle_memo=cycle_memo):
+        if u_sha in parse_retroactive_attestation_commits(_read_git_commit_message(repo_dir, m_sha, cycle_memo=cycle_memo)):
+            for s_sha in _matching_replayed_sources(u_sha, m_sha, repo_dir, replayed_pool, patch_cache, ref_extractor=parse_retroactive_attestation_commits, cycle_memo=cycle_memo):
+                if (pr := _verify_promoted_source_pr(s_sha, repo_dir, audit_commit_fn, cycle_memo=cycle_memo)) is not None:
                     return pr, m_sha
     return None
 
@@ -321,7 +458,19 @@ def _eligible_promoted_pr_sha(rec: Mapping[str, Any], verified_shas: set[str]) -
     return sha
 
 
-def promote_pr_records_attested_on_main(verified: Sequence[Dict[str, Any]], unverified: Sequence[Dict[str, Any]], *, repo_dir: Optional[str], main_sha: Optional[str], already_replayed_shas: Sequence[str] | set[str], audit_commit_fn: Optional[Callable[[Dict[str, Any]], List[Dict[str, Any]]]], append_verified_via_fn: Callable[[Dict[str, Any], str], None], blocked_attestors: Optional[Sequence[Dict[str, Any]]] = None, commit_order: Optional[Mapping[str, int]] = None) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+def promote_pr_records_attested_on_main(
+    verified: Sequence[Dict[str, Any]],
+    unverified: Sequence[Dict[str, Any]],
+    *,
+    repo_dir: Optional[str],
+    main_sha: Optional[str],
+    already_replayed_shas: Sequence[str] | set[str],
+    audit_commit_fn: Optional[Callable[[Dict[str, Any]], List[Dict[str, Any]]]],
+    append_verified_via_fn: Callable[[Dict[str, Any], str], None],
+    blocked_attestors: Optional[Sequence[Dict[str, Any]]] = None,
+    commit_order: Optional[Mapping[str, int]] = None,
+    cycle_memo: Any = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Promote PR records retroactively attested by a verified PR already promoted to main."""
     norm_main = str(main_sha or "").strip().lower()
     if not (repo_dir and is_hex40(norm_main) and audit_commit_fn is not None and (unverified or blocked_attestors)):
@@ -331,7 +480,7 @@ def promote_pr_records_attested_on_main(verified: Sequence[Dict[str, Any]], unve
     patch_cache: Dict[str, Optional[str]] = {}; promoted: List[Dict[str, Any]] = []; remaining: List[Dict[str, Any]] = []
     for from_blocked, rec in [*((False, r) for r in unverified), *((True, r) for r in (blocked_attestors or ()))]:
         u_sha = _eligible_promoted_pr_sha(rec, verified_shas)
-        hit = _find_promoted_main_attestor(u_sha, repo_dir, norm_main, replayed_pool, patch_cache, audit_commit_fn) if u_sha else None
+        hit = _find_promoted_main_attestor(u_sha, repo_dir, norm_main, replayed_pool, patch_cache, audit_commit_fn, cycle_memo=cycle_memo) if u_sha else None
         if hit is None:
             if not from_blocked:
                 remaining.append(rec)
