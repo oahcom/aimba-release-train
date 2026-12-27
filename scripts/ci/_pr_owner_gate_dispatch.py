@@ -20,6 +20,16 @@ except ImportError:  # pragma: no cover
 
 from scripts.ci import pr_preflight_cli
 from scripts.ci._release_train_integration_helpers import parse_retroactive_attestation_commits
+from scripts.ci._release_train_turbo_helpers import wait_for_baseline_digest
+from scripts.ci._release_train_turbo_runtime import (
+    DEFAULT_TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS,
+    DEFAULT_TURBO_DIGEST_POLL_INTERVAL_SECONDS,
+    DEFAULT_TURBO_DIGEST_WAIT_TIMEOUT_SECONDS,
+    TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS_ENV,
+    TURBO_DIGEST_POLL_INTERVAL_SECONDS_ENV,
+    TURBO_DIGEST_WAIT_TIMEOUT_SECONDS_ENV,
+    parse_clamped_env,
+)
 from scripts.ci.gh_transient_retry import RateLimitExceededError
 from scripts.ci._release_train_diff_fingerprint import (
     MAX_OWNER_GATE_RUNS, RECEIPT_RE as _RECEIPT_RE,
@@ -30,7 +40,8 @@ from scripts.ci.owner_gate_state import (
     DEFAULT_ABORT_SHUTDOWN_GRACE_SECONDS,
     DEFAULT_OWNER_MAX_WORKERS,
     DEFAULT_OWNER_RETRY_ATTEMPTS,
-    MAX_TRANSIENT_ROLLBACKS_PER_ATTEMPT,
+    BaselineDigestDriftError,
+    resolve_max_transient_rollbacks_per_attempt,
     P0_HOTFIX_LABEL,
     RETRY_LABEL,
     OwnerReviewOutcome,
@@ -90,6 +101,34 @@ from scripts.ci._pr_owner_gate_release_approval import (
 def _facade_attr(name: str, default: Any) -> Any:
     mod = sys.modules.get("scripts.ci.pr_owner_gate") or sys.modules.get("pr_owner_gate")
     return getattr(mod, name, default) if mod is not None else default
+
+
+def _resolve_baseline_digest_wait_settings() -> tuple[int, float, int]:
+    """Resolve Owner Gate digest wait parameters with warning + bounded fallback/clamping."""
+    timeout_seconds = int(parse_clamped_env(
+        TURBO_DIGEST_WAIT_TIMEOUT_SECONDS_ENV,
+        DEFAULT_TURBO_DIGEST_WAIT_TIMEOUT_SECONDS,
+        min_value=1,
+        max_value=3600,
+        as_int=True,
+        log_prefix="[owner-gate]",
+    ))
+    poll_interval_seconds = float(parse_clamped_env(
+        TURBO_DIGEST_POLL_INTERVAL_SECONDS_ENV,
+        DEFAULT_TURBO_DIGEST_POLL_INTERVAL_SECONDS,
+        min_value=0.05,
+        max_value=300.0,
+        log_prefix="[owner-gate]",
+    ))
+    max_age_seconds = int(parse_clamped_env(
+        TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS_ENV,
+        DEFAULT_TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS,
+        min_value=60,
+        max_value=86400,
+        as_int=True,
+        log_prefix="[owner-gate]",
+    ))
+    return timeout_seconds, poll_interval_seconds, max_age_seconds
 
 
 READY_FOR_RELEASE_LABEL = _READY_FOR_RELEASE_LABEL
@@ -527,6 +566,31 @@ def _default_run_owner_review(
             main_sha = (main_res.stdout or "").strip().lower()
             if main_res.returncode != 0 or not _HEX40_RE.fullmatch(main_sha):
                 raise RuntimeError(f"PR #{pr_number} unable to resolve origin/main SHA in {repo_root}")
+        if stop_requested_fn is not None and stop_requested_fn():
+            raise InterruptedError("stop requested before baseline digest preflight")
+        digest_path = Path((os.environ.get("AIMBA_BASELINE_DIGEST_PATH") or "/var/lib/aimba/baseline_digest.md").strip())
+        configured_wait_timeout, poll_interval, max_age = _resolve_baseline_digest_wait_settings()
+        wait_timeout = configured_wait_timeout
+        if cycle_deadline is not None:
+            wait_timeout = min(configured_wait_timeout, max(0, int(cycle_deadline - clock_fn())))
+        digest_result = wait_for_baseline_digest(
+            digest_path,
+            expected_main_sha=main_sha,
+            timeout_seconds=wait_timeout,
+            poll_interval_seconds=poll_interval,
+            max_age_seconds=max_age,
+            stop_requested_fn=stop_requested_fn or (lambda: False),
+        )
+        if stop_requested_fn is not None and stop_requested_fn():
+            raise InterruptedError("stop requested during baseline digest preflight")
+        if not digest_result.ready:
+            raise BaselineDigestDriftError(
+                expected_sha=main_sha,
+                observed_sha=digest_result.head_sha,
+                reason=digest_result.reason,
+                wait_timeout_seconds=wait_timeout,
+            )
+        with managed_repo_lock(repo_root, timeout_seconds=_prep_timeout(60.0)):
             files = _facade_attr('_gh_api_paginate_list', _gh_api_paginate_list)(f"repos/{repo}/pulls/{pr_number}/files?per_page=100", timeout=_prep_timeout(45.0))
             changed_files = [str(f["filename"]) for f in files if f.get("filename")]
             _prep_timeout(1.0)
@@ -602,10 +666,11 @@ def _release_reserved_attempt(path: Path | None, repo: str, pr_number: int, run_
 
 def _release_reserved_attempt_on_transient_error(
     path: Path | None, repo: str, pr_number: int, run_number: int, head_sha: str,
-    *, max_rollbacks: int = MAX_TRANSIENT_ROLLBACKS_PER_ATTEMPT,
+    *, max_rollbacks: int | None = None,
 ) -> bool:
+    effective_max_rollbacks = resolve_max_transient_rollbacks_per_attempt() if max_rollbacks is None else max_rollbacks
     return release_reserved_attempt_on_transient_error_with_lock(
-        path, repo, pr_number, run_number, head_sha, lock_fn=managed_repo_lock, max_rollbacks=max_rollbacks,
+        path, repo, pr_number, run_number, head_sha, lock_fn=managed_repo_lock, max_rollbacks=effective_max_rollbacks,
     )
 
 def _mark_attempt_outcome(

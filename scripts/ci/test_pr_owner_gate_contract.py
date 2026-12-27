@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from scripts.ci import owner_gate_state as ogs
+from scripts.ci._release_train_turbo_helpers import DigestCheckResult
 from scripts.ci import owner_verdict as ov
 from scripts.ci import pr_owner_gate as pog
 
@@ -405,7 +406,8 @@ class TestPrOwnerGateAndWave1BArchitecture(unittest.TestCase):
                 "isDraft": False,
             }
             err_gate = _io.StringIO()
-            with _mock.patch.object(pog, "_gh_api_paginate_list", return_value=[{"filename": "scripts/ci/sample_gate_target.py"}]), \
+            with _mock.patch("scripts.ci._pr_owner_gate_dispatch.wait_for_baseline_digest", return_value=DigestCheckResult(True, "ok", head_sha=base_sha)), \
+                 _mock.patch.object(pog, "_gh_api_paginate_list", return_value=[{"filename": "scripts/ci/sample_gate_target.py"}]), \
                  _mock.patch.object(pr_preflight_cli, "dispatch_preflight_prompts", side_effect=_fake_dispatch), \
                  _contextlib.redirect_stderr(err_gate):
                 outcome = pog._default_run_owner_review(
@@ -509,7 +511,8 @@ class TestPrOwnerGateAndWave1BArchitecture(unittest.TestCase):
                 "labels": [],
                 "isDraft": False,
             }
-            with _mock.patch.object(pog, "_gh_api_paginate_list", return_value=[{"filename": changed[0]}]), \
+            with _mock.patch("scripts.ci._pr_owner_gate_dispatch.wait_for_baseline_digest", return_value=DigestCheckResult(True, "ok", head_sha=base_sha)), \
+                 _mock.patch.object(pog, "_gh_api_paginate_list", return_value=[{"filename": changed[0]}]), \
                  _mock.patch.object(pr_preflight_cli, "dispatch_preflight_prompts") as mock_dispatch:
                 with self.assertRaises(ValueError):
                     pog._default_run_owner_review(
@@ -550,7 +553,8 @@ class TestPrOwnerGateAndWave1BArchitecture(unittest.TestCase):
                 "labels": [],
                 "isDraft": False,
             }
-            with _mock.patch.object(pog, "_gh_api_paginate_list", return_value=[{"filename": changed[0]}]), \
+            with _mock.patch("scripts.ci._pr_owner_gate_dispatch.wait_for_baseline_digest", return_value=DigestCheckResult(True, "ok", head_sha=base_sha)), \
+                 _mock.patch.object(pog, "_gh_api_paginate_list", return_value=[{"filename": changed[0]}]), \
                  _mock.patch.object(pog.subprocess, "run", side_effect=_allow_fetch_only), \
                  _mock.patch.object(pr_preflight_cli, "dispatch_preflight_prompts") as mock_dispatch:
                 with self.assertRaises(ValueError):
@@ -590,7 +594,8 @@ class TestPrOwnerGateAndWave1BArchitecture(unittest.TestCase):
                 "labels": [],
                 "isDraft": False,
             }
-            with _mock.patch.object(pog, "_gh_api_paginate_list", return_value=[{"filename": changed[0]}]), \
+            with _mock.patch("scripts.ci._pr_owner_gate_dispatch.wait_for_baseline_digest", return_value=DigestCheckResult(True, "ok", head_sha=base_sha)), \
+                 _mock.patch.object(pog, "_gh_api_paginate_list", return_value=[{"filename": changed[0]}]), \
                  _mock.patch.object(pr_preflight_cli.subprocess, "run", side_effect=_fail_diff_stat), \
                  _mock.patch.object(pr_preflight_cli, "dispatch_preflight_prompts") as mock_dispatch:
                 with self.assertRaises(_subprocess.CalledProcessError):

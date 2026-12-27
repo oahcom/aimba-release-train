@@ -18,6 +18,7 @@ sys.modules.setdefault("scripts.ci._release_train_turbo_helpers", sys.modules[__
 
 BASELINE_DIGEST_MAX_AGE_SECONDS = 3600
 _HEAD_SHA_RE = re.compile(r"(?im)\bhead_sha\s*[:=]\s*`?([0-9a-f]{40})`?")
+_FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _LOCK_CONTENTION_ERROR_TYPES = frozenset({
     "LockContentionError",
     "LockTimeoutError",
@@ -78,10 +79,30 @@ def check_baseline_digest(
         text = digest_path.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
         return DigestCheckResult(ready=False, reason=f"digest_io_error:{exc}")
-    m = _HEAD_SHA_RE.search(text)
-    if not m:
-        return DigestCheckResult(ready=False, reason="digest_head_sha_missing", age_seconds=age)
-    found_sha = m.group(1).lower()
+    stripped = text.lstrip()
+    if stripped.startswith("{"):
+        try:
+            payload = json.loads(text)
+            if not isinstance(payload, dict):
+                raise ValueError("digest JSON root must be an object")
+            for required in ("head_sha", "required_contexts", "architecture_red_lines"):
+                if required not in payload:
+                    raise ValueError(f"missing required key {required}")
+            if not isinstance(payload["required_contexts"], list) or not isinstance(payload["architecture_red_lines"], list):
+                raise ValueError("required_contexts and architecture_red_lines must be arrays")
+            raw_sha = payload.get("head_sha")
+            found_sha = raw_sha.strip() if isinstance(raw_sha, str) else ""
+        except (json.JSONDecodeError, UnicodeError, ValueError, TypeError) as exc:
+            return DigestCheckResult(ready=False, reason=f"digest_invalid_json:{type(exc).__name__}", age_seconds=age)
+    else:
+        m = _HEAD_SHA_RE.search(text)
+        if not m:
+            return DigestCheckResult(ready=False, reason="digest_head_sha_missing", age_seconds=age)
+        found_sha = m.group(1)
+    if not _FULL_SHA_RE.fullmatch(found_sha):
+        return DigestCheckResult(ready=False, reason="digest_head_sha_invalid", head_sha=found_sha[:40], age_seconds=age)
+    if not _FULL_SHA_RE.fullmatch(expected_main_sha.strip().lower()):
+        return DigestCheckResult(ready=False, reason="expected_main_sha_invalid", head_sha=found_sha, age_seconds=age)
     if found_sha != expected_main_sha.strip().lower():
         return DigestCheckResult(ready=False, reason="digest_head_sha_mismatch", head_sha=found_sha, age_seconds=age)
     return DigestCheckResult(ready=True, reason="ok", head_sha=found_sha, age_seconds=age)
