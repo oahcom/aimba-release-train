@@ -86,9 +86,6 @@ class BranchUnlockGuard:
     def mark_promotion_started(self) -> None:
         self.promotion_started = True
 
-    def branch_kwargs(self) -> Dict[str, str]:
-        return {"default_branch": self._default_branch} if self._default_branch != "main" else {}
-
     def unlock_if_unpromoted(self, *, propagate_errors: bool = False) -> None:
         if self.unlocked or self.promoted or self.promotion_started or self._dry:
             return
@@ -247,7 +244,7 @@ def prepare_staging_workspace(
     from release_train_common import validate_git_branch_name
     gh = pf.gh
     prof = getattr(unlock_guard, "_profile", None)
-    def_br = validate_git_branch_name(getattr(unlock_guard, "_default_branch", "main"))
+    def_br = validate_git_branch_name(branch_name_of(unlock_guard))
     args = ["clone", "--no-tags", "--single-branch", "--branch", def_br]
     ref = os.environ.get("AIMBA_GIT_REFERENCE_REPO", "").strip()
     if ref and Path(ref).exists():

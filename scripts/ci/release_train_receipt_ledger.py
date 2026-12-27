@@ -64,8 +64,11 @@ class _RA:
 ra: Any = _RA()
 
 REVIEW_PROMPT_INTENT_RE = _REVIEW_PROMPT_INTENT_RE = re.compile(r"\b(?:review|audit|adversarial|inspect|verify|evaluate|pr\s*#?\d+|pull/\d+)\b|审查|评审|核验", re.I)
-_PROMPT_EXPLICIT_OWNER_RE = _PROMPT_APPROVAL_OWNER_RE = re.compile(r"(?:^\s*[-*#]*\s*Role\s*:\s*Owner\s+([A-K])\b|^\s*owner\s*:\s*([A-K])\b)", re.I | re.M)
-_OWNER_FIELD_RE = re.compile(r"^(?:Owner\s+)?([A-K])$", re.I)
+_PROMPT_EXPLICIT_OWNER_RE = _PROMPT_APPROVAL_OWNER_RE = re.compile(
+    rf"(?:^\s*[-*#]*\s*(?i:Role\s*:\s*Owner\s+)({_stage.OWNER_ID_INLINE_PATTERN})\b|^\s*(?i:owner\s*:\s*)({_stage.OWNER_ID_INLINE_PATTERN})\b)",
+    re.M,
+)
+_OWNER_FIELD_RE = re.compile(rf"^(?:(?i:Owner\s+))?({_stage.OWNER_ID_INLINE_PATTERN})$")
 _PR_REVIEW_SLOTS = frozenset({"reviewer_1", "reviewer_2"})
 RECEIPTS_SUBDIR = "aimba-gemini-receipts"
 RECEIPTS_DB_NAME = "receipts.sqlite3"
@@ -219,7 +222,7 @@ def _valid_row_bound_to_owner(obj: Mapping[str, Any], oid: str, sha: str) -> boo
 def _corrupt_row_bound_to_owner(raw: str, oid: str, sha: str) -> bool:
     txt = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), raw or "")
     low, sl = txt.lower(), sha.lower()
-    owners = {m.group(1).upper() for m in re.finditer(r"(?:Role\s*:\s*Owner\s+|\\?['\"]?owner\\?['\"]?\s*:\s*\\?['\"]?|\bOwner\s+)([A-K])\b", txt, re.I)}
+    owners = {m.group(1).upper() for m in re.finditer(rf"(?:(?i:Role\s*:\s*Owner\s+)|\\?['\"]?(?i:owner)\\?['\"]?\s*:\s*\\?['\"]?|(?i:\bOwner\s+))({_stage.OWNER_ID_INLINE_PATTERN})\b", txt)}
     hints_target = _text_hints_sha(low, sl)
     if not owners:
         return hints_target
@@ -254,9 +257,38 @@ def _parse_durable_owner_reply(
     )
     return (real, reply_text, "ok") if real is not None else (None, None, f"owner session {sid} real reply approval parse failed: {parse_reason}")
 
+def _resolve_verified_attestation_repo(prompt_text: str, caller_repo: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+    prompt_repo, ok_pr = _stage.extract_prompt_target_repo(prompt_text)
+    if not ok_pr:
+        return None, "prompt has malformed or ambiguous Target Repository header (Fail-Closed)"
+    norm_caller = None
+    if caller_repo is not None and str(caller_repo).strip():
+        norm_caller = _stage.normalize_target_repo(caller_repo)
+        if norm_caller is None:
+            return None, f"invalid target repository {caller_repo!r}"
+        if prompt_repo and prompt_repo != norm_caller:
+            return None, f"prompt repo {prompt_repo!r} mismatches expected repo {norm_caller!r}"
+    return (norm_caller or prompt_repo), None
+
+
+def _verify_prompt_attestation(
+    db_path: Path, *, session_id: str, approval_tag: str, owner: str,
+    release_sha: str, prompt_text: str, prompt_sha256: str, reply_sha256: str,
+    caller_repo: Optional[str], label: str = "owner session",
+) -> Tuple[bool, str]:
+    att_repo, att_repo_err = _resolve_verified_attestation_repo(prompt_text, caller_repo)
+    if att_repo_err is not None:
+        return False, f"{label} {session_id} {att_repo_err}"
+    return _owner_hmac.verify_owner_approval_attestation(
+        db_path, session_id=session_id, approval_tag=approval_tag, owner=owner,
+        release_sha=release_sha, prompt_sha256=prompt_sha256, reply_sha256=reply_sha256, repo=att_repo,
+    )
+
+
 def verify_owner_session_in_sqlite(
     db_path: Path, session_id: str, release_sha: str, *, expected_owner: str,
     expected_approval: ra.OwnerApproval, comment_body: str = "", expected_prompt_sha256: Optional[str] = None,
+    repo: Optional[str] = None,
 ) -> Tuple[bool, str]:
     if not UUID_SESSION_RE.match(session_id or ""):
         return False, f"owner session_id {session_id!r} is not a valid UUID"
@@ -303,7 +335,7 @@ def verify_owner_session_in_sqlite(
                     f"owner session {session_id} Issue comment does not match real so-mcp reply "
                     f"(comment={expected_approval.verdict}/{expected_approval.rejected_prs} vs real={real.verdict}/{real.rejected_prs})"
                 )
-            return _owner_hmac.verify_owner_approval_attestation(db_path, session_id=session_id, approval_tag=real.approval_tag, owner=expected_owner, release_sha=release_sha, prompt_sha256=sha256_text(latest_prompt), reply_sha256=sha256_text(reply_text))
+            return _verify_prompt_attestation(db_path, session_id=session_id, approval_tag=real.approval_tag, owner=expected_owner, release_sha=release_sha, prompt_text=latest_prompt, prompt_sha256=sha256_text(latest_prompt), reply_sha256=sha256_text(reply_text), caller_repo=repo)
     except sqlite3.Error as exc:
         return False, f"owner session DB read error: {exc}"
 def find_verified_owner_session_in_sqlite(
@@ -549,6 +581,7 @@ def verify_gemini_owner_session_in_receipts(
     session_db: Path, session_id: str, release_sha: str, *,
     expected_owner: str, expected_approval: ra.OwnerApproval,
     owner_prompt_matcher: Callable[[str, str], bool], expected_prompt_sha256: Optional[str] = None,
+    repo: Optional[str] = None,
 ) -> Tuple[bool, str]:
     r_db = receipts_db_path_for(session_db)
     if not (tb := _check_receipts_trust_boundary(session_db, r_db))[0]:
@@ -571,10 +604,11 @@ def verify_gemini_owner_session_in_receipts(
         return False, err
     if _approval_sig(real) != _approval_sig(expected_approval):
         return False, f"gemini owner session {session_id} real reply disagrees with declared approval"
-    return _owner_hmac.verify_owner_approval_attestation(session_db, session_id=session_id, approval_tag=real.approval_tag, owner=expected_owner, release_sha=release_sha, prompt_sha256=actual_psha, reply_sha256=reply_sha)
+    return _verify_prompt_attestation(session_db, session_id=session_id, approval_tag=real.approval_tag, owner=expected_owner, release_sha=release_sha, prompt_text=prompt_text, prompt_sha256=actual_psha, reply_sha256=reply_sha, caller_repo=repo, label="gemini owner session")
 def find_verified_gemini_owner_session_in_receipts(
     session_db: Path, release_sha: str, *, expected_owner: str, expected_prompt_sha256: str,
     owner_prompt_matcher: Callable[[str, str], bool], forbidden_sessions: Sequence[str] = (),
+    repo: Optional[str] = None,
 ) -> Optional[ra.OwnerApproval]:
     r_db = receipts_db_path_for(session_db)
     if not _check_receipts_trust_boundary(session_db, r_db)[0]:
@@ -597,7 +631,7 @@ def find_verified_gemini_owner_session_in_receipts(
             return None
         if parsed.verdict != "APPROVE":
             return None
-        if not _owner_hmac.verify_owner_approval_attestation(session_db, session_id=sid, approval_tag=parsed.approval_tag, owner=expected_owner, release_sha=release_sha, prompt_sha256=expected_prompt_sha256, reply_sha256=reply_sha)[0]:
+        if not _verify_prompt_attestation(session_db, session_id=sid, approval_tag=parsed.approval_tag, owner=expected_owner, release_sha=release_sha, prompt_text=prompt_text, prompt_sha256=expected_prompt_sha256, reply_sha256=reply_sha, caller_repo=repo, label="gemini owner session")[0]:
             return None
         if sid.lower() not in forbidden:
             return parsed

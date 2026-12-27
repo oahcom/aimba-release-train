@@ -44,6 +44,7 @@ _SQLITE_EXACT_NAMES = frozenset(
         "db_file",
         "db_path",
         "r_db",
+        "att_db",
         "session_db",
         "shm",
         "wal",
@@ -57,6 +58,7 @@ _SQLITE_VAR_HINTS = (
     "r_db",
     "session_db",
     "receipts_db",
+    "attestation_db",
     "database_path",
     "sqlite_path",
     "shm_path",
@@ -536,6 +538,12 @@ class TestSqlitePosixLockAstGuard(unittest.TestCase):
             ),
             "safe_io": "def f(db_path, c): (db_path.parent / 'a.jsonl').read_text(); Path(c).write_bytes(b'1'); shutil.copy2(c, '/tmp/x'); io.FileIO('/tmp/p.txt', 'r')\n",
         }
+        bad_cases["attestation_db_raw_open"] = (
+            "import os\n"
+            "def open_att(att_db):\n"
+            "    fd = os.open(str(att_db), os.O_RDWR | os.O_CREAT, 0o644)\n"
+            "    os.close(fd)\n"
+        )
         for label, snippet in good_cases.items():
             with self.subTest(good_case=label):
                 found = scan_source_for_sqlite_raw_opens(snippet, filename=f"{label}.py")
@@ -600,6 +608,61 @@ class TestInitReceiptsDbPosixLockPreservation(unittest.TestCase):
                 os.close(shm_lock_fd)
                 os.close(db_lock_fd)
                 ro_con.close()
+
+
+@unittest.skipUnless(os.name == "posix", "POSIX fcntl(F_SETLK) lock semantics require POSIX")
+class TestOpenAttestationDbPosixLockPreservation(unittest.TestCase):
+    def test_open_attestation_db_rw_preserves_fcntl_locks_mode_0644_delete_and_heals_journal(self) -> None:
+        import _owner_approval_hmac as ohmac
+
+        with tempfile.TemporaryDirectory() as td:
+            att_db = Path(td) / "owner_approval_attestations.sqlite3"
+            old_umask = os.umask(0o077)
+            try:
+                first_con = ohmac._open_attestation_db_rw(att_db)
+            finally:
+                os.umask(old_umask)
+            try:
+                self.assertEqual(stat.S_IMODE(att_db.lstat().st_mode), 0o644)
+                jmode = str(first_con.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+                self.assertEqual(jmode, "delete")
+                first_con.execute(
+                    "INSERT INTO owner_approval_attestations VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    ("s1", "AIMBA_RELEASE_APPROVAL", "B", "a" * 40, "b" * 64, "c" * 64, "chatgpt", "2026-12-27T00:00:00Z", "d" * 64, "oahcom/repo-a", 2),
+                )
+            finally:
+                first_con.close()
+
+            lock_fd = os.open(str(att_db), os.O_RDWR)
+            reopen_con: sqlite3.Connection | None = None
+            try:
+                fcntl.lockf(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, 0)
+                self.assertEqual(_subprocess_try_exclusive_fcntl_lock(att_db, 0), "BLOCKED")
+                reopen_con = ohmac._open_attestation_db_rw(att_db)
+                self.assertEqual(_subprocess_try_exclusive_fcntl_lock(att_db, 0), "BLOCKED")
+                self.assertEqual(stat.S_IMODE(att_db.lstat().st_mode), 0o644)
+                self.assertEqual(str(reopen_con.execute("PRAGMA journal_mode").fetchone()[0]).lower(), "delete")
+                self.assertEqual(reopen_con.execute("SELECT COUNT(*) FROM owner_approval_attestations").fetchone()[0], 1)
+                rogue_fd = os.open(str(att_db), os.O_RDONLY)
+                os.close(rogue_fd)
+                self.assertEqual(_subprocess_try_exclusive_fcntl_lock(att_db, 0), "ACQUIRED")
+            finally:
+                if reopen_con is not None:
+                    reopen_con.close()
+                os.close(lock_fd)
+
+            # Simulate leftover 0600 hot rollback journal from SIGKILL under UMask=0077;
+            # next root-privileged open heals cleanly and keeps DELETE mode and committed row.
+            journal_path = Path(f"{att_db}-journal")
+            journal_path.write_bytes(b"")
+            os.chmod(journal_path, 0o600)
+            healed = ohmac._open_attestation_db_rw(att_db)
+            try:
+                self.assertFalse(journal_path.exists())
+                self.assertEqual(str(healed.execute("PRAGMA journal_mode").fetchone()[0]).lower(), "delete")
+                self.assertEqual(healed.execute("SELECT COUNT(*) FROM owner_approval_attestations").fetchone()[0], 1)
+            finally:
+                healed.close()
 
 
 if __name__ == "__main__":

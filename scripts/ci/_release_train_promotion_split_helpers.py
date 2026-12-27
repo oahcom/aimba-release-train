@@ -481,7 +481,10 @@ def _parse_strict_github_slug(raw: str, *, allow_credentials: bool = False) -> O
     if "://" in raw:
         return _parse_github_url_slug(raw, allow_credentials=allow_credentials)
     if raw.startswith("git@github.com:"):
-        return _clean_github_pair(raw[len("git@github.com:") :].lstrip("/").rstrip("/"))
+        ssh_path = raw[len("git@github.com:") :]
+        if ssh_path.startswith("//") or ssh_path.endswith("//"):
+            return None
+        return _clean_github_pair(ssh_path.lstrip("/").rstrip("/"))
     return None if raw.endswith(".git") else _clean_github_pair(raw)
 
 

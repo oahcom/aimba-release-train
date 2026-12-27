@@ -567,7 +567,7 @@ def test_r2_f05_unicode_head_and_rel_path_negatives() -> None:
     assert ms_src.index("rel_br = validate_git_branch_name(active_release_branch") < ms_src.index("if fetch_remote:")
 
 
-def test_pr1a2b_r3_wal_whitelist_url_norm_and_posix_symlink_fifo(tmp_path: Path) -> None:
+def test_pr1a2b_r3_wal_whitelist_url_norm_and_posix_symlink_fifo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import os
     # R3 F-01: WAL repo whitelist rejects local bare paths, ext::, Unicode Cf, traversal, flags, creds, bad ports, query/fragment, two-seg relative dir
     for bad_wal_repo in (
@@ -578,14 +578,30 @@ def test_pr1a2b_r3_wal_whitelist_url_norm_and_posix_symlink_fifo(tmp_path: Path)
         "oahcom/-repo", "https://user:pass@github.com/oahcom/repo.git", "https://github.com:9999/oahcom/repo.git",
         "https://github.com:abc/oahcom/repo.git", "https://github.com/oahcom/repo.git?evil=1#frag",
         "https://github.com///oahcom/repo///",
+        "git@github.com:oahcom/repo-a.git//", "git@github.com:oahcom/repo-a//", "git@github.com://oahcom/repo-a.git",
     ):
         assert psh._is_valid_wal_repo_field(bad_wal_repo) is False, bad_wal_repo
     for ok_wal_repo in (None, "", "oahcom/repo-a", "https://github.com/oahcom/repo-a.git", "git@github.com:oahcom/repo-a.git", "ssh://git@github.com:22/oahcom/repo-a.git", "https://github.com:443/oahcom/repo-a.git"):
         assert psh._is_valid_wal_repo_field(ok_wal_repo) is True, ok_wal_repo
 
-    # Verify WAL repo cannot trigger local dir path even if allow_local_dir=False
-    ok_ep, det_ep = psh._delete_remote_branch_ephemeral("sub/local.git", "release-staging/x", "a" * 40, allow_local_dir=False)
-    assert ok_ep is False and "sub/local.git" not in det_ep or "https://github.com/sub/local.git.git" in det_ep or ok_ep is False
+    # Verify WAL repo cannot trigger local dir path even when a real relative directory exists
+    real_local = tmp_path / "sub" / "local.git"
+    real_local.mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    seen_origins: list[str] = []
+
+    def _rec_remote(args: list[str], cwd: str) -> str:
+        if args and args[0] == "ls-remote":
+            proc = subprocess.run(["git", "remote", "get-url", "origin"], cwd=cwd, capture_output=True, text=True, check=True)
+            seen_origins.append(proc.stdout.strip())
+        return ""
+
+    ok_ep, det_ep = psh._delete_remote_branch_ephemeral(
+        "sub/local.git", "release-staging/x", "a" * 40,
+        git_remote_fn=_rec_remote, allow_local_dir=False,
+    )
+    assert ok_ep is True and det_ep == "already_absent"
+    assert seen_origins == ["https://github.com/sub/local.git.git"]
 
     # R3 F-02 & R1 F-05: credentialed / explicit-port / git@:/ origin URLs normalize consistently; _should_skip_wal_entry normalizes
     for url in (
@@ -599,6 +615,8 @@ def test_pr1a2b_r3_wal_whitelist_url_norm_and_posix_symlink_fifo(tmp_path: Path)
     assert psh._normalize_repo_identity("http://github.com/oahcom/repo-a.git") == ""
     assert psh._normalize_repo_identity("ftp://github.com/oahcom/repo-a.git") == ""
     assert psh._normalize_repo_identity("https://github.com:9999/oahcom/repo-a.git") == ""
+    assert psh._normalize_repo_identity("git@github.com:oahcom/repo-a.git//") == ""
+    assert psh._normalize_repo_identity("git@github.com://oahcom/repo-a.git") == ""
     assert psh._should_skip_wal_entry({"repo": "https://github.com/oahcom/repo-a.git", "pid": 0}, "oahcom/repo-a") is False
     assert psh._should_skip_wal_entry({"repo": "https://github.com/oahcom/repo-b.git", "pid": 0}, "oahcom/repo-a") is True
 
@@ -825,3 +843,61 @@ def test_pr507_r1_non_main_phase2_toctou_recover_converge_and_dispatch(tmp_path:
     )
     assert res_pb == "ok" and seen_p2_br == ["release/v2"]
     assert ["fetch", "origin", "+refs/heads/release/v2:refs/remotes/origin/release/v2"] in fetches
+
+
+def test_pr507_r2_f01_f03_promotion_entry_varkw_fail_closed_and_branch_guard(tmp_path: Path) -> None:
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import Mock
+    from scripts.ci import release_train_promotion_entry as pe
+    from scripts.ci import release_train_stages as rt_stages
+    CST = timezone(timedelta(hours=8))
+
+    assert not hasattr(rt_stages.BranchUnlockGuard, "branch_kwargs")
+    seen_kw: dict[str, object] = {}
+
+    class _FakeSplit:
+        accepted_prs = [1]
+        ejected = []
+        skipped_idempotent_prs = []
+        today_branch_converged = True
+        owner_rejection_metadata = {}
+        promoted = False
+        promoted_main = None
+        release_tag = None
+
+    def _promote_varkw(_gh, **kwargs):
+        seen_kw.update(kwargs)
+        return _FakeSplit()
+
+    def _promote_no_br(
+        _gh, *, repo, repo_dir, lock_path, today_branch, tag_base, expected_main_sha,
+        accepted_prs, candidate_prs, required_checks, review_verifier, session_verifier,
+        batch_size, timeout_per_pr, now, wait_for_checks, on_promotion_started,
+        write_tx_checkpoint, clear_tx_checkpoint, run_phase2_promotion,
+        owner_approval_callback, partial_batch, integrated_pr_numbers,
+        integrated_commit_shas, preverified_ci_shas,
+    ):
+        return _FakeSplit()
+
+    base_kw = dict(
+        gh=Mock(), repo="oahcom/v2", repo_dir=str(tmp_path), lock_path=tmp_path / "l",
+        main_sha="a" * 40, last_good_sha="a" * 40, today_branch="release/2026-12-27", staging_branch="release-staging/x",
+        tag_base="v1", integrated_prs=[], surviving_prs=[], active_required=("ci",),
+        timeout_per_pr=60, batch_size=1, target_now=datetime.now(CST),
+        chatgpt_eval_cmd=None, approval_issue=None, session_db=None,
+        verify_review_evidence_fn=lambda *a, **k: (True, "ok"), session_verifier=None,
+        verify_owner_session_fn=None, wait_for_checks_fn=lambda *a, **k: None,
+        push_staging_fn=lambda *a, **k: None, on_promotion_started=lambda: None,
+        write_tx_checkpoint_fn=lambda *a: None, clear_tx_checkpoint_fn=lambda *a: None,
+        run_phase2_promotion_fn=lambda *a, **k: "v1", run_owner_approval_gate_fn=lambda *a, **k: None,
+        ejected=[], partial_batch=False, integrated_commit_shas={}, preverified_ci_shas={},
+    )
+    pe.run_decoupled_promotion_with_owner_gate(
+        **base_kw, promote_fn=_promote_varkw, convergence_ref_override="ref/x", default_branch="release/v2",
+    )
+    assert seen_kw["default_branch"] == "release/v2" and seen_kw["convergence_ref_override"] == "ref/x"
+    with pytest.raises(RuntimeError, match="does not support non-main default_branch"):
+        pe.run_decoupled_promotion_with_owner_gate(**base_kw, promote_fn=_promote_no_br, default_branch="release/v2")
+    # F-03: Mock unlock_guard works safely in branch_name_of & prepare_staging_workspace
+    mock_ug = Mock()
+    assert rt_stages.branch_name_of(mock_ug) == "main"
