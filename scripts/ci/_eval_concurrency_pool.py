@@ -42,6 +42,7 @@ MIN_POLL_SECONDS = 0.05
 MAX_POLL_SECONDS = 10.0
 
 _BUSY_TIMEOUT_MS = 15000
+_MIN_WAITER_LEASE_SECONDS = (_BUSY_TIMEOUT_MS / 1000.0) + 15.0
 _DB_FILE_MODE = 0o600
 _SIDECARS = ("", "-wal", "-shm", "-journal")
 _RETRYABLE_SQLITE_MARKERS = ("locked", "busy")
@@ -179,17 +180,40 @@ def _validate_ancestor_symlinks(path: Path) -> None:
         cur = parent
 
 
+def _validate_root_ancestor_chain(parent: Path) -> None:
+    anc = parent
+    while True:
+        try:
+            ast_st = os.lstat(anc)
+        except FileNotFoundError:
+            if anc.parent == anc:
+                return
+            anc = anc.parent
+            continue
+        if stat.S_ISLNK(ast_st.st_mode):
+            raise EvalSlotConfigError(f"Symlink rejected in eval slots ancestor path: {anc}")
+        if stat.S_ISDIR(ast_st.st_mode) and (ast_st.st_uid != 0 or (stat.S_IMODE(ast_st.st_mode) & 0o022)):
+            raise EvalSlotConfigError(
+                f"Eval slots ancestor directory must be root-owned and non-writable by group/other: {anc}"
+            )
+        if anc.parent == anc:
+            return
+        anc = anc.parent
+
+
 def _validate_pool_db_path(db_path: Path, *, create_parent: bool) -> None:
     _validate_ancestor_symlinks(db_path)
     parent = db_path.parent
+    euid_fn = getattr(os, "geteuid", None)
+    euid = euid_fn() if callable(euid_fn) else None
+    if euid == 0:
+        _validate_root_ancestor_chain(parent)
     if create_parent:
-        parent.mkdir(parents=True, exist_ok=True)
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         _validate_ancestor_symlinks(parent)
     if not parent.is_dir():
         raise EvalSlotConfigError(f"Eval slots parent directory does not exist: {parent}")
 
-    euid_fn = getattr(os, "geteuid", None)
-    euid = euid_fn() if callable(euid_fn) else None
     o_dir = getattr(os, "O_DIRECTORY", 0)
     o_nofol = getattr(os, "O_NOFOLLOW", 0)
     dir_fd: Optional[int] = None
@@ -217,15 +241,19 @@ def _validate_pool_db_path(db_path: Path, *, create_parent: bool) -> None:
 
 
 def _ensure_pool_file_mode(db_path: Path) -> None:
-    try:
-        st = os.lstat(db_path)
-    except FileNotFoundError:
-        return
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        raise EvalSlotConfigError(f"Unsafe eval slots file after open: {db_path}")
-    if stat.S_IMODE(st.st_mode) != _DB_FILE_MODE:
-        with contextlib.suppress(OSError):
-            os.chmod(db_path, _DB_FILE_MODE)
+    for suffix in _SIDECARS:
+        target = db_path.parent / f"{db_path.name}{suffix}"
+        try:
+            st = os.lstat(target)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise EvalSlotConfigError(f"Unsafe eval slots file after open: {target}")
+        if stat.S_IMODE(st.st_mode) != _DB_FILE_MODE:
+            try:
+                os.chmod(target, _DB_FILE_MODE)
+            except OSError as exc:
+                raise EvalSlotConfigError(f"Failed to secure eval slots file mode on {target}: {exc}") from exc
 
 
 def _open_pool_connection(db_path: Path, *, create_parent: bool = True) -> sqlite3.Connection:
@@ -309,30 +337,34 @@ def _attempt_claim_slot(
     waiter_token: str,
     waiter_lease_seconds: float,
     now_epoch: float,
+    non_blocking: bool = False,
 ) -> Optional[EvalSlotLease]:
-    """Run one atomic FIFO acquire step; returns lease if granted, else keeps waiter queued."""
+    """Run one atomic FIFO acquire step; non_blocking=True never inserts into eval_slot_waiters."""
     con.execute("BEGIN IMMEDIATE")
     try:
         _purge_expired(con, now_epoch)
-        row = con.execute("SELECT seq FROM eval_slot_waiters WHERE waiter_token = ?", (waiter_token,)).fetchone()
-        if row is None:
-            con.execute(
-                "INSERT INTO eval_slot_waiters(waiter_token, repo, pid, enqueued_at, lease_expires_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (waiter_token, repo, os.getpid(), now_epoch, now_epoch + waiter_lease_seconds),
-            )
-            my_seq = int(con.execute("SELECT seq FROM eval_slot_waiters WHERE waiter_token = ?", (waiter_token,)).fetchone()[0])
+        if non_blocking:
+            ahead_count = int(con.execute("SELECT COUNT(*) FROM eval_slot_waiters").fetchone()[0])
         else:
-            my_seq = int(row[0])
-            con.execute(
-                "UPDATE eval_slot_waiters SET lease_expires_at = ? WHERE waiter_token = ?",
-                (now_epoch + waiter_lease_seconds, waiter_token),
-            )
+            row = con.execute("SELECT seq FROM eval_slot_waiters WHERE waiter_token = ?", (waiter_token,)).fetchone()
+            if row is None:
+                con.execute(
+                    "INSERT INTO eval_slot_waiters(waiter_token, repo, pid, enqueued_at, lease_expires_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (waiter_token, repo, os.getpid(), now_epoch, now_epoch + waiter_lease_seconds),
+                )
+                my_seq = int(con.execute("SELECT seq FROM eval_slot_waiters WHERE waiter_token = ?", (waiter_token,)).fetchone()[0])
+            else:
+                my_seq = int(row[0])
+                con.execute(
+                    "UPDATE eval_slot_waiters SET lease_expires_at = ? WHERE waiter_token = ?",
+                    (now_epoch + waiter_lease_seconds, waiter_token),
+                )
+            ahead_count = int(con.execute("SELECT COUNT(*) FROM eval_slot_waiters WHERE seq < ?", (my_seq,)).fetchone()[0])
 
         active_rows = con.execute("SELECT slot_id FROM eval_slots ORDER BY slot_id ASC").fetchall()
         used_ids = {int(r[0]) for r in active_rows}
         free_slots = max_concurrency - len(used_ids)
-        ahead_count = int(con.execute("SELECT COUNT(*) FROM eval_slot_waiters WHERE seq < ?", (my_seq,)).fetchone()[0])
         if free_slots <= 0 or ahead_count >= free_slots:
             con.execute("COMMIT")
             return None
@@ -344,7 +376,8 @@ def _attempt_claim_slot(
 
         holder_token = uuid.uuid4().hex
         expires_at = now_epoch + lease_seconds
-        con.execute("DELETE FROM eval_slot_waiters WHERE waiter_token = ?", (waiter_token,))
+        if not non_blocking:
+            con.execute("DELETE FROM eval_slot_waiters WHERE waiter_token = ?", (waiter_token,))
         con.execute(
             "INSERT INTO eval_slots(slot_id, holder_token, repo, pid, owner_label, acquired_at, lease_expires_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -374,31 +407,23 @@ def try_acquire_eval_slot(
     env: Optional[Mapping[str, str]] = None,
     clock_fn: Callable[[], float] = time.time,
 ) -> Optional[EvalSlotLease]:
-    """Single non-blocking FIFO attempt; removes waiter row immediately if no slot is free."""
+    """Single non-blocking FIFO attempt; never enqueues a waiter row."""
     cfg = resolve_eval_pool_config(env) if config is None else config
     norm_repo = _validate_repo_slug(repo)
-    waiter_token = uuid.uuid4().hex
     con = _open_pool_connection(cfg.db_path)
     try:
-        lease = _attempt_claim_slot(
+        return _attempt_claim_slot(
             con,
             db_path=cfg.db_path,
             repo=norm_repo,
             owner_label=str(owner_label or ""),
             max_concurrency=cfg.max_concurrency,
             lease_seconds=float(cfg.lease_seconds),
-            waiter_token=waiter_token,
-            waiter_lease_seconds=max(float(cfg.poll_seconds) * 6.0, 5.0),
+            waiter_token="",
+            waiter_lease_seconds=0.0,
             now_epoch=float(clock_fn()),
+            non_blocking=True,
         )
-        if lease is None:
-            con.execute("BEGIN IMMEDIATE")
-            try:
-                con.execute("DELETE FROM eval_slot_waiters WHERE waiter_token = ?", (waiter_token,))
-                con.execute("COMMIT")
-            except BaseException:
-                _rollback_quietly(con)
-        return lease
     finally:
         con.close()
 
@@ -461,9 +486,11 @@ def list_active_eval_slots(
     if not db_path.exists():
         return []
     _validate_pool_db_path(db_path, create_parent=False)
+    from release_train_receipt_ledger import _readonly_sqlite_authorizer
     now_epoch = float(clock_fn())
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=_BUSY_TIMEOUT_MS / 1000.0)
+    con = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=_BUSY_TIMEOUT_MS / 1000.0)
     try:
+        con.set_authorizer(_readonly_sqlite_authorizer)
         tbl = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='eval_slots'").fetchone()
         if tbl is None:
             return []
@@ -509,7 +536,7 @@ def acquire_eval_slot(
     cfg = resolve_eval_pool_config(env) if config is None else config
     norm_repo = _validate_repo_slug(repo)
     waiter_token = uuid.uuid4().hex
-    waiter_lease = max(float(cfg.poll_seconds) * 6.0, 5.0)
+    waiter_lease = max(float(cfg.poll_seconds) * 6.0, _MIN_WAITER_LEASE_SECONDS)
     deadline = float(monotonic_fn()) + float(cfg.wait_timeout_seconds)
     lease: Optional[EvalSlotLease] = None
     con: Optional[sqlite3.Connection] = None
@@ -562,5 +589,11 @@ def acquire_eval_slot(
     try:
         yield lease
     finally:
-        with contextlib.suppress(EvalSlotError, sqlite3.Error, OSError):
+        try:
             release_eval_slot(lease)
+        except (EvalSlotError, sqlite3.Error, OSError) as exc:
+            print(
+                f"[eval-pool] WARNING: failed to release slot={lease.slot_id} repo={lease.repo} "
+                f"error={type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )

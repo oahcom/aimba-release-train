@@ -156,8 +156,16 @@ def _resolve_baseline_digest_path(env: dict[str, str]) -> Path:
     return Path(raw_digest_path) if raw_digest_path else Path(DEFAULT_BASELINE_DIGEST_PATH)
 
 
+_ALLOWED_BASELINE_MODES = frozenset({"", "repo_baseline", "aimba_digest"})
+
+
 def _delegate_repo_baseline_check(
-    digest_path: Path, env: dict[str, str], *, require_expected_sha: bool, max_age: int
+    digest_path: Path,
+    env: dict[str, str],
+    *,
+    require_expected_sha: bool,
+    max_age: int,
+    preloaded: tuple[dict[str, object], float] | None = None,
 ) -> int:
     from _single_pr_owner_gate import verify_repo_baseline_digest_json  # noqa: PLC0415
 
@@ -167,6 +175,7 @@ def _delegate_repo_baseline_check(
         expected_main_sha=(env.get("AIMBA_EXPECTED_MAIN_SHA") or "").strip(),
         require_expected_sha=require_expected_sha,
         max_age_seconds=max_age,
+        preloaded=preloaded,
     )
     if code != 0:
         print(f"chatgpt_eval_dispatch: Fail-Closed {reason}", file=sys.stderr)
@@ -186,18 +195,23 @@ def _verify_baseline_digest(env: dict[str, str], *, require_expected_sha: bool =
             file=sys.stderr,
         )
         return 6
-    if (env.get("AIMBA_BASELINE_MODE") or "").strip() == "repo_baseline":
+    raw_mode = (env.get("AIMBA_BASELINE_MODE") or "").strip()
+    if raw_mode not in _ALLOWED_BASELINE_MODES:
+        print(f"chatgpt_eval_dispatch: Fail-Closed invalid AIMBA_BASELINE_MODE={raw_mode!r}", file=sys.stderr)
+        return 6
+    if raw_mode == "repo_baseline":
         return _delegate_repo_baseline_check(
             digest_path, env, require_expected_sha=require_expected_sha, max_age=max_age
         )
-    # Missing or 0-byte file must always exit 4 (Fail-Closed).
-    if digest_path.suffix.lower() == ".json" and os.path.islink(digest_path):
+    # Reject symlinks unconditionally (not only .json) and treat missing/0-byte as exit 4.
+    if os.path.islink(digest_path):
         print(f"chatgpt_eval_dispatch: Fail-Closed symlink baseline digest at {digest_path}", file=sys.stderr)
         return 6
     if not digest_path.is_file() or digest_path.stat().st_size == 0:
         print(f"chatgpt_eval_dispatch: Fail-Closed missing/empty baseline digest at {digest_path}", file=sys.stderr)
         return 4
-    age = time.time() - digest_path.stat().st_mtime
+    st_mtime = digest_path.stat().st_mtime
+    age = time.time() - st_mtime
     if age > max_age:
         print(f"chatgpt_eval_dispatch: Fail-Closed stale baseline digest ({int(age)}s > {max_age}s)", file=sys.stderr)
         return 5
@@ -213,7 +227,8 @@ def _verify_baseline_digest(env: dict[str, str], *, require_expected_sha: bool =
         return 6
     if "repo" in parsed_digest:
         return _delegate_repo_baseline_check(
-            digest_path, env, require_expected_sha=require_expected_sha, max_age=max_age
+            digest_path, env, require_expected_sha=require_expected_sha, max_age=max_age,
+            preloaded=(parsed_digest, st_mtime),
         )
 
     digest_sha = str(parsed_digest.get("head_sha") or "").strip()

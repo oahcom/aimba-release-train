@@ -339,6 +339,94 @@ class TestEvalConcurrencyPool(unittest.TestCase):
             con.close()
             self.assertEqual(rem_waiters, 0)
 
+    def test_try_acquire_no_phantom_waiter_and_propagates_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "eval_slots.sqlite3"
+            cfg = pool.EvalPoolConfig(db, max_concurrency=1, wait_timeout_seconds=10, lease_seconds=30, poll_seconds=0.05)
+            held = pool.try_acquire_eval_slot(REPO, config=cfg)
+            self.assertIsNotNone(held)
+            assert held is not None
+            self.assertIsNone(pool.try_acquire_eval_slot(OTHER_REPO, config=cfg))
+            con = sqlite3.connect(str(db))
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM eval_slot_waiters").fetchone()[0], 0)
+            con.close()
+            with mock.patch.object(pool, "_attempt_claim_slot", side_effect=KeyboardInterrupt("boom")):
+                with self.assertRaises(KeyboardInterrupt):
+                    pool.try_acquire_eval_slot(OTHER_REPO, config=cfg)
+            self.assertTrue(pool.release_eval_slot(held))
+
+    def test_real_multiprocess_contention_and_sigkill_reclaim(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "eval_slots.sqlite3"
+            ready = Path(td) / "holder.ready"
+            worker_code = (
+                "import sys, time\n"
+                f"sys.path.insert(0, r'{_CI_DIR}')\n"
+                "from pathlib import Path\n"
+                "import _eval_concurrency_pool as pool\n"
+                "cfg = pool.EvalPoolConfig(Path(sys.argv[1]), max_concurrency=1, wait_timeout_seconds=15, lease_seconds=30, poll_seconds=0.05)\n"
+                "mode = sys.argv[2]\n"
+                "if mode == 'hold':\n"
+                "    with pool.acquire_eval_slot('oahcom/holder', config=cfg) as lease:\n"
+                "        Path(sys.argv[3]).write_text(str(lease.lease_expires_at), encoding='utf-8')\n"
+                "        time.sleep(30)\n"
+                "else:\n"
+                "    lease = pool.try_acquire_eval_slot(mode, config=cfg, clock_fn=lambda: float(sys.argv[3]))\n"
+                "    print('ACQUIRED' if lease is not None else 'BUSY')\n"
+                "    if lease is not None:\n"
+                "        pool.release_eval_slot(lease)\n"
+            )
+            holder = subprocess.Popen(
+                [sys.executable, "-c", worker_code, str(db), "hold", str(ready)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while not ready.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(ready.exists(), "holder failed to acquire slot")
+                exp_ts = float(ready.read_text(encoding="utf-8").strip())
+
+                # Live holder blocks second real process.
+                p_busy = subprocess.run(
+                    [sys.executable, "-c", worker_code, str(db), OTHER_REPO, str(exp_ts - 5.0)],
+                    capture_output=True, text=True, check=True, timeout=10,
+                )
+                self.assertEqual(p_busy.stdout.strip(), "BUSY")
+
+                # Simulate SIGKILL on holder; expired lease is reclaimed by a fresh process.
+                holder.kill()
+                holder.wait(timeout=5.0)
+                p_ok = subprocess.run(
+                    [sys.executable, "-c", worker_code, str(db), OTHER_REPO, str(exp_ts + 1.0)],
+                    capture_output=True, text=True, check=True, timeout=10,
+                )
+                self.assertEqual(p_ok.stdout.strip(), "ACQUIRED")
+            finally:
+                if holder.poll() is None:
+                    holder.kill()
+                    holder.wait(timeout=5.0)
+
+    def test_root_ancestor_writable_check_and_release_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "eval_slots.sqlite3"
+            # Mock euid==0 and group-writable ancestor directory (0o775 root:root) to verify Fail-Closed check.
+            fake_stat = os.stat_result((0o040775, 1, 1, 1, 0, 0, 0, 0, 0, 0))
+            with mock.patch.object(os, "geteuid", return_value=0, create=True), \
+                 mock.patch.object(os, "lstat", return_value=fake_stat):
+                with self.assertRaises(pool.EvalSlotConfigError) as ctx:
+                    pool._validate_pool_db_path(db, create_parent=False)
+                self.assertIn("ancestor directory", str(ctx.exception))
+
+            cfg = pool.EvalPoolConfig(db, max_concurrency=1, wait_timeout_seconds=10, lease_seconds=30, poll_seconds=0.05)
+            import io, contextlib
+            err_buf = io.StringIO()
+            with mock.patch.object(pool, "release_eval_slot", side_effect=sqlite3.OperationalError("disk full")):
+                with contextlib.redirect_stderr(err_buf):
+                    with pool.acquire_eval_slot(REPO, config=cfg):
+                        pass
+            self.assertIn("failed to release slot", err_buf.getvalue())
+
     def test_symlink_db_path_rejected(self) -> None:
         if os.name == "nt":
             self.skipTest("POSIX symlink creation not guaranteed on Windows")
@@ -504,6 +592,122 @@ class TestSinglePROwnerGateAndGuards(unittest.TestCase):
             self.assertEqual(len(st_mid["merges"]), 1)
             self.assertEqual(dep_calls, [])
 
+            # 6. Invalid AIMBA_SINGLE_PR_MIN_DEPLOY_BUDGET_SECONDS with cycle_deadline=None fails BEFORE merge.
+            gh_env, st_env = _make_single_pr_gh(files=[{"filename": "src/a.py", "status": "modified"}], comments=good_comments)
+            with mock.patch.dict(os.environ, {spog.MIN_DEPLOY_BUDGET_ENV: "300"}):
+                with self.assertRaises(ValueError):
+                    sp.run_single_pr_squash(
+                        REPO, dry_run=False, profiles_dir=pdir, session_db=str(session_db),
+                        github_cli_cls=gh_env,
+                        verify_evidence_fn=lambda *_a, **_kw: (True, "ok"),
+                        receipt_public_key_pem=pub_pem,
+                        cycle_deadline=None,
+                    )
+            self.assertEqual(st_env["merges"], [])
+            self.assertEqual(st_env["locks"], [])
+
+    def test_real_sqlite_verify_review_evidence_and_receipt_boundaries(self) -> None:
+        import hashlib
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            priv, pub_pem = _make_ed25519_keypair(td)
+            session_db = td / "work-items.sqlite3"
+            w_id = "11111111-1111-4111-8111-111111111111"
+            r1_id = "22222222-2222-4222-8222-222222222222"
+            r2_id = "33333333-3333-4333-8333-333333333333"
+            r1_reply = "Looks clean.\nFINAL VERDICT: APPROVE\n"
+            r2_reply = "Verified.\nFINAL VERDICT: APPROVE\n"
+            r1_prompt = f"Review {REPO} PR #55 commit {HEAD_SHA}"
+            r2_prompt = f"Audit {REPO} PR #55 commit {HEAD_SHA}"
+            r1_f = td / "r1.txt"
+            r2_f = td / "r2.txt"
+            r1_f.write_bytes(r1_reply.encode("utf-8"))
+            r2_f.write_bytes(r2_reply.encode("utf-8"))
+            r1_hash = hashlib.sha256(r1_reply.encode("utf-8")).hexdigest()
+            r2_hash = hashlib.sha256(r2_reply.encode("utf-8")).hexdigest()
+            p1_hash = hashlib.sha256(r1_prompt.encode("utf-8")).hexdigest()
+            p2_hash = hashlib.sha256(r2_prompt.encode("utf-8")).hexdigest()
+
+            con = sqlite3.connect(str(session_db))
+            con.execute("CREATE TABLE chatgpt_jobs (conversation_id TEXT, operation TEXT, status TEXT, arguments_json TEXT, result_json TEXT)")
+            con.execute("INSERT INTO chatgpt_jobs VALUES (?, 'session.send', 'succeeded', '{}', '{}')", (w_id,))
+            for sid, ptxt, rhash, ap in ((r1_id, r1_prompt, r1_hash, str(r1_f)), (r2_id, r2_prompt, r2_hash, str(r2_f))):
+                con.execute("INSERT INTO chatgpt_jobs VALUES (?, 'session.create', 'succeeded', '{}', '{}')", (sid,))
+                con.execute(
+                    "INSERT INTO chatgpt_jobs VALUES (?, 'session.send', 'succeeded', ?, ?)",
+                    (sid, json.dumps({"prompt": ptxt}), json.dumps({"reply_state": "captured", "receipt_durable": True, "reply_sha256": rhash, "archive_path": ap})),
+                )
+            con.commit()
+            con.close()
+
+            ev_json = json.dumps({
+                "schema_version": 2,
+                "head_sha": HEAD_SHA,
+                "worker_session": w_id,
+                "reviewer_1": r1_id,
+                "reviewer_2": r2_id,
+                "reviewer_1_prompt_sha256": p1_hash,
+                "reviewer_2_prompt_sha256": p2_hash,
+                "reviewer_1_reply": r1_reply,
+                "reviewer_2_reply": r2_reply,
+                "reviewer_1_reply_sha256": r1_hash,
+                "reviewer_2_reply_sha256": r2_hash,
+                "verdict": "APPROVE_2X",
+            })
+            ev_comment = {"user": {"login": "oahcom"}, "body": f"<!-- AIMBA_REVIEW_EVIDENCE: {ev_json} -->", "created_at": CREATED_AT}
+            pdir = _write_v2_single_pr_profile(td)
+
+            # Valid real SQLite evidence + AIMBA_OWNER_GATE_SIGNING_PUBKEY env var + auto_bypassed run=2 passes.
+            bypass_sig = sig_mod.sign_owner_gate_receipt(
+                repo=REPO, pr_number=55, run=2, head_sha=HEAD_SHA, status="auto_bypassed", private_key_path=priv,
+            )
+            good_comments = [
+                ev_comment,
+                {"user": {"login": "oahcom"}, "body": format_owner_gate_receipt(2, HEAD_SHA, "auto_bypassed", signature=bypass_sig), "created_at": CREATED_AT},
+            ]
+            gh_ok, _ = _make_single_pr_gh(files=[{"filename": "src/a.py", "status": "modified"}], comments=good_comments)
+            with mock.patch.dict(os.environ, {sig_mod.SIGNING_PUBKEY_ENV: pub_pem}):
+                res_ok = sp.run_single_pr_squash(
+                    REPO, dry_run=True, profiles_dir=pdir, session_db=str(session_db), github_cli_cls=gh_ok,
+                )
+            self.assertEqual(res_ok["status"], "dry_run_selected", res_ok)
+
+            # auto_bypassed run=1 rejected.
+            bad_bypass_sig = sig_mod.sign_owner_gate_receipt(
+                repo=REPO, pr_number=55, run=1, head_sha=HEAD_SHA, status="auto_bypassed", private_key_path=priv,
+            )
+            gh_r1, _ = _make_single_pr_gh(
+                files=[{"filename": "src/a.py", "status": "modified"}],
+                comments=[ev_comment, {"user": {"login": "oahcom"}, "body": format_owner_gate_receipt(1, HEAD_SHA, "auto_bypassed", signature=bad_bypass_sig), "created_at": CREATED_AT}],
+            )
+            with mock.patch.dict(os.environ, {sig_mod.SIGNING_PUBKEY_ENV: pub_pem}):
+                res_r1 = sp.run_single_pr_squash(REPO, dry_run=True, profiles_dir=pdir, session_db=str(session_db), github_cli_cls=gh_r1)
+            self.assertIn("owner_gate_receipt_invalid_status", res_r1["skipped_prs"][0]["reason"])
+
+            # Untrusted login forgery rejected.
+            pass_sig = sig_mod.sign_owner_gate_receipt(
+                repo=REPO, pr_number=55, run=1, head_sha=HEAD_SHA, status="passed", private_key_path=priv,
+            )
+            gh_forge, _ = _make_single_pr_gh(
+                files=[{"filename": "src/a.py", "status": "modified"}],
+                comments=[ev_comment, {"user": {"login": "attacker"}, "body": format_owner_gate_receipt(1, HEAD_SHA, "passed", signature=pass_sig), "created_at": CREATED_AT}],
+            )
+            with mock.patch.dict(os.environ, {sig_mod.SIGNING_PUBKEY_ENV: pub_pem}):
+                res_forge = sp.run_single_pr_squash(REPO, dry_run=True, profiles_dir=pdir, session_db=str(session_db), github_cli_cls=gh_forge)
+            self.assertEqual(res_forge["skipped_prs"][0]["reason"], "owner_gate_receipt_missing")
+
+            # Stale receipt head mismatch rejected.
+            stale_sig = sig_mod.sign_owner_gate_receipt(
+                repo=REPO, pr_number=55, run=1, head_sha=BASE_SHA, status="passed", private_key_path=priv,
+            )
+            gh_stale, _ = _make_single_pr_gh(
+                files=[{"filename": "src/a.py", "status": "modified"}],
+                comments=[ev_comment, {"user": {"login": "oahcom"}, "body": format_owner_gate_receipt(1, BASE_SHA, "passed", signature=stale_sig), "created_at": CREATED_AT}],
+            )
+            with mock.patch.dict(os.environ, {sig_mod.SIGNING_PUBKEY_ENV: pub_pem}):
+                res_stale = sp.run_single_pr_squash(REPO, dry_run=True, profiles_dir=pdir, session_db=str(session_db), github_cli_cls=gh_stale)
+            self.assertIn("owner_gate_receipt_head_mismatch", res_stale["skipped_prs"][0]["reason"])
+
     def test_deploy_budget_env_bounds(self) -> None:
         self.assertEqual(spog.resolve_min_deploy_budget_seconds({}), 360.0)
         for bad in ("300.0", "299.0", "1201.0", "nan", "bad"):
@@ -559,45 +763,87 @@ class TestSinglePROwnerGateAndGuards(unittest.TestCase):
 
     def test_auto_merge_governance_guard_real_git_repo_rename(self) -> None:
         with tempfile.TemporaryDirectory() as td_raw:
-            repo = Path(td_raw) / "repo"
-            repo.mkdir()
-            def _git(*args: str) -> str:
-                p = subprocess.run(["git", *args], cwd=str(repo), capture_output=True, text=True, check=True)
+            td = Path(td_raw)
+            origin = td / "origin.git"
+            subprocess.run(["git", "init", "--bare", str(origin)], capture_output=True, check=True)
+            work = td / "work"
+            def _git(cwd: Path, *args: str) -> str:
+                p = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=True)
                 return p.stdout.strip()
-            _git("init", "-b", "main")
-            _git("config", "user.email", "test@example.com")
-            _git("config", "user.name", "Tester")
-            wf = repo / ".github" / "workflows" / "ci.yml"
+            _git(td, "clone", str(origin), str(work))
+            _git(work, "checkout", "-b", "main")
+            _git(work, "config", "user.email", "test@example.com")
+            _git(work, "config", "user.name", "Tester")
+            wf = work / ".github" / "workflows" / "ci.yml"
             wf.parent.mkdir(parents=True)
             wf.write_text("name: ci\n", encoding="utf-8")
-            (repo / "app.py").write_text("print(1)\n", encoding="utf-8")
-            _git("add", ".")
-            _git("commit", "-m", "init")
-            base_sha = _git("rev-parse", "HEAD")
+            (work / "app.py").write_text("print(1)\n", encoding="utf-8")
+            _git(work, "add", ".")
+            _git(work, "commit", "-m", "init")
+            base_sha = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "-u", "origin", "main")
 
-            # Clean branch passes.
-            _git("checkout", "-b", "feat/clean", base_sha)
-            (repo / "app.py").write_text("print(2)\n", encoding="utf-8")
-            _git("add", "app.py")
-            _git("commit", "-m", "clean")
-            clean_sha = _git("rev-parse", "HEAD")
-            ok_clean, reason_clean = spog.check_auto_merge_governance_paths(
-                "oahcom/AiMemoryBrainArchitecture", 1, base_sha, clean_sha, repo_root=repo,
-            )
-            self.assertTrue(ok_clean, reason_clean)
+            # Clean clone that will NOT yet have later remote commits pushed by another clone (P0-1).
+            local_clone = td / "local_clone"
+            _git(td, "clone", str(origin), str(local_clone))
 
-            # Branch renaming protected workflow out to docs/ is blocked via real git merge-base diff.
-            _git("checkout", "-b", "feat/rename-wf", base_sha)
-            target = repo / "docs" / "ci-copy.yml"
-            target.parent.mkdir(parents=True)
-            _git("mv", ".github/workflows/ci.yml", "docs/ci-copy.yml")
-            _git("commit", "-m", "move wf")
-            rename_sha = _git("rev-parse", "HEAD")
+            # Advance origin/main (drifted locked_base_sha) and push a PR branch renaming workflow.
+            _git(work, "checkout", "-b", "feat/base-drift", base_sha)
+            (work / "other.txt").write_text("advance\n", encoding="utf-8")
+            _git(work, "add", "other.txt")
+            _git(work, "commit", "-m", "advance base")
+            drifted_base_sha = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "feat/base-drift:refs/heads/main")
+
+            _git(work, "checkout", "-b", "feat/rename-wf", base_sha)
+            (work / "docs").mkdir(exist_ok=True)
+            _git(work, "mv", ".github/workflows/ci.yml", "docs/ci-copy.yml")
+            _git(work, "commit", "-m", "move wf")
+            rename_sha = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "feat/rename-wf:refs/pull/2/head")
+
             ok_ren, reason_ren = spog.check_auto_merge_governance_paths(
-                "oahcom/AiMemoryBrainArchitecture", 2, base_sha, rename_sha, repo_root=repo,
+                "oahcom/AiMemoryBrainArchitecture", 2, drifted_base_sha, rename_sha, repo_root=local_clone,
             )
             self.assertFalse(ok_ren)
             self.assertIn("blocked_protected_governance_path:.github/workflows/ci.yml", reason_ren)
+
+            # Transient fetch failure maps to governance_path_unknown -> auto_merge status=transient_error.
+            missing_sha = "f" * 40
+            ok_unk, reason_unk = spog.check_auto_merge_governance_paths(
+                "oahcom/AiMemoryBrainArchitecture", 3, drifted_base_sha, missing_sha, repo_root=local_clone,
+            )
+            self.assertFalse(ok_unk)
+            self.assertTrue(reason_unk.startswith("governance_path_unknown:"), reason_unk)
+            self.assertEqual(auto_merge._gov_fail_result(3, missing_sha, reason_unk).status, "transient_error")
+
+            # Criss-cross merge-base ambiguity (2 merge-bases) fails closed.
+            _git(work, "checkout", "-b", "cc_a", base_sha)
+            (work / "a.txt").write_text("a\n", encoding="utf-8")
+            _git(work, "add", "a.txt"); _git(work, "commit", "-m", "a")
+            c_a = _git(work, "rev-parse", "HEAD")
+            _git(work, "checkout", "-b", "cc_b", base_sha)
+            (work / "b.txt").write_text("b\n", encoding="utf-8")
+            _git(work, "add", "b.txt"); _git(work, "commit", "-m", "b")
+            c_b = _git(work, "rev-parse", "HEAD")
+            _git(work, "checkout", "-b", "cc_m1", c_a)
+            _git(work, "merge", "--no-ff", "-m", "m1", c_b)
+            m1 = _git(work, "rev-parse", "HEAD")
+            _git(work, "checkout", "-b", "cc_m2", c_b)
+            _git(work, "merge", "--no-ff", "-m", "m2", c_a)
+            m2 = _git(work, "rev-parse", "HEAD")
+            ok_cc, reason_cc = spog.check_auto_merge_governance_paths(
+                "oahcom/AiMemoryBrainArchitecture", 4, m1, m2, repo_root=work,
+            )
+            self.assertFalse(ok_cc)
+            self.assertIn("ambiguous_merge_base:count=2", reason_cc)
+
+    def test_corrupt_profile_with_not_found_text_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td)
+            (pdir / "oahcom__bad.json").write_text(json.dumps({"note": "not found"}), encoding="utf-8")
+            with self.assertRaises(rp.RepoProfileError):
+                spog.resolve_effective_protected_paths(repo="oahcom/bad", profiles_dir=pdir)
 
     def test_repo_baseline_digest_json_validation_and_dispatch_wiring(self) -> None:
         with tempfile.TemporaryDirectory() as td_raw:
@@ -644,12 +890,16 @@ class TestSinglePROwnerGateAndGuards(unittest.TestCase):
             env_no_repo = dict(base_env)
             env_no_repo.pop("AIMBA_EXPECTED_REPO")
             self.assertEqual(disp._verify_baseline_digest(env_no_repo), 6)
-            # Symlink -> 6
+            # Invalid AIMBA_BASELINE_MODE -> 6 (no silent fallback)
+            self.assertEqual(disp._verify_baseline_digest(dict(base_env, AIMBA_BASELINE_MODE="repo-baseline")), 6)
+            # Symlink -> 6 (both .json and non-.json)
             if os.name != "nt":
                 link = td / "link_digest.json"
                 os.symlink(digest, link)
-                env_link = dict(base_env, AIMBA_BASELINE_DIGEST_PATH=str(link))
-                self.assertEqual(disp._verify_baseline_digest(env_link), 6)
+                self.assertEqual(disp._verify_baseline_digest(dict(base_env, AIMBA_BASELINE_DIGEST_PATH=str(link))), 6)
+                md_link = td / "link_digest.md"
+                os.symlink(digest, md_link)
+                self.assertEqual(disp._verify_baseline_digest({"AIMBA_BASELINE_DIGEST_PATH": str(md_link)}), 6)
 
 
 if __name__ == "__main__":

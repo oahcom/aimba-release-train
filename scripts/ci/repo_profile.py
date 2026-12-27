@@ -40,6 +40,10 @@ class RepoProfileError(ValueError):
     """Raised when a repo profile fails Fail-Closed schema or security validation."""
 
 
+class RepoProfileNotFoundError(RepoProfileError):
+    """Raised when no profile file exists for the requested repository."""
+
+
 @dataclass(frozen=True)
 class MergeStrategy:
     mode: str
@@ -585,7 +589,7 @@ def get_repo_profile(repo: str, profiles_dir: str | Path = DEFAULT_REPO_PROFILES
     for profile in load_all_repo_profiles(profiles_dir):
         if profile.repo.lower() == target:
             return profile
-    raise RepoProfileError(f"repo profile not found: {repo!r}")
+    raise RepoProfileNotFoundError(f"repo profile not found: {repo!r}")
 
 
 def list_watchdog_profiles(profiles_dir: str | Path = DEFAULT_REPO_PROFILES_DIR) -> list[RepoProfile]:

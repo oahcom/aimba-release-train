@@ -621,6 +621,11 @@ def _invoke_run_merge_fn(run_merge_fn: Callable[..., Any], cmd: tuple[str, ...],
     return run_merge_fn(cmd, input_text=merge_body) if accepts_input else run_merge_fn(cmd)
 
 
+def _gov_fail_result(pr_number: int, head_sha: str, reason: str) -> AutoMergeResult:
+    if reason.startswith("governance_path_unknown:"):
+        return AutoMergeResult(pr_number, head_sha, "transient_error", False, reason)
+    return _refuse(pr_number, head_sha, reason)
+
 def _prepare_body_and_governance_gate(
     repo: str, pr_number: int, base_sha: str, head_sha: str, live_pr: Mapping[str, Any], *,
     subject: str, repo_root: Path | None, get_pr_files_fn: Callable[..., Sequence[Mapping[str, Any]]] | None,
@@ -629,7 +634,7 @@ def _prepare_body_and_governance_gate(
     from scripts.ci._single_pr_owner_gate import check_auto_merge_governance_paths
     ok_gov, gov_reason = check_auto_merge_governance_paths(repo, pr_number, base_sha, head_sha, repo_root=repo_root, get_pr_files_fn=get_pr_files_fn)
     if not ok_gov:
-        return None, _refuse(pr_number, head_sha, gov_reason)
+        return None, _gov_fail_result(pr_number, head_sha, gov_reason)
     merge_body, abort_reason = _prepare_and_validate_merge_body(pr_number, head_sha, live_pr, subject=subject, body_builder_fn=body_builder_fn)
     return (None, AutoMergeResult(pr_number, head_sha, "attestation_abort", False, abort_reason or "attestation pre-validation failed")) if (abort_reason is not None or merge_body is None) else (merge_body, None)
 
@@ -645,7 +650,7 @@ def _locked_recheck_comments_and_governance(
     if err is not None:
         return err
     ok_gov, gov_reason = check_auto_merge_governance_paths(repo, pr_number, locked_base_sha, head_sha, repo_root=repo_root, get_pr_files_fn=get_pr_files_fn, timeout=locked_timeout)
-    return None if ok_gov else _refuse(pr_number, head_sha, gov_reason)
+    return None if ok_gov else _gov_fail_result(pr_number, head_sha, gov_reason)
 
 def maybe_auto_squash_merge(
     repo: str,

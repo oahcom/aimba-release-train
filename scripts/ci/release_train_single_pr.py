@@ -31,6 +31,7 @@ from _single_pr_owner_gate import (
     check_pr_governance_paths_blocked,
     check_profile_allows_auto_squash,
     resolve_effective_protected_paths,
+    resolve_min_deploy_budget_seconds,
     verify_single_pr_owner_gate_receipt,
 )
 from owner_gate_state import verify_trusted_p0_hotfix_actor
@@ -793,6 +794,7 @@ def _finalize_merge_and_deploy(
     deploy_runner_fn: Optional[Callable[..., Any]],
     cycle_deadline: Optional[float] = None,
     clock_fn: Callable[[], float] = time.monotonic,
+    min_deploy_budget_seconds: Optional[float] = None,
 ) -> Dict[str, Any]:
     svc = prof.post_merge_deploy.deploy_service
     if relock_exc is not None and cb:
@@ -806,7 +808,9 @@ def _finalize_merge_and_deploy(
     deploy_deferred_reason: Optional[str] = None
     if merged_sha and svc:
         rem = (cycle_deadline - clock_fn()) if cycle_deadline is not None else None
-        ok_budget, budget_reason = check_deploy_cycle_budget(rem)
+        ok_budget, budget_reason = check_deploy_cycle_budget(
+            rem, min_deploy_budget_seconds=min_deploy_budget_seconds,
+        )
         if not ok_budget:
             deploy_deferred_reason = budget_reason
         else:
@@ -891,6 +895,7 @@ def run_single_pr_squash(
         validate_single_pr_squash_profile(prof, enforce_active_review_gate=True)
     except RepoProfileError as exc:
         raise RuntimeError(str(exc)) from exc
+    min_deploy_budget = resolve_min_deploy_budget_seconds() if prof.post_merge_deploy.deploy_service else None
 
     cb = circuit_breaker_path or prof.post_merge_deploy.circuit_breaker_path
     if cb and os.path.lexists(cb):
@@ -958,7 +963,9 @@ def run_single_pr_squash(
                 raise RunCancelledError("Run cancelled before unlock and merge")
 
             if prof.post_merge_deploy.deploy_service and cycle_deadline is not None:
-                ok_budget, budget_reason = check_deploy_cycle_budget(cycle_deadline - clock_fn())
+                ok_budget, budget_reason = check_deploy_cycle_budget(
+                    cycle_deadline - clock_fn(), min_deploy_budget_seconds=min_deploy_budget,
+                )
                 if not ok_budget:
                     return {
                         "mode": "single_pr_squash", "repo": repo, "status": "deferred_deploy_budget",
@@ -976,6 +983,7 @@ def run_single_pr_squash(
                 merge_fallback_exc=merge_fallback_exc, relock_exc=relock_exc,
                 is_hf=is_hf, sk_out=sk_out, deploy_runner_fn=deploy_runner_fn,
                 cycle_deadline=cycle_deadline, clock_fn=clock_fn,
+                min_deploy_budget_seconds=min_deploy_budget,
             )
             _emit_health_v1_cycle_ok()
             return res

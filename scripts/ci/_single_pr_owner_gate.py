@@ -21,14 +21,11 @@ from _governance_path_guard import (
     collect_pr_governance_diff_entries,
     match_protected_governance_paths,
 )
-from _release_train_diff_fingerprint import MAX_OWNER_GATE_RUNS, parse_trusted_receipts
+from _release_train_diff_fingerprint import MAX_OWNER_GATE_RUNS, ensure_commits_fetched, parse_trusted_receipts
 from _release_train_state_io import StateIOError, read_json_object_nofollow
 from _repo_profile_v2 import BASELINE_MAX_AGE_BOUNDS, DEFAULT_PROTECTED_GOVERNANCE_PATHS
-from owner_gate_receipt_sig import (
-    REQUIRE_SIGNING_ENV,
-    SIGNING_PUBKEY_ENV,
-    verify_owner_gate_receipt_signature,
-)
+from gh_transient_retry import is_rate_limit_error, is_transient_error
+from owner_gate_receipt_sig import verify_owner_gate_receipt_signature
 from release_train_evidence import (
     EVIDENCE_SCHEMA_V2,
     make_sqlite_session_verifier,
@@ -39,6 +36,7 @@ from repo_profile import (
     DEFAULT_REPO_PROFILES_DIR,
     REPO_PATTERN,
     RepoProfileError,
+    RepoProfileNotFoundError,
     get_repo_profile,
 )
 
@@ -58,8 +56,11 @@ _API_STATUS_TO_CHANGE_TYPE = {
     "changed": "T",
     "unchanged": "M",
 }
-_TRUTHY = frozenset({"1", "true", "yes", "on"})
 _MAX_FUTURE_MTIME_SKEW_SECONDS = 60.0
+
+
+class GovernanceTransientError(RuntimeError):
+    """Raised when governance path verification fails due to transient git/API/lock/timeout errors."""
 
 
 def _flatten_json_pages(raw: Any) -> list[dict[str, Any]]:
@@ -75,8 +76,11 @@ def _flatten_json_pages(raw: Any) -> list[dict[str, Any]]:
     return out
 
 
-def _is_truthy(val: Optional[str]) -> bool:
-    return (val or "").strip().lower() in _TRUTHY
+def _is_transient_governance_exc(exc: BaseException) -> bool:
+    if isinstance(exc, (GovernanceTransientError, TimeoutError, subprocess.TimeoutExpired, OSError)):
+        return True
+    err = exc if isinstance(exc, BaseException) else RuntimeError(str(exc))
+    return is_transient_error(err) or is_rate_limit_error(err)
 
 
 def resolve_effective_protected_paths(
@@ -91,10 +95,7 @@ def resolve_effective_protected_paths(
         pdir = Path(profiles_dir) if profiles_dir is not None else DEFAULT_REPO_PROFILES_DIR
         try:
             prof = get_repo_profile(repo, pdir)
-        except RepoProfileError as exc:
-            # Missing profile file is allowed for callers without a profile entry; corrupt profiles fail closed.
-            if "not found" not in str(exc).lower() and "no profile" not in str(exc).lower():
-                raise
+        except RepoProfileNotFoundError:
             prof = None
     v2_ext = getattr(prof, "v2_ext", None) if prof is not None else None
     patterns = getattr(v2_ext, "protected_governance_paths", None) if v2_ext is not None else None
@@ -142,27 +143,52 @@ def _format_hits_reason(hits: Sequence[GovernancePathHit]) -> str:
     return f"blocked_protected_governance_path:{first.path}:{first.matched_pattern}"
 
 
-def _resolve_git_merge_base(repo_root: Path, base_sha: str, head_sha: str, timeout: float) -> str:
+def _resolve_git_merge_base(
+    repo_root: Path,
+    base_sha: str,
+    head_sha: str,
+    *,
+    pr_number: Optional[int] = None,
+    deadline: float,
+) -> str:
     b = str(base_sha or "").strip().lower()
     h = str(head_sha or "").strip().lower()
     if not (_HEX40_RE.fullmatch(b) and _HEX40_RE.fullmatch(h)):
         raise ValueError(f"invalid_commit_sha_for_governance_diff:base={b!r},head={h!r}")
+    rem = deadline - time.monotonic()
+    if rem <= 0.0:
+        raise GovernanceTransientError("timeout_before_commit_fetch")
+    ok_fetch, fetch_reason = ensure_commits_fetched(
+        repo_root, (b, h), pr_number=pr_number, timeout=rem, deadline=deadline,
+    )
+    if not ok_fetch:
+        raise GovernanceTransientError(f"commit_fetch_failed:{fetch_reason}")
+    rem = deadline - time.monotonic()
+    if rem <= 0.0:
+        raise GovernanceTransientError("timeout_before_git_merge_base")
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
-    proc = subprocess.run(
-        ["git", "merge-base", b, h],
-        cwd=str(repo_root),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
-    mb = (proc.stdout or "").strip().lower()
-    if proc.returncode != 0 or not _HEX40_RE.fullmatch(mb):
+    try:
+        proc = subprocess.run(
+            ["git", "merge-base", "--all", b, h],
+            cwd=str(repo_root),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=rem,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise GovernanceTransientError(f"git_merge_base_runtime_error:{exc}") from exc
+    if proc.returncode == 1:
+        raise ValueError("disjoint_history_no_merge_base")
+    if proc.returncode != 0:
         err = (proc.stderr or "").strip()[:200]
-        raise RuntimeError(f"git_merge_base_failed:rc={proc.returncode}:{err}")
-    return mb
+        raise GovernanceTransientError(f"git_merge_base_failed:rc={proc.returncode}:{err}")
+    bases = [ln.strip().lower() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+    if len(bases) != 1 or not _HEX40_RE.fullmatch(bases[0]):
+        raise ValueError(f"ambiguous_merge_base:count={len(bases)}")
+    return bases[0]
 
 
 def check_pr_governance_paths_blocked(
@@ -172,21 +198,30 @@ def check_pr_governance_paths_blocked(
     repo_root: Optional[Path] = None,
     base_sha: str = "",
     head_sha: str = "",
+    pr_number: Optional[int] = None,
     timeout: float = 30.0,
 ) -> tuple[bool, str]:
     """Return (True, 'ok') if no protected governance path is touched; Fail-Closed on errors or truncation."""
     if not protected_patterns:
         return False, "governance_path_check_failed:empty_protected_patterns"
+    deadline = time.monotonic() + max(0.1, float(timeout))
     try:
         if repo_root is not None and base_sha and head_sha and (Path(repo_root) / ".git").exists():
-            merge_base = _resolve_git_merge_base(Path(repo_root), base_sha, head_sha, timeout)
-            diff_entries = collect_pr_governance_diff_entries(Path(repo_root), merge_base, head_sha, timeout=timeout)
+            merge_base = _resolve_git_merge_base(
+                Path(repo_root), base_sha, head_sha, pr_number=pr_number, deadline=deadline,
+            )
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                raise GovernanceTransientError("timeout_before_git_diff")
+            diff_entries = collect_pr_governance_diff_entries(Path(repo_root), merge_base, head_sha, timeout=rem)
         elif file_entries is not None:
             diff_entries = _api_files_to_diff_entries(file_entries)
         else:
             return False, "governance_path_check_failed:no_diff_source"
         hits = match_protected_governance_paths(diff_entries, protected_patterns)
     except Exception as exc:
+        if _is_transient_governance_exc(exc):
+            return False, f"governance_path_unknown:{type(exc).__name__}:{exc}"
         return False, f"governance_path_check_failed:{type(exc).__name__}:{exc}"
     if hits:
         return False, _format_hits_reason(hits)
@@ -194,16 +229,22 @@ def check_pr_governance_paths_blocked(
 
 
 def _default_get_pr_files(repo: str, pr_number: int, *, timeout: float = 30.0) -> list[dict[str, Any]]:
-    proc = subprocess.run(
-        ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/pulls/{pr_number}/files?per_page=100"],
-        capture_output=True,
-        text=True,
-        timeout=max(1.0, float(timeout)),
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/pulls/{pr_number}/files?per_page=100"],
+            capture_output=True,
+            text=True,
+            timeout=max(1.0, float(timeout)),
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise GovernanceTransientError(f"gh api pulls/{pr_number}/files failed: {exc}") from exc
     if proc.returncode != 0:
         err = (proc.stderr or "").strip()[:240]
-        raise RuntimeError(f"gh api pulls/{pr_number}/files failed (rc={proc.returncode}): {err}")
+        msg = f"gh api pulls/{pr_number}/files failed (rc={proc.returncode}): {err}"
+        if is_transient_error(RuntimeError(msg)) or is_rate_limit_error(RuntimeError(msg)):
+            raise GovernanceTransientError(msg)
+        raise RuntimeError(msg)
     return _flatten_json_pages(proc.stdout)
 
 
@@ -224,9 +265,10 @@ def check_auto_merge_governance_paths(
         prof = None
         try:
             prof = get_repo_profile(repo, pdir)
+        except RepoProfileNotFoundError:
+            prof = None
         except RepoProfileError as exc:
-            if "not found" not in str(exc).lower() and "no profile" not in str(exc).lower():
-                return False, f"governance_path_check_failed:RepoProfileError:{exc}"
+            return False, f"governance_path_check_failed:RepoProfileError:{exc}"
         if prof is not None:
             ok_prof, prof_reason = check_profile_allows_auto_squash(prof)
             if not ok_prof:
@@ -245,6 +287,7 @@ def check_auto_merge_governance_paths(
                 repo_root=Path(repo_root),
                 base_sha=base_sha,
                 head_sha=head_sha,
+                pr_number=pr_number,
                 timeout=timeout,
             )
         files = _default_get_pr_files(repo, pr_number, timeout=timeout)
@@ -254,10 +297,9 @@ def check_auto_merge_governance_paths(
             timeout=timeout,
         )
     except Exception as exc:
+        if _is_transient_governance_exc(exc):
+            return False, f"governance_path_unknown:{type(exc).__name__}:{exc}"
         return False, f"governance_path_check_failed:{type(exc).__name__}:{exc}"
-
-
-    return True, "ok"
 
 
 def verify_single_pr_owner_gate_receipt(
@@ -377,23 +419,30 @@ def _validate_nonempty_str_list(val: Any, key: str) -> Optional[str]:
 
 
 def _read_and_check_baseline_freshness(
-    path: Path, max_age_seconds: int, now_epoch: Optional[float]
+    path: Path,
+    max_age_seconds: int,
+    now_epoch: Optional[float],
+    preloaded: Optional[tuple[dict[str, Any], float]] = None,
 ) -> tuple[Optional[dict[str, Any]], int, str]:
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        return None, 4, f"missing baseline digest at {path}"
-    except OSError as exc:
-        return None, 6, f"baseline digest lstat failed: {exc}"
-    if st.st_size == 0:
-        return None, 4, f"empty baseline digest at {path}"
-    try:
-        parsed = read_json_object_nofollow(path)
-    except (OSError, StateIOError) as exc:
-        return None, 6, f"invalid baseline digest JSON/file: {exc}"
-    if parsed is None:
-        return None, 4, f"missing baseline digest at {path}"
-    age = float(time.time() if now_epoch is None else now_epoch) - st.st_mtime
+    if preloaded is not None:
+        parsed, mtime = preloaded
+    else:
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return None, 4, f"missing baseline digest at {path}"
+        except OSError as exc:
+            return None, 6, f"baseline digest lstat failed: {exc}"
+        if st.st_size == 0:
+            return None, 4, f"empty baseline digest at {path}"
+        try:
+            parsed = read_json_object_nofollow(path)
+        except (OSError, StateIOError) as exc:
+            return None, 6, f"invalid baseline digest JSON/file: {exc}"
+        if parsed is None:
+            return None, 4, f"missing baseline digest at {path}"
+        mtime = st.st_mtime
+    age = float(time.time() if now_epoch is None else now_epoch) - mtime
     if age > max_age_seconds:
         return None, 5, f"stale baseline digest ({int(age)}s > {max_age_seconds}s)"
     if age < -_MAX_FUTURE_MTIME_SKEW_SECONDS:
@@ -409,6 +458,7 @@ def verify_repo_baseline_digest_json(
     require_expected_sha: bool = True,
     max_age_seconds: int = 3600,
     now_epoch: Optional[float] = None,
+    preloaded: Optional[tuple[dict[str, Any], float]] = None,
 ) -> tuple[int, str]:
     """Validate a per-repo baseline_digest.json with symlink refusal and anti-cross-repo binding.
 
@@ -421,7 +471,9 @@ def verify_repo_baseline_digest_json(
     exp_repo = str(expected_repo or "").strip().lower()
     if not REPO_PATTERN.fullmatch(exp_repo):
         return 6, f"invalid expected_repo={expected_repo!r}"
-    parsed, code, reason = _read_and_check_baseline_freshness(Path(digest_path), max_age_seconds, now_epoch)
+    parsed, code, reason = _read_and_check_baseline_freshness(
+        Path(digest_path), max_age_seconds, now_epoch, preloaded=preloaded,
+    )
     if code != 0 or parsed is None:
         return code, reason
     for req_key in ("repo", "head_sha", "required_contexts", "architecture_red_lines"):
