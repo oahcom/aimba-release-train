@@ -7,6 +7,42 @@ from scripts.ci import owner_gate_state as ogs
 
 
 class ReleaseTrainApprovalDiagnosticsTests(unittest.TestCase):
+    def test_approval_result_fields_preserve_business_reject_owner_details(self) -> None:
+        import owner_verdict as ra
+
+        sha = "c" * 40
+        d_reject = ra.OwnerApproval(
+            owner="D", release_sha=sha, session_id="dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+            verdict="REJECT", rejected_prs=(4906,), summary="D domain contract regression",
+        )
+        e_unknown = ra.OwnerApproval(
+            owner="E", release_sha=sha, session_id="eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+            verdict="UNKNOWN", summary="missing exact diff / RMC unavailable",
+            verdict_classification="bug", bug_code="explicit_unknown_verdict",
+        )
+        decision = ra.ApprovalGateDecision(
+            approved=False, reason="System/protocol BUG (verdict=UNKNOWN) from owner(s): E (Fail-Closed); business REJECT from owner(s): D",
+            rejected_owners=("D",), rejected_prs=(4906,), approvals=(d_reject, e_unknown),
+            unknown_owners=("E",), verdict="UNKNOWN", verdict_classification="bug",
+            bug_diagnostics=(ra.build_unknown_bug_diagnostic(
+                owner="E", reason="missing exact diff / RMC unavailable",
+                session_id=e_unknown.session_id, release_sha=sha, phase="gate_verify",
+                bug_code="explicit_unknown_verdict",
+            ),),
+        )
+        fields = ra.approval_decision_result_fields(decision)
+        owners = {row["owner"]: row for row in fields["approval_owner_verdicts"]}
+        self.assertEqual(owners["D"]["verdict"], "REJECT")
+        self.assertEqual(owners["D"]["rejected_prs"], [4906])
+        self.assertEqual(owners["D"]["session_id"], d_reject.session_id)
+        self.assertEqual(owners["D"]["summary"], "D domain contract regression")
+        self.assertEqual(owners["E"]["verdict"], "UNKNOWN")
+        self.assertTrue(owners["E"]["is_bug"])
+        self.assertEqual(owners["E"]["bug_code"], "explicit_unknown_verdict")
+        self.assertEqual(fields["approval_verdict"], "UNKNOWN")
+        self.assertTrue(fields["approval_is_bug"])
+        self.assertEqual(ra.approval_decision_result_fields(None)["approval_owner_verdicts"], [])
+
     def test_r22_verify_owner_session_rejects_multi_turn_priming_and_reroll(self) -> None:
         import hashlib
         import json
