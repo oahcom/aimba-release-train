@@ -86,19 +86,10 @@ def default_ai_conflict_resolver(
         raise RuntimeError("eval_cmd is not configured for AI conflict resolution")
     proc_env = dict(os.environ)
     proc_env["AIMBA_EXPECTED_MAIN_SHA"] = ctx.main_sha.strip().lower()
-    proc = subprocess.run(
-        shlex.split(eval_cmd), input=prompt_builder_fn(ctx),
-        capture_output=True, text=True, timeout=timeout_seconds, check=False, env=proc_env,
-    )
+    proc = subprocess.run(shlex.split(eval_cmd), input=prompt_builder_fn(ctx), capture_output=True, text=True, timeout=timeout_seconds, check=False, env=proc_env)
     if proc.returncode != 0:
         raise RuntimeError(f"AI conflict resolver exited {proc.returncode}: {proc.stderr.strip()[:300]}")
-    try:
-        parsed = _extract_json_object(proc.stdout)
+    try: parsed = _extract_json_object(proc.stdout)
     except ValueError as exc:
-        stdout_prefix = (proc.stdout or "").strip()[:200]
-        stderr_prefix = (proc.stderr or "").strip()[:200]
-        raise ValueError(
-            f"AI conflict resolver output rejected: {exc}; "
-            f"stdout_prefix={stdout_prefix!r}; stderr_prefix={stderr_prefix!r}"
-        ) from exc
+        raise ValueError(f"AI conflict resolver output rejected: {exc}; stdout_prefix={(proc.stdout or '').strip()[:200]!r}; stderr_prefix={(proc.stderr or '').strip()[:200]!r}") from exc
     return {str(k): str(v) for k, v in parsed["files"].items()}

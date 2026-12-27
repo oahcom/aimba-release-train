@@ -54,8 +54,6 @@ REGULAR_FILE_MODES = frozenset({"100644", "100755"})
 MAX_CONFLICT_FILE_CHARS = 20000
 DEFAULT_SYNC_GIT_NAME = "oahcom"
 DEFAULT_SYNC_GIT_EMAIL = "81014746+oahcom@users.noreply.github.com"
-_RELEASE_TRAIN_BOT_LOGIN = "aimba-release-train"
-_RELEASE_TRAIN_BOT_EMAIL = "release-train@aimba.local"
 MAIN_SYNC_GIT_TIMEOUT_ENV = "AIMBA_MAIN_SYNC_GIT_TIMEOUT_SECONDS"
 MIN_MAIN_SYNC_GIT_TIMEOUT_SECONDS = 5
 DEFAULT_MAIN_SYNC_GIT_TIMEOUT_SECONDS = 60
@@ -175,50 +173,12 @@ def is_trusted_sync_pr_for_main(
     return norm in _extract_synced_shas(last_text)
 
 
-def _rest_commit_identity_trusted(
-    data: Mapping[str, Any], side: str, allowed_logins: frozenset[str],
-) -> bool:
-    """Trust a GitHub login, or the canonical release-train bot identity when unmapped.
-
-    GitHub REST returns author/committer=null for commits whose git identity uses
-    the release-train bot's unmapped email. That identity is trusted only when its
-    login is already in allowed_logins and both git name and email match exactly;
-    any mapped GitHub login is still checked strictly.
-    """
-    account = data.get(side)
-    if account is not None and not isinstance(account, Mapping):
-        return False
-    login = str(account.get("login") or "").strip().lower() if isinstance(account, Mapping) else ""
-    if login:
-        return login in allowed_logins
-    if _RELEASE_TRAIN_BOT_LOGIN not in allowed_logins:
-        return False
-    commit = data.get("commit")
-    identity = commit.get(side) if isinstance(commit, Mapping) else None
-    if not isinstance(identity, Mapping):
-        return False
-    name = str(identity.get("name") or "").strip()
-    email = str(identity.get("email") or "").strip().lower()
-    return name == _RELEASE_TRAIN_BOT_LOGIN and email == _RELEASE_TRAIN_BOT_EMAIL
-
-
-def _is_rest_commit_json_trusted_with_release_train_bot(
-    raw_json: str, trusted_logins: frozenset[str],
-) -> bool:
-    """Strict REST trust plus the unmapped release-train bot identity fallback."""
-    if is_rest_commit_json_trusted(raw_json, trusted_logins):
-        return True
-    try:
-        data = json.loads(raw_json or "{}")
-    except json.JSONDecodeError:
-        return False
-    if not isinstance(data, Mapping):
-        return False
-    allowed_committers = trusted_logins | frozenset({"web-flow"})
-    return (
-        _rest_commit_identity_trusted(data, "author", trusted_logins)
-        and _rest_commit_identity_trusted(data, "committer", allowed_committers)
-    )
+def _rest_commit_identity_trusted(data: Mapping[str, Any], side: str, allowed: frozenset[str]) -> bool:
+    # Mapped GitHub logins are strict; only the canonical unmapped release-train bot identity may fall back.
+    account = data.get(side); login = str(account.get("login") or "").strip().lower() if isinstance(account, Mapping) else ""
+    if login: return login in allowed
+    commit = data.get("commit"); ident = commit.get(side) if isinstance(commit, Mapping) else None
+    return "aimba-release-train" in allowed and isinstance(ident, Mapping) and str(ident.get("name") or "").strip() == "aimba-release-train" and str(ident.get("email") or "").strip().lower() == "release-train@aimba.local"
 
 
 def _default_verify_commit_trusted(
@@ -226,12 +186,12 @@ def _default_verify_commit_trusted(
     *, gh_run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> bool:
     norm = (commit_sha or "").strip().lower()
-    if not repo or not _HEX40_RE.fullmatch(norm):
-        return False
+    if not repo or not _HEX40_RE.fullmatch(norm): return False
     proc = _run_gh_with(gh_run_fn, ["api", f"repos/{repo}/commits/{norm}"], timeout=20)
-    if proc.returncode != 0:
-        return False
-    return _is_rest_commit_json_trusted_with_release_train_bot(proc.stdout, trusted_logins)
+    if proc.returncode != 0: return False
+    try: data = json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError: return False
+    return isinstance(data, Mapping) and _rest_commit_identity_trusted(data, "author", trusted_logins) and _rest_commit_identity_trusted(data, "committer", trusted_logins | frozenset({"web-flow"}))
 
 
 def is_main_already_synced(
@@ -625,10 +585,7 @@ def _resolve_worktree_conflicts(
     ai_conflict_resolver: Callable[[ConflictContext], Mapping[str, str]] | None,
     verify_commit_trusted_fn: Callable[[str], bool] | None = None, theirs_ref: str = "",
 ) -> tuple[bool, MainSyncResult | None]:
-    fail_kw: dict[str, Any] = {
-        "active_release_branch": active_release_branch, "sync_branch": sync_branch,
-        "main_sha": main_sha, "release_sha": release_sha, "mode": abort_mode,
-    }
+    fail_kw: dict[str, Any] = {"active_release_branch": active_release_branch, "sync_branch": sync_branch, "main_sha": main_sha, "release_sha": release_sha, "mode": abort_mode}
     u_proc = _run_git(["diff", "-z", "--name-only", "--diff-filter=U"], cwd=wt_dir)
     if u_proc.returncode != 0:
         return True, _abort_and_fail(wt_dir, detail=f"git diff --diff-filter=U failed (rc={u_proc.returncode}): {u_proc.stderr.strip()[:200]}", **fail_kw)
@@ -677,10 +634,7 @@ def _commit_replay_step(
     wt_dir: Path, *, commit_sha: str, git_name: str, git_email: str, release_sha: str,
     main_sha: str, active_release_branch: str, sync_branch: str, had_conflicts: bool,
 ) -> MainSyncResult | None:
-    fail_kw: dict[str, Any] = {
-        "active_release_branch": active_release_branch, "sync_branch": sync_branch,
-        "main_sha": main_sha, "release_sha": release_sha, "mode": "cherry-pick", "had_conflicts": had_conflicts,
-    }
+    fail_kw: dict[str, Any] = {"active_release_branch": active_release_branch, "sync_branch": sync_branch, "main_sha": main_sha, "release_sha": release_sha, "mode": "cherry-pick", "had_conflicts": had_conflicts}
     cached_diff = _run_git(["diff", "--cached", "--quiet"], cwd=wt_dir)
     if cached_diff.returncode not in (0, 1):
         return _abort_and_fail(wt_dir, detail=f"git diff --cached --quiet failed (rc={cached_diff.returncode}) on {commit_sha[:12]}: {cached_diff.stderr.strip()[:200]}", **fail_kw)
@@ -706,10 +660,7 @@ def _replay_incremental_main_commits(
     ai_conflict_resolver: Callable[[ConflictContext], Mapping[str, str]] | None,
     verify_commit_trusted_fn: Callable[[str], bool] | None = None,
 ) -> tuple[bool, MainSyncResult | None]:
-    fail_kw: dict[str, Any] = {
-        "active_release_branch": active_release_branch, "sync_branch": sync_branch,
-        "main_sha": main_sha, "release_sha": release_sha, "mode": "cherry-pick",
-    }
+    fail_kw: dict[str, Any] = {"active_release_branch": active_release_branch, "sync_branch": sync_branch, "main_sha": main_sha, "release_sha": release_sha, "mode": "cherry-pick"}
     rev = _run_git(["rev-list", "--reverse", "--first-parent", f"{prev_sha}..{main_sha}"], cwd=wt_dir)
     if rev.returncode != 0:
         return False, _abort_and_fail(wt_dir, detail=f"rev-list failed for {prev_sha[:12]}..{main_sha[:12]}: {rev.stderr.strip()[:200]}", **fail_kw)
