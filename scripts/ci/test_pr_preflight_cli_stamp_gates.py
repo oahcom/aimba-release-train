@@ -26,7 +26,7 @@ from scripts.ci import owner_gate_state as ogs
 from scripts.ci import owner_verdict as ov
 from scripts.ci import pr_preflight_cli as preflight
 from scripts.ci import release_train_receipt_ledger as ledger
-from scripts.ci.pr_preflight_receipt_reuse_helpers import (
+from scripts.ci._test_pr_preflight_receipt_reuse_helpers import (
     PreflightReceiptReuseTestBase,
     _make_11q_reply,
     _write_fake_eval_script,

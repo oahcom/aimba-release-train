@@ -552,7 +552,7 @@ class ReleaseTrainTests(unittest.TestCase):
                     repo="oahcom/AiMemoryBrainArchitecture",
                 )
 
-            from scripts.ci.pr_preflight_receipt_reuse_helpers import (
+            from scripts.ci._test_pr_preflight_receipt_reuse_helpers import (
                 attest_test_owner_session_explicit,
                 create_test_hmac_key_file,
             )

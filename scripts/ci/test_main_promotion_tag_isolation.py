@@ -19,7 +19,7 @@ from scripts.ci import release_train_drift_gate as rtdg
 from scripts.ci import release_train_eleven_questions as eq
 from scripts.ci import release_train_evidence as rte
 from scripts.ci import release_train_receipt_ledger as gr
-from scripts.ci.pr_preflight_receipt_reuse_helpers import (
+from scripts.ci._test_pr_preflight_receipt_reuse_helpers import (
     PreflightReceiptReuseTestBase,
     _make_11q_reply,
 )

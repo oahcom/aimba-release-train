@@ -60,6 +60,23 @@ def _validate_repo_relative_path(raw_path: str, *, repo_root: Path | None = None
             raise ValueError(f"Path escapes repository root: {raw_path!r}")
     return rel
 
+_V3_OWNER_ID_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,15}$")
+_V3_RESERVED_OWNER_IDS = frozenset(
+    {"APPROVE", "REJECT", "UNKNOWN", "BLOCKED", "PENDING", "VERIFIED", "ALL", "NONE", "NULL", "TRUE", "FALSE"}
+)
+
+
+def _validate_v3_release_owners_config(data: Mapping[str, Any], owners: Mapping[str, Any], chief: str, source: str) -> None:
+    repo = data.get("repo")
+    if not isinstance(repo, str) or normalize_repo_id(repo) is None:
+        raise ValueError(f"Invalid v3 release owners config ({source}): missing or invalid repo {repo!r}")
+    for oid in owners:
+        if not isinstance(oid, str) or not _V3_OWNER_ID_RE.fullmatch(oid) or oid in _V3_RESERVED_OWNER_IDS:
+            raise ValueError(f"Invalid v3 owner ID {oid!r} ({source}): must match ^[A-Z][A-Z0-9_]{{0,15}}$ and not be reserved")
+    if chief.strip() not in owners:
+        raise ValueError(f"Invalid v3 release owners config ({source}): chief_owner {chief!r} not in owners")
+
+
 def _validate_release_owners_config(data: Any, source: str) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError(f"Invalid release owners config ({source}): expected JSON object")
@@ -67,7 +84,7 @@ def _validate_release_owners_config(data: Any, source: str) -> dict[str, Any]:
     if not isinstance(owners, dict) or not owners or not isinstance(chief, str) or not chief.strip():
         raise ValueError(f"Invalid release owners config ({source}): missing owners or chief_owner")
     sv = data.get("schema_version", 1)
-    if sv not in (1, 2) or isinstance(sv, bool):
+    if sv not in (1, 2, 3) or isinstance(sv, bool):
         raise ValueError(f"Unsupported release owners schema_version ({source}): {sv!r}")
     for oid, spec in owners.items():
         if not isinstance(spec, dict):
@@ -85,6 +102,8 @@ def _validate_release_owners_config(data: Any, source: str) -> dict[str, Any]:
             raise ValueError(f"Invalid v2 release owners config ({source}): Owner J and Owner K are required")
         if upper["K"].get("cross_cutting") is not True:
             raise ValueError(f"Invalid v2 release owners config ({source}): Owner K must set cross_cutting=true")
+    elif sv == 3:
+        _validate_v3_release_owners_config(data, owners, chief, source)
     return data
 
 def _read_repo_file(

@@ -105,7 +105,7 @@ class ReleaseTrainHolAndGeminiTests(unittest.TestCase):
         )
         self.assertIsNotNone(approval, err)
         with tempfile.TemporaryDirectory() as td:
-            from scripts.ci.pr_preflight_receipt_reuse_helpers import attest_test_owner_session_explicit, scoped_owner_hmac_env
+            from scripts.ci._test_pr_preflight_receipt_reuse_helpers import attest_test_owner_session_explicit, scoped_owner_hmac_env
             db_path = Path(td) / "work.sqlite3"
             _make_owner_db(db_path, Path(td) / "archives", sid=sid, release_sha=sha, owner="A", prompt=prompt, reply=reply, provider="gemini")
             with scoped_owner_hmac_env(Path(td)) as key_path:
@@ -411,7 +411,7 @@ class TestSingleTurnCreateArchiveProvenance(unittest.TestCase):
                 expected_session_id=sid, require_expected_session_id=True,
             )
             self.assertIsNotNone(parsed, err)
-            from scripts.ci.pr_preflight_receipt_reuse_helpers import attest_test_owner_session_explicit, scoped_owner_hmac_env
+            from scripts.ci._test_pr_preflight_receipt_reuse_helpers import attest_test_owner_session_explicit, scoped_owner_hmac_env
             with scoped_owner_hmac_env(Path(td)) as key_path:
                 attest_test_owner_session_explicit(
                     db, session_id=sid, owner="B", release_sha=sha,
@@ -469,7 +469,7 @@ class TestDirectGeminiNeonReceiptLedger(unittest.TestCase):
                 chosen.append(u)
                 return {"ok": True, "reply": reply, "chatId": "neon-chat-1", "model": "Neon", "mode": "task"}
 
-            from scripts.ci.pr_preflight_receipt_reuse_helpers import scoped_owner_hmac_env
+            from scripts.ci._test_pr_preflight_receipt_reuse_helpers import scoped_owner_hmac_env
             with scoped_owner_hmac_env(Path(td)) as key_path:
                 sid, acct, out_reply = dispatch_gemini_bridge_with_receipt(
                     prompt, session_db=db,
@@ -553,7 +553,7 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
                 session_db=session_db,
                 env={
                     "AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391,http://127.0.0.1:3392",
-                    "AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE": str(__import__("scripts.ci.pr_preflight_receipt_reuse_helpers", fromlist=["create_test_hmac_key_file"]).create_test_hmac_key_file(root)),
+                    "AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE": str(__import__("scripts.ci._test_pr_preflight_receipt_reuse_helpers", fromlist=["create_test_hmac_key_file"]).create_test_hmac_key_file(root)),
                 },
                 probe_fn=fake_probe,
                 send_fn=fake_send,
@@ -696,7 +696,7 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
                     session_db=session_db,
                     env={
                         "AIMBA_GEMINI_BRIDGE_URLS": ",".join(inst_map.keys()),
-                        "AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE": str(__import__("scripts.ci.pr_preflight_receipt_reuse_helpers", fromlist=["create_test_hmac_key_file"]).create_test_hmac_key_file(Path(td))),
+                        "AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE": str(__import__("scripts.ci._test_pr_preflight_receipt_reuse_helpers", fromlist=["create_test_hmac_key_file"]).create_test_hmac_key_file(Path(td))),
                     },
                     probe_fn=lambda u: {"url": u, "instanceId": inst_map[u], "liveClients": 5, "idleClients": 5, "inFlight": 0},
                     send_fn=concurrent_send,
@@ -758,7 +758,7 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
                 session_db=session_db,
                 env={
                     "AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391,http://127.0.0.1:3392",
-                    "AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE": str(__import__("scripts.ci.pr_preflight_receipt_reuse_helpers", fromlist=["create_test_hmac_key_file"]).create_test_hmac_key_file(Path(td))),
+                    "AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE": str(__import__("scripts.ci._test_pr_preflight_receipt_reuse_helpers", fromlist=["create_test_hmac_key_file"]).create_test_hmac_key_file(Path(td))),
                 },
                 probe_fn=lambda u: {"url": u, "instanceId": u, "liveClients": 2, "idleClients": 2, "inFlight": 0},
                 send_fn=refuse_then_ok,
@@ -807,7 +807,7 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
                 session_db=session_db,
                 env={
                     "AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391",
-                    "AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE": str(__import__("scripts.ci.pr_preflight_receipt_reuse_helpers", fromlist=["create_test_hmac_key_file"]).create_test_hmac_key_file(Path(td))),
+                    "AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE": str(__import__("scripts.ci._test_pr_preflight_receipt_reuse_helpers", fromlist=["create_test_hmac_key_file"]).create_test_hmac_key_file(Path(td))),
                 },
                 probe_fn=lambda u: {"url": u, "instanceId": "i1", "liveClients": 2, "idleClients": 2, "inFlight": 0},
                 send_fn=lambda u, **_kw: {

@@ -330,7 +330,7 @@ def _runtime_ci_python_files() -> List[Path]:
             or name.startswith("_test_")
             or name.endswith("_test_helpers.py")
             or name.endswith("_test_support.py")
-            or name == "pr_preflight_receipt_reuse_helpers.py"
+            or name == "_test_pr_preflight_receipt_reuse_helpers.py"
         ):
             continue
         files.append(path)
