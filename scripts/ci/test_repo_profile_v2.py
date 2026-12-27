@@ -215,6 +215,45 @@ def test_resolve_repo_github_token_isolated_and_no_secret_leak(tmp_path: Path) -
     with pytest.raises(RepoProfileError, match="readonly_comment_only"):
         rp2.resolve_repo_github_token("oahcom/vm43-ops", _V1Vm43Stub(), {"GH_TOKEN": secret_primary})  # type: ignore[arg-type]
 
+    # R3 F-02: schema_version=2 with missing github_auth_mode or attached v2_ext cannot fall back to GH_TOKEN
+    class _V2MissingMode:
+        repo = "oahcom/other-readonly"
+        schema_version = 2
+
+    with pytest.raises(RepoProfileError, match="missing github_auth_mode"):
+        rp2.resolve_repo_github_token("oahcom/other-readonly", _V2MissingMode(), {"GH_TOKEN": secret_primary})  # type: ignore[arg-type]
+
+    v2_raw_ro = _sample_v2_raw(tmp_path, repo="oahcom/other-readonly")
+    v2_raw_ro["enabled"] = False
+    v2_raw_ro["pre_review_only"] = True
+    v2_raw_ro["github_auth_mode"] = "readonly_comment_only"
+    v2_raw_ro["governance_flags"]["auto_squash_merge"] = False
+    v2_ext_ro = rp2.parse_v2_extensions(v2_raw_ro, repo=v2_raw_ro["repo"], branch_protection=_base_bp(lock_main=False, watchdog_enabled=False))
+
+    class _V2WithExt:
+        repo = "oahcom/other-readonly"
+        schema_version = 2
+        v2_ext = v2_ext_ro
+
+    with pytest.raises(RepoProfileError, match="PRE_REVIEW_ONLY|AIMBA_PRE_REVIEW_ONLY_GH_TOKEN"):
+        rp2.resolve_repo_github_token("oahcom/other-readonly", _V2WithExt(), {"GH_TOKEN": secret_primary})  # type: ignore[arg-type]
+
+    # R3 F-02: validate_cross_repo_state_isolation reads v2_ext state paths on RepoProfile-like objects
+    v2_raw_dup = _sample_v2_raw(tmp_path, repo="oahcom/dup-repo")
+    v2_raw_dup["state_isolation"]["sync_repo_dir"] = v2_raw_ro["state_isolation"]["sync_repo_dir"]
+    v2_ext_dup = rp2.parse_v2_extensions(v2_raw_dup, repo=v2_raw_dup["repo"], branch_protection=_base_bp())
+    from scripts.ci.repo_profile import PostMergeDeploy, StateIsolation
+
+    class _ObjWithV2Ext:
+        def __init__(self, r: str, ext: rp2.RepoProfileV2Ext) -> None:
+            self.repo = r
+            self.state_isolation = StateIsolation(lock_file=str(tmp_path / r.replace("/", "_") / "l"), status_file=str(tmp_path / r.replace("/", "_") / "s"), attempt_state_file=str(tmp_path / r.replace("/", "_") / "a"))
+            self.post_merge_deploy = PostMergeDeploy(None, None, (), ())
+            self.v2_ext = ext
+
+    with pytest.raises(RepoProfileError, match="collision/nesting"):
+        rp2.validate_cross_repo_state_isolation([_ObjWithV2Ext("oahcom/other-readonly", v2_ext_ro), _ObjWithV2Ext("oahcom/dup-repo", v2_ext_dup)])  # type: ignore[list-item]
+
     # F5: server-side permission probe rejects classic write scopes, redirects, bad repo slugs & push/admin/maintain permissions
     with pytest.raises(RepoProfileError, match="invalid repo slug"):
         rp2.assert_readonly_comment_token_permissions("oahcom/vm43-ops/../evil", secret_ro, fetch_repo_fn=lambda r, t: ({}, {}))

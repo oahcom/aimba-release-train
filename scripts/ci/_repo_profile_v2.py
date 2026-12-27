@@ -423,6 +423,27 @@ def assert_readonly_comment_token_permissions(
             raise RepoProfileError(f"readonly token rejected for {norm_repo!r}: permissions.{key}={perms.get(key)!r} (must be False)")
 
 
+def _resolve_profile_auth_mode(profile: Any, norm_repo: str) -> str:
+    v2_ext = getattr(profile, "v2_ext", None)
+    raw_mode = getattr(profile, "github_auth_mode", _UNSET)
+    if raw_mode is _UNSET and v2_ext is not None:
+        raw_mode = getattr(v2_ext, "github_auth_mode", _UNSET)
+    if raw_mode is _UNSET:
+        if getattr(profile, "schema_version", 1) >= SCHEMA_VERSION_V2:
+            raise RepoProfileError(f"schema_version>=2 profile for {norm_repo!r} missing github_auth_mode")
+        auth_mode = "default"
+    else:
+        auth_mode = raw_mode
+    if not isinstance(auth_mode, str) or auth_mode not in GITHUB_AUTH_MODES:
+        raise RepoProfileError(f"unsupported github_auth_mode {auth_mode!r} for repo {norm_repo!r}")
+    pre_review = getattr(profile, "pre_review_only", getattr(v2_ext, "pre_review_only", False) if v2_ext is not None else False)
+    if pre_review is True and auth_mode != "readonly_comment_only":
+        raise RepoProfileError(f"pre_review_only repo {norm_repo!r} requires github_auth_mode='readonly_comment_only'")
+    if norm_repo in FORBIDDEN_AUTO_MERGE_REPOS and auth_mode != "readonly_comment_only":
+        raise RepoProfileError(f"forbidden repo {norm_repo!r} requires github_auth_mode='readonly_comment_only'")
+    return auth_mode
+
+
 def resolve_repo_github_token(
     repo: str,
     profile: RepoProfile,
@@ -437,12 +458,7 @@ def resolve_repo_github_token(
     if profile.repo.strip().lower() != norm_repo:
         raise RepoProfileError(f"profile repo mismatch: expected {norm_repo!r}, got {profile.repo!r}")
     source_env = os.environ if env is None else env
-    raw_mode = getattr(profile, "github_auth_mode", _UNSET)
-    auth_mode = "default" if raw_mode is _UNSET else raw_mode
-    if not isinstance(auth_mode, str) or auth_mode not in GITHUB_AUTH_MODES:
-        raise RepoProfileError(f"unsupported github_auth_mode {auth_mode!r} for repo {norm_repo!r}")
-    if norm_repo in FORBIDDEN_AUTO_MERGE_REPOS and auth_mode != "readonly_comment_only":
-        raise RepoProfileError(f"forbidden repo {norm_repo!r} requires github_auth_mode='readonly_comment_only'")
+    auth_mode = _resolve_profile_auth_mode(profile, norm_repo)
     if auth_mode == "readonly_comment_only":
         ro_tok = _validate_token_string(source_env.get(PRE_REVIEW_ONLY_TOKEN_ENV), PRE_REVIEW_ONLY_TOKEN_ENV)
         for primary_var in ("GH_TOKEN", "GITHUB_TOKEN"):
@@ -487,8 +503,11 @@ def _extract_isolation_records(item: RepoProfile | Mapping[str, Any]) -> list[tu
     else:
         repo = item.repo
         cb = item.post_merge_deploy.circuit_breaker_path
+        v2_ext = getattr(item, "v2_ext", None)
         for k in ALL_STATE_ISOLATION_KEYS:
             val = getattr(item.state_isolation, k, None)
+            if val is None and v2_ext is not None:
+                val = getattr(v2_ext, k, None)
             if val is not None:
                 out.append((repo, f"state_isolation.{k}", _resolve_canonical_path(_require_safe_abs_path(val, f"{repo}.state_isolation.{k}"))))
     if cb is not None:
