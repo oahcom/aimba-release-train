@@ -548,6 +548,7 @@ def prepare_staging_attested_batch(
         tail_scan_state["extra_unverified"] = list(extra_unverified)
     bundled, unit_deferred = build_unified_atomic_units(
         bundled, blocking_pool, repo_name, blocked_issues=blocked_tail_issues, get_pr_meta=get_pr_meta,
+        historical_blocked_shas=map(_commit_sha_of, rem_blocked_att),
     )
     if bundled and raw_commit_shas:
         # Case-normalized keys: an upper-case commit SHA in a promoted record must keep its batch slot.
