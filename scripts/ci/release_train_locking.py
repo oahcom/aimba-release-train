@@ -28,13 +28,15 @@ try:
     from scripts.ci._release_train_locking_helpers import (
         build_skipped_train_active_result, compensate_today_branch_protection_failure,
         load_active_checkpoint_state, reconcile_daily_branches,
-        reconcile_historical_release_branches, resolve_today_branch_base_ref,
+        reconcile_historical_release_branches, resolve_repo_trusted_logins,
+        resolve_today_branch_base_ref,
     )
 except ImportError:
     from _release_train_locking_helpers import (  # type: ignore[no-redef]
         build_skipped_train_active_result, compensate_today_branch_protection_failure,
         load_active_checkpoint_state, reconcile_daily_branches,
-        reconcile_historical_release_branches, resolve_today_branch_base_ref,
+        reconcile_historical_release_branches, resolve_repo_trusted_logins,
+        resolve_today_branch_base_ref,
     )
 
 try:
@@ -332,28 +334,6 @@ def _acquire_watchdog_lock(
 
 def resolve_optional_repo_profile(repo: str, *, profile: Optional[RepoProfile] = None, profiles_dir: Optional[Path] = None) -> Optional[RepoProfile]:
     return profile if profile is not None else next((c for c in load_all_repo_profiles(profiles_dir or DEFAULT_REPO_PROFILES_DIR) if c.repo.lower() == repo.strip().lower()), None)
-
-def resolve_repo_trusted_logins(
-    repo: str,
-    explicit_logins: Optional[Sequence[str]] = None,
-    *,
-    profile: Optional[RepoProfile] = None,
-    profiles_dir: Optional[Path] = None,
-) -> frozenset[str]:
-    """Resolve trusted logins from explicit override or defaults + env + repo profile."""
-    try:
-        from scripts.ci.owner_gate_state import resolve_trusted_logins
-    except ImportError:
-        from owner_gate_state import resolve_trusted_logins  # type: ignore[no-redef]
-    if explicit_logins is not None:
-        return resolve_trusted_logins(explicit_logins)
-    trusted = resolve_trusted_logins(None)
-    prof = profile if profile is not None else (
-        resolve_optional_repo_profile(repo, profiles_dir=profiles_dir) if repo and repo.strip() else None
-    )
-    if prof is not None:
-        trusted = trusted | resolve_trusted_logins(prof.review_gate.trusted_logins)
-    return trusted
 
 def _reconcile_main_with_profile(gh: Any, checks: Sequence[str], specs: Optional[Sequence[Tuple[str, int]]], p: Optional[RepoProfile], *, allow_during_cleanup: bool = False) -> None:
     import inspect

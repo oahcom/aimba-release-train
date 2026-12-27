@@ -56,8 +56,22 @@ def load_evidence_cli_config(env: Mapping[str, str] | None = None) -> dict[str, 
     try:
         timeout_s = parse_int(EVIDENCE_CLI_SUBPROCESS_TIMEOUT_S_ENV, 60, min_value=5, max_value=300, env=em)
         gh_retries = parse_int(EVIDENCE_CLI_GH_MAX_RETRIES_ENV, 3, min_value=0, max_value=5, env=em)
-        use_sudo = parse_int(EVIDENCE_CLI_USE_SUDO_ENV, 1, min_value=0, max_value=1, env=em)
-        enable_target = parse_int(EVIDENCE_CLI_ENABLE_TARGET_PREFLIGHT_ENV, 1, min_value=0, max_value=1, env=em)
+        use_sudo = common_mod.parse_bool_env(
+            EVIDENCE_CLI_USE_SUDO_ENV,
+            default=True,
+            env=em,
+            allowed_true=frozenset({"1", "true"}),
+            allowed_false=frozenset({"0", "false"}),
+            on_invalid="raise",
+        )
+        enable_target = common_mod.parse_bool_env(
+            EVIDENCE_CLI_ENABLE_TARGET_PREFLIGHT_ENV,
+            default=True,
+            env=em,
+            allowed_true=frozenset({"1", "true"}),
+            allowed_false=frozenset({"0", "false"}),
+            on_invalid="raise",
+        )
         max_bytes = parse_int(EVIDENCE_CLI_MAX_COMMENT_BYTES_ENV, 65536, min_value=4096, max_value=262144, env=em)
         common_mod.parse_bool_env(
             common_mod.VERDICT_RELAX_HYPHEN_TECH_TERMS_ENV,

@@ -1455,6 +1455,36 @@ else:
             self.assertNotEqual(res3.returncode, 0)
             self.assertIn("svc-gemini-receipts verify failed", res3.stderr)
 
+    def test_load_evidence_cli_config_bool_envs(self) -> None:
+        import release_train_evidence_cli as cli_mod
+
+        cfg_default = cli_mod.load_evidence_cli_config({})
+        self.assertIs(cfg_default["use_sudo"], True)
+        self.assertIs(cfg_default["enable_target_preflight"], True)
+
+        for raw_true in ("1", "true", "TRUE"):
+            cfg_t = cli_mod.load_evidence_cli_config({
+                "AIMBA_EVIDENCE_CLI_USE_SUDO": raw_true,
+                "AIMBA_EVIDENCE_CLI_ENABLE_TARGET_PREFLIGHT": raw_true,
+            })
+            self.assertIs(cfg_t["use_sudo"], True)
+            self.assertIs(cfg_t["enable_target_preflight"], True)
+
+        for raw_false in ("0", "false", "FALSE"):
+            cfg_f = cli_mod.load_evidence_cli_config({
+                "AIMBA_EVIDENCE_CLI_USE_SUDO": raw_false,
+                "AIMBA_EVIDENCE_CLI_ENABLE_TARGET_PREFLIGHT": raw_false,
+            })
+            self.assertIs(cfg_f["use_sudo"], False)
+            self.assertIs(cfg_f["enable_target_preflight"], False)
+
+        for var_name in ("AIMBA_EVIDENCE_CLI_USE_SUDO", "AIMBA_EVIDENCE_CLI_ENABLE_TARGET_PREFLIGHT"):
+            for bad_val in ("invalid", "2", "yes", "no"):
+                with self.assertRaises(cli_mod.EvidenceCliError) as ctx:
+                    cli_mod.load_evidence_cli_config({var_name: bad_val})
+                self.assertEqual(ctx.exception.error_kind, "evidence_validation_error")
+                self.assertIn(var_name, str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

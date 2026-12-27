@@ -564,6 +564,29 @@ def resolve_stale_rerun_max_per_head(
     )
 
 
+def resolve_default_session_verifier(
+    repo: str,
+    *,
+    session_db: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Callable[[dict[str, str], str], tuple[bool, str]] | None:
+    """Resolve read-only SQLite provenance verifier for production auto-merge (None if DB absent -> Fail-Closed)."""
+    from scripts.ci.release_train_evidence import DEFAULT_SESSION_DB, make_sqlite_session_verifier
+
+    src = os.environ if env is None else env
+    raw_db = (
+        str(session_db).strip()
+        if (session_db is not None and str(session_db).strip())
+        else str(src.get("AIMBA_SESSION_DB") or DEFAULT_SESSION_DB).strip()
+    )
+    if not raw_db:
+        return None
+    db_path = Path(raw_db)
+    if not db_path.is_file():
+        return None
+    return make_sqlite_session_verifier(db_path, repo=repo)
+
+
 def resolve_latest_valid_review_evidence_created_at(
     comments: Sequence[Mapping[str, Any]],
     head_sha: str,
@@ -576,8 +599,7 @@ def resolve_latest_valid_review_evidence_created_at(
     session_db: Path | str | None = None,
 ) -> str | None:
     """Return the latest createdAt among comments passing verify_review_evidence for head_sha."""
-    from scripts.ci._release_train_auto_merge import resolve_default_session_verifier
-    from scripts.ci.owner_gate_state import _parse_iso_utc
+    from scripts.ci.release_train_common import parse_iso_utc as _parse_iso_utc
     from scripts.ci.release_train_evidence import verify_review_evidence
 
     eff_verifier = session_verifier
@@ -613,7 +635,7 @@ def compute_evidence_anchor_ts(
     latest_valid_evidence_created_at: str | None,
 ) -> str | None:
     """Return max(receipt_created_at, latest_valid_evidence_created_at) using UTC timestamps."""
-    from scripts.ci.owner_gate_state import _parse_iso_utc
+    from scripts.ci.release_train_common import parse_iso_utc as _parse_iso_utc
 
     r_ts = (receipt_created_at or "").strip() or None
     e_ts = (latest_valid_evidence_created_at or "").strip() or None
@@ -632,7 +654,7 @@ def _stale_rerun_head_key(repo: str, pr_number: int, head_sha: str) -> str:
 
 def _is_stale_rerun_anchor_covered(prev_anchor: str, cur_anchor: str) -> bool:
     """Return True when cur_anchor is covered by prev_anchor (UTC time order with string fallback)."""
-    from scripts.ci.owner_gate_state import _parse_iso_utc
+    from scripts.ci.release_train_common import parse_iso_utc as _parse_iso_utc
 
     prev_s = str(prev_anchor or "").strip()
     cur_s = str(cur_anchor or "").strip()
@@ -657,7 +679,7 @@ def check_stale_rerun_eligibility_with_lock(
     lock_fn: Callable[..., Any],
 ) -> tuple[bool, str, int]:
     """Check idempotency and per-head cap for stale pr-gate reruns under file lock."""
-    from scripts.ci.owner_gate_state import _resolve_owner_gate_lock_timeout_seconds
+    from scripts.ci.release_train_common import resolve_owner_gate_lock_timeout_seconds as _resolve_owner_gate_lock_timeout_seconds
 
     head_key = _stale_rerun_head_key(repo, pr_number, head_sha)
     try:
@@ -724,7 +746,10 @@ def record_stale_rerun_success_with_lock(
     max_entries: int = STALE_RERUNS_MAX_ENTRIES,
 ) -> int:
     """Atomically persist a successful stale pr-gate rerun under file lock."""
-    from scripts.ci.owner_gate_state import _resolve_owner_gate_lock_timeout_seconds, _save_attempt_state_atomic
+    from scripts.ci.release_train_common import (
+        resolve_owner_gate_lock_timeout_seconds as _resolve_owner_gate_lock_timeout_seconds,
+        save_json_atomic as _save_attempt_state_atomic,
+    )
 
     head_key = _stale_rerun_head_key(repo, pr_number, head_sha)
     now_ts = float(now_fn())
@@ -754,7 +779,7 @@ def _select_stale_failed_run_id(
     only_before_created_at: str | None,
 ) -> int | None:
     """Return latest failed completed pr-gate run_id older than only_before_created_at."""
-    from scripts.ci.owner_gate_state import _effective_run_dt, _parse_iso_utc
+    from scripts.ci.release_train_common import effective_run_dt as _effective_run_dt, parse_iso_utc as _parse_iso_utc
 
     runs = [item for item in (data if isinstance(data, list) else ()) if isinstance(item, dict) and item.get("databaseId")]
     if not runs:

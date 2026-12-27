@@ -25,7 +25,6 @@ import release_train_common as common  # noqa: E402
 import release_train_evidence_cli as evidence_cli  # noqa: E402
 import release_train_phase2 as phase2  # noqa: E402
 import release_train_turbo as turbo  # noqa: E402
-import repo_profile  # noqa: E402
 
 
 class ParseBoolEnvUnifiedTests(unittest.TestCase):
@@ -34,11 +33,6 @@ class ParseBoolEnvUnifiedTests(unittest.TestCase):
         self.assertFalse(common._is_verdict_relax_hyphen_tech_terms_enabled({"AIMBA_VERDICT_RELAX_HYPHEN_TECH_TERMS": "0"}))
         with self.assertRaises(ValueError):
             common._is_verdict_relax_hyphen_tech_terms_enabled({"AIMBA_VERDICT_RELAX_HYPHEN_TECH_TERMS": "true"})
-
-        self.assertTrue(repo_profile.is_sync_pr_compliance_enabled({"AIMBA_SYNC_PR_COMPLIANCE": "true"}))
-        self.assertFalse(repo_profile.is_sync_pr_compliance_enabled({"AIMBA_SYNC_PR_COMPLIANCE": "0"}))
-        with self.assertRaises(ValueError):
-            repo_profile.is_sync_pr_compliance_enabled({"AIMBA_SYNC_PR_COMPLIANCE": "yes"})
 
     def test_operational_toggles_warn_and_return_false_on_invalid(self) -> None:
         cases = [

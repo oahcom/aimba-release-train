@@ -39,6 +39,7 @@ from scripts.ci._release_train_auto_merge_helpers import (
     _is_aborted,
     _should_retry_unknown_mergeable,
     _sleep_for_unknown_retry,
+    resolve_default_session_verifier,
     resolve_gh_merge_timeout_seconds,
     resolve_gh_read_retries,
     resolve_gh_read_timeout_seconds,
@@ -123,27 +124,6 @@ def is_auto_squash_merge_enabled(
         on_invalid="false",
         log_prefix="[auto-merge]",
     )
-
-
-def resolve_default_session_verifier(
-    repo: str,
-    *,
-    session_db: Path | str | None = None,
-    env: Mapping[str, str] | None = None,
-) -> Callable[[dict[str, str], str], tuple[bool, str]] | None:
-    """Resolve read-only SQLite provenance verifier for production auto-merge (None if DB absent -> Fail-Closed)."""
-    src = os.environ if env is None else env
-    raw_db = (
-        str(session_db).strip()
-        if (session_db is not None and str(session_db).strip())
-        else str(src.get("AIMBA_SESSION_DB") or DEFAULT_SESSION_DB).strip()
-    )
-    if not raw_db:
-        return None
-    db_path = Path(raw_db)
-    if not db_path.is_file():
-        return None
-    return make_sqlite_session_verifier(db_path, repo=repo)
 
 
 def _is_transient_error(exc: BaseException | str) -> bool:

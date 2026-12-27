@@ -36,14 +36,12 @@ from release_train_signal_guard import run_cancellable_subprocess
 try:
     from scripts.ci.repo_profile import (
         SyncPrCompliance,
-        is_sync_pr_compliance_enabled,
         matches_compliance_audit_paths,
         resolve_sync_pr_compliance,
     )
 except ImportError:  # pragma: no cover
     from repo_profile import (  # type: ignore[no-redef]
         SyncPrCompliance,
-        is_sync_pr_compliance_enabled,
         matches_compliance_audit_paths,
         resolve_sync_pr_compliance,
     )
@@ -428,8 +426,6 @@ def _is_clean_main_convergence_merge(
 
 
 def _resolve_audit_sync_compliance(repo: str | None, explicit: Any) -> SyncPrCompliance | None:
-    if not is_sync_pr_compliance_enabled():
-        return None
     if explicit is not None:
         return explicit if getattr(explicit, "enabled", False) else None
     if not repo or not repo.strip():
@@ -448,7 +444,7 @@ def _is_trusted_main_sync_commit(
     """Fail-Closed check for single-parent trusted Synced-Main-SHA commits touching only whitelisted audit paths."""
     if compliance is None or not compliance.enabled:
         return False
-    if not (is_sync_pr_compliance_enabled() and repo_dir and main_sha and _HEX40_RE.fullmatch(main_sha) and verify_commit_trusted_fn):
+    if not (repo_dir and main_sha and _HEX40_RE.fullmatch(main_sha) and verify_commit_trusted_fn):
         return False
     run = lambda *a: run_cancellable_subprocess(["git", *a], cwd=repo_dir, timeout=60)
     parents = run("rev-list", "--parents", "-n", "1", commit_sha)
@@ -875,11 +871,9 @@ def diagnose_superseded_integrations(
 def make_rest_commit_trust_verifier(gh: Any, repo: str) -> Callable[[str], bool]:
     """Build a Fail-Closed REST author/committer verifier that surfaces transient API errors."""
     try:
-        from scripts.ci._release_train_locking_helpers import is_rest_commit_json_trusted
-        from scripts.ci.release_train_locking import resolve_repo_trusted_logins
+        from scripts.ci._release_train_locking_helpers import is_rest_commit_json_trusted, resolve_repo_trusted_logins
     except ImportError:  # pragma: no cover
-        from _release_train_locking_helpers import is_rest_commit_json_trusted  # type: ignore[no-redef]
-        from release_train_locking import resolve_repo_trusted_logins  # type: ignore[no-redef]
+        from _release_train_locking_helpers import is_rest_commit_json_trusted, resolve_repo_trusted_logins  # type: ignore[no-redef]
     trusted_set = resolve_repo_trusted_logins(repo)
 
     def _verify(commit_sha: str) -> bool:

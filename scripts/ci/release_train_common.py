@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import copy
+import datetime as dt
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -921,4 +923,42 @@ def parse_strict_final_verdict(reply_text: str) -> Tuple[bool, str]:
         if val.upper() != "APPROVE":
             return False, f"non-APPROVE or ambiguous verdict declaration {val!r}"
     return True, "ok"
+
+
+def parse_iso_utc(ts: str) -> Optional[dt.datetime]:
+    raw = (ts or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return parsed.replace(tzinfo=dt.timezone.utc) if parsed.tzinfo is None else parsed.astimezone(dt.timezone.utc)
+    except ValueError:
+        return None
+
+
+def effective_run_dt(run: Mapping[str, Any]) -> Optional[dt.datetime]:
+    return parse_iso_utc(str(run.get("startedAt") or "")) or parse_iso_utc(str(run.get("createdAt") or ""))
+
+
+def resolve_owner_gate_lock_timeout_seconds(env: Optional[Mapping[str, Any]] = None) -> float:
+    return parse_bounded_float_env(
+        "AIMBA_OWNER_GATE_LOCK_TIMEOUT_SECONDS", 15.0, min_value=1.0, max_value=300.0, strict_min=False, env=env,
+    )
+
+
+def save_json_atomic(path: Path, data: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 

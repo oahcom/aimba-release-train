@@ -166,7 +166,6 @@ class TestMainSyncComplianceSigtermResume(unittest.TestCase):
         open_pr_json: dict[str, object] | None,
         pr_number: int,
         expected_action: str,
-        max_repair_attempts: int = 2,
     ) -> dict[str, object]:
         marker = self.root / "hook-ready.json"
         hook = _install_blocking_pre_receive_hook(self.bare, marker)
@@ -188,7 +187,6 @@ class TestMainSyncComplianceSigtermResume(unittest.TestCase):
         env["GIT_AUTHOR_EMAIL"] = "test-bot@oahcom.local"
         env["GIT_COMMITTER_NAME"] = "Test Bot"
         env["GIT_COMMITTER_EMAIL"] = "test-bot@oahcom.local"
-        env["AIMBA_SYNC_PR_COMPLIANCE_MAX_REPAIR_ATTEMPTS"] = str(max_repair_attempts)
 
         proc = subprocess.Popen(
             [sys.executable, str(worker_file)],
@@ -265,75 +263,13 @@ class TestMainSyncComplianceSigtermResume(unittest.TestCase):
         _git(self.work, "fetch", "origin")
         sync_ref = f"origin/{out['sync_branch']}"
         changed = _git(self.work, "diff", "--name-only", "origin/release/2026-12-26", sync_ref).splitlines()
-        self.assertEqual(len(changed), 3)
-        for p in changed:
-            self.assertNotIn("\r", _git(self.work, "show", f"{sync_ref}:{p}"))
+        self.assertEqual(changed, [])
+        msg = _git(self.work, "show", "-s", "--format=%B", sync_ref)
+        self.assertIn(f"Synced-Main-SHA: {self.main_sha}", msg)
         return out
 
-    def test_sigterm_during_zero_diff_compliance_push_reaps_grandchild_and_resumes_cleanly(self) -> None:
+    def test_sigterm_during_main_sync_push_reaps_grandchild_and_resumes_cleanly(self) -> None:
         self._run_sigterm_then_resume(open_pr_json=None, pr_number=4901, expected_action="pr_created")
-
-    def test_sigterm_during_open_pr_compliance_repair_reaps_grandchild_and_resumes_cleanly(self) -> None:
-        head_oid = "e" * 40
-        broken_pr = {
-            "number": 4902,
-            "url": "https://github.com/oahcom/AiMemoryBrainArchitecture/pull/4902",
-            "author": {"login": "oahcom"},
-            "isCrossRepository": False,
-            "headRefOid": head_oid,
-            "commits": [
-                {
-                    "oid": head_oid,
-                    "authors": [{"login": "oahcom"}],
-                    "messageHeadline": "chore(release-train): sync main",
-                    "messageBody": f"Synced-Main-SHA: {self.main_sha}",
-                }
-            ],
-            "body": f"Synced-Main-SHA: {self.main_sha}",
-            "labels": [{"name": "sync-main-to-release"}],
-            "files": [],
-            "statusCheckRollup": [{"name": "PR Gate", "status": "COMPLETED", "conclusion": "FAILURE"}],
-        }
-        self._run_sigterm_then_resume(open_pr_json=broken_pr, pr_number=4902, expected_action="pr_updated")
-        ledger = Path(f"{self.work}.sync-compliance-repairs.json")
-        self.assertTrue(ledger.is_file())
-        parsed = json.loads(ledger.read_text(encoding="utf-8"))
-        self.assertIsInstance(parsed, dict)
-        self.assertEqual(list(self.root.glob("*.tmp")), [])
-
-    def test_sigterm_during_open_pr_repair_with_max_attempts_1_does_not_burn_quota_before_push(self) -> None:
-        head_oid = "d" * 40
-        broken_pr = {
-            "number": 4903,
-            "url": "https://github.com/oahcom/AiMemoryBrainArchitecture/pull/4903",
-            "author": {"login": "oahcom"},
-            "isCrossRepository": False,
-            "headRefOid": head_oid,
-            "commits": [
-                {
-                    "oid": head_oid,
-                    "authors": [{"login": "oahcom"}],
-                    "messageHeadline": "chore(release-train): sync main",
-                    "messageBody": f"Synced-Main-SHA: {self.main_sha}",
-                }
-            ],
-            "body": f"Synced-Main-SHA: {self.main_sha}",
-            "labels": [{"name": "sync-main-to-release"}],
-            "files": [],
-            "statusCheckRollup": [{"name": "PR Gate", "status": "COMPLETED", "conclusion": "FAILURE"}],
-        }
-        out = self._run_sigterm_then_resume(
-            open_pr_json=broken_pr,
-            pr_number=4903,
-            expected_action="pr_updated",
-            max_repair_attempts=1,
-        )
-        self.assertEqual(out["detail"], "compliance_commit_repaired")
-        ledger = Path(f"{self.work}.sync-compliance-repairs.json")
-        self.assertTrue(ledger.is_file())
-        parsed = json.loads(ledger.read_text(encoding="utf-8"))
-        key = f"oahcom/aimemorybrainarchitecture#4903@{self.main_sha.lower()}"
-        self.assertEqual(parsed.get(key), 1)
 
 
 if __name__ == "__main__":
