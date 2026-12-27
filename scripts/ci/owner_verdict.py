@@ -52,7 +52,7 @@ from owner_scope_roster import (
     build_stage1_roster_block as _build_stage1_roster_block, compute_owner_domain_scope_fingerprint,
     normalize_repo_id, sanitize_path_for_prompt,
 )
-from release_train_drift_gate import log_domain_prompt_scope, scope_owner_review_context
+from release_train_drift_gate import append_scoped_diff_evidence, log_domain_prompt_scope, scope_owner_review_context
 from release_train_eleven_questions import (
     _ASCII_NON_LF_RE, _AUTH_LT_SECOND_CHARS, _FENCE_LINE_RE, _LINE_BREAK_CHARS, _LINE_BREAK_RE,
     _NEXT_INTERESTING_NO_HTML_RE, _NEXT_INTERESTING_RE, _find_closing_backticks, _find_html_comment_end,
@@ -1402,7 +1402,7 @@ def build_owner_review_prompt(
     pr_list = ", ".join(f"#{n}" for n in pr_numbers) if pr_numbers else "（无）"
     sr = scope_owner_review_context(owner_id, config, changed_files=changed_files, diff_summary=diff_summary) if domain_scoped else None
     ef = sr.scoped_changed_files if sr is not None else changed_files
-    ed = sr.scoped_diff_summary if sr is not None else diff_summary
+    ed = append_scoped_diff_evidence(sr.scoped_diff_summary if sr is not None else diff_summary, repo_root=repo_root, base_sha=base_sha, head_sha=release_sha, scoped_files=ef, enabled=slim_prompt)
     fp_prev = "\n".join(f"- `{sanitize_path_for_prompt(f)}`" for f in ef[:80])
     if len(ef) > 80:
         fp_prev += f"\n- ...（另有 {len(ef) - 80} 个文件）"
@@ -1457,7 +1457,7 @@ def build_owner_review_prompt(
         "rejected_prs: <REJECT 时填逗号分隔的精确 PR 编号，不可归因整批阻断填 batch_block，其余情况填 none>\n"
         "summary: <2–4 句紧凑中文说明：先写业务意图，再给出具体 file:line 与证据依据（UNKNOWN 时指明缺失证据）>\n"
     )
-    ed_body = ed[:(2000 if (slim_prompt or base_sha) else 6000)]
+    ed_body = ed[:(14000 if (slim_prompt or base_sha) else 6000)]
     if base_sha and not ed_body.strip():
         ed_body = f"（精简提示词：按需直接核查精确 git 范围 `{base_sha}..{release_sha}` 及包含 PR {pr_list}，原始 diff 已省略。）"
     f_hdr = f"### 变更文件（`{base_sha}..{release_sha}`）\n" if (pr_candidate_mode and base_sha) else f"### 变更文件（`main..{release_branch}`）\n"
