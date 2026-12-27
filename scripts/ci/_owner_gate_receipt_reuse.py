@@ -274,10 +274,12 @@ def _evaluate_chatgpt_job_row(
     )
     if parsed is None:
         return None, False
+    from scripts.ci.release_train_receipt_ledger import _call_verify_owner_session
     if parsed.verdict == "APPROVE" and not (
-        verify_fn(
-            session_db, sid, matched_sha, expected_owner=oid, expected_approval=parsed,
-            comment_body=reply_text, expected_prompt_sha256=None,
+        _call_verify_owner_session(
+            verify_fn, session_db, sid, matched_sha,
+            expected_owner=oid, expected_approval=parsed,
+            comment_body=reply_text, expected_prompt_sha256=None, repo=expected_repo,
         )[0]
         and verify_owner_approval_attestation(
             session_db, session_id=sid, approval_tag=expected_approval_tag,

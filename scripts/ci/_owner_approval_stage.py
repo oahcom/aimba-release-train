@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import functools
 import re
-from typing import Any, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 PR_CANDIDATE_APPROVAL_TAG = "AIMBA_RELEASE_APPROVAL"
 MAIN_PROMOTION_APPROVAL_TAG = "AIMBA_MAIN_PROMOTION_APPROVAL"
@@ -61,9 +61,9 @@ def extract_prompt_target_repo(prompt_text: str) -> tuple[Optional[str], bool]:
     return (norm, True) if norm is not None else (None, False)
 
 
-def owner_stage_labels_from_config(config: dict[str, Any] | Any) -> tuple[str, str]:
+def owner_stage_labels_from_config(config: Mapping[str, Any] | Any) -> tuple[str, str]:
     """Return (roster_label, stage1_label); preserves ('A–K', 'B–K') for legacy v1/v2 AMBA configs."""
-    if not isinstance(config, dict) or int(config.get("schema_version", 1) or 1) < 3:
+    if not isinstance(config, Mapping) or int(config.get("schema_version", 1) or 1) < 3:
         return "A–K", "B–K"
     owners = config.get("owners") or {}
     chief = str(config.get("chief_owner") or "").strip().upper()
@@ -75,14 +75,14 @@ def owner_stage_labels_from_config(config: dict[str, Any] | Any) -> tuple[str, s
 
 
 def resolve_prompt_contract_and_labels(
-    config: dict[str, Any] | Any,
+    config: Mapping[str, Any] | Any,
     *,
     pr_candidate_mode: bool,
     default_legacy_contract_path: str,
 ) -> tuple[int, str, str, str, str, Optional[str]]:
     """Return (schema_version, eff_contract_path, fallback_gc, roster_label, stage1_label, baseline_noise_note)."""
-    sv = int((config.get("schema_version", 1) if isinstance(config, dict) else 1) or 1)
-    exp_gp = config.get("global_contract_path") if isinstance(config, dict) else None
+    sv = int((config.get("schema_version", 1) if isinstance(config, Mapping) else 1) or 1)
+    exp_gp = config.get("global_contract_path") if isinstance(config, Mapping) else None
     rlbl, s1lbl = owner_stage_labels_from_config(config)
     eff_gp = str(exp_gp) if exp_gp is not None else (DEFAULT_MULTI_REPO_GLOBAL_CONTRACT_PATH if sv >= 3 else default_legacy_contract_path)
     fallback_gc = _global_contract_v2_fallback(

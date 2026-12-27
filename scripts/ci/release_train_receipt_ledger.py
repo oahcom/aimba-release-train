@@ -341,7 +341,7 @@ def verify_owner_session_in_sqlite(
 def _call_verify_owner_session(
     fn: Callable[..., Tuple[bool, str]], db_path: Path, sid: str, release_sha: str, *,
     expected_owner: str, expected_approval: ra.OwnerApproval, comment_body: str,
-    expected_prompt_sha256: str, repo: Optional[str],
+    expected_prompt_sha256: Optional[str], repo: Optional[str],
 ) -> Tuple[bool, str]:
     import inspect
     kw: Dict[str, Any] = {

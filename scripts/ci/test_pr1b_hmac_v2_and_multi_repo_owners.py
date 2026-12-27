@@ -434,11 +434,55 @@ def test_r1_f07_cutoff_symmetric_boundary_and_write_created_at(tmp_path: Path) -
     assert not ok_eq and "reaches/exceeds" in err_eq
 
 
-def test_parent_dir_root_check_rejects_untrusted_uid_and_world_writable_on_posix(tmp_path: Path) -> None:
+def test_parent_dir_root_check_rejects_untrusted_uid(tmp_path: Path) -> None:
     if os.name != "posix":
         pytest.skip("POSIX ownership/mode semantics require POSIX")
+    import types
     att_db = tmp_path / "owner_approval_attestations.sqlite3"
-    os.chmod(tmp_path, 0o777)
-    with mock.patch.object(os, "geteuid", return_value=0):
-        with pytest.raises(RuntimeError, match="untrusted|group/world writable"):
-            ohmac._open_attestation_db_rw(att_db)
+    fake_dir_st = types.SimpleNamespace(st_mode=0o040755, st_uid=1000)
+    with mock.patch.object(os, "geteuid", return_value=0), mock.patch.object(os, "fstat", return_value=fake_dir_st):
+        with pytest.raises(RuntimeError, match="owner uid 1000 untrusted"):
+            ohmac._validate_dir_fd_and_entries(att_db, euid=0)
+
+
+def test_parent_dir_root_check_rejects_group_world_writable_when_uid_zero(tmp_path: Path) -> None:
+    if os.name != "posix":
+        pytest.skip("POSIX ownership/mode semantics require POSIX")
+    import types
+    att_db = tmp_path / "owner_approval_attestations.sqlite3"
+    fake_dir_st = types.SimpleNamespace(st_mode=0o040777, st_uid=0)
+    with mock.patch.object(os, "geteuid", return_value=0), mock.patch.object(os, "fstat", return_value=fake_dir_st):
+        with pytest.raises(RuntimeError, match="group/world writable"):
+            ohmac._validate_dir_fd_and_entries(att_db, euid=0)
+
+
+def test_parent_dir_root_check_rejects_untrusted_db_uid_and_symlinks(tmp_path: Path) -> None:
+    if os.name != "posix":
+        pytest.skip("POSIX ownership/mode semantics require POSIX")
+    import types
+    att_db = tmp_path / "owner_approval_attestations.sqlite3"
+    real_lstat = os.lstat
+    fake_dir_st = types.SimpleNamespace(st_mode=0o040755, st_uid=0)
+    fake_file_st = types.SimpleNamespace(st_mode=0o100644, st_uid=1000)
+
+    def _lstat_db(path, *args, **kwargs):
+        if str(path) == att_db.name and kwargs.get("dir_fd") is not None:
+            return fake_file_st
+        return real_lstat(path, *args, **kwargs)
+
+    with mock.patch.object(os, "fstat", return_value=fake_dir_st), mock.patch.object(os, "lstat", side_effect=_lstat_db):
+        with pytest.raises(RuntimeError, match="owner uid 1000 untrusted"):
+            ohmac._validate_dir_fd_and_entries(att_db, euid=0)
+
+    target = tmp_path / "real.sqlite3"
+    target.write_bytes(b"")
+    att_db.symlink_to(target)
+    with mock.patch.object(os, "fstat", return_value=fake_dir_st):
+        with pytest.raises(RuntimeError, match="refusing symlink"):
+            ohmac._validate_dir_fd_and_entries(att_db, euid=0)
+    att_db.unlink()
+    journal = Path(f"{att_db}-journal")
+    journal.symlink_to(target)
+    with mock.patch.object(os, "fstat", return_value=fake_dir_st):
+        with pytest.raises(RuntimeError, match="refusing symlink"):
+            ohmac._validate_dir_fd_and_entries(att_db, euid=0)

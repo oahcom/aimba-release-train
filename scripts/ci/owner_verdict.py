@@ -1428,7 +1428,7 @@ def build_owner_review_prompt(
             f"{diff_ln}{fp_ln}- 包含 PR：{pr_list}\n\n"
             f"{_build_release_train_context_line(release_branch=release_branch, pr_numbers=pr_numbers, integrated_pr_numbers=integrated_pr_numbers, baseline_only=baseline_only, partial_batch=partial_batch, source_release_branch=source_release_branch)}"
         )
-    rmc_repo, rmc_base = norm_repo or "oahcom/AiMemoryBrainArchitecture", base_sha or trusted_ref or "main"
+    rmc_repo, rmc_base = norm_repo or (normalize_repo_id(config.get("repo")) if sv >= 3 else None) or "oahcom/AiMemoryBrainArchitecture", base_sha or trusted_ref or "main"
     rmc_blk = (
         f"### Rmc 仓库只读核查入口（按需取证）\n- 设备与仓库：`vm-43-ubuntu` / `{rmc_repo}`\n"
         f"- 只读入口：内联信息不足时，按需通过 Rmc 只读工具（`exec_command`、`read`、`search`）执行 "

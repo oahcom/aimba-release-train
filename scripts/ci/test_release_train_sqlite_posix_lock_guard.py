@@ -149,6 +149,8 @@ def _expr_references_sqlite_path(node: ast.AST, tainted: Set[str]) -> bool:
         if node.attr == "parent": return False
         if _name_suggests_sqlite_path(node.attr):
             return True
+        if (dotted := _dotted_name(node)) and dotted in tainted:
+            return True
         return _expr_references_sqlite_path(node.value, tainted)
     if isinstance(node, ast.JoinedStr):
         return any(_expr_references_sqlite_path(v, tainted) for v in node.values)
@@ -237,18 +239,36 @@ def _collect_scope_taints(
         if _name_suggests_sqlite_path(pname):
             tainted.add(pname)
 
+    def _taint_connect_expr(expr: ast.AST) -> None:
+        if _is_lock_file_expr(expr):
+            return
+        if isinstance(expr, ast.Name):
+            if "lock" not in expr.id.lower():
+                tainted.add(expr.id)
+        elif isinstance(expr, ast.Attribute):
+            dotted = _dotted_name(expr)
+            if expr.attr != "parent" and "lock" not in expr.attr.lower() and dotted:
+                tainted.add(dotted)
+        elif isinstance(expr, ast.JoinedStr):
+            for val in expr.values:
+                _taint_connect_expr(val)
+        elif isinstance(expr, ast.FormattedValue):
+            _taint_connect_expr(expr.value)
+        elif isinstance(expr, ast.BinOp):
+            _taint_connect_expr(expr.left)
+            _taint_connect_expr(expr.right)
+        elif isinstance(expr, ast.Call) and _dotted_name(expr.func) in _PATH_WRAPPER_CALLS:
+            for sub in expr.args:
+                _taint_connect_expr(sub)
+
     def _collect_sqlite_connect_args(node: ast.AST) -> None:
         for child in ast.iter_child_nodes(node):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 continue
             if isinstance(child, ast.Call) and _dotted_name(child.func) in ("sqlite3.connect", "connect"):
                 arg = _first_arg_or_kw(child, ("database",))
-                while isinstance(arg, ast.Call) and _dotted_name(arg.func) in _PATH_WRAPPER_CALLS and arg.args:
-                    arg = arg.args[0]
-                if isinstance(arg, ast.Name) and "lock" not in arg.id.lower():
-                    tainted.add(arg.id)
-                elif isinstance(arg, ast.Attribute) and isinstance(arg.value, ast.Name) and "lock" not in arg.attr.lower():
-                    tainted.add(arg.attr)
+                if arg is not None:
+                    _taint_connect_expr(arg)
             _collect_sqlite_connect_args(child)
 
     _collect_sqlite_connect_args(scope_node)
@@ -567,6 +587,42 @@ class TestSqlitePosixLockAstGuard(unittest.TestCase):
             "    fd = os.open(str(ledger_path), os.O_RDWR)\n"
             "    os.close(fd)\n"
             "    con.close()\n"
+        )
+        bad_cases["sqlite3_connect_self_attr"] = (
+            "import os, sqlite3\n"
+            "class Store:\n"
+            "    def open_store(self):\n"
+            "        con = sqlite3.connect(str(self.ledger_path))\n"
+            "        fd = os.open(str(self.ledger_path), os.O_RDWR)\n"
+            "        os.close(fd)\n"
+            "        con.close()\n"
+        )
+        bad_cases["sqlite3_connect_uri_fstring"] = (
+            "import os, sqlite3\n"
+            "def open_uri(ledger_path):\n"
+            "    con = sqlite3.connect(f'file:{ledger_path}?mode=ro', uri=True)\n"
+            "    fd = os.open(str(ledger_path), os.O_RDWR)\n"
+            "    os.close(fd)\n"
+            "    con.close()\n"
+        )
+        bad_cases["sqlite3_connect_self_attr_uri"] = (
+            "import os, sqlite3\n"
+            "class Store:\n"
+            "    def open_uri(self):\n"
+            "        con = sqlite3.connect(f'file:{self.store_path}?mode=ro', uri=True)\n"
+            "        fd = os.open(self.store_path, os.O_RDONLY)\n"
+            "        os.close(fd)\n"
+            "        con.close()\n"
+        )
+        good_cases["self_attr_does_not_taint_local"] = (
+            "import sqlite3\n"
+            "class Store:\n"
+            "    def open_store(self):\n"
+            "        con = sqlite3.connect(self.ledger_path)\n"
+            "        ledger_path = '/tmp/readme.txt'\n"
+            "        with open(ledger_path, 'r') as fh:\n"
+            "            fh.read()\n"
+            "        con.close()\n"
         )
         for label, snippet in good_cases.items():
             with self.subTest(good_case=label):
