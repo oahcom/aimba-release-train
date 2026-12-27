@@ -18,7 +18,7 @@ import scripts.ci.release_train_evidence as rte
 import scripts.ci.release_train_receipt_ledger as rtgr
 import scripts.ci.pr_owner_gate as rtogc
 import scripts.ci.owner_gate_state as rtos
-from scripts.ci.pr_preflight_receipt_reuse_helpers import (
+from scripts.ci._test_pr_preflight_receipt_reuse_helpers import (
     PreflightReceiptReuseTestBase,
     _git_run,
     _make_11q_reply,
@@ -432,7 +432,7 @@ class PreflightReceiptReuseE2ETest(PreflightReceiptReuseTestBase):
         unattested = preflight.check_reusable_owner_receipts(plan, session_db=self.session_db)
         self.assertFalse(unattested["owner_C"]["reusable"], unattested)
         # Now attest via release-train HMAC (still zero gemini_owner_receipts rows)
-        from scripts.ci.pr_preflight_receipt_reuse_helpers import attest_test_owner_session
+        from scripts.ci._test_pr_preflight_receipt_reuse_helpers import attest_test_owner_session
         attest_test_owner_session(
             self.session_db, session_id=sid_c, prompt=plan["prompts"]["owner_C"]["prompt"],
             reply=reply_c, provider="chatgpt", hmac_key_file=self.hmac_key_file,

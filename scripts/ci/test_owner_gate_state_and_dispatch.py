@@ -20,7 +20,7 @@ from scripts.ci import owner_scope_roster as osr
 from scripts.ci import owner_verdict as ov
 from scripts.ci import pr_owner_gate as pog
 from scripts.ci import release_train_receipt_ledger as gr
-from scripts.ci.pr_preflight_receipt_reuse_helpers import (
+from scripts.ci._test_pr_preflight_receipt_reuse_helpers import (
     attest_test_owner_session_explicit,
     create_test_hmac_key_file,
 )

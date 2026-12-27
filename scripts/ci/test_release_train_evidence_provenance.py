@@ -201,7 +201,7 @@ class ReleaseTrainEvidenceProvenanceTests(unittest.TestCase):
                 ),
             )
             con.commit(); con.close()
-            from scripts.ci.pr_preflight_receipt_reuse_helpers import attest_test_owner_session_explicit, scoped_owner_hmac_env
+            from scripts.ci._test_pr_preflight_receipt_reuse_helpers import attest_test_owner_session_explicit, scoped_owner_hmac_env
             with scoped_owner_hmac_env(root) as key_path:
                 attest_test_owner_session_explicit(
                     db, session_id=good_sid, owner="B", release_sha=sha,
@@ -566,7 +566,7 @@ class ReleaseTrainDispatcherProvenanceTests(unittest.TestCase):
                 (sid, json.dumps({"prompt": canonical_prompt}), json.dumps({"reply_state": "captured", "receipt_durable": True, "reply_sha256": r_hash, "archive_path": str(rf)})),
             )
             con.commit(); con.close()
-            from scripts.ci.pr_preflight_receipt_reuse_helpers import attest_test_owner_session_explicit, scoped_owner_hmac_env
+            from scripts.ci._test_pr_preflight_receipt_reuse_helpers import attest_test_owner_session_explicit, scoped_owner_hmac_env
             with scoped_owner_hmac_env(Path(td)) as key_path:
                 attest_test_owner_session_explicit(
                     db, session_id=sid, owner="B", release_sha=sha,
@@ -641,7 +641,7 @@ def _db(path, jobs, snaps=()):
  con.executemany(f"INSERT INTO {SN} VALUES(?,?)", snaps)
  con.commit(); return con
 def _lookup(sha, extras):
- from scripts.ci.pr_preflight_receipt_reuse_helpers import attest_test_owner_session_explicit, scoped_owner_hmac_env
+ from scripts.ci._test_pr_preflight_receipt_reuse_helpers import attest_test_owner_session_explicit, scoped_owner_hmac_env
  with tempfile.TemporaryDirectory() as td:
   db, pr, rep = Path(td) / "w.db", _pb(sha, "Audit.\n"), _rep(sha, S1)
   _db(db, [(S1, SC, OK, "{}", "{}"), (S1, SS, OK, _pr(pr), _cap(s256(rep))), *extras], [(S1, _sn(rep))]).close()

@@ -181,7 +181,7 @@ class ReceiptLedgerAndIntegrationEvidenceTests(unittest.TestCase):
             s1, t1, u1 = _serve(code, body, "n1", hits)
             s2, t2, u2 = _serve(200, ok_body, "n2", hits)
             try:
-                from scripts.ci.pr_preflight_receipt_reuse_helpers import create_test_hmac_key_file
+                from scripts.ci._test_pr_preflight_receipt_reuse_helpers import create_test_hmac_key_file
                 env = {
                     "AIMBA_GEMINI_BRIDGE_URLS": f"{u1},{u2}",
                     "AIMBA_OWNER_APPROVAL_HMAC_KEY_FILE": str(create_test_hmac_key_file(self.root)),
