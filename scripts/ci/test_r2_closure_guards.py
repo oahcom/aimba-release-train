@@ -73,8 +73,13 @@ class RolloverErrorGuardTests(unittest.TestCase):
         self.assertFalse(turbo._rollover_retarget_succeeded({}))
         self.assertFalse(turbo._rollover_retarget_succeeded({"rollover_retarget": {"status": "error", "detail": "boom"}}))
         self.assertFalse(turbo._rollover_retarget_succeeded({"rollover_retarget": {"status": " ERROR "}}))
-        self.assertTrue(turbo._rollover_retarget_succeeded({"rollover_retarget": {"status": "ok", "retargeted": 2}}))
-        self.assertTrue(turbo._rollover_retarget_succeeded({"rollover_retarget": {"status": "noop"}}))
+        self.assertFalse(turbo._rollover_retarget_succeeded({"rollover_retarget": {"status": "skipped_today_missing"}}))
+        self.assertFalse(turbo._rollover_retarget_succeeded({"rollover_retarget": {"status": "partial_failure"}}))
+        self.assertFalse(turbo._rollover_retarget_succeeded({"rollover_retarget": {"status": "refused_not_ancestor"}}))
+        self.assertFalse(turbo._rollover_retarget_succeeded({"rollover_retarget": {"status": "retargeted", "retargeted": [1], "truncated_count": 1}}))
+        self.assertTrue(turbo._rollover_retarget_succeeded({"rollover_retarget": {"status": "retargeted", "retargeted": [1], "truncated_count": 0}}))
+        self.assertTrue(turbo._rollover_retarget_succeeded({"rollover_retarget": {"status": "no_open_prs"}}))
+        self.assertTrue(turbo._rollover_retarget_succeeded({"rollover_retarget": {"status": "disabled_by_env"}}))
 
 
 class OwnerGateBgLockPassthroughTests(unittest.TestCase):
@@ -181,3 +186,44 @@ class HandleGeminiReceiptsBoundaryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EvidenceSubmitHeadShaGuardTests(unittest.TestCase):
+    def test_submit_apply_rejects_head_sha_mismatch_against_remote(self) -> None:
+        from unittest import mock
+        from scripts.ci import release_train_evidence_cli as cli
+
+        local_sha = "1" * 40
+        remote_sha = "2" * 40
+        pr_snap = {"headRefOid": remote_sha, "body": "PR body", "comments": [], "labels": []}
+        with (
+            mock.patch.object(cli, "fetch_pr_snapshot_via_gh", return_value=pr_snap),
+            mock.patch.object(cli, "verify_pr_body_matches_remote", return_value="PR body"),
+            mock.patch.object(cli, "resolve_cli_head_sha", return_value=local_sha),
+        ):
+            with self.assertRaises(cli.EvidenceCliError) as ctx:
+                cli.run_evidence_submit(
+                    repo="oahcom/AiMemoryBrainArchitecture",
+                    pr_number=1,
+                    head_sha=local_sha,
+                    repo_dir=".",
+                    worker_session="gemini-session-123456",
+                    reviewer_1="gemini-r1-123456",
+                    reviewer_2="gemini-r2-123456",
+                    reviewer_1_account="a@example.com",
+                    reviewer_2_account="b@example.com",
+                    reviewer_1_prompt=None,
+                    reviewer_1_reply=None,
+                    reviewer_2_prompt=None,
+                    reviewer_2_reply=None,
+                    review_provider="gemini",
+                    reviewer_1_provider=None,
+                    reviewer_2_provider=None,
+                    pr_body_text="PR body",
+                    commit_message_file=None,
+                    combine_with_commits=(),
+                    integration_commit_sha=None,
+                    db_path=Path("/tmp/unused.sqlite3"),
+                    apply=True,
+                )
+        self.assertIn("head_sha mismatch", str(ctx.exception))

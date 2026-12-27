@@ -698,6 +698,16 @@ def _validate_submit_slots(
         raise EvidenceCliError("; ".join(body_errs))
 
 
+def _verify_submit_head_matches_remote(
+    pr_snap: Mapping[str, Any] | None, clean_sha: str, clean_int: Optional[str], *, apply: bool
+) -> None:
+    if not apply or clean_int or not isinstance(pr_snap, Mapping):
+        return
+    remote_head = str(pr_snap.get("headRefOid") or "").strip().lower()
+    if remote_head and remote_head != clean_sha.lower():
+        raise EvidenceCliError(f"head_sha mismatch against remote PR headRefOid: local={clean_sha} remote={remote_head}")
+
+
 def run_evidence_submit(
     *, repo: str, pr_number: int, head_sha: Optional[str], repo_dir: str, worker_session: str, reviewer_1: str, reviewer_2: str,
     reviewer_1_account: str, reviewer_2_account: str, reviewer_1_prompt: Optional[str], reviewer_1_reply: Optional[str],
@@ -717,6 +727,7 @@ def run_evidence_submit(
     pr_body = verify_pr_body_matches_remote(pr_body_text, pr_snap, apply=apply, sha256_fn=ev_mod.sha256_text)
     clean_sha = resolve_cli_head_sha(head_sha, repo_dir, pr_snap, float(cfg["subprocess_timeout_s"]))
     clean_int = resolve_cli_head_sha(integration_commit_sha, repo_dir, None, float(cfg["subprocess_timeout_s"]), field_name="integration_commit_sha") if (integration_commit_sha and integration_commit_sha.strip()) else None
+    _verify_submit_head_matches_remote(pr_snap, clean_sha, clean_int, apply=apply)
     cm_text, _ = read_optional_commit_message(repo_dir, clean_sha, commit_message_file, timeout=float(cfg["subprocess_timeout_s"]))
     pr_comb, _, body_errs = validate_pr_body_and_commit_trailers(pr_body, cm_text, pr_title=str((pr_snap or {}).get("title") or ""), repo_dir=repo_dir, cfg=cfg)
     all_comb = merge_and_validate_combine_commits(pr_comb, combine_with_commits)

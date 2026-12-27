@@ -38,7 +38,10 @@ from zoneinfo import ZoneInfo
 
 def _rollover_retarget_succeeded(hook_res: Any) -> bool:
     rr = hook_res.get("rollover_retarget") if isinstance(hook_res, Mapping) else None
-    return isinstance(rr, Mapping) and str(rr.get("status") or "").strip().lower() != "error"
+    if not isinstance(rr, Mapping):
+        return False
+    status = str(rr.get("status") or "").strip().lower()
+    return status in {"retargeted", "no_open_prs", "disabled_by_env"} and int(rr.get("truncated_count") or 0) == 0
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 _CI_DIR = str(Path(__file__).resolve().parent)

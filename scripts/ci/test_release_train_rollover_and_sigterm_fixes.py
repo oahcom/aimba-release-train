@@ -1206,7 +1206,7 @@ class Issue486RolloverRetargetIntegrationTests(unittest.TestCase):
                 pre_cycle_hooks_fn=lambda _d: {
                     "active_release_branch": "release/2026-12-26",
                     "main_sync_blocked": False,
-                    "rollover_retarget": {"status": "no_op"},
+                    "rollover_retarget": {"status": "no_open_prs"},
                 },
                 fetch_work_identity_fn=lambda _d: identity,
                 health_check_fn=lambda: turbo.HealthCheckResult(healthy=True, reason="ok"),

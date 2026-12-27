@@ -72,8 +72,6 @@ class MainSyncResult:
     pr_number: int | None = None
     had_conflicts: bool = False
     detail: str = ""
-    blocked: bool = False
-    wait_mode: str = "none"
 
 
 def sync_branch_for_release(active_release_branch: str) -> str:
@@ -266,7 +264,7 @@ def _default_find_open_sync_pr(
     proc = _run_gh_with(gh_run_fn, [
         "pr", "list", "--repo", repo, "--head", sync_branch, "--base", active_release_branch,
         "--state", "open", "--limit", "20",
-        "--json", "number,body,headRefOid,mergeable,statusCheckRollup,author,commits,isCrossRepository,labels,files",
+        "--json", "number,body,headRefOid,mergeable,statusCheckRollup,author,commits,isCrossRepository",
     ])
     if proc.returncode != 0:
         raise RuntimeError(f"gh pr list sync PR failed (rc={proc.returncode}): {proc.stderr.strip()[:300]}")
