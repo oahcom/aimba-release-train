@@ -9,7 +9,6 @@ import re
 import subprocess
 import sys
 import time
-from release_train_common import validate_git_branch_name
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -24,6 +23,7 @@ for _p in (_REPO_ROOT, _CI_DIR):
 sys.modules.setdefault("release_train_phase2", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_phase2", sys.modules[__name__])
 
+from release_train_common import validate_git_branch_name
 from release_train_integration import _parse_release_branch_date
 from release_train_issue_close import (
     _close_linked_issues_after_main_push,
