@@ -224,9 +224,13 @@ def resolve_pending_cleanup_dir(
     pending_dir: Optional[Path] = None,
     *,
     lock_file: Optional[str | Path] = None,
+    profile: Any = None,
 ) -> Path:
     if pending_dir is not None:
         return Path(pending_dir)
+    v2_ext = getattr(profile, "v2_ext", None)
+    if v2_ext is not None and getattr(v2_ext, "pending_cleanup_dir", None):
+        return Path(v2_ext.pending_cleanup_dir)
     state_dir = (
         (os.environ.get("AIMBA_RELEASE_TRAIN_STATE_DIR") or "").strip()
         or (os.environ.get("AIMBA_STATE_DIR") or "").strip()
@@ -301,6 +305,7 @@ class CleanupWAL:
         repo_dir: Optional[str] = None,
         tmp_dir: Optional[str] = None,
         invocation_id: Optional[str] = None,
+        repo: str = "",
     ) -> None:
         resolved_run_id = run_id if run_id is not None else uuid.uuid4().hex[:12]
         if not isinstance(resolved_run_id, str) or not _is_safe_token(resolved_run_id):
@@ -312,6 +317,7 @@ class CleanupWAL:
         self.invocation_id = (invocation_id if invocation_id is not None else os.environ.get("INVOCATION_ID", "")).strip()
         self.repo_dir = str(repo_dir or "")
         self.tmp_dir = str(tmp_dir or "")
+        self.repo = str(repo or "").strip()
         self.path = self.pending_dir / f"{self.run_id}.json"
         self._lock = threading.Lock()
         self._remote_branches: Dict[str, str] = {}
@@ -324,6 +330,7 @@ class CleanupWAL:
             "pid": self.pid,
             "proc_starttime_ticks": self.starttime_ticks,
             "invocation_id": self.invocation_id,
+            "repo": self.repo,
             "repo_dir": self.repo_dir,
             "tmp_dir": self.tmp_dir,
             "remote_branches": dict(self._remote_branches),
@@ -478,6 +485,15 @@ def _delete_remote_branch_ephemeral(
         return _delete_remote_branch_with_lease(tmp_git_dir, branch, expected_sha, git_remote_fn=git_remote_fn)
 
 
+def _should_skip_wal_entry(data: Mapping[str, Any], target_repo: str) -> bool:
+    wal_repo = str(data.get("repo") or "").strip().lower()
+    exp_repo = str(target_repo or "").strip().lower()
+    if wal_repo and exp_repo and wal_repo != exp_repo:
+        return True
+    pid = int(data.get("pid") or 0)
+    return pid == os.getpid() or (pid > 0 and is_process_instance_alive(pid, data.get("proc_starttime_ticks")))
+
+
 def prune_orphaned_worktrees_and_tmp(
     pending_dir: Path,
     *,
@@ -505,9 +521,7 @@ def prune_orphaned_worktrees_and_tmp(
             failed.append(parse_err or f"bad_wal:{wal_file.name}")
             continue
 
-        pid = int(data.get("pid") or 0)
-        start_ticks = data.get("proc_starttime_ticks")
-        if pid == os.getpid() or (pid > 0 and is_process_instance_alive(pid, start_ticks)):
+        if _should_skip_wal_entry(data, repo):
             skipped_live.append(wal_file.name)
             continue
 

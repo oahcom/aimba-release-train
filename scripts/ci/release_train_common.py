@@ -556,25 +556,29 @@ def parse_required_checks_json(raw: str, source_label: str) -> Tuple[str, ...]:
     return tuple(str(c) for c in chosen["contexts"])
 
 
-def read_origin_main_required_checks_raw(repo_root: Path) -> Optional[str]:
-    """Read main-required-contexts.json from origin/main when repo_root is a git repo with origin/main.
+def read_origin_main_required_checks_raw(repo_root: Path, *, default_branch: str = "main") -> Optional[str]:
+    """Read main-required-contexts.json from origin/<default_branch> when repo_root is a git repo with that ref.
 
-    Returns None only when repo_root is not a git repository or refs/remotes/origin/main
+    Returns None only when repo_root is not a git repository or refs/remotes/origin/<default_branch>
     is absent in a healthy git repository. Any git timeout, OSError, repository/ownership
     error, or git show failure raises RuntimeError (Fail-Closed).
     """
+    branch = str(default_branch or "main").strip()
+    if not branch or branch.startswith("-") or any(ch.isspace() or ord(ch) < 32 for ch in branch):
+        raise RuntimeError(f"Invalid default_branch for required checks lookup: {default_branch!r}")
+    ref_name = f"refs/remotes/origin/{branch}"
     git_timeout = parse_bounded_float_env("AIMBA_REQUIRED_CHECKS_GIT_TIMEOUT_SECONDS", 15.0, min_value=1.0, max_value=120.0, strict_min=False)
     try:
         verify = _run_guard_safe_subprocess(
-            ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"],
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", ref_name],
             timeout=git_timeout,
         )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(
-            f"Failed to verify origin/main in {repo_root}: git rev-parse timed out after {exc.timeout}s"
+            f"Failed to verify origin/{branch} in {repo_root}: git rev-parse timed out after {exc.timeout}s"
         ) from exc
     except OSError as exc:
-        raise RuntimeError(f"Failed to verify origin/main in {repo_root}: {exc}") from exc
+        raise RuntimeError(f"Failed to verify origin/{branch} in {repo_root}: {exc}") from exc
     if verify.returncode != 0:
         err = (verify.stderr or "").strip()
         if (verify.returncode == 1 and not err) or (
@@ -585,26 +589,26 @@ def read_origin_main_required_checks_raw(repo_root: Path) -> Optional[str]:
             return None
         detail = err or (verify.stdout or "").strip() or f"exit_code={verify.returncode}"
         raise RuntimeError(
-            f"Failed to verify origin/main in {repo_root} (rc={verify.returncode}): {detail}"
+            f"Failed to verify origin/{branch} in {repo_root} (rc={verify.returncode}): {detail}"
         )
     try:
         show = _run_guard_safe_subprocess(
-            ["git", "-C", str(repo_root), "show", f"origin/main:{REQUIRED_CHECKS_REL_PATH}"],
+            ["git", "-C", str(repo_root), "show", f"origin/{branch}:{REQUIRED_CHECKS_REL_PATH}"],
             timeout=git_timeout,
         )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(
-            f"Failed to read origin/main:{REQUIRED_CHECKS_REL_PATH} in {repo_root}: "
+            f"Failed to read origin/{branch}:{REQUIRED_CHECKS_REL_PATH} in {repo_root}: "
             f"git show timed out after {exc.timeout}s"
         ) from exc
     except OSError as exc:
         raise RuntimeError(
-            f"Failed to read origin/main:{REQUIRED_CHECKS_REL_PATH} in {repo_root}: {exc}"
+            f"Failed to read origin/{branch}:{REQUIRED_CHECKS_REL_PATH} in {repo_root}: {exc}"
         ) from exc
     if show.returncode != 0:
         detail = (show.stderr or show.stdout or "").strip() or f"exit_code={show.returncode}"
         raise RuntimeError(
-            f"Failed to read origin/main:{REQUIRED_CHECKS_REL_PATH} in {repo_root} "
+            f"Failed to read origin/{branch}:{REQUIRED_CHECKS_REL_PATH} in {repo_root} "
             f"(rc={show.returncode}): {detail}"
         )
     return show.stdout

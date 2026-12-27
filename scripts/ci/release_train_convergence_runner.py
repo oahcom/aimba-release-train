@@ -419,6 +419,7 @@ def build_default_turbo_convergence_hook(
     state_path: Optional[Path] = None,
     downstream_context_fn: Optional[Callable[[str, Sequence[int]], Tuple[str, bool]]] = None,
     ancestor_context_fn: Optional[Callable[..., Tuple[str, bool]]] = None,
+    default_branch: str = "main",
 ) -> Optional[Callable[[Any, Any], List[ConvergenceExecutionResult]]]:
     """Build the production TurboSupervisor convergence_hook_fn when configured."""
     eff_repo_dir = (
@@ -438,8 +439,9 @@ def build_default_turbo_convergence_hook(
         if not ancestors:
             return []
         release_branch = str(getattr(identity, "today_branch", "") or "")
-        fetch_specs = [("+refs/heads/main:refs/remotes/origin/main", "main")]
-        if release_branch and release_branch != "main":
+        branch = str(default_branch or "main").strip() or "main"
+        fetch_specs = [(f"+refs/heads/{branch}:refs/remotes/origin/{branch}", branch)]
+        if release_branch and release_branch != branch:
             fetch_specs.append((f"+refs/heads/{release_branch}:refs/remotes/origin/{release_branch}", release_branch))
         for refspec, label in fetch_specs:
             proc = _default_run_git(eff_repo_dir, ["fetch", "origin", refspec])

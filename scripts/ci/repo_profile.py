@@ -136,6 +136,7 @@ class RepoProfile:
     hotfix_priority: HotfixPriority
     sync_pr_compliance: SyncPrCompliance | None = None
     source_path: Path | None = None
+    v2_ext: Any = None
 
 
 def _keys(cls: type, exclude: frozenset[str] = frozenset()) -> frozenset[str]:
@@ -143,7 +144,7 @@ def _keys(cls: type, exclude: frozenset[str] = frozenset()) -> frozenset[str]:
 
 
 _TOP_OPT_KEYS = frozenset({"sync_pr_compliance"})
-_TOP_KEYS = _keys(RepoProfile, frozenset({"source_path", "sync_pr_compliance"}))
+_TOP_KEYS = _keys(RepoProfile, frozenset({"source_path", "sync_pr_compliance", "v2_ext"}))
 _MERGE_KEYS = _keys(MergeStrategy)
 _REVIEW_OPT_KEYS = frozenset({"allow_chatgpt_fallback"})
 _REVIEW_KEYS = _keys(ReviewGate, _REVIEW_OPT_KEYS)
@@ -330,12 +331,12 @@ def validate_single_pr_squash_profile(
         raise RepoProfileError(
             f"{src}.required_ci: single_pr_squash requires required_ci.source='inline_checks' with non-empty checks"
         )
-    if profile.merge_strategy.require_linked_issue:
+    if profile.schema_version < 2 and profile.merge_strategy.require_linked_issue:
         raise RepoProfileError(
             f"{src}.merge_strategy.require_linked_issue: single_pr_squash does not support require_linked_issue=true"
         )
     rg = profile.review_gate
-    if rg.provider != "gemini_receipts":
+    if profile.schema_version < 2 and rg.provider != "gemini_receipts":
         raise RepoProfileError(
             f"{src}.review_gate.provider: single_pr_squash requires provider='gemini_receipts', got {rg.provider!r}"
         )
@@ -348,20 +349,36 @@ def validate_single_pr_squash_profile(
             raise RepoProfileError(
                 f"{src}.review_gate.require_review_evidence: single_pr_squash requires require_review_evidence=true"
             )
-        if rg.clean_review_rounds < 1 or rg.reviews_per_round < 1:
+        if rg.provider == "gemini_receipts" and (rg.clean_review_rounds < 1 or rg.reviews_per_round < 1):
             raise RepoProfileError(
                 f"{src}.review_gate: single_pr_squash requires clean_review_rounds >= 1 and reviews_per_round >= 1, got {rg.clean_review_rounds}x{rg.reviews_per_round}"
             )
 
 
+def _prepare_profile_version_root(data: Any, source: str) -> tuple[int, dict[str, Any], Any]:
+    if not isinstance(data, dict):
+        raise RepoProfileError(f"{source}: expected object")
+    if "schema_version" not in data:
+        raise RepoProfileError(f"{source}: missing required properties: schema_version")
+    ver = _int(data["schema_version"], f"{source}.schema_version")
+    if ver not in (SCHEMA_VERSION, 2):
+        raise RepoProfileError(f"{source}.schema_version: expected {SCHEMA_VERSION} or 2, got {ver}")
+    try:
+        from scripts.ci import _repo_profile_v2 as _rp2
+    except ImportError:
+        import _repo_profile_v2 as _rp2  # type: ignore[no-redef]
+    if ver == SCHEMA_VERSION:
+        _rp2.reject_v2_keys_in_v1(data, source)
+        return ver, data, _rp2
+    return ver, _rp2.strip_v2_keys_for_base(data, source), _rp2
+
+
 def validate_repo_profile_dict(
     data: Any, *, source: str = "<memory>", source_path: Path | None = None
 ) -> RepoProfile:
-    """Validate a raw parsed JSON object against the Fail-Closed Repo Profile schema."""
-    root = _obj(data, _TOP_KEYS, source, opt_keys=_TOP_OPT_KEYS)
-    ver = _int(root["schema_version"], f"{source}.schema_version")
-    if ver != SCHEMA_VERSION:
-        raise RepoProfileError(f"{source}.schema_version: expected {SCHEMA_VERSION}, got {ver}")
+    """Validate a raw parsed JSON object against the Fail-Closed Repo Profile schema (v1 or v2)."""
+    ver, root_in, _rp2 = _prepare_profile_version_root(data, source)
+    root = _obj(root_in, _TOP_KEYS, source, opt_keys=_TOP_OPT_KEYS)
     repo = _str(root["repo"], f"{source}.repo", 3)
     if not REPO_PATTERN.fullmatch(repo) or any(seg in {".", ".."} for seg in repo.split("/")):
         raise RepoProfileError(f"{source}.repo: invalid owner/repo format: {repo!r}")
@@ -447,6 +464,18 @@ def validate_repo_profile_dict(
     p_hp = f"{source}.hotfix_priority"
     hp = _obj(root["hotfix_priority"], _HOTFIX_KEYS, p_hp)
 
+    v2_ext = (
+        _rp2.parse_v2_extensions(
+            data,
+            repo=repo,
+            branch_protection=branch_protection,
+            review_gate=review_gate,
+            required_ci=RequiredCI(ci_src, ci_fp, checks),
+            ctx=source,
+        )
+        if ver == 2
+        else None
+    )
     profile = RepoProfile(
         schema_version=ver,
         repo=repo,
@@ -470,6 +499,7 @@ def validate_repo_profile_dict(
         ),
         sync_pr_compliance=_parse_sync_pr_compliance(root.get("sync_pr_compliance"), f"{source}.sync_pr_compliance"),
         source_path=source_path,
+        v2_ext=v2_ext,
     )
     validate_single_pr_squash_profile(profile, source=source)
     return profile
@@ -526,6 +556,13 @@ def load_all_repo_profiles(profiles_dir: str | Path = DEFAULT_REPO_PROFILES_DIR)
                 )
             seen_cb[norm_cb] = profile.repo
         profiles.append(profile)
+    active_or_v2 = [p for p in profiles if p.enabled or p.branch_protection.watchdog_enabled or p.schema_version >= 2]
+    if active_or_v2:
+        try:
+            from scripts.ci import _repo_profile_v2 as _rp2
+        except ImportError:
+            import _repo_profile_v2 as _rp2  # type: ignore[no-redef]
+        _rp2.validate_cross_repo_state_isolation(active_or_v2)
     return profiles
 
 

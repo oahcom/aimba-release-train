@@ -128,20 +128,21 @@ def default_downstream_context(
     return text, complete
 
 
-def _verify_origin_main_ref(repo_dir: str) -> Tuple[bool, str]:
+def _verify_origin_main_ref(repo_dir: str, *, default_branch: str = "main") -> Tuple[bool, str]:
+    branch = str(default_branch or "main").strip() or "main"
     proc, err = _run_subprocess(
-        ["git", "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"],
+        ["git", "rev-parse", "--verify", f"refs/remotes/origin/{branch}^{{commit}}"],
         cwd=repo_dir,
         timeout=15,
     )
     if proc is None:
-        return False, f"origin/main ref verification error: {err}"
+        return False, f"origin/{branch} ref verification error: {err}"
     main_sha = (proc.stdout or "").strip().lower()
     if proc.returncode == 0 and is_hex40(main_sha):
-        return True, f"Verified origin/main commit: {main_sha}"
+        return True, f"Verified origin/{branch} commit: {main_sha}"
     return (
         False,
-        f"origin/main ref unavailable or invalid (rc={proc.returncode}): {(proc.stderr or '').strip()[:300]}",
+        f"origin/{branch} ref unavailable or invalid (rc={proc.returncode}): {(proc.stderr or '').strip()[:300]}",
     )
 
 
@@ -256,13 +257,14 @@ def _scan_main_path_history(
 
 
 def _scan_main_replacements(
-    repo_dir: str, sha: str, pr_number: int, issue_refs: Sequence[str],
+    repo_dir: str, sha: str, pr_number: int, issue_refs: Sequence[str], *, default_branch: str = "main",
 ) -> Tuple[List[str], bool]:
-    """Scan origin/main for replacement commits using one combined multi-``--grep`` query + path history."""
+    """Scan origin/<default_branch> for replacement commits using one combined multi-``--grep`` query + path history."""
     chunks: List[str] = []
     candidates: List[str] = []
     complete = True
-    grep_cmd = ["git", "log", "origin/main", "--max-count=100", "--format=%H%x09%s", "--grep", f"#{pr_number}"]
+    branch = str(default_branch or "main").strip() or "main"
+    grep_cmd = ["git", "log", f"origin/{branch}", "--max-count=100", "--format=%H%x09%s", "--grep", f"#{pr_number}"]
     for issue in issue_refs[:20]:
         grep_cmd.extend(["--grep", f"#{issue}"])
     rep_proc, rep_err = _run_subprocess(grep_cmd, cwd=repo_dir, timeout=30)

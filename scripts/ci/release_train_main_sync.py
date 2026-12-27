@@ -791,6 +791,16 @@ def _default_push_sync_branch(wt_dir: Path, *, sync_branch: str, commit_sha: str
         raise RuntimeError(f"git push {sync_branch} failed: {proc.stderr.strip()[:300]}")
 
 
+def _norm_default_branch(default_branch: str) -> str:
+    return str(default_branch or "main").strip() or "main"
+
+
+def _resolve_sync_required_checks(repo_path: Path, required_checks: Sequence[str] | None, eff_branch: str) -> list[str]:
+    if required_checks is not None:
+        return list(required_checks)
+    return list(load_required_checks(repo_path) if eff_branch == "main" else load_required_checks(repo_path, default_branch=eff_branch))
+
+
 def sync_main_to_active_release(
     repo: str, repo_dir: Path | None, *, active_release_branch: str, eval_cmd: str = "",
     required_checks: Sequence[str] | None = None, trusted_logins: Sequence[str] | None = None,
@@ -803,8 +813,10 @@ def sync_main_to_active_release(
     verify_commit_trusted_fn: Callable[[str], bool] | None = None,
     gh_run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     fetch_remote: bool = True,
+    default_branch: str = "main",
 ) -> MainSyncResult:
     git_timeout = _resolve_main_sync_git_timeout()
+    eff_branch = _norm_default_branch(default_branch)
     sync_branch = sync_branch_for_release(active_release_branch)
     if repo_dir is None or not Path(repo_dir).is_dir():
         return MainSyncResult(action="skipped_no_repo_dir", active_release_branch=active_release_branch, sync_branch=sync_branch)
@@ -819,7 +831,7 @@ def sync_main_to_active_release(
     try:
         with managed_repo_lock(repo_path):
             if fetch_remote:
-                fm = _run_git(["fetch", "origin", "main"], cwd=repo_path, timeout=git_timeout, auth=True)
+                fm = _run_git(["fetch", "origin", eff_branch], cwd=repo_path, timeout=git_timeout, auth=True)
                 if fm.returncode != 0:
                     return MainSyncResult(action="fetch_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, detail=fm.stderr.strip()[:300])
                 ls_rel = _run_git(["ls-remote", "--heads", "origin", f"refs/heads/{active_release_branch}"], cwd=repo_path, timeout=git_timeout, auth=True)
@@ -830,9 +842,9 @@ def sync_main_to_active_release(
                 fr = _run_git(["fetch", "origin", active_release_branch], cwd=repo_path, timeout=git_timeout, auth=True)
                 if fr.returncode != 0:
                     return MainSyncResult(action="fetch_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, detail=fr.stderr.strip()[:300])
-            main_res = _run_git(["rev-parse", "--verify", "origin/main^{commit}"], cwd=repo_path, timeout=git_timeout)
+            main_res = _run_git(["rev-parse", "--verify", f"origin/{eff_branch}^{{commit}}"], cwd=repo_path, timeout=git_timeout)
             if main_res.returncode != 0:
-                return MainSyncResult(action="fetch_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, detail="origin/main not found")
+                return MainSyncResult(action="fetch_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, detail=f"origin/{eff_branch} not found")
             rel_res = _run_git(["rev-parse", "--verify", f"origin/{active_release_branch}^{{commit}}"], cwd=repo_path, timeout=git_timeout)
             if rel_res.returncode != 0:
                 return MainSyncResult(action="branch_missing", active_release_branch=active_release_branch, sync_branch=sync_branch, detail=f"origin/{active_release_branch} not found")
@@ -846,7 +858,7 @@ def sync_main_to_active_release(
             if _is_mid_relay_cherry_pick_only(repo_path, main_sha=main_sha, release_sha=release_sha):
                 return MainSyncResult(action="skipped_mid_relay_cherry_pick", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, detail="all main commits ahead of release are verbatim cherry-picks from this release branch")
 
-            req_checks = list(required_checks) if required_checks is not None else list(load_required_checks(repo_path))
+            req_checks = _resolve_sync_required_checks(repo_path, required_checks, eff_branch)
             open_pr = (
                 find_open_sync_pr_fn(repo, sync_branch, active_release_branch, trusted_logins=trusted, gh_run_fn=gh_run_fn)
                 if find_open_sync_pr_fn is _default_find_open_sync_pr
@@ -903,13 +915,13 @@ def sync_main_to_active_release(
         try:
             with managed_repo_lock(repo_path):
                 if fetch_remote:
-                    fm2 = _run_git(["fetch", "origin", "main", active_release_branch], cwd=repo_path, timeout=git_timeout, auth=True)
+                    fm2 = _run_git(["fetch", "origin", eff_branch, active_release_branch], cwd=repo_path, timeout=git_timeout, auth=True)
                     if fm2.returncode != 0:
                         return MainSyncResult(action="fetch_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, had_conflicts=had_conflicts, detail=fm2.stderr.strip()[:300])
-                cur_m = _run_git(["rev-parse", "--verify", "origin/main^{commit}"], cwd=repo_path, timeout=git_timeout)
+                cur_m = _run_git(["rev-parse", "--verify", f"origin/{eff_branch}^{{commit}}"], cwd=repo_path, timeout=git_timeout)
                 cur_r = _run_git(["rev-parse", "--verify", f"origin/{active_release_branch}^{{commit}}"], cwd=repo_path, timeout=git_timeout)
                 if cur_m.returncode != 0 or cur_r.returncode != 0 or cur_m.stdout.strip().lower() != main_sha or cur_r.stdout.strip().lower() != release_sha:
-                    return MainSyncResult(action="snapshot_drifted", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, had_conflicts=had_conflicts, detail="origin/main or active release branch drifted during sync")
+                    return MainSyncResult(action="snapshot_drifted", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, had_conflicts=had_conflicts, detail=f"origin/{eff_branch} or active release branch drifted during sync")
                 push_sync_branch_fn(wt_dir, sync_branch=sync_branch, commit_sha=commit_sha)
         except TimeoutError as exc:
             return MainSyncResult(action="lock_timeout", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, had_conflicts=had_conflicts, detail=str(exc))

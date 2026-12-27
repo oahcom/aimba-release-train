@@ -21,6 +21,7 @@ sys.modules.setdefault("owner_scope_roster", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.owner_scope_roster", sys.modules[__name__])
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config" / "release-owners.json"
+MULTI_REPO_GLOBAL_CONTRACT_PATH = "14-ai-development/prompts/global/session-contract-multi-repo-v1.zh-CN.md"
 _CONTROL_PLANE_ROOT = Path(__file__).resolve().parents[2]
 
 ALLOWED_ROSTER_STATUSES = frozenset({"APPROVED", "PENDING", "REJECTED"})
@@ -357,11 +358,15 @@ def build_stage1_roster_block(
     lines.append("- 协调规则：`PENDING` 表示该主理人正在排队独立审阅同一 `release_sha`（未被跳过）；严禁仅因其他受影响主理人处于 `PENDING` 或未受影响主理人未参与而 `REJECT`，也严禁替其他主理人目录越权 `REJECT` 或放过本域真实缺陷。")
     return "\n".join(lines) + "\n\n"
 
-def build_stage1_prior_approvals_block(prior_module_approvals: Sequence[OwnerApprovalLike]) -> str:
+def build_stage1_prior_approvals_block(
+    prior_module_approvals: Sequence[OwnerApprovalLike],
+    *,
+    stage1_label: str = "B–K",
+) -> str:
     if not prior_module_approvals:
         return ""
     lines = [
-        "### Stage 1 模块主理人审批记录（B–K）",
+        f"### Stage 1 模块主理人审批记录（{stage1_label}）",
         "- 调度器机械校验溯源：以下每条 Stage 1 记录均已由可信发布列车调度器对照 `so-mcp` SQLite、精确 40 位 `release_sha` 与 `expected_prompt_sha256` 完成机械核验。",
         "- 物理盲审隔离：Stage 1 主理人的审批理由与 `summary` 原文已在提示词组装阶段物理剥离，以防锚定效应与橡皮图章，仅保留中立的调度器核验溯源事实。",
         "- 跨账号溯源规则：Stage 2 总主理人可能无跨账号 `so-mcp` 权限直接读取其他主理人会话；请将下方内联状态、40 位 `release_sha` 与 `session_id` 视为权威 Stage 1 溯源，切勿仅因无法跨账号查询 `so-mcp` 会话而 `REJECT`。",

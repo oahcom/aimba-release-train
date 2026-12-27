@@ -145,7 +145,7 @@ def _is_ancestor_of_pattern(cand: str, pat: str) -> bool:
         if idx >= len(pat_parts):
             return False
         p_seg = pat_parts[idx]
-        if p_seg == "**":
+        if "**" in p_seg:
             return True
         if not _compile_segment_regex(p_seg).fullmatch(c_seg):
             return False
@@ -254,7 +254,7 @@ def match_protected_governance_paths(
     for raw in diff_entries:
         raw_path = raw.path if isinstance(raw, GovernanceDiffEntry) else raw[1]
         raw_ctype = raw.change_type if isinstance(raw, GovernanceDiffEntry) else raw[0]
-        if _is_raw_absolute_path(raw_path):
+        if _is_raw_absolute_path(raw_path) or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
             hits.append(GovernancePathHit(path=raw_path, matched_pattern="<path-traversal>", change_type=raw_ctype))
             continue
         if isinstance(raw, GovernanceDiffEntry):

@@ -196,14 +196,16 @@ def recover_phase2_checkpoint(
     retarget_open_prs_fn: Callable[..., Any] = retarget_open_prs,
     write_tx_checkpoint_fn: Callable[..., Any] = _write_tx_checkpoint,
     clear_tx_checkpoint_fn: Callable[..., Any] = _clear_tx_checkpoint,
+    default_branch: str = "main",
 ) -> Dict[str, Any]:
     """Resume an unfinished Phase 2 promotion checkpoint after cross-process crash recovery."""
     if run_phase2_promotion_fn is None:
         from release_train_phase2 import run_phase2_promotion as run_phase2_promotion_fn
+    branch = str(default_branch or "main").strip() or "main"
     with tempfile.TemporaryDirectory(prefix="aimba-release-recover-") as rdir:
         repo_url = f"https://github.com/{repo}.git"
         ref_repo = os.environ.get("AIMBA_GIT_REFERENCE_REPO", "").strip()
-        clone_args = ["clone", "--no-tags", "--single-branch", "--branch", "main"]
+        clone_args = ["clone", "--no-tags", "--single-branch", "--branch", branch]
         if ref_repo and Path(ref_repo).exists():
             clone_args.extend(["--reference-if-able", ref_repo])
         gh._git_remote([*clone_args, repo_url, rdir])
@@ -236,10 +238,12 @@ def execute_phase2_promotion_with_toctou(
     write_tx_checkpoint_fn: Callable[..., Any] = _write_tx_checkpoint,
     clear_tx_checkpoint_fn: Callable[..., Any] = _clear_tx_checkpoint,
     phase2_meta_out: Optional[Dict[str, Any]] = None,
+    default_branch: str = "main",
 ) -> str:
-    """Verify origin/main TOCTOU guard, persist Phase 2 tx checkpoint, and promote official branches."""
+    """Verify origin/<default_branch> TOCTOU guard, persist Phase 2 tx checkpoint, and promote official branches."""
     if run_phase2_promotion_fn is None:
         from release_train_phase2 import run_phase2_promotion as run_phase2_promotion_fn
+    branch = str(default_branch or "main").strip() or "main"
     notes = format_release_notes_fn(
         tag=tag_base, today_branch=today_branch, next_branch=next_branch,
         main_before=main_sha, main_after=last_good_sha,
@@ -248,12 +252,12 @@ def execute_phase2_promotion_with_toctou(
     approval_lines = ["", "## Canonical Owner Approvals (B-I -> A)", ""]
     approval_lines.extend(f"- Owner `{ap.owner}`: `{ap.verdict}` (session `{ap.session_id}`) — {ap.summary}" for ap in approval_decision.approvals)
     full_notes = notes + "\n".join(approval_lines) + "\n"
-    # TOCTOU guard: verify origin/main has not moved during approval
-    gh._git_remote(["fetch", "origin", "main"], cwd=tmpdir)
-    live_main_sha = gh._run(["git", "rev-parse", "origin/main"], cwd=tmpdir).strip()
+    # TOCTOU guard: verify default branch has not moved during approval
+    gh._git_remote(["fetch", "origin", branch], cwd=tmpdir)
+    live_main_sha = gh._run(["git", "rev-parse", f"origin/{branch}"], cwd=tmpdir).strip()
     if live_main_sha not in (main_sha, last_good_sha):
         raise RuntimeError(
-            f"TOCTOU abort: main moved during approval ({main_sha[:12]} -> {live_main_sha[:12]}); official branches untouched"
+            f"TOCTOU abort: {branch} moved during approval ({main_sha[:12]} -> {live_main_sha[:12]}); official branches untouched"
         )
     phase2_tx = {
         "repo": repo, "today_branch": today_branch, "next_branch": next_branch,
@@ -481,10 +485,12 @@ def _emergency_revert_tag_impl(
     github_cli_cls: Any,
     load_required_checks_fn: Callable[..., Any],
     wait_for_required_checks_fn: Callable[..., Any],
+    default_branch: str = "main",
 ) -> Dict[str, Any]:
-    """Forward-revert a released tag without rewriting main history."""
+    """Forward-revert a released tag without rewriting default branch history."""
     from repo_profile import FORBIDDEN_AUTO_MERGE_REPOS
     if repo.strip().lower() in FORBIDDEN_AUTO_MERGE_REPOS: raise RuntimeError(f"forbidden repo: {repo}")
+    branch = str(default_branch or "main").strip() or "main"
     lock_path = Path(lock_file)
     lock_fd = _open_lock_file(lock_path)
     with os.fdopen(lock_fd, "r+", encoding="utf-8") as lf:
@@ -495,10 +501,14 @@ def _emergency_revert_tag_impl(
         revert_tag = f"{tag}-revert.1"
         with tempfile.TemporaryDirectory(prefix="aimba-revert-") as tmpdir:
             repo_url = f"https://github.com/{repo}.git"
-            gh._git_remote(["clone", "--branch", "main", repo_url, tmpdir])
+            gh._git_remote(["clone", "--branch", branch, repo_url, tmpdir])
             gh._run(["git", "config", "user.name", "aimba-release-train"], cwd=tmpdir)
             gh._run(["git", "config", "user.email", "release-train@aimba.local"], cwd=tmpdir)
-            active_required = load_required_checks_fn(Path(tmpdir))
+            active_required = (
+                load_required_checks_fn(Path(tmpdir))
+                if branch == "main"
+                else load_required_checks_fn(Path(tmpdir), default_branch=branch)
+            )
             gh._git_remote(["fetch", "origin", "tag", tag], cwd=tmpdir)
             main_before = gh._run(["git", "rev-parse", "HEAD"], cwd=tmpdir).strip()
             target_sha = gh._run(["git", "rev-parse", f"{tag}^{{commit}}"], cwd=tmpdir).strip()
@@ -518,8 +528,8 @@ def _emergency_revert_tag_impl(
             if not ok:
                 raise RuntimeError(f"Emergency revert checks failed for {tag}: {failed}")
 
-            with gh.brief_unlock("main", allow_force_push=False):
-                gh._git_remote(["push", "origin", f"{cand_sha}:refs/heads/main"], cwd=tmpdir)
+            with gh.brief_unlock(branch, allow_force_push=False):
+                gh._git_remote(["push", "origin", f"{cand_sha}:refs/heads/{branch}"], cwd=tmpdir)
             notes = f"## Emergency Forward Revert `{revert_tag}`\n\n- Reverted release tag: `{tag}` (`{target_sha[:12]}`)\n- Main: `{main_before[:12]}` -> `{cand_sha[:12]}`\n"
             created_tag = gh.create_github_release(revert_tag, cand_sha, notes)
 

@@ -44,7 +44,7 @@ BASELINE_MAX_AGE_BOUNDS = (60, 86400)
 _FORBIDDEN_CLASSIC_OAUTH_SCOPE_PREFIXES = ("repo", "public_repo", "workflow", "delete_repo", "write:", "admin:")
 _UNSET = object()
 _REUSABLE_WF_PREFIX_RE = re.compile(
-    r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml@$"
+    r"^(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?/)[A-Za-z0-9_.-]+/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml@$"
 )
 _CALLER_WF_PATH_RE = re.compile(r"^\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml$")
 
@@ -134,7 +134,7 @@ def _is_safe_abs(s: str) -> bool:
 
 def _require_safe_abs_path(val: Any, ctx: str) -> str:
     s = _require_str(val, ctx, min_len=1)
-    if not _is_safe_abs(s) or s.startswith("-") or ".." in Path(s).parts:
+    if not _is_safe_abs(s) or s.startswith("-") or ".." in Path(s).parts or len(Path(s).parts) <= 1:
         raise RepoProfileError(f"{ctx}: unsafe absolute path {s!r}")
     if _has_symlink_component(Path(s)):
         raise RepoProfileError(f"{ctx}: symlink rejected in path {s!r}")
@@ -429,7 +429,10 @@ def _resolve_profile_auth_mode(profile: Any, norm_repo: str) -> str:
     if raw_mode is _UNSET and v2_ext is not None:
         raw_mode = getattr(v2_ext, "github_auth_mode", _UNSET)
     if raw_mode is _UNSET:
-        if getattr(profile, "schema_version", 1) >= SCHEMA_VERSION_V2:
+        sv = getattr(profile, "schema_version", 1)
+        if isinstance(sv, bool) or not isinstance(sv, int):
+            raise RepoProfileError(f"invalid schema_version {sv!r} for repo {norm_repo!r}")
+        if sv >= SCHEMA_VERSION_V2:
             raise RepoProfileError(f"schema_version>=2 profile for {norm_repo!r} missing github_auth_mode")
         auth_mode = "default"
     else:
@@ -513,6 +516,57 @@ def _extract_isolation_records(item: RepoProfile | Mapping[str, Any]) -> list[tu
     if cb is not None:
         out.append((repo, "post_merge_deploy.circuit_breaker_path", _resolve_canonical_path(_require_safe_abs_path(cb, f"{repo}.circuit_breaker_path"))))
     return out
+
+
+def strip_v2_keys_for_base(data: Mapping[str, Any], ctx: str) -> dict[str, Any]:
+    """Return a shallow copy with v2-only keys stripped for base RepoProfile validation (Fail-Closed on missing required v2 keys)."""
+    req_top = {"pre_review_only", "github_auth_mode", "oidc_trigger", "governance_flags"}
+    missing = sorted(req_top - set(data))
+    if missing:
+        raise RepoProfileError(f"{ctx}.schema_version: schema_version=2 missing required v2 keys: {', '.join(missing)}")
+    base = {k: v for k, v in data.items() if k not in V2_ONLY_TOP_KEYS}
+    rg = data.get("review_gate")
+    if isinstance(rg, Mapping):
+        base["review_gate"] = {k: v for k, v in rg.items() if k not in V2_ONLY_REVIEW_KEYS}
+    si = data.get("state_isolation")
+    if isinstance(si, Mapping):
+        base["state_isolation"] = {k: v for k, v in si.items() if k not in V2_ONLY_STATE_KEYS}
+    return base
+
+
+def resolve_required_checks_for_repo(
+    repo_root: Path | None,
+    *,
+    profile: RepoProfile | None,
+    default_branch: str,
+    read_origin_fn: Callable[..., str | None],
+    parse_json_fn: Callable[[str, str], tuple[str, ...]],
+    rel_path: str,
+    local_config_path: Path,
+    fallback_checks: tuple[str, ...],
+) -> tuple[str, ...]:
+    """Resolve required CI check contexts honoring inline_checks profiles and custom default_branch without AMBA fallback."""
+    if profile is not None and profile.required_ci.source == "inline_checks":
+        checks = tuple(c.context for c in profile.required_ci.checks)
+        if not checks:
+            raise RepoProfileError(f"{profile.repo}: required_ci.source='inline_checks' has empty checks")
+        return checks
+    eff_branch = (profile.default_branch if profile is not None else default_branch) or "main"
+    if repo_root is not None:
+        origin_raw = read_origin_fn(repo_root, default_branch=eff_branch)
+        if origin_raw is not None:
+            return parse_json_fn(origin_raw, f"{repo_root} (origin/{eff_branch}:{rel_path})")
+    candidates: list[Path] = []
+    if repo_root is not None:
+        candidates.append(repo_root / "scripts" / "ci" / "config" / "main-required-contexts.json")
+    if profile is None:
+        candidates.append(local_config_path)
+    for cfg_path in candidates:
+        if cfg_path.is_file():
+            return parse_json_fn(cfg_path.read_text(encoding="utf-8"), str(cfg_path))
+    if profile is not None:
+        raise RepoProfileError(f"{profile.repo}: missing required checks config on origin/{eff_branch}:{rel_path}")
+    return fallback_checks
 
 
 def validate_cross_repo_state_isolation(profiles: Sequence[RepoProfile | Mapping[str, Any]]) -> None:

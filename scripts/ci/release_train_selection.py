@@ -84,20 +84,14 @@ def may_unlock_release_date(target_date: date, now: Optional[datetime] = None) -
     """Return True only while current CST date has not passed target_date."""
     return target_date >= (now or datetime.now(CST)).astimezone(CST).date()
 
-def load_required_checks(repo_root: Optional[Path] = None) -> Tuple[str, ...]:
-    """Load authoritative required check contexts from origin/main (falling back to working tree / local config), Fail-Closed on corrupt JSON."""
-    if repo_root is not None:
-        origin_raw = read_origin_main_required_checks_raw(repo_root)
-        if origin_raw is not None:
-            return parse_required_checks_json(origin_raw, f"{repo_root} (origin/main:{REQUIRED_CHECKS_REL_PATH})")
-    candidates: List[Path] = []
-    if repo_root is not None:
-        candidates.append(repo_root / "scripts" / "ci" / "config" / "main-required-contexts.json")
-    candidates.append(Path(__file__).resolve().parent / "config" / "main-required-contexts.json")
-    for cfg_path in candidates:
-        if cfg_path.is_file():
-            return parse_required_checks_json(cfg_path.read_text(encoding="utf-8"), str(cfg_path))
-    return REQUIRED_CHECKS
+def load_required_checks(repo_root: Optional[Path] = None, *, profile: Any = None, default_branch: str = "main") -> Tuple[str, ...]:
+    """Load authoritative required check contexts honoring RepoProfile inline_checks and custom default_branch."""
+    from _repo_profile_v2 import resolve_required_checks_for_repo
+    return resolve_required_checks_for_repo(
+        repo_root, profile=profile, default_branch=default_branch, read_origin_fn=read_origin_main_required_checks_raw,
+        parse_json_fn=parse_required_checks_json, rel_path=REQUIRED_CHECKS_REL_PATH,
+        local_config_path=Path(__file__).resolve().parent / "config" / "main-required-contexts.json", fallback_checks=REQUIRED_CHECKS,
+    )
 
 
 def daily_release_branches(now: Optional[datetime] = None) -> Tuple[str, str]:
