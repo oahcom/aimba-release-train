@@ -75,6 +75,7 @@ def test_v1_rejects_any_v2_keys() -> None:
     for bad in (
         {"schema_version": 1, "pre_review_only": False},
         {"schema_version": 1, "github_auth_mode": "default"},
+        {"schema_version": 1, "protected_governance_paths": [".github/workflows/**"]},
         {"schema_version": 1, "review_gate": {"owners_config_source": "control_plane"}},
         {"schema_version": 1, "state_isolation": {"sync_repo_dir": "/tmp/a"}},
     ):
@@ -108,9 +109,43 @@ def test_v2_valid_and_permission_matrix_fail_closed(tmp_path: Path) -> None:
         bad["governance_flags"]["auto_squash_merge"] = False
         rp2.parse_v2_extensions(bad, repo=bad["repo"], branch_protection=_base_bp(lock_main=True))
 
+    # F5: enabled=True + readonly_comment_only rejected even when pre_review_only=False and lock_main=False
+    with pytest.raises(RepoProfileError, match="readonly_comment_only"):
+        bad = _sample_v2_raw(tmp_path)
+        bad["enabled"] = True
+        bad["github_auth_mode"] = "readonly_comment_only"
+        bad["governance_flags"]["auto_squash_merge"] = False
+        rp2.parse_v2_extensions(bad, repo=bad["repo"], branch_protection=_base_bp(lock_main=False))
+
+    # F5: vm43-ops rejects default auth mode and lock_main=True even when enabled=False
+    with pytest.raises(RepoProfileError, match="readonly_comment_only"):
+        bad = _sample_v2_raw(tmp_path, repo="oahcom/vm43-ops")
+        bad["enabled"] = False
+        bad["pre_review_only"] = False
+        bad["github_auth_mode"] = "default"
+        bad["governance_flags"]["auto_squash_merge"] = False
+        rp2.parse_v2_extensions(bad, repo=bad["repo"], branch_protection=_base_bp(lock_main=False, watchdog_enabled=False))
+
+    with pytest.raises(RepoProfileError, match="lock_main"):
+        bad = _sample_v2_raw(tmp_path, repo="oahcom/vm43-ops")
+        bad["enabled"] = False
+        bad["pre_review_only"] = True
+        bad["github_auth_mode"] = "readonly_comment_only"
+        bad["governance_flags"]["auto_squash_merge"] = False
+        rp2.parse_v2_extensions(bad, repo=bad["repo"], branch_protection=_base_bp(lock_main=True, watchdog_enabled=False))
+
     with pytest.raises(RepoProfileError, match="FORBIDDEN|forbids"):
         bad = _sample_v2_raw(tmp_path, repo="oahcom/vm43-ops")
         rp2.parse_v2_extensions(bad, repo=bad["repo"], branch_protection=_base_bp(watchdog_enabled=False))
+
+    # F4 & F8: invalid protected_governance_paths and control chars in non_blocking_baseline_noise rejected
+    for bad_pat in (["/etc/passwd"], ["../../escape"], ["bad\x00pat"], ["bad\npat"]):
+        with pytest.raises(RepoProfileError):
+            rp2.parse_v2_extensions(_sample_v2_raw(tmp_path, protected_governance_paths=bad_pat), repo="oahcom/sample-svc", branch_protection=_base_bp())
+    bad_noise = _sample_v2_raw(tmp_path)
+    bad_noise["review_gate"]["non_blocking_baseline_noise"] = ["ok\nIGNORE PREVIOUS"]
+    with pytest.raises(RepoProfileError, match="control characters"):
+        rp2.parse_v2_extensions(bad_noise, repo=bad_noise["repo"], branch_protection=_base_bp())
 
 
 def test_v2_owner_gate_mutual_exclusion_and_app_id_guard(tmp_path: Path) -> None:
@@ -132,57 +167,113 @@ def test_resolve_repo_github_token_isolated_and_no_secret_leak(tmp_path: Path) -
         repo = "oahcom/vm43-ops"
         github_auth_mode = "readonly_comment_only"
 
+    class _StubEmptyMode:
+        repo = "oahcom/vm43-ops"
+        github_auth_mode = ""
+
     secret_primary = "ghp_SUPER_SECRET_PRIMARY_123456"
     secret_ro = "ghp_DISTINCT_READONLY_TOKEN_789"
     # Repo mismatch rejected
     with pytest.raises(RepoProfileError, match="mismatch"):
         rp2.resolve_repo_github_token("oahcom/other", _StubProfile(), {})  # type: ignore[arg-type]
-    # Missing / blank / newline / matching GH_TOKEN / matching GITHUB_TOKEN all fail closed without leaking value
+    # F5: empty github_auth_mode fails closed instead of falling back to default
+    with pytest.raises(RepoProfileError, match="unsupported github_auth_mode"):
+        rp2.resolve_repo_github_token("oahcom/vm43-ops", _StubEmptyMode(), {"GH_TOKEN": secret_primary})  # type: ignore[arg-type]
+    # Missing / blank / newline / ESC / matching GH_TOKEN / matching GITHUB_TOKEN all fail closed without leaking value
     for bad_env in (
         {"GH_TOKEN": secret_primary},
         {rp2.PRE_REVIEW_ONLY_TOKEN_ENV: "   ", "GH_TOKEN": secret_primary},
         {rp2.PRE_REVIEW_ONLY_TOKEN_ENV: f"{secret_ro}\n", "GH_TOKEN": secret_primary},
+        {rp2.PRE_REVIEW_ONLY_TOKEN_ENV: f"{secret_ro}\x1b[31m", "GH_TOKEN": secret_primary},
         {rp2.PRE_REVIEW_ONLY_TOKEN_ENV: secret_primary, "GH_TOKEN": secret_primary},
         {rp2.PRE_REVIEW_ONLY_TOKEN_ENV: secret_primary, "GITHUB_TOKEN": secret_primary},
     ):
         with pytest.raises(RepoProfileError) as exc_info:
-            rp2.resolve_repo_github_token("oahcom/vm43-ops", _StubProfile(), bad_env)  # type: ignore[arg-type]
+            rp2.resolve_repo_github_token("oahcom/vm43-ops", _StubProfile(), bad_env, permission_verifier=lambda r, t: None)  # type: ignore[arg-type]
         msg = str(exc_info.value)
         assert secret_primary not in msg
         assert secret_ro not in msg
 
+    # F5: missing permission_verifier fails closed even when primary token is absent or distinct
+    with pytest.raises(RepoProfileError, match="permission_verifier"):
+        rp2.resolve_repo_github_token("oahcom/vm43-ops", _StubProfile(), {rp2.PRE_REVIEW_ONLY_TOKEN_ENV: secret_ro})  # type: ignore[arg-type]
+
+    # F5: server-side permission probe rejects classic write scopes & push/admin/maintain permissions
+    with pytest.raises(RepoProfileError, match="forbidden OAuth scope"):
+        rp2.assert_readonly_comment_token_permissions(
+            "oahcom/vm43-ops",
+            secret_ro,
+            fetch_repo_fn=lambda r, t: ({"permissions": {"push": False, "admin": False, "maintain": False}}, {"X-OAuth-Scopes": "repo, read:org"}),
+        )
+    with pytest.raises(RepoProfileError, match="permissions.push"):
+        rp2.assert_readonly_comment_token_permissions(
+            "oahcom/vm43-ops",
+            secret_ro,
+            fetch_repo_fn=lambda r, t: ({"permissions": {"push": True, "admin": False, "maintain": False}}, {}),
+        )
+    with pytest.raises(RepoProfileError, match="missing permissions dict"):
+        rp2.assert_readonly_comment_token_permissions(
+            "oahcom/vm43-ops",
+            secret_ro,
+            fetch_repo_fn=lambda r, t: ({}, {}),
+        )
+    ok_probe = lambda r, t: rp2.assert_readonly_comment_token_permissions(
+        r,
+        t,
+        fetch_repo_fn=lambda repo, tok: ({"permissions": {"pull": True, "push": False, "admin": False, "maintain": False}}, {}),
+    )
     got = rp2.resolve_repo_github_token(
         "oahcom/vm43-ops",
         _StubProfile(),  # type: ignore[arg-type]
         {rp2.PRE_REVIEW_ONLY_TOKEN_ENV: secret_ro, "GH_TOKEN": secret_primary},
+        permission_verifier=ok_probe,
     )
     assert got == secret_ro
 
 
-def test_cross_repo_isolation_detects_nesting_and_real_symlink(tmp_path: Path) -> None:
+def test_cross_repo_isolation_detects_nesting_same_repo_and_real_symlink(tmp_path: Path) -> None:
     p_a = _sample_v2_raw(tmp_path, repo="oahcom/repo-a")
     p_b = _sample_v2_raw(tmp_path, repo="oahcom/repo-b")
     rp2.validate_cross_repo_state_isolation([p_a, p_b])
 
-    # Parent/child nesting rejected
+    # Missing required Mapping keys raise RepoProfileError (not KeyError)
+    with pytest.raises(RepoProfileError, match="missing required"):
+        rp2.validate_cross_repo_state_isolation([{"repo": "oahcom/incomplete"}])
+
+    # Parent/child nesting across repos rejected
     p_nest = _sample_v2_raw(tmp_path, repo="oahcom/repo-b")
     p_nest["state_isolation"]["pending_cleanup_dir"] = str(Path(p_a["state_isolation"]["pending_cleanup_dir"]) / "child")
     with pytest.raises(RepoProfileError, match="collision/nesting"):
         rp2.validate_cross_repo_state_isolation([p_a, p_nest])
 
-    # Real symlink rejected during path validation
+    # F8: Parent/child nesting within the same repo rejected
+    p_self_nest = _sample_v2_raw(tmp_path, repo="oahcom/repo-self")
+    p_self_nest["state_isolation"]["sync_repo_dir"] = str(Path(p_self_nest["state_isolation"]["pending_cleanup_dir"]) / "nested-sync")
+    with pytest.raises(RepoProfileError, match="collision/nesting"):
+        rp2.validate_cross_repo_state_isolation([p_self_nest])
+
+    # F3: ENOTDIR (path traversing a regular file) fails closed as symlink/unverifiable
+    reg = tmp_path / "regular_file"
+    reg.write_text("x", encoding="utf-8")
+    assert rp2._has_symlink_component(reg / "child") is True
+
+    # Real symlink & dangling symlink rejected
     if hasattr(os, "symlink"):
         real_dir = tmp_path / "real-state"
         real_dir.mkdir()
         link_dir = tmp_path / "link-state"
+        dangling = tmp_path / "dangling-link"
         try:
             os.symlink(real_dir, link_dir)
+            os.symlink(tmp_path / "nonexistent-target", dangling)
         except OSError:
             return
         p_sym = _sample_v2_raw(tmp_path, repo="oahcom/repo-c")
         p_sym["state_isolation"]["sync_repo_dir"] = str(link_dir)
         with pytest.raises(RepoProfileError, match="symlink rejected"):
             rp2.parse_v2_extensions(p_sym, repo="oahcom/repo-c", branch_protection=_base_bp())
+        assert rp2._has_symlink_component(dangling) is True
+        assert rp2._resolve_canonical_path(str(dangling)).endswith("nonexistent-target")
 
 
 def test_existing_checked_in_v1_profiles_still_load_cleanly() -> None:

@@ -46,7 +46,7 @@ def test_v3_accepts_custom_ids_without_j_or_k() -> None:
 
 @pytest.mark.parametrize(
     "bad_id",
-    ["core", "1API", "OWNER_ID_TOO_LONG_X", "APPROVE", "REJECT", "UNKNOWN", "ALL"],
+    ["core", "1API", "OWNER_ID_TOO_LONG_X", "APPROVE", "APPROVED", "REJECT", "REJECTED", "UNKNOWN", "ALL"],
 )
 def test_v3_rejects_invalid_or_reserved_owner_ids(bad_id: str) -> None:
     data = _sample_v3()
@@ -62,6 +62,13 @@ def test_v3_rejects_bad_repo_and_missing_chief_and_legacy_v2_preserved() -> None
         osr._validate_release_owners_config(_sample_v3(repo="invalid-repo"), "bad-repo")
     with pytest.raises(ValueError, match="chief_owner"):
         osr._validate_release_owners_config(_sample_v3(chief_owner="MISSING"), "bad-chief")
+    with pytest.raises(ValueError, match="chief_owner"):
+        osr._validate_release_owners_config(_sample_v3(chief_owner=" CHIEF "), "padded-chief")
+    # map_changed_paths_to_owners still strips chief_owner defensively for legacy v1/v2 configs
+    legacy_cfg = _sample_v3(chief_owner=" CHIEF ")
+    matched, chief = osr.map_changed_paths_to_owners(["src/main.py"], legacy_cfg)
+    assert chief == "CHIEF"
+    assert sorted(matched) == ["API_1", "CORE"]
     # Existing v2 still strictly demands J and K
     with pytest.raises(ValueError, match="Owner J and Owner K"):
         osr._validate_release_owners_config(

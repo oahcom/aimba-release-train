@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import posixpath
 import re
 import subprocess
@@ -16,6 +17,7 @@ _RAW_HEADER_RE = re.compile(
     r"(?P<status>[A-Z][0-9]*)$"
 )
 _SYMLINK_MODE = "120000"
+_GITLINK_MODE = "160000"
 
 
 @dataclass(frozen=True)
@@ -33,27 +35,37 @@ class GovernanceDiffEntry:
     symlink_target: str | None = None
 
 
+def _git_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
 def _normalize_rel_posix(raw_path: str) -> str:
-    if "\x00" in raw_path:
-        raise ValueError(f"NUL byte forbidden in path: {raw_path!r}")
+    if "\x00" in raw_path or "\r" in raw_path or "\n" in raw_path:
+        raise ValueError(f"Control characters forbidden in path: {raw_path!r}")
     p = raw_path.replace("\\", "/")
-    while p.startswith("./"):
-        p = p[2:]
-    p = re.sub(r"/{2,}", "/", p)
-    return p
+    parts = [seg for seg in p.split("/") if seg not in ("", ".")]
+    return "/".join(parts)
 
 
 def _validate_pattern(raw_pattern: str) -> str:
     if not isinstance(raw_pattern, str) or not raw_pattern.strip():
         raise ValueError(f"Invalid empty governance pattern: {raw_pattern!r}")
-    pat = _normalize_rel_posix(raw_pattern.strip())
-    if pat.startswith("/") or ".." in pat.split("/"):
+    stripped = raw_pattern.strip()
+    if "\x00" in stripped or "\r" in stripped or "\n" in stripped:
+        raise ValueError(f"Control characters forbidden in governance pattern: {raw_pattern!r}")
+    raw_posix = stripped.replace("\\", "/")
+    if raw_posix.startswith("/") or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_posix):
+        raise ValueError(f"Unsafe governance pattern: {raw_pattern!r}")
+    pat = _normalize_rel_posix(raw_posix)
+    if not pat or ".." in pat.split("/"):
         raise ValueError(f"Unsafe governance pattern: {raw_pattern!r}")
     return pat
 
 
 def compile_governance_glob(raw_pattern: str) -> tuple[str, re.Pattern[str]]:
-    """Compile a repo-relative glob pattern (** crosses /, * does not) into an anchored regex."""
+    """Compile a repo-relative glob pattern (** crosses /, * does not) into a case-insensitive regex."""
     pat = _validate_pattern(raw_pattern)
     parts: list[str] = ["^"]
     i = 0
@@ -75,19 +87,19 @@ def compile_governance_glob(raw_pattern: str) -> tuple[str, re.Pattern[str]]:
             parts.append(re.escape(pat[i]))
             i += 1
     parts.append("$")
-    flags = re.IGNORECASE if pat.lower().startswith(".github/") else 0
-    return pat, re.compile("".join(parts), flags)
+    return pat, re.compile("".join(parts), re.IGNORECASE)
 
 
-def _read_symlink_target(repo_root: Path, head_sha: str, rel_path: str, timeout: float) -> str:
+def _read_symlink_target(repo_root: Path, commit_sha: str, rel_path: str, timeout: float) -> str:
     proc = subprocess.run(
-        ["git", "-c", "core.quotePath=false", "show", f"{head_sha}:{rel_path}"],
+        ["git", "-c", "core.quotePath=false", "show", f"{commit_sha}:{rel_path}"],
         cwd=str(repo_root),
+        env=_git_env(),
         capture_output=True,
         timeout=timeout,
         check=True,
     )
-    return proc.stdout.decode("utf-8", errors="surrogateescape").rstrip("\r\n")
+    return proc.stdout.decode("utf-8", errors="surrogateescape")
 
 
 def _resolve_symlink_path(link_path: str, target: str) -> tuple[str | None, bool]:
@@ -102,6 +114,27 @@ def _resolve_symlink_path(link_path: str, target: str) -> tuple[str | None, bool
     return _normalize_rel_posix(joined), False
 
 
+def _match_candidate(cand: str, compiled: Sequence[tuple[str, re.Pattern[str]]], *, is_dir_like: bool) -> str | None:
+    for pat, rx in compiled:
+        if rx.fullmatch(cand):
+            return pat
+        if is_dir_like and pat.endswith("/**") and rx.fullmatch(cand + "/"):
+            return pat
+    return None
+
+
+def _build_entry(
+    repo_root: Path,
+    commit_sha: str,
+    rel_path: str,
+    change_type: str,
+    mode: str,
+    timeout: float,
+) -> GovernanceDiffEntry:
+    target = _read_symlink_target(repo_root, commit_sha, rel_path, timeout) if mode == _SYMLINK_MODE else None
+    return GovernanceDiffEntry(path=rel_path, change_type=change_type, new_mode=mode, symlink_target=target)
+
+
 def collect_pr_governance_diff_entries(
     repo_root: Path,
     base_sha: str,
@@ -109,7 +142,7 @@ def collect_pr_governance_diff_entries(
     *,
     timeout: float = 30.0,
 ) -> tuple[GovernanceDiffEntry, ...]:
-    """Collect real git diff --raw -z -M -C entries including rename/copy sides and symlinks."""
+    """Collect real git diff --raw -z -M -C entries (callers must pass merge-base as base_sha)."""
     b = str(base_sha or "").strip().lower()
     h = str(head_sha or "").strip().lower()
     if not (_HEX40_RE.fullmatch(b) and _HEX40_RE.fullmatch(h)):
@@ -119,6 +152,7 @@ def collect_pr_governance_diff_entries(
     proc = subprocess.run(
         ["git", "-c", "core.quotePath=false", "diff", "--raw", "--no-abbrev", "-z", "-M", "-C", "--no-ext-diff", b, h],
         cwd=str(repo_root),
+        env=_git_env(),
         capture_output=True,
         timeout=timeout,
         check=True,
@@ -133,52 +167,56 @@ def collect_pr_governance_diff_entries(
         if m is None:
             raise ValueError(f"Malformed git diff --raw header: {tokens[idx]!r}")
         status_code = m.group("status")[0]
-        new_mode = m.group("new_mode")
+        old_mode, new_mode = m.group("old_mode"), m.group("new_mode")
         idx += 1
         if status_code in ("R", "C"):
             old_p = _normalize_rel_posix(tokens[idx])
             new_p = _normalize_rel_posix(tokens[idx + 1])
             idx += 2
-            entries.append(GovernanceDiffEntry(path=old_p, change_type=status_code, new_mode=m.group("old_mode")))
-            target = _read_symlink_target(repo_root, h, new_p, timeout) if new_mode == _SYMLINK_MODE else None
-            entries.append(GovernanceDiffEntry(path=new_p, change_type=status_code, new_mode=new_mode, symlink_target=target))
+            entries.append(_build_entry(repo_root, b, old_p, status_code, old_mode, timeout))
+            entries.append(_build_entry(repo_root, h, new_p, status_code, new_mode, timeout))
+        elif status_code == "D":
+            path_p = _normalize_rel_posix(tokens[idx])
+            idx += 1
+            entries.append(_build_entry(repo_root, b, path_p, status_code, old_mode, timeout))
         else:
             path_p = _normalize_rel_posix(tokens[idx])
             idx += 1
-            target = _read_symlink_target(repo_root, h, path_p, timeout) if new_mode == _SYMLINK_MODE else None
-            entries.append(GovernanceDiffEntry(path=path_p, change_type=status_code, new_mode=new_mode, symlink_target=target))
+            entries.append(_build_entry(repo_root, h, path_p, status_code, new_mode, timeout))
     return tuple(entries)
+
+
+def _entry_candidates(entry: GovernanceDiffEntry) -> tuple[tuple[str, ...], str, bool, str | None]:
+    if entry.new_mode == _SYMLINK_MODE:
+        resolved, escapes = _resolve_symlink_path(entry.path, entry.symlink_target or "")
+        if escapes:
+            return (), "SYMLINK", True, "<symlink-escape>"
+        return (entry.path, resolved or entry.path), "SYMLINK", True, None
+    return (entry.path,), entry.change_type, entry.new_mode == _GITLINK_MODE, None
 
 
 def match_protected_governance_paths(
     diff_entries: Sequence[GovernanceDiffEntry | tuple[str, str]],
     protected_patterns: Sequence[str],
 ) -> tuple[GovernancePathHit, ...]:
-    """Match diff entries against protected globs (Fail-Closed on empty rules or escaping symlinks)."""
+    """Match diff entries against protected globs (Fail-Closed on empty rules, escaping symlinks, or dir symlinks/gitlinks)."""
     if not protected_patterns:
         raise ValueError("protected_patterns must be non-empty when governance path guard is enabled")
     compiled = [compile_governance_glob(p) for p in protected_patterns]
     hits: list[GovernancePathHit] = []
     for raw in diff_entries:
-        if isinstance(raw, GovernanceDiffEntry):
-            entry = raw
-        else:
-            entry = GovernanceDiffEntry(path=_normalize_rel_posix(raw[1]), change_type=raw[0])
-        if entry.new_mode == _SYMLINK_MODE:
-            resolved, escapes = _resolve_symlink_path(entry.path, entry.symlink_target or "")
-            if escapes:
-                hits.append(GovernancePathHit(path=entry.path, matched_pattern="<symlink-escape>", change_type="SYMLINK"))
-                continue
-            candidates = (entry.path, resolved or entry.path)
-            ctype = "SYMLINK"
-        else:
-            candidates = (entry.path,)
-            ctype = entry.change_type
+        entry = raw if isinstance(raw, GovernanceDiffEntry) else GovernanceDiffEntry(
+            path=_normalize_rel_posix(raw[1]), change_type=raw[0]
+        )
+        candidates, ctype, is_dir_like, direct_hit = _entry_candidates(entry)
+        if direct_hit is not None:
+            hits.append(GovernancePathHit(path=entry.path, matched_pattern=direct_hit, change_type=ctype))
+            continue
         for cand in candidates:
             if cand.startswith("/") or ".." in cand.split("/"):
                 hits.append(GovernancePathHit(path=entry.path, matched_pattern="<path-traversal>", change_type=ctype))
                 break
-            matched = next((pat for pat, rx in compiled if rx.fullmatch(cand)), None)
+            matched = _match_candidate(cand, compiled, is_dir_like=is_dir_like)
             if matched is not None:
                 hits.append(GovernancePathHit(path=entry.path, matched_pattern=matched, change_type=ctype))
                 break

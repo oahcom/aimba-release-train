@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import hmac
+import json
 import os
 import re
 import stat
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 try:
+    from scripts.ci._governance_path_guard import compile_governance_glob
     from scripts.ci.repo_profile import (
         FORBIDDEN_AUTO_MERGE_REPOS,
         BranchProtection,
@@ -20,6 +23,7 @@ try:
         ReviewGate,
     )
 except ImportError:
+    from _governance_path_guard import compile_governance_glob  # type: ignore[no-redef]
     from repo_profile import (  # type: ignore[no-redef]
         FORBIDDEN_AUTO_MERGE_REPOS,
         BranchProtection,
@@ -34,14 +38,17 @@ SUPPORTED_APP_ID_PHASE1A = 15368
 GITHUB_AUTH_MODES = frozenset({"default", "readonly_comment_only"})
 OWNERS_CONFIG_SOURCES = frozenset({"target_origin_main", "control_plane"})
 PRE_REVIEW_ONLY_TOKEN_ENV = "AIMBA_PRE_REVIEW_ONLY_GH_TOKEN"
-DEFAULT_BASELINE_MAX_AGE_SECONDS = 3600
 BASELINE_MAX_AGE_BOUNDS = (60, 86400)
+_FORBIDDEN_CLASSIC_OAUTH_SCOPE_PREFIXES = ("repo", "public_repo", "workflow", "delete_repo", "write:", "admin:")
+_UNSET = object()
 _REUSABLE_WF_PREFIX_RE = re.compile(
     r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml@$"
 )
 _CALLER_WF_PATH_RE = re.compile(r"^\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml$")
 
-V2_ONLY_TOP_KEYS = frozenset({"pre_review_only", "github_auth_mode", "oidc_trigger", "governance_flags"})
+V2_ONLY_TOP_KEYS = frozenset(
+    {"pre_review_only", "github_auth_mode", "oidc_trigger", "governance_flags", "protected_governance_paths"}
+)
 V2_ONLY_REVIEW_KEYS = frozenset(
     {"owners_config_source", "non_blocking_baseline_noise", "baseline_digest_path", "baseline_max_age_seconds"}
 )
@@ -101,10 +108,14 @@ def _require_bool(val: Any, ctx: str) -> bool:
     return val
 
 
+def _has_control_chars(val: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in val)
+
+
 def _require_str(val: Any, ctx: str, *, min_len: int = 1) -> str:
     if not isinstance(val, str) or len(val) < min_len or (min_len > 0 and not val.strip()):
         raise RepoProfileError(f"{ctx}: expected non-empty string")
-    if "\x00" in val or "\r" in val or "\n" in val:
+    if _has_control_chars(val):
         raise RepoProfileError(f"{ctx}: control characters forbidden")
     return val
 
@@ -115,9 +126,13 @@ def _require_bounded_int(val: Any, ctx: str, lo: int, hi: int) -> int:
     return val
 
 
+def _is_safe_abs(s: str) -> bool:
+    return Path(s).is_absolute() if os.name == "nt" else os.path.isabs(s)
+
+
 def _require_safe_abs_path(val: Any, ctx: str) -> str:
     s = _require_str(val, ctx, min_len=1)
-    if not os.path.isabs(s) or s.startswith("-") or ".." in Path(s).parts:
+    if not _is_safe_abs(s) or s.startswith("-") or ".." in Path(s).parts:
         raise RepoProfileError(f"{ctx}: unsafe absolute path {s!r}")
     if _has_symlink_component(Path(s)):
         raise RepoProfileError(f"{ctx}: symlink rejected in path {s!r}")
@@ -126,6 +141,7 @@ def _require_safe_abs_path(val: Any, ctx: str) -> str:
 
 def _has_symlink_component(path: Path) -> bool:
     cur = path
+    descended = False
     while True:
         try:
             st = os.lstat(cur)
@@ -133,15 +149,17 @@ def _has_symlink_component(path: Path) -> bool:
             parent = cur.parent
             if parent == cur:
                 return False
+            descended = True
             cur = parent
             continue
         except OSError:
-            return False
-        if stat.S_ISLNK(st.st_mode):
+            return True
+        if stat.S_ISLNK(st.st_mode) or (descended and not stat.S_ISDIR(st.st_mode)):
             return True
         parent = cur.parent
         if parent == cur:
             return False
+        descended = True
         cur = parent
 
 
@@ -149,7 +167,7 @@ def _resolve_canonical_path(raw_path: str) -> str:
     p = Path(raw_path)
     missing: list[str] = []
     cur = p
-    while not cur.exists() and cur != cur.parent:
+    while not os.path.lexists(cur) and cur != cur.parent:
         missing.append(cur.name)
         cur = cur.parent
     base = Path(os.path.realpath(cur))
@@ -205,14 +223,37 @@ def _parse_review_v2_fields(rg: Mapping[str, Any], ctx: str) -> tuple[str, tuple
     if src not in OWNERS_CONFIG_SOURCES:
         raise RepoProfileError(f"{ctx}.owners_config_source: invalid {src!r}")
     noise_raw = rg.get("non_blocking_baseline_noise", [])
-    if not isinstance(noise_raw, list) or not all(isinstance(x, str) and x.strip() for x in noise_raw):
+    if not isinstance(noise_raw, list):
         raise RepoProfileError(f"{ctx}.non_blocking_baseline_noise: expected array of non-empty strings")
+    noise = tuple(_require_str(x, f"{ctx}.non_blocking_baseline_noise[{i}]") for i, x in enumerate(noise_raw))
     digest_raw = rg.get("baseline_digest_path")
     digest_path = None if digest_raw is None else _require_safe_abs_path(digest_raw, f"{ctx}.baseline_digest_path")
     age_raw = rg.get("baseline_max_age_seconds")
     lo, hi = BASELINE_MAX_AGE_BOUNDS
     max_age = None if age_raw is None else _require_bounded_int(age_raw, f"{ctx}.baseline_max_age_seconds", lo, hi)
-    return src, tuple(noise_raw), digest_path, max_age
+    return src, noise, digest_path, max_age
+
+
+def _validate_forbidden_repo_invariants(
+    repo: str,
+    enabled: bool,
+    github_auth_mode: str,
+    governance_flags: GovernanceFlags,
+    branch_protection: BranchProtection,
+    ctx: str,
+) -> None:
+    if repo.strip().lower() not in FORBIDDEN_AUTO_MERGE_REPOS:
+        return
+    if (
+        enabled
+        or governance_flags.auto_squash_merge
+        or branch_protection.watchdog_enabled
+        or branch_protection.lock_main
+        or github_auth_mode != "readonly_comment_only"
+    ):
+        raise RepoProfileError(
+            f"{ctx}: security invariant requires readonly_comment_only and forbids enabled/auto_squash_merge/watchdog/lock_main on {repo!r}"
+        )
 
 
 def _enforce_v2_permission_matrix(
@@ -227,20 +268,15 @@ def _enforce_v2_permission_matrix(
     required_ci: RequiredCI | None,
     ctx: str,
 ) -> None:
-    if pre_review_only:
-        if enabled or github_auth_mode != "readonly_comment_only" or governance_flags.auto_squash_merge:
-            raise RepoProfileError(
-                f"{ctx}: pre_review_only=true requires enabled=false, github_auth_mode='readonly_comment_only', auto_squash_merge=false"
-            )
-    if github_auth_mode == "readonly_comment_only":
-        if governance_flags.auto_squash_merge or branch_protection.lock_main:
-            raise RepoProfileError(
-                f"{ctx}: readonly_comment_only requires auto_squash_merge=false and branch_protection.lock_main=false"
-            )
-    if repo.strip().lower() in FORBIDDEN_AUTO_MERGE_REPOS and (
-        enabled or governance_flags.auto_squash_merge or branch_protection.watchdog_enabled
-    ):
-        raise RepoProfileError(f"{ctx}: security invariant forbids auto-merge/enabled/watchdog on {repo!r}")
+    if pre_review_only and (enabled or github_auth_mode != "readonly_comment_only" or governance_flags.auto_squash_merge):
+        raise RepoProfileError(
+            f"{ctx}: pre_review_only=true requires enabled=false, github_auth_mode='readonly_comment_only', auto_squash_merge=false"
+        )
+    if github_auth_mode == "readonly_comment_only" and (enabled or governance_flags.auto_squash_merge or branch_protection.lock_main):
+        raise RepoProfileError(
+            f"{ctx}: readonly_comment_only requires enabled=false, auto_squash_merge=false, and branch_protection.lock_main=false"
+        )
+    _validate_forbidden_repo_invariants(repo, enabled, github_auth_mode, governance_flags, branch_protection, ctx)
     if review_gate is not None and review_gate.provider == "owner_gate_and_review_evidence":
         if review_gate.clean_review_rounds != 0 or review_gate.reviews_per_round != 0 or review_gate.gemini_hmac_key_path is not None:
             raise RepoProfileError(
@@ -257,9 +293,17 @@ def _enforce_v2_permission_matrix(
 def _parse_protected_paths(raw: Any, ctx: str) -> tuple[str, ...]:
     if raw is None:
         return DEFAULT_PROTECTED_GOVERNANCE_PATHS
-    if not isinstance(raw, list) or not raw or not all(isinstance(x, str) and x.strip() for x in raw):
+    if not isinstance(raw, list) or not raw:
         raise RepoProfileError(f"{ctx}: expected non-empty array of glob patterns")
-    return tuple(x.strip() for x in raw)
+    validated: list[str] = []
+    for i, item in enumerate(raw):
+        pat_str = _require_str(item, f"{ctx}[{i}]")
+        try:
+            compiled_pat, _ = compile_governance_glob(pat_str)
+        except ValueError as exc:
+            raise RepoProfileError(f"{ctx}[{i}]: {exc}") from exc
+        validated.append(compiled_pat)
+    return tuple(validated)
 
 
 def parse_v2_extensions(
@@ -317,26 +361,74 @@ def parse_v2_extensions(
     )
 
 
+def _validate_token_string(raw: Any, var_name: str) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise RepoProfileError(f"{var_name} is missing or empty")
+    if _has_control_chars(raw):
+        raise RepoProfileError(f"{var_name} contains forbidden control characters")
+    return raw.strip()
+
+
+def _default_fetch_repo_metadata(repo: str, token: str) -> tuple[Mapping[str, Any], Mapping[str, str]]:
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}",
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "aimba-release-train"},
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+        headers = {k.lower(): v for k, v in resp.headers.items()}
+    return data, headers
+
+
+def assert_readonly_comment_token_permissions(
+    repo: str,
+    token: str,
+    *,
+    fetch_repo_fn: Callable[[str, str], tuple[Mapping[str, Any], Mapping[str, str]]] | None = None,
+) -> None:
+    """Verify server-side GitHub permissions refuse write/admin Classic PAT scopes and push/admin/maintain grants."""
+    norm_repo = _require_str(repo, "repo").strip().lower()
+    fetcher = fetch_repo_fn or _default_fetch_repo_metadata
+    try:
+        data, headers = fetcher(norm_repo, token)
+    except Exception as exc:
+        raise RepoProfileError(f"readonly token permission probe failed for {norm_repo!r}: {type(exc).__name__}") from exc
+    if not isinstance(data, Mapping) or not isinstance(headers, Mapping):
+        raise RepoProfileError(f"readonly token permission probe returned malformed payload for {norm_repo!r}")
+    lower_headers = {str(k).lower(): str(v) for k, v in headers.items()}
+    oauth_scopes = lower_headers.get("x-oauth-scopes", "")
+    for raw_scope in oauth_scopes.split(","):
+        sc = raw_scope.strip().lower()
+        if sc and any(sc == p or sc.startswith(p) for p in _FORBIDDEN_CLASSIC_OAUTH_SCOPE_PREFIXES):
+            raise RepoProfileError(f"readonly token rejected for {norm_repo!r}: forbidden OAuth scope {sc!r}")
+    perms = data.get("permissions")
+    if not isinstance(perms, Mapping):
+        raise RepoProfileError(f"readonly token permission probe missing permissions dict for {norm_repo!r}")
+    for key in ("push", "admin", "maintain"):
+        if perms.get(key) is not False:
+            raise RepoProfileError(f"readonly token rejected for {norm_repo!r}: permissions.{key}={perms.get(key)!r} (must be False)")
+
+
 def resolve_repo_github_token(
     repo: str,
     profile: RepoProfile,
     env: Mapping[str, str] | None = None,
+    *,
+    permission_verifier: Callable[[str, str], None] | None = None,
 ) -> str:
-    """Resolve the GitHub token for repo enforcing strict readonly_comment_only isolation."""
+    """Resolve the GitHub token for repo enforcing strict readonly_comment_only isolation & permission probe."""
     if profile is None:
         raise RepoProfileError("profile is required for GitHub token resolution")
     norm_repo = _require_str(repo, "repo").strip().lower()
     if profile.repo.strip().lower() != norm_repo:
         raise RepoProfileError(f"profile repo mismatch: expected {norm_repo!r}, got {profile.repo!r}")
     source_env = os.environ if env is None else env
-    auth_mode = str(getattr(profile, "github_auth_mode", "default") or "default")
+    raw_mode = getattr(profile, "github_auth_mode", _UNSET)
+    auth_mode = "default" if raw_mode is _UNSET else raw_mode
+    if not isinstance(auth_mode, str) or auth_mode not in GITHUB_AUTH_MODES:
+        raise RepoProfileError(f"unsupported github_auth_mode {auth_mode!r} for repo {norm_repo!r}")
     if auth_mode == "readonly_comment_only":
-        raw_ro = source_env.get(PRE_REVIEW_ONLY_TOKEN_ENV)
-        if not isinstance(raw_ro, str) or not raw_ro.strip():
-            raise RepoProfileError(f"{PRE_REVIEW_ONLY_TOKEN_ENV} is required for readonly_comment_only repo {norm_repo!r}")
-        if "\r" in raw_ro or "\n" in raw_ro or "\x00" in raw_ro:
-            raise RepoProfileError(f"{PRE_REVIEW_ONLY_TOKEN_ENV} contains forbidden control characters")
-        ro_tok = raw_ro.strip()
+        ro_tok = _validate_token_string(source_env.get(PRE_REVIEW_ONLY_TOKEN_ENV), PRE_REVIEW_ONLY_TOKEN_ENV)
         for primary_var in ("GH_TOKEN", "GITHUB_TOKEN"):
             primary_val = source_env.get(primary_var)
             if isinstance(primary_val, str) and primary_val.strip():
@@ -344,54 +436,55 @@ def resolve_repo_github_token(
                     raise RepoProfileError(
                         f"{PRE_REVIEW_ONLY_TOKEN_ENV} must differ from {primary_var} for readonly_comment_only repo {norm_repo!r}"
                     )
+        if permission_verifier is None:
+            raise RepoProfileError(f"readonly_comment_only repo {norm_repo!r} requires server-side permission_verifier")
+        permission_verifier(norm_repo, ro_tok)
         return ro_tok
-    if auth_mode != "default":
-        raise RepoProfileError(f"unsupported github_auth_mode {auth_mode!r} for repo {norm_repo!r}")
     for var in ("GH_TOKEN", "GITHUB_TOKEN"):
         val = source_env.get(var)
         if isinstance(val, str) and val.strip():
-            if "\r" in val or "\n" in val or "\x00" in val:
-                raise RepoProfileError(f"{var} contains forbidden control characters")
-            return val.strip()
+            return _validate_token_string(val, var)
     raise RepoProfileError(f"missing GitHub token for repo {norm_repo!r}")
 
 
 def _paths_collide_or_nest(a: str, b: str) -> bool:
     if a == b:
         return True
-    pa = Path(a)
-    pb = Path(b)
+    pa, pb = Path(a), Path(b)
     return pa in pb.parents or pb in pa.parents
 
 
+def _extract_isolation_records(item: RepoProfile | Mapping[str, Any]) -> list[tuple[str, str, str]]:
+    out: list[tuple[str, str, str]] = []
+    if isinstance(item, Mapping):
+        if "repo" not in item or not isinstance(item.get("state_isolation"), Mapping):
+            raise RepoProfileError("isolation check item missing required 'repo' or 'state_isolation' object")
+        repo = _require_str(item["repo"], "repo")
+        si = item["state_isolation"]
+        cb = (item.get("post_merge_deploy") or {}).get("circuit_breaker_path")
+        for k in ALL_STATE_ISOLATION_KEYS:
+            if k in si and si[k] is not None:
+                out.append((repo, f"state_isolation.{k}", _resolve_canonical_path(_require_safe_abs_path(si[k], f"{repo}.state_isolation.{k}"))))
+    else:
+        repo = item.repo
+        cb = item.post_merge_deploy.circuit_breaker_path
+        for k in ALL_STATE_ISOLATION_KEYS:
+            val = getattr(item.state_isolation, k, None)
+            if val is not None:
+                out.append((repo, f"state_isolation.{k}", _resolve_canonical_path(_require_safe_abs_path(val, f"{repo}.state_isolation.{k}"))))
+    if cb is not None:
+        out.append((repo, "post_merge_deploy.circuit_breaker_path", _resolve_canonical_path(_require_safe_abs_path(cb, f"{repo}.circuit_breaker_path"))))
+    return out
+
+
 def validate_cross_repo_state_isolation(profiles: Sequence[RepoProfile | Mapping[str, Any]]) -> None:
-    """Reject equal or parent/child nested state_isolation and circuit_breaker paths across repos."""
+    """Reject equal or parent/child nested state_isolation and circuit_breaker paths across and within repos."""
     records: list[tuple[str, str, str]] = []
     for item in profiles:
-        if isinstance(item, Mapping):
-            repo = str(item["repo"])
-            si = item["state_isolation"]
-            dp = item.get("post_merge_deploy") or {}
-            cb = dp.get("circuit_breaker_path")
-            for k in ALL_STATE_ISOLATION_KEYS:
-                if k in si and si[k] is not None:
-                    records.append((repo, f"state_isolation.{k}", _resolve_canonical_path(_require_safe_abs_path(si[k], f"{repo}.state_isolation.{k}"))))
-            if cb is not None:
-                records.append((repo, "post_merge_deploy.circuit_breaker_path", _resolve_canonical_path(_require_safe_abs_path(cb, f"{repo}.circuit_breaker_path"))))
-        else:
-            repo = item.repo
-            for k in ALL_STATE_ISOLATION_KEYS:
-                val = getattr(item.state_isolation, k, None)
-                if val is not None:
-                    records.append((repo, f"state_isolation.{k}", _resolve_canonical_path(_require_safe_abs_path(val, f"{repo}.state_isolation.{k}"))))
-            cb = item.post_merge_deploy.circuit_breaker_path
-            if cb is not None:
-                records.append((repo, "post_merge_deploy.circuit_breaker_path", _resolve_canonical_path(_require_safe_abs_path(cb, f"{repo}.circuit_breaker_path"))))
+        records.extend(_extract_isolation_records(item))
     for i, (repo_a, field_a, path_a) in enumerate(records):
         for repo_b, field_b, path_b in records[i + 1 :]:
-            if repo_a.lower() == repo_b.lower():
-                continue
             if _paths_collide_or_nest(path_a, path_b):
                 raise RepoProfileError(
-                    f"cross-repo path collision/nesting: {repo_a} ({field_a}={path_a!r}) vs {repo_b} ({field_b}={path_b!r})"
+                    f"state path collision/nesting: {repo_a} ({field_a}={path_a!r}) vs {repo_b} ({field_b}={path_b!r})"
                 )
