@@ -156,6 +156,23 @@ def _resolve_baseline_digest_path(env: dict[str, str]) -> Path:
     return Path(raw_digest_path) if raw_digest_path else Path(DEFAULT_BASELINE_DIGEST_PATH)
 
 
+def _delegate_repo_baseline_check(
+    digest_path: Path, env: dict[str, str], *, require_expected_sha: bool, max_age: int
+) -> int:
+    from _single_pr_owner_gate import verify_repo_baseline_digest_json  # noqa: PLC0415
+
+    code, reason = verify_repo_baseline_digest_json(
+        digest_path,
+        expected_repo=(env.get("AIMBA_EXPECTED_REPO") or "").strip(),
+        expected_main_sha=(env.get("AIMBA_EXPECTED_MAIN_SHA") or "").strip(),
+        require_expected_sha=require_expected_sha,
+        max_age_seconds=max_age,
+    )
+    if code != 0:
+        print(f"chatgpt_eval_dispatch: Fail-Closed {reason}", file=sys.stderr)
+    return code
+
+
 def _verify_baseline_digest(env: dict[str, str], *, require_expected_sha: bool = True) -> int:
     digest_path = _resolve_baseline_digest_path(env)
     raw_max_age = (env.get("AIMBA_BASELINE_MAX_AGE_SECONDS") or "3600").strip()
@@ -169,7 +186,14 @@ def _verify_baseline_digest(env: dict[str, str], *, require_expected_sha: bool =
             file=sys.stderr,
         )
         return 6
+    if (env.get("AIMBA_BASELINE_MODE") or "").strip() == "repo_baseline":
+        return _delegate_repo_baseline_check(
+            digest_path, env, require_expected_sha=require_expected_sha, max_age=max_age
+        )
     # Missing or 0-byte file must always exit 4 (Fail-Closed).
+    if digest_path.suffix.lower() == ".json" and os.path.islink(digest_path):
+        print(f"chatgpt_eval_dispatch: Fail-Closed symlink baseline digest at {digest_path}", file=sys.stderr)
+        return 6
     if not digest_path.is_file() or digest_path.stat().st_size == 0:
         print(f"chatgpt_eval_dispatch: Fail-Closed missing/empty baseline digest at {digest_path}", file=sys.stderr)
         return 4
@@ -187,6 +211,10 @@ def _verify_baseline_digest(env: dict[str, str], *, require_expected_sha: bool =
     except Exception as exc:
         print(f"chatgpt_eval_dispatch: Fail-Closed invalid baseline digest JSON: {exc}", file=sys.stderr)
         return 6
+    if "repo" in parsed_digest:
+        return _delegate_repo_baseline_check(
+            digest_path, env, require_expected_sha=require_expected_sha, max_age=max_age
+        )
 
     digest_sha = str(parsed_digest.get("head_sha") or "").strip()
     if not _FULL_SHA_RE.match(digest_sha):

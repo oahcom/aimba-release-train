@@ -621,6 +621,32 @@ def _invoke_run_merge_fn(run_merge_fn: Callable[..., Any], cmd: tuple[str, ...],
     return run_merge_fn(cmd, input_text=merge_body) if accepts_input else run_merge_fn(cmd)
 
 
+def _prepare_body_and_governance_gate(
+    repo: str, pr_number: int, base_sha: str, head_sha: str, live_pr: Mapping[str, Any], *,
+    subject: str, repo_root: Path | None, get_pr_files_fn: Callable[..., Sequence[Mapping[str, Any]]] | None,
+    body_builder_fn: Callable[[Mapping[str, Any], str], str] | None,
+) -> tuple[str | None, AutoMergeResult | None]:
+    from scripts.ci._single_pr_owner_gate import check_auto_merge_governance_paths
+    ok_gov, gov_reason = check_auto_merge_governance_paths(repo, pr_number, base_sha, head_sha, repo_root=repo_root, get_pr_files_fn=get_pr_files_fn)
+    if not ok_gov:
+        return None, _refuse(pr_number, head_sha, gov_reason)
+    merge_body, abort_reason = _prepare_and_validate_merge_body(pr_number, head_sha, live_pr, subject=subject, body_builder_fn=body_builder_fn)
+    return (None, AutoMergeResult(pr_number, head_sha, "attestation_abort", False, abort_reason or "attestation pre-validation failed")) if (abort_reason is not None or merge_body is None) else (merge_body, None)
+
+def _locked_recheck_comments_and_governance(
+    repo: str, pr_number: int, locked_base_sha: str, head_sha: str, *,
+    trusted_logins: frozenset[str], get_comments_fn: Callable[..., Sequence[Mapping[str, Any]]],
+    get_pr_files_fn: Callable[..., Sequence[Mapping[str, Any]]] | None,
+    session_verifier: Callable[[dict[str, str], str], tuple[bool, str]],
+    commit_ts: str, locked_timeout: float, command: tuple[str, ...], repo_root: Path | None,
+) -> AutoMergeResult | None:
+    from scripts.ci._single_pr_owner_gate import check_auto_merge_governance_paths
+    _, err = _fetch_and_verify_live_comments(repo, pr_number, head_sha, trusted_logins=trusted_logins, get_comments_fn=get_comments_fn, session_verifier=session_verifier, commit_ts=commit_ts, verify_evidence=True, locked_timeout=locked_timeout, command=command, repo_root=repo_root, base_sha=locked_base_sha)
+    if err is not None:
+        return err
+    ok_gov, gov_reason = check_auto_merge_governance_paths(repo, pr_number, locked_base_sha, head_sha, repo_root=repo_root, get_pr_files_fn=get_pr_files_fn, timeout=locked_timeout)
+    return None if ok_gov else _refuse(pr_number, head_sha, gov_reason)
+
 def maybe_auto_squash_merge(
     repo: str,
     pr: Mapping[str, Any],
@@ -636,6 +662,7 @@ def maybe_auto_squash_merge(
     get_pr_fn: Callable[..., Mapping[str, Any]] = _default_get_pr,
     get_comments_fn: Callable[..., Sequence[Mapping[str, Any]]] = _default_get_pr_comments,
     get_check_runs_fn: Callable[[str, str], Sequence[Mapping[str, Any]]] = _default_get_check_runs,
+    get_pr_files_fn: Callable[..., Sequence[Mapping[str, Any]]] | None = None,
     run_merge_fn: Callable[..., Any] = _default_run_merge,
     body_builder_fn: Callable[[Mapping[str, Any], str], str] | None = None,
     stop_requested_fn: Callable[[], bool] | None = None,
@@ -795,11 +822,14 @@ def maybe_auto_squash_merge(
     subject = f"{raw_title} (#{pr_number})"
     live_body = str(live_pr.get("body") or "")
 
-    merge_body, abort_reason = _prepare_and_validate_merge_body(
-        pr_number, head_sha, live_pr, subject=subject, body_builder_fn=body_builder_fn
+    merge_body, early_res = _prepare_body_and_governance_gate(
+        repo, pr_number, base_sha, head_sha, live_pr,
+        subject=subject, repo_root=repo_root, get_pr_files_fn=get_pr_files_fn,
+        body_builder_fn=body_builder_fn,
     )
-    if abort_reason is not None or merge_body is None:
-        return AutoMergeResult(pr_number, head_sha, "attestation_abort", False, abort_reason or "attestation pre-validation failed")
+    if early_res is not None:
+        return early_res
+    assert merge_body is not None
 
     cmd = (
         "gh", "pr", "merge", str(pr_number), "--repo", repo,
@@ -848,14 +878,14 @@ def maybe_auto_squash_merge(
             comments_probe_timeout = _compute_locked_probe_timeout(cycle_deadline, clock_fn)
             if comments_probe_timeout is None:
                 return AutoMergeResult(pr_number, head_sha, "skipped", False, "cycle_deadline exhausted after pre-merge locked PR refresh", cmd)
-            _, locked_comments_err = _fetch_and_verify_live_comments(
-                repo, pr_number, head_sha, trusted_logins=trusted_logins,
-                get_comments_fn=get_comments_fn, session_verifier=session_verifier,
-                commit_ts=commit_ts, verify_evidence=True, locked_timeout=comments_probe_timeout, command=cmd,
-                repo_root=repo_root, base_sha=locked_base_sha,
+            locked_recheck_err = _locked_recheck_comments_and_governance(
+                repo, pr_number, locked_base_sha, head_sha, trusted_logins=trusted_logins,
+                get_comments_fn=get_comments_fn, get_pr_files_fn=get_pr_files_fn,
+                session_verifier=session_verifier, commit_ts=commit_ts,
+                locked_timeout=comments_probe_timeout, command=cmd, repo_root=repo_root,
             )
-            if locked_comments_err is not None:
-                return locked_comments_err
+            if locked_recheck_err is not None:
+                return locked_recheck_err
             stop_res = _check_stop_or_deadline(
                 pr_number, head_sha, "after pre-merge locked comments refresh",
                 stop_requested_fn=stop_requested_fn, abort_event=abort_event,
@@ -896,6 +926,7 @@ def apply_auto_squash_merge_for_action(
     session_verifier: Callable[[dict[str, str], str], tuple[bool, str]] | None = None,
     auto_merge_fn: Callable[..., Any] | None = None,
     get_comments_fn: Callable[..., Sequence[Mapping[str, Any]]] = _default_get_pr_comments,
+    get_pr_files_fn: Callable[..., Sequence[Mapping[str, Any]]] | None = None,
     action_cls: Callable[..., Any],
     stop_requested_fn: Callable[[], bool] | None = None,
     abort_event: threading.Event | None = None,
@@ -929,6 +960,7 @@ def apply_auto_squash_merge_for_action(
             ("cycle_deadline", cycle_deadline),
             ("clock_fn", clock_fn),
             ("get_comments_fn", get_comments_fn),
+            ("get_pr_files_fn", get_pr_files_fn),
             ("ref_update_lock_path", ref_update_lock_path),
         ):
             if opt_val is not None and (has_var_kw or opt_key in sig.parameters):

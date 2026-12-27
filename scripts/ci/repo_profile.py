@@ -355,6 +355,10 @@ def validate_single_pr_squash_profile(
             raise RepoProfileError(
                 f"{src}.review_gate: single_pr_squash requires clean_review_rounds >= 1 and reviews_per_round >= 1, got {rg.clean_review_rounds}x{rg.reviews_per_round}"
             )
+        if rg.provider == "owner_gate_and_review_evidence" and not (rg.owners_config_path and rg.owners_config_path.strip()):
+            raise RepoProfileError(
+                f"{src}.review_gate.owners_config_path: single_pr_squash with provider='owner_gate_and_review_evidence' requires non-empty owners_config_path"
+            )
 
 
 def _prepare_profile_version_root(data: Any, source: str) -> tuple[int, dict[str, Any], Any]:
