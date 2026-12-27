@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 from scripts.ci import _release_train_attestation_helpers as ah
-from scripts.ci import _release_train_cycle_memo as cm
+from scripts.ci import _release_train_attestation_helpers as cm
 from scripts.ci import release_train_common as rtc
 from scripts.ci import release_train_git_utils as rtgu
 from scripts.ci import release_train_integration as rti
@@ -63,6 +63,9 @@ class CycleAuditMemoUnitTests(unittest.TestCase):
         self.assertTrue(cm.resolve_cycle_memo_enabled({}))
         self.assertFalse(cm.resolve_cycle_memo_enabled({"AIMBA_AUDIT_CYCLE_MEMO": "0"}))
         self.assertFalse(cm.resolve_cycle_memo_enabled({"AIMBA_AUDIT_CYCLE_MEMO": "invalid"}))
+        # Emergency kill-switch skips invalid MAX_ENTRIES parsing
+        disabled = cm.CycleAuditMemo.from_env({"AIMBA_AUDIT_CYCLE_MEMO": "0", "AIMBA_AUDIT_CYCLE_MEMO_MAX_ENTRIES": "10"})
+        self.assertFalse(disabled.enabled)
         with self.assertRaises(ValueError):
             cm.resolve_cycle_memo_max_entries({"AIMBA_AUDIT_CYCLE_MEMO_MAX_ENTRIES": "10"})
         with self.assertRaises(ValueError):
@@ -118,28 +121,55 @@ class CycleAuditMemoUnitTests(unittest.TestCase):
     def test_rest_trust_verifier_does_not_cache_errors_or_bad_json(self) -> None:
         memo = cm.CycleAuditMemo(enabled=True, max_entries=64)
         sha = "d" * 40
+        err_payload = json.dumps({"message": "Not Found", "status": "404"})
         trusted_payload = json.dumps({
+            "sha": sha,
+            "commit": {"author": {"name": "bot"}},
             "author": {"login": "oahcom"},
             "committer": {"login": "web-flow"},
         })
         gh = _FakeGH([
             RuntimeError("HTTP 502 Bad Gateway"),
             "not-json",
+            err_payload,
             trusted_payload,
             trusted_payload,
         ])
-        with mock.patch("scripts.ci._release_train_locking_helpers.is_rest_commit_json_trusted", return_value=True):
+        with mock.patch("scripts.ci._release_train_locking_helpers.is_rest_commit_json_trusted", side_effect=lambda raw, _s: '"commit"' in raw):
             verify = rti.make_rest_commit_trust_verifier(gh, "oahcom/AiMemoryBrainArchitecture", cycle_memo=memo)
             with self.assertRaises(RuntimeError):
                 verify(sha)
             self.assertFalse(memo.get_rest_commit_trust("oahcom/AiMemoryBrainArchitecture", sha)[0])
-            self.assertTrue(verify(sha))
-            # Malformed JSON was not cached
+            self.assertFalse(verify(sha))  # malformed JSON not cached
             self.assertFalse(memo.get_rest_commit_trust("oahcom/AiMemoryBrainArchitecture", sha)[0])
-            # Valid JSON caches
+            self.assertFalse(verify(sha))  # 404 JSON error dict lacking sha/commit not cached
+            self.assertFalse(memo.get_rest_commit_trust("oahcom/AiMemoryBrainArchitecture", sha)[0])
+            self.assertTrue(verify(sha))   # valid commit payload caches
             self.assertTrue(verify(sha))
-            self.assertTrue(verify(sha))
-            self.assertEqual(len(gh.calls), 3)
+            self.assertEqual(len(gh.calls), 4)
+
+    def test_single_audit_preserves_current_cand_and_separates_callback_flags(self) -> None:
+        memo = cm.CycleAuditMemo(enabled=True, max_entries=64)
+        k1 = ah.build_single_audit_memo_key(
+            repo_dir="/tmp/r", repo="o/r", integration_branch="release/2026-12-27",
+            main_sha="a" * 40, commit_sha="b" * 40, subject="s", message="body\n",
+            sync_pr_compliance=None, has_commit_trusted_fn=False, has_ancestor_base_fn=False,
+            has_earlier_bases_fn=False, has_prs_for_commit_fn=False, has_resolve_pr_fn=False,
+        )
+        k2 = ah.build_single_audit_memo_key(
+            repo_dir="/tmp/r", repo="o/r", integration_branch="release/2026-12-27",
+            main_sha="a" * 40, commit_sha="b" * 40, subject="s", message="body",
+            sync_pr_compliance=None, has_commit_trusted_fn=False, has_ancestor_base_fn=False,
+            has_earlier_bases_fn=False, has_prs_for_commit_fn=False, has_resolve_pr_fn=False,
+        )
+        k3 = ah.build_single_audit_memo_key(
+            repo_dir="/tmp/r", repo="o/r", integration_branch="release/2026-12-27",
+            main_sha="a" * 40, commit_sha="b" * 40, subject="s", message="body",
+            sync_pr_compliance=None, has_commit_trusted_fn=True, has_ancestor_base_fn=False,
+            has_earlier_bases_fn=False, has_prs_for_commit_fn=False, has_resolve_pr_fn=False,
+        )
+        self.assertEqual(k1, k2)
+        self.assertNotEqual(k1, k3)
 
 
 class CycleAuditMemoRealGitTests(unittest.TestCase):
@@ -196,12 +226,15 @@ class CycleAuditMemoRealGitTests(unittest.TestCase):
             self.assertTrue(ah._is_strict_git_ancestor(str(self.repo), self.bare_sha, self.att_sha, cycle_memo=memo))
             self.assertEqual(spy.call_count, 6)
 
-        # Non-zero git exit is NEVER cached
+        # Non-zero git exit and abnormal empty git show stdout are NEVER cached
         bad_sha = "f" * 40
         fail_proc = types.SimpleNamespace(returncode=128, stdout="", stderr="fatal: bad object")
         with mock.patch("scripts.ci._release_train_attestation_helpers.subprocess.run", return_value=fail_proc):
             self.assertEqual(ah._find_main_commits_mentioning_sha(str(self.repo), self.main_sha, bad_sha, cycle_memo=memo), [])
             self.assertIsNone(ah._read_git_commit_message(str(self.repo), bad_sha, cycle_memo=memo))
+            self.assertIsNone(ah._compute_git_patch_id(str(self.repo), bad_sha, cycle_memo=memo))
+        empty_ok = types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        with mock.patch("scripts.ci._release_train_attestation_helpers.subprocess.run", return_value=empty_ok):
             self.assertIsNone(ah._compute_git_patch_id(str(self.repo), bad_sha, cycle_memo=memo))
         self.assertFalse(memo.get_main_mentions(str(self.repo), self.main_sha, bad_sha)[0])
         self.assertFalse(memo.get_commit_message(str(self.repo), bad_sha)[0])
@@ -281,11 +314,11 @@ class CycleAuditMemoRealGitTests(unittest.TestCase):
         self.assertEqual([r["commit"]["sha"] for r in u2], [self.att_sha])
         self.assertEqual(meta_calls.get(4186), 1)
 
-        # Window 3: repeat same window -> #4186 metadata still fetched only ONCE
+        # Window 3: repeat same window with extra cand field -> #4186 metadata still fetched ONCE & cand field preserved
         v3, u3 = rti.audit_integrated_commits(
             [
                 {"sha": self.bare_sha, "subject": "bare work commit"},
-                {"sha": self.att_sha, "subject": "fix(x): blocked attestor (#4186)"},
+                {"sha": self.att_sha.upper(), "subject": "fix(x): blocked attestor (#4186)", "parents": [self.bare_sha]},
             ],
             _fetch_meta,
             _verify_ev,
@@ -297,7 +330,8 @@ class CycleAuditMemoRealGitTests(unittest.TestCase):
             cycle_memo=memo,
         )
         self.assertEqual(v3, [])
-        self.assertEqual([r["commit"]["sha"] for r in u3], [self.att_sha])
+        self.assertEqual([r["commit"]["sha"] for r in u3], [self.att_sha.upper()])
+        self.assertEqual(u3[0]["commit"].get("parents"), [self.bare_sha])
         self.assertEqual(meta_calls.get(4186), 1)
         self.assertGreaterEqual(memo.stats()["hits"].get("single_audit", 0), 3)
         self.assertGreaterEqual(memo.stats()["hits"].get("ancestor", 0), 1)

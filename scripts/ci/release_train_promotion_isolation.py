@@ -262,6 +262,7 @@ def _replay_subset_locally(
     conflict_prs: Set[int],
     convergence_ref: Optional[str] = None,
     baseline_cache: Optional[Dict[Tuple[str, str], Tuple[bool, frozenset[str]]]] = None,
+    baseline_cache_max_entries: Optional[int] = None,
 ) -> Tuple[bool, List[str], Optional[str]]:
     """Replay or fast-forward a candidate subset locally onto base_sha without remote CI."""
     _checkout_reset_staging(repo_dir, staging_branch, base_sha)
@@ -287,6 +288,7 @@ def _replay_subset_locally(
         _replayed, replay_bad = replay_verified_commits(
             payload, run_git_for_replay, convergence_ref=convergence_ref,
             baseline_cache=baseline_cache,
+            baseline_cache_max_entries=baseline_cache_max_entries,
         )
 
     if replay_bad:
@@ -315,6 +317,7 @@ def _probe_promotion_subset(
     lane_id: str = "",
     cancel_event: Optional[Any] = None,
     baseline_cache: Optional[Dict[Tuple[str, str], Tuple[bool, frozenset[str]]]] = None,
+    baseline_cache_max_entries: Optional[int] = None,
 ) -> Tuple[bool, List[str], Optional[str]]:
     """Replay or fast-forward a candidate subset on staging_branch and run CI verification."""
     replay_ok, replay_reasons, cand_sha = _replay_subset_locally(
@@ -327,6 +330,7 @@ def _probe_promotion_subset(
         conflict_prs=conflict_prs,
         convergence_ref=convergence_ref,
         baseline_cache=baseline_cache,
+        baseline_cache_max_entries=baseline_cache_max_entries,
     )
     if not replay_ok or not cand_sha:
         return False, replay_reasons, None
@@ -356,6 +360,7 @@ def _prescreen_chunk_replay_conflicts(
     isolated_failure_cls: type,
     convergence_ref: Optional[str] = None,
     baseline_cache: Optional[Dict[Tuple[str, str], Tuple[bool, frozenset[str]]]] = None,
+    baseline_cache_max_entries: Optional[int] = None,
 ) -> Tuple[List[Tuple[Any, ...]], List[Any]]:
     """Locally isolate replay/convergence conflicts before triggering remote CI bisection.
 
@@ -384,6 +389,7 @@ def _prescreen_chunk_replay_conflicts(
         conflict_prs=probe_prs,
         convergence_ref=convergence_ref,
         baseline_cache=baseline_cache,
+        baseline_cache_max_entries=baseline_cache_max_entries,
     )
     if full_ok:
         _checkout_reset_staging(repo_dir, staging_branch, chunk_base)
@@ -403,6 +409,7 @@ def _prescreen_chunk_replay_conflicts(
             conflict_prs=conflict_prs,
             convergence_ref=convergence_ref,
             baseline_cache=baseline_cache,
+            baseline_cache_max_entries=baseline_cache_max_entries,
         )
         if ok and next_sha:
             surviving_units.append(unit)
@@ -440,7 +447,13 @@ def _run_chunk_bisect_and_verify(
     """Bisect one chunk of atomic units and return (next_base, accepted_items, ejected_failures)."""
     conflict_shas: Set[str] = set()
     conflict_prs: Set[int] = set()
-    baseline_cache: Dict[Tuple[str, str], Tuple[bool, frozenset[str]]] = {}
+    try:
+        from scripts.ci._release_train_attestation_helpers import resolve_cycle_memo_enabled, resolve_cycle_memo_max_entries
+    except ImportError:  # pragma: no cover
+        from _release_train_attestation_helpers import resolve_cycle_memo_enabled, resolve_cycle_memo_max_entries  # type: ignore[no-redef]
+    memo_on = resolve_cycle_memo_enabled()
+    baseline_cache: Optional[Dict[Tuple[str, str], Tuple[bool, frozenset[str]]]] = {} if memo_on else None
+    baseline_cache_max_entries: Optional[int] = resolve_cycle_memo_max_entries() if memo_on else None
 
     def _flatten_units(unit_subset: Sequence[Tuple[Any, ...]]) -> List[Any]:
         return sorted(
@@ -467,6 +480,7 @@ def _run_chunk_bisect_and_verify(
             lane_id=lane_id,
             cancel_event=cancel_event,
             baseline_cache=baseline_cache,
+            baseline_cache_max_entries=baseline_cache_max_entries,
         )
 
     prescreened_units, pre_ejected = _prescreen_chunk_replay_conflicts(
@@ -482,6 +496,7 @@ def _run_chunk_bisect_and_verify(
         isolated_failure_cls=isolated_failure_cls,
         convergence_ref=convergence_ref,
         baseline_cache=baseline_cache,
+        baseline_cache_max_entries=baseline_cache_max_entries,
     )
     if not prescreened_units:
         _checkout_reset_staging(repo_dir, staging_branch, chunk_base)
@@ -532,6 +547,7 @@ def _run_chunk_bisect_and_verify(
         conflict_prs=conflict_prs,
         convergence_ref=convergence_ref,
         baseline_cache=baseline_cache,
+        baseline_cache_max_entries=baseline_cache_max_entries,
     )
     if not comb_ok or not comb_sha:
         _checkout_reset_staging(repo_dir, staging_branch, chunk_base)
