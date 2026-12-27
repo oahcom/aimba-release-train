@@ -218,7 +218,7 @@ def _safe_rerun_pr_gate(
     *, only_before_created_at: str | None = None, attempt_state_path: Path | None = None,
 ) -> int:
     from scripts.ci._release_train_auto_merge_helpers import is_stale_rerun_enabled
-    if not is_stale_rerun_enabled():
+    if not is_stale_rerun_enabled():  # [P2-6] Rollback kill-switch: =0 disables ALL pr-gate.yml auto-reruns.
         return 0
     try:
         params = inspect.signature(rerun_fn).parameters
@@ -1189,11 +1189,18 @@ class OwnerReviewOutcome:
 
 @dataclass(frozen=True)
 class PRGateAction:
-    pr_number: int; head_sha: str; action: str
-    run_number: int = 0; status: str = ""; detail: str = ""
-    verdict: str = ""; verdict_classification: str = ""
-    is_bug: bool = False; bug_code: str = ""
-    bug_diagnostics: tuple[dict[str, Any], ...] = (); stale_reruns: int = 0
+    pr_number: int
+    head_sha: str
+    action: str
+    run_number: int = 0
+    status: str = ""
+    detail: str = ""
+    verdict: str = ""
+    verdict_classification: str = ""
+    is_bug: bool = False
+    bug_code: str = ""
+    bug_diagnostics: tuple[dict[str, Any], ...] = ()
+    stale_reruns: int = 0
 
 def _needs_live_dispatch(plan: Mapping[str, Any], reusable_receipts: Mapping[str, Mapping[str, Any]] | None) -> bool:
     chief_owner = str(plan.get("chief_owner") or "A").strip().upper()
@@ -1272,11 +1279,7 @@ def _make_transient_rollback_action(
         verdict="", verdict_classification=VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK, is_bug=False,
     )
 
-# ---------------------------------------------------------------------------
 # 5. Dual-DB (Gemini + ChatGPT chatgpt_jobs) Canonical / Scope / Per-PR Reuse
-#    (Extracted to scripts/ci/_owner_gate_receipt_reuse.py; re-exported here)
-# ---------------------------------------------------------------------------
-
 from scripts.ci._owner_gate_receipt_reuse import (  # noqa: E402, F401
     DEFAULT_DOMAIN_SCOPE_MAX_AGE_SECONDS,
     EPHEMERAL_STAGING_BRANCH_RE,

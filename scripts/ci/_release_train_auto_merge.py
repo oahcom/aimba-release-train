@@ -55,6 +55,7 @@ from scripts.ci._release_train_integration_helpers import (
     parse_retroactive_attestation_commits,
 )
 from scripts.ci.owner_gate_state import _GITHUB_WRITE_LOCK, RELEASE_BRANCH_RE, _normalize_graphql_pr
+from scripts.ci.release_train_phase2 import RefUpdateLockBusyError, narrow_ref_update_lock_for_merge
 from scripts.ci._release_train_diff_fingerprint import (
     MAX_OWNER_GATE_RUNS,
     check_pr_receipt_inheritance,
@@ -653,6 +654,7 @@ def maybe_auto_squash_merge(
     cycle_deadline: float | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
+    ref_update_lock_path: Path | str | None = None,
 ) -> AutoMergeResult:
     """Execute Fail-Closed head-SHA-pinned non-admin squash merge when ALL live gates pass."""
     _ = comments  # Fail-Closed: always refresh live comments via get_comments_fn.
@@ -875,7 +877,11 @@ def maybe_auto_squash_merge(
             )
             if stop_res is not None:
                 return stop_res
-            proc = run_merge_fn(cmd, input_text=locked_merge_body) if accepts_input else run_merge_fn(cmd)
+            with narrow_ref_update_lock_for_merge(repo, ref_update_lock_path=ref_update_lock_path, env=env, is_default_merge_fn=(run_merge_fn is _default_run_merge)):
+                proc = run_merge_fn(cmd, input_text=locked_merge_body) if accepts_input else run_merge_fn(cmd)
+    except RefUpdateLockBusyError as exc:
+        print(f"[owner-gate] INFO: PR #{pr_number} auto-merge skipped skip_reason=ref_update_lock_busy detail={exc}", file=sys.stderr)
+        return AutoMergeResult(pr_number, head_sha, "skipped", False, f"skip_reason=ref_update_lock_busy ({exc})", cmd)
     except Exception as exc:
         status = "transient_error" if _is_transient_error(exc) else "error"
         print(f"[owner-gate] WARNING: PR #{pr_number} auto-merge execution failed ({status}): {exc}", file=sys.stderr)
@@ -909,6 +915,7 @@ def apply_auto_squash_merge_for_action(
     abort_event: threading.Event | None = None,
     cycle_deadline: float | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
+    ref_update_lock_path: Path | str | None = None,
 ) -> Any:
     """Invoke auto-squash-merge for an `already_passed`/`already_bypassed` PRGateAction with fault isolation."""
     if _is_aborted(stop_requested_fn, abort_event):
@@ -936,6 +943,7 @@ def apply_auto_squash_merge_for_action(
             ("cycle_deadline", cycle_deadline),
             ("clock_fn", clock_fn),
             ("get_comments_fn", get_comments_fn),
+            ("ref_update_lock_path", ref_update_lock_path),
         ):
             if opt_val is not None and (has_var_kw or opt_key in sig.parameters):
                 call_kwargs[opt_key] = opt_val
