@@ -385,6 +385,24 @@ def _guard_origin_main_unchanged(
         )
 
 
+def _log_skipped_all_candidates(
+    skipped_idempotent: Sequence[PromotionCandidate],
+    evidence_failures: Sequence[IsolatedFailure],
+    invalid_failures: Sequence[IsolatedFailure],
+    all_ejected: Sequence[IsolatedFailure],
+) -> None:
+    """Emit the silent-exit event when every candidate was skipped before isolation."""
+    print(
+        "[release-train] event=promotion_skipped_all_candidates "
+        f"skipped_idempotent_prs={','.join(f'#{c.pr_number}' for c in skipped_idempotent)} "
+        f"skipped_idempotent_count={len(skipped_idempotent)} "
+        f"evidence_failures={len(evidence_failures)} invalid_failures={len(invalid_failures)} "
+        f"idempotent_noop={'true' if (skipped_idempotent and not all_ejected) else 'false'}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
 def promote_decoupled_batch(
     gh: Any,
     *,
@@ -469,6 +487,7 @@ def promote_decoupled_batch(
     )
     all_ejected: List[IsolatedFailure] = [*invalid_failures, *evidence_failures]
     if not verified:
+        _log_skipped_all_candidates(skipped_idempotent, evidence_failures, invalid_failures, all_ejected)
         return _make_unpromoted_result(
             main_before=main_before,
             today_branch=today_branch,

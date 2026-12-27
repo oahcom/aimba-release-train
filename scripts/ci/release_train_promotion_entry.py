@@ -268,6 +268,13 @@ def run_decoupled_promotion_with_owner_gate(
         phase2_meta_out["issue_close_summary"] = dict(
             getattr(split_result, "issue_close_summary", None) or {}
         )
+        phase2_meta_out["promotion_diagnostics"] = list(getattr(split_result, "diagnostics", ()) or ())
+        phase2_meta_out["promotion_idempotent_noop"] = bool(
+            not getattr(split_result, "promoted", True)
+            and not (getattr(split_result, "accepted_prs", ()) or ())
+            and not (getattr(split_result, "ejected", ()) or ())
+            and bool(getattr(split_result, "skipped_idempotent_prs", ()) or ())
+        )
     final_sha = split_result.promoted_main if split_result.promoted else last_good_sha
     return (
         final_sha, accepted, approval_decision, approval_diagnostics,

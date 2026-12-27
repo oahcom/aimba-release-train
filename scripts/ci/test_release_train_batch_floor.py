@@ -437,6 +437,33 @@ class TestBatchFloorByIssueContract(unittest.TestCase):
             )
 
 
+class TestIdempotentNoopClassification(unittest.TestCase):
+    def test_all_idempotent_skip_classifies_idle_instead_of_blocked_ejected_prs(self) -> None:
+        def _boom(**_kwargs: object) -> object:
+            raise AssertionError("classify_execute_outcome must not run for an idempotent no-op")
+
+        dec = _eval(effective_min_commits=0, integrated_prs=_prs(1))
+        ejected = [{"number": 7, "reason": "audit"}]
+        rs, blk, br, retry = classify_run_with_batch_floor(
+            dec, SimpleNamespace(classify_execute_outcome=_boom), promoted=False, main_sha="m",
+            last_good_sha="m", approval_decision=None, ejected=ejected, idempotent_noop=True,
+        )
+        self.assertEqual((rs, blk, br, retry), ("idle", False, "", None))
+        self.assertEqual(
+            classify_retry_outcome_impl(status=rs, promoted=False, main_before="m", main_after="m", ejected=ejected, blocking_reason=br),
+            ("idle", 120, "none"),
+        )
+
+    def test_idempotent_noop_false_still_classifies_blocked(self) -> None:
+        dec = _eval(effective_min_commits=0, integrated_prs=_prs(1))
+        ejected = [{"number": 7, "reason": "audit"}]
+        rs, blk, br, retry = classify_run_with_batch_floor(
+            dec, SimpleNamespace(classify_execute_outcome=lambda **_k: ("blocked", True, "#7: audit")),
+            promoted=False, main_sha="m", last_good_sha="m", approval_decision=None, ejected=ejected,
+        )
+        self.assertEqual((rs, blk, br, retry), ("blocked", True, "#7: audit", None))
+
+
 if __name__ == "__main__":
     unittest.main()
 

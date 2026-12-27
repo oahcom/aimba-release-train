@@ -309,3 +309,60 @@ def _compute_verbatim_patch_id(gh: Any, tmpdir: str, sha: str, patch_ids: Dict[s
     tokens = result.stdout.split()
     patch_ids[sha] = tokens[0] if tokens else ""
     return patch_ids[sha]
+
+
+def _find_patch_id_promoted_queue_shas(
+    tmpdir: str,
+    main_sha: str,
+    raw_commit_shas: Sequence[str],
+    already_replayed_shas: set[str],
+    *,
+    candidate_shas: Optional[set[str]] = None,
+    lookback: int = 200,
+) -> set[str]:
+    """Queue SHAs whose verbatim patch-id already exists on main's recent non-merge history.
+
+    Reuses the promotion-stage idempotency judgment (``collect_promoted_patch_ids``): a release
+    commit replayed out of main is already promoted and must not be counted as net pending work.
+    Fail-open (returns an empty set plus a fallback event) when the scan itself cannot run.
+    """
+    queue = [
+        sha for sha in raw_commit_shas
+        if sha not in already_replayed_shas and (candidate_shas is None or sha in candidate_shas)
+    ]
+    if not queue:
+        return set()
+    try:
+        from scripts.ci.release_train_evidence import compute_commit_patch_id
+        from scripts.ci.release_train_promotion_split import collect_promoted_patch_ids
+    except ImportError:  # pragma: no cover
+        from release_train_evidence import compute_commit_patch_id  # type: ignore[no-redef]
+        from release_train_promotion_split import collect_promoted_patch_ids  # type: ignore[no-redef]
+    try:
+        promoted_patch_ids = collect_promoted_patch_ids(tmpdir, main_sha, lookback=lookback)
+    except Exception as exc:  # noqa: BLE001 - scan failure must not abort the cycle
+        print(
+            f"[release-train] event=replay_patch_id_promoted_scan_fallback reason={type(exc).__name__} "
+            f"main_sha={str(main_sha)[:12]} lookback={lookback}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return set()
+    if not promoted_patch_ids:
+        return set()
+    hits: set[str] = set()
+    for sha in queue:
+        try:
+            pid = compute_commit_patch_id(sha, tmpdir)
+        except (OSError, subprocess.SubprocessError):
+            pid = None
+        if pid and pid in promoted_patch_ids:
+            hits.add(sha)
+    if hits:
+        print(
+            f"[release-train] event=replay_skipped_patch_id_promoted skipped_count={len(hits)} "
+            f"main_sha={str(main_sha)[:12]} lookback={lookback}",
+            file=sys.stderr,
+            flush=True,
+        )
+    return hits

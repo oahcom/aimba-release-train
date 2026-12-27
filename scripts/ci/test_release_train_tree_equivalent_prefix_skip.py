@@ -397,6 +397,36 @@ class TreeEquivalentSquashPrefixSkipRealGitTests(unittest.TestCase):
             set(),
         )
 
+    def test_patch_id_already_on_main_is_skipped_even_when_tree_differs(self) -> None:
+        # main: add a main-only file, then apply the payload change release will carry.
+        self.repo.commit("g.txt", "main-only\n", "feat: main only file (#701)")
+        self.repo.commit("payload.txt", "base\nchanged\n", "feat: payload change on main (#702)")
+        main_head = self.repo.git("rev-parse", "HEAD")
+
+        # release: the exact same payload diff (same patch-id) but without g.txt -> tree differs.
+        self.repo.git("checkout", "-q", "-b", REL_BRANCH, self.repo.base)
+        same_diff = self.repo.commit("payload.txt", "base\nchanged\n", "feat: payload change on release (#703)")
+        other = self.repo.commit("other.txt", "other\n", "feat: unrelated release commit (#704)")
+        raw = [same_diff, other]
+        self.assertNotEqual(
+            self.repo.git("rev-parse", f"{same_diff}^{{tree}}"),
+            self.repo.git("rev-parse", f"{main_head}^{{tree}}"),
+        )
+
+        stderr_buf = io.StringIO()
+        with redirect_stderr(stderr_buf):
+            skipped = _find_tree_equivalent_squash_prefix_shas(str(self.repo.work), main_head, raw)
+            already = _find_already_replayed_shas(
+                self.gh, str(self.repo.work), main_head, same_diff,
+                candidate_shas=set(raw), raw_commit_shas=raw,
+            )
+
+        self.assertEqual(skipped, set())
+        self.assertEqual(already, {same_diff})
+        log_output = stderr_buf.getvalue()
+        self.assertIn("event=replay_skipped_patch_id_promoted", log_output)
+        self.assertIn("skipped_count=1", log_output)
+
 
 class TreeEquivalentSquashPrefixSkipFailClosedUnitTests(unittest.TestCase):
     def test_empty_queue_and_empty_main_return_empty_set(self) -> None:

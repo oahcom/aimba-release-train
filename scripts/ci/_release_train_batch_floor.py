@@ -433,9 +433,21 @@ def batch_floor_result_fields(dec: BatchFloorDecision) -> dict[str, Any]:
     return {**out, "batch_floor_diagnostics": dec.blocker_summary} if dec.blocker_summary else out
 
 
-def classify_run_with_batch_floor(dec: BatchFloorDecision, rts: Any, *, promoted: bool, main_sha: str, last_good_sha: str, approval_decision: Any, ejected: Sequence[Any]) -> tuple[str, bool, str, int | None]:
+def promotion_meta_result_fields(meta: Mapping[str, Any]) -> dict[str, Any]:
+    """Cycle-result fields exposing promotion diagnostics and the all-idempotent no-op flag."""
+    return {
+        "promotion_diagnostics": list(meta.get("promotion_diagnostics") or []),
+        "promotion_idempotent_noop": bool(meta.get("promotion_idempotent_noop", False)),
+    }
+
+
+def classify_run_with_batch_floor(dec: BatchFloorDecision, rts: Any, *, promoted: bool, main_sha: str, last_good_sha: str, approval_decision: Any, ejected: Sequence[Any], idempotent_noop: bool = False) -> tuple[str, bool, str, int | None]:
     if not dec.allow_promotion:
         return "waiting_for_batch_fill", True, dec.reason, dec.retry_after_seconds
+    if idempotent_noop and not promoted:
+        # Every candidate was already promoted (patch-id idempotent skip) and nothing failed:
+        # a successful no-op, not a blocked/ejected_prs cycle.
+        return "idle", False, "", None
     return (*rts.classify_execute_outcome(promoted=promoted, main_sha=main_sha, last_good_sha=last_good_sha, approval_decision=approval_decision, ejected=ejected), None)
 
 

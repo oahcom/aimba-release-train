@@ -36,6 +36,7 @@ try:
     from scripts.ci._release_train_git_probes import run_replay_git
     from scripts.ci._release_train_tree_prefix_skip import (
         _compute_verbatim_patch_id,
+        _find_patch_id_promoted_queue_shas,
         _find_tree_equivalent_squash_prefix_shas,
     )
     from scripts.ci._release_train_issue_bundle import collect_expected_atomic_units
@@ -59,6 +60,7 @@ except ImportError:  # pragma: no cover
     from _release_train_git_probes import run_replay_git  # type: ignore[no-redef]
     from _release_train_tree_prefix_skip import (  # type: ignore[no-redef]
         _compute_verbatim_patch_id,
+        _find_patch_id_promoted_queue_shas,
         _find_tree_equivalent_squash_prefix_shas,
     )
     from _release_train_issue_bundle import collect_expected_atomic_units  # type: ignore[no-redef]
@@ -223,6 +225,12 @@ def _find_already_replayed_shas(
             already_replayed_shas.update(sha for sha in tree_prefix_shas if sha in candidate_shas)
         else:
             already_replayed_shas.update(tree_prefix_shas)
+        already_replayed_shas.update(
+            _find_patch_id_promoted_queue_shas(
+                tmpdir, main_sha, raw_commit_shas, already_replayed_shas,
+                candidate_shas=candidate_shas,
+            )
+        )
     merge_base = gh._run(["git", "merge-base", main_sha, mb_target], cwd=tmpdir).strip()
     if merge_base == main_sha:
         return already_replayed_shas
