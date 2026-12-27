@@ -543,15 +543,9 @@ def _init_convergence_baseline(
         )
     if cache_key is not None:
         base_head = cache_key[1]
-        if baseline_cache_max_entries is None:
-            try:
-                from scripts.ci._release_train_cycle_memo import resolve_cycle_memo_max_entries
-            except ImportError:  # pragma: no cover
-                from _release_train_cycle_memo import resolve_cycle_memo_max_entries  # type: ignore[no-redef]
-            eff_max = resolve_cycle_memo_max_entries()
-        else:
-            eff_max = max(1, int(baseline_cache_max_entries))
-        if baseline_cache is not None and (cache_key in baseline_cache or len(baseline_cache) < eff_max):
+        if baseline_cache is not None and (
+            baseline_cache_max_entries is None or cache_key in baseline_cache or len(baseline_cache) < max(1, int(baseline_cache_max_entries))
+        ):
             baseline_cache[cache_key] = (base_had_conflict, frozenset(base_conflict_set))
     else:
         head_proc = run_git(["rev-parse", "HEAD"])
@@ -773,6 +767,7 @@ def replay_verified_commits(
     cap_deferred_out: Optional[List[str]] = None,
     commit_order: Optional[Mapping[str, int]] = None,
     baseline_cache: Optional[Dict[Tuple[str, str], Tuple[bool, frozenset[str]]]] = None,
+    baseline_cache_max_entries: Optional[int] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Cherry-pick audited commits in order; isolate conflicts and keep later commits eligible."""
     replayed: List[Dict[str, Any]] = []
@@ -783,7 +778,9 @@ def replay_verified_commits(
         else None
     )
     check_convergence, base_had_conflict, base_conflict_set, base_head = _init_convergence_baseline(
-        convergence_ref, run_git, baseline_cache=baseline_cache,
+        convergence_ref, run_git,
+        baseline_cache=baseline_cache,
+        baseline_cache_max_entries=baseline_cache_max_entries,
     )
     if not base_head:
         base_head = _read_head_hex40(run_git)

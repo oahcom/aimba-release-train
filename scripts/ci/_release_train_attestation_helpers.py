@@ -1,10 +1,13 @@
 """Retroactive PR attestation parsing and owner-reject isolation guardrails."""
 from __future__ import annotations
 
+import copy
 import json
+import os
 import re
 import subprocess
 import sys
+import threading
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 sys.modules.setdefault("_release_train_attestation_helpers", sys.modules[__name__])
@@ -241,8 +244,7 @@ def apply_retroactive_pr_attestations(
         if rec.get("pr_number") is None and ejected_attestors and is_hex40(u_sha):
             ejected_by = _match_verified_attestor(u_sha, ejected_attestors, repo_dir, cycle_memo=cycle_memo)
             if ejected_by is not None:
-                if cycle_memo is None or cycle_memo.should_log_once(("skip_bare_ejected", u_sha, str(ejected_by))):
-                    print(f"INFO: skipping bare commit {u_sha[:12]} retroactively attested by blocked/ejected PR #{ejected_by}", file=sys.stderr)
+                memo_log_once(cycle_memo, ("skip_bare_ejected", u_sha, str(ejected_by)), f"INFO: skipping bare commit {u_sha[:12]} retroactively attested by blocked/ejected PR #{ejected_by}")
                 continue
         matched_pr = _match_verified_attestor(u_sha, attestors, repo_dir, cycle_memo=cycle_memo)
         if matched_pr is None:
@@ -283,6 +285,229 @@ def _extract_main_verified_commit_refs(message: Optional[str]) -> frozenset[str]
     ) if isinstance(message, str) and message else frozenset()
 
 
+AUDIT_CYCLE_MEMO_ENABLED_ENV = "AIMBA_AUDIT_CYCLE_MEMO"
+AUDIT_CYCLE_MEMO_MAX_ENTRIES_ENV = "AIMBA_AUDIT_CYCLE_MEMO_MAX_ENTRIES"
+DEFAULT_AUDIT_CYCLE_MEMO_MAX_ENTRIES = 4096
+MIN_AUDIT_CYCLE_MEMO_MAX_ENTRIES = 64
+MAX_AUDIT_CYCLE_MEMO_MAX_ENTRIES = 50000
+_AuditTriple = Tuple[Tuple[Dict[str, Any], ...], Tuple[Dict[str, Any], ...], Tuple[Dict[str, Any], ...]]
+
+
+def resolve_cycle_memo_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
+    try:
+        from scripts.ci.release_train_common import parse_bool_env
+    except ImportError:  # pragma: no cover
+        from release_train_common import parse_bool_env  # type: ignore[no-redef]
+    return parse_bool_env(AUDIT_CYCLE_MEMO_ENABLED_ENV, default=True, env=env, on_invalid="false", log_prefix="[release-train]")
+
+
+def resolve_cycle_memo_max_entries(env: Optional[Mapping[str, str]] = None) -> int:
+    try:
+        from scripts.ci._release_train_turbo_runtime import parse_bounded_int_env
+    except ImportError:  # pragma: no cover
+        from _release_train_turbo_runtime import parse_bounded_int_env  # type: ignore[no-redef]
+    return parse_bounded_int_env(
+        AUDIT_CYCLE_MEMO_MAX_ENTRIES_ENV, DEFAULT_AUDIT_CYCLE_MEMO_MAX_ENTRIES,
+        min_value=MIN_AUDIT_CYCLE_MEMO_MAX_ENTRIES, max_value=MAX_AUDIT_CYCLE_MEMO_MAX_ENTRIES, env=env,
+    )
+
+
+def _compliance_fingerprint(compliance: Any) -> str:
+    if not (compliance is not None and getattr(compliance, "enabled", False)):
+        return "0"
+    files = getattr(compliance, "zero_diff_audit_files", ()) or ()
+    return "1:" + json.dumps(sorted(str(getattr(f, "path", f)) for f in files), ensure_ascii=True)
+
+
+def build_single_audit_memo_key(
+    *, repo_dir: Optional[str], repo: Optional[str], integration_branch: str, main_sha: Optional[str],
+    commit_sha: str, subject: str, message: str, sync_pr_compliance: Any,
+    has_commit_trusted_fn: bool, has_ancestor_base_fn: bool, has_earlier_bases_fn: bool,
+    has_prs_for_commit_fn: bool, has_resolve_pr_fn: bool,
+) -> Tuple[str, ...]:
+    flags = "".join("1" if b else "0" for b in (
+        has_commit_trusted_fn, has_ancestor_base_fn, has_earlier_bases_fn, has_prs_for_commit_fn, has_resolve_pr_fn,
+    ))
+    return (
+        os.path.realpath(repo_dir) if repo_dir else "", str(repo or "").strip().lower(),
+        str(integration_branch or ""), str(main_sha or "").strip().lower(),
+        commit_sha.strip().lower(), subject, message.strip(), _compliance_fingerprint(sync_pr_compliance), flags,
+    )
+
+
+class CycleAuditMemo:
+    """In-cycle, bounded, thread-safe, Fail-Closed memo for immutable audit/git/REST facts."""
+
+    def __init__(self, *, enabled: bool = True, max_entries: int = DEFAULT_AUDIT_CYCLE_MEMO_MAX_ENTRIES) -> None:
+        self.enabled = bool(enabled)
+        self.max_entries = max(MIN_AUDIT_CYCLE_MEMO_MAX_ENTRIES, min(MAX_AUDIT_CYCLE_MEMO_MAX_ENTRIES, int(max_entries)))
+        self._lock = threading.RLock()
+        self._commit_messages: Dict[Tuple[str, str], str] = {}
+        self._patch_ids: Dict[Tuple[str, str], Optional[str]] = {}
+        self._main_mentions: Dict[Tuple[str, str, str], Tuple[str, ...]] = {}
+        self._ancestors: Dict[Tuple[str, str, str], bool] = {}
+        self._rest_trust: Dict[Tuple[str, str], bool] = {}
+        self._single_audit: Dict[Tuple[str, ...], _AuditTriple] = {}
+        self._logged_once: set[Tuple[str, ...]] = set()
+        self._hits: Dict[str, int] = {}
+        self._misses: Dict[str, int] = {}
+
+    @classmethod
+    def from_env(cls, env: Optional[Mapping[str, str]] = None) -> "CycleAuditMemo":
+        enabled = resolve_cycle_memo_enabled(env)
+        if not enabled:
+            return cls(enabled=False, max_entries=DEFAULT_AUDIT_CYCLE_MEMO_MAX_ENTRIES)
+        return cls(enabled=True, max_entries=resolve_cycle_memo_max_entries(env))
+
+    def _put_bounded(self, table: Dict[Any, Any], key: Any, value: Any) -> None:
+        if key in table or len(table) < self.max_entries:
+            table[key] = value
+
+    def _get(self, table: Dict[Any, Any], bucket: str, key: Any) -> Tuple[bool, Any]:
+        with self._lock:
+            if key in table:
+                self._hits[bucket] = self._hits.get(bucket, 0) + 1
+                return True, table[key]
+            self._misses[bucket] = self._misses.get(bucket, 0) + 1
+        return False, None
+
+    def get_commit_message(self, repo_dir: str, sha: str) -> Tuple[bool, Optional[str]]:
+        norm = str(sha or "").strip().lower()
+        return self._get(self._commit_messages, "commit_message", (os.path.realpath(repo_dir), norm)) if (self.enabled and repo_dir and is_hex40(norm)) else (False, None)
+
+    def put_commit_message(self, repo_dir: str, sha: str, message: str) -> None:
+        norm = str(sha or "").strip().lower()
+        if self.enabled and repo_dir and is_hex40(norm) and isinstance(message, str):
+            with self._lock:
+                self._put_bounded(self._commit_messages, (os.path.realpath(repo_dir), norm), message)
+
+    def prefetch_commit_messages(self, repo_dir: str, shas: Sequence[str], batch_loader: Callable[[str, Sequence[str]], Mapping[str, str]]) -> int:
+        if not (self.enabled and repo_dir and shas):
+            return 0
+        ndir = os.path.realpath(repo_dir)
+        with self._lock:
+            missing = list(dict.fromkeys(
+                norm for raw in shas if is_hex40(norm := str(raw or "").strip().lower()) and (ndir, norm) not in self._commit_messages
+            ))
+        if not missing:
+            return 0
+        fetched = batch_loader(repo_dir, missing)
+        if not isinstance(fetched, Mapping):
+            return 0
+        stored = 0
+        with self._lock:
+            for raw_sha, msg in fetched.items():
+                norm = str(raw_sha or "").strip().lower()
+                key = (ndir, norm)
+                if is_hex40(norm) and isinstance(msg, str) and key not in self._commit_messages and len(self._commit_messages) < self.max_entries:
+                    self._commit_messages[key] = msg
+                    stored += 1
+        return stored
+
+    def get_patch_id(self, repo_dir: str, sha: str) -> Tuple[bool, Optional[str]]:
+        norm = str(sha or "").strip().lower()
+        return self._get(self._patch_ids, "patch_id", (os.path.realpath(repo_dir), norm)) if (self.enabled and repo_dir and is_hex40(norm)) else (False, None)
+
+    def put_patch_id(self, repo_dir: str, sha: str, patch_id: Optional[str]) -> None:
+        norm = str(sha or "").strip().lower()
+        if self.enabled and repo_dir and is_hex40(norm) and (patch_id is None or is_hex40(patch_id)):
+            with self._lock:
+                self._put_bounded(self._patch_ids, (os.path.realpath(repo_dir), norm), patch_id)
+
+    def get_main_mentions(self, repo_dir: str, main_sha: str, target_sha: str) -> Tuple[bool, List[str]]:
+        nm, nt = str(main_sha or "").strip().lower(), str(target_sha or "").strip().lower()
+        if not (self.enabled and repo_dir and is_hex40(nm) and is_hex40(nt)):
+            return False, []
+        hit, val = self._get(self._main_mentions, "main_mentions", (os.path.realpath(repo_dir), nm, nt))
+        return (True, list(val)) if hit else (False, [])
+
+    def put_main_mentions(self, repo_dir: str, main_sha: str, target_sha: str, matches: Sequence[str]) -> None:
+        nm, nt = str(main_sha or "").strip().lower(), str(target_sha or "").strip().lower()
+        if self.enabled and repo_dir and is_hex40(nm) and is_hex40(nt):
+            clean = tuple(s for raw in matches if is_hex40(s := str(raw or "").strip().lower()))
+            with self._lock:
+                self._put_bounded(self._main_mentions, (os.path.realpath(repo_dir), nm, nt), clean)
+
+    def get_is_strict_ancestor(self, repo_dir: str, anc_sha: str, desc_sha: str) -> Tuple[bool, bool]:
+        na, nd = str(anc_sha or "").strip().lower(), str(desc_sha or "").strip().lower()
+        if not (self.enabled and repo_dir and is_hex40(na) and is_hex40(nd)):
+            return False, False
+        hit, val = self._get(self._ancestors, "ancestor", (os.path.realpath(repo_dir), na, nd))
+        return (True, bool(val)) if hit else (False, False)
+
+    def put_is_strict_ancestor(self, repo_dir: str, anc_sha: str, desc_sha: str, value: bool) -> None:
+        na, nd = str(anc_sha or "").strip().lower(), str(desc_sha or "").strip().lower()
+        if self.enabled and repo_dir and is_hex40(na) and is_hex40(nd):
+            with self._lock:
+                self._put_bounded(self._ancestors, (os.path.realpath(repo_dir), na, nd), bool(value))
+
+    def get_rest_commit_trust(self, repo: str, sha: str) -> Tuple[bool, bool]:
+        nr, ns = str(repo or "").strip().lower(), str(sha or "").strip().lower()
+        if not (self.enabled and nr and is_hex40(ns)):
+            return False, False
+        hit, val = self._get(self._rest_trust, "rest_trust", (nr, ns))
+        return (True, bool(val)) if hit else (False, False)
+
+    def put_rest_commit_trust(self, repo: str, sha: str, trusted: bool) -> None:
+        nr, ns = str(repo or "").strip().lower(), str(sha or "").strip().lower()
+        if self.enabled and nr and is_hex40(ns):
+            with self._lock:
+                self._put_bounded(self._rest_trust, (nr, ns), bool(trusted))
+
+    def get_single_audit(self, key: Tuple[str, ...]) -> Optional[Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]]:
+        if not self.enabled:
+            return None
+        hit, snap = self._get(self._single_audit, "single_audit", key)
+        if not hit:
+            return None
+        v_s, u_s, ba_s = snap
+        return [copy.deepcopy(r) for r in v_s], [copy.deepcopy(r) for r in u_s], [copy.deepcopy(r) for r in ba_s]
+
+    def put_single_audit(self, key: Tuple[str, ...], verified: Sequence[Dict[str, Any]], unverified: Sequence[Dict[str, Any]], blocked: Sequence[Dict[str, Any]]) -> None:
+        if not self.enabled:
+            return
+        snap: _AuditTriple = (
+            tuple(copy.deepcopy(r) for r in verified),
+            tuple(copy.deepcopy(r) for r in unverified),
+            tuple(copy.deepcopy(r) for r in blocked),
+        )
+        with self._lock:
+            self._put_bounded(self._single_audit, key, snap)
+
+    def should_log_once(self, key: Tuple[str, ...]) -> bool:
+        if not self.enabled:
+            return True
+        with self._lock:
+            if key in self._logged_once:
+                return False
+            if len(self._logged_once) < self.max_entries:
+                self._logged_once.add(key)
+            return True
+
+    def stats(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "enabled": self.enabled,
+                "hits": dict(self._hits),
+                "misses": dict(self._misses),
+                "entries": {
+                    "commit_message": len(self._commit_messages), "patch_id": len(self._patch_ids),
+                    "main_mentions": len(self._main_mentions), "ancestor": len(self._ancestors),
+                    "rest_trust": len(self._rest_trust), "single_audit": len(self._single_audit),
+                },
+            }
+
+
+def memo_log_once(cycle_memo: Any, key: Tuple[str, ...], message: str) -> None:
+    if cycle_memo is None or cycle_memo.should_log_once(key):
+        print(message, file=sys.stderr)
+
+
+def maybe_prefetch_tail_messages(cycle_memo: Any, repo_dir: Optional[str], tail_shas: Sequence[str], batch_loader: Callable[[str, Sequence[str]], Mapping[str, str]]) -> None:
+    if cycle_memo is not None and repo_dir and tail_shas:
+        cycle_memo.prefetch_commit_messages(repo_dir, tail_shas, batch_loader)
+
+
 def _compute_git_patch_id(
     repo_dir: str,
     commit_sha: str,
@@ -297,11 +522,7 @@ def _compute_git_patch_id(
             return cached
     try:
         sp = subprocess.run(["git", "show", "--no-color", commit_sha], cwd=repo_dir, capture_output=True, text=True, check=False, timeout=60)
-        if sp.returncode != 0:
-            return None
-        if not sp.stdout:
-            if cycle_memo is not None:
-                cycle_memo.put_patch_id(repo_dir, commit_sha, None)
+        if sp.returncode != 0 or not sp.stdout:
             return None
         pp = subprocess.run(["git", "patch-id", "--stable"], input=sp.stdout, cwd=repo_dir, capture_output=True, text=True, check=False, timeout=60)
     except (subprocess.TimeoutExpired, OSError):
@@ -427,8 +648,7 @@ def skip_bare_commits_superseded_on_main(
         if matched is None:
             remaining.append(rec)
             continue
-        if cycle_memo is None or cycle_memo.should_log_once(("skip_bare_main", u_sha, str(matched[0]), matched[1], matched[2])):
-            print(f"INFO: skipping bare commit {u_sha[:12]} already superseded/attested on main by verified PR #{matched[0]} ({matched[1][:12]} -> {matched[2][:12]})", file=sys.stderr)
+        memo_log_once(cycle_memo, ("skip_bare_main", u_sha, str(matched[0]), matched[1], matched[2]), f"INFO: skipping bare commit {u_sha[:12]} already superseded/attested on main by verified PR #{matched[0]} ({matched[1][:12]} -> {matched[2][:12]})")
     return remaining
 
 

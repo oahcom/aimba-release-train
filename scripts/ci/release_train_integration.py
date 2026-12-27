@@ -2,9 +2,9 @@
 """Pure helpers for the daytime release integration branch lifecycle."""
 from __future__ import annotations
 
+import copy
 import inspect
 import json
-import os
 import re
 import subprocess
 from pathlib import Path
@@ -21,9 +21,11 @@ sys.modules.setdefault("scripts.ci.release_train_integration", sys.modules[__nam
 try:
     from scripts.ci import _release_train_integration_helpers as _int_helpers
     from scripts.ci import _release_train_integration_sync as _int_sync
+    from scripts.ci._release_train_attestation_helpers import CycleAuditMemo, build_single_audit_memo_key, maybe_prefetch_tail_messages
 except ImportError:  # pragma: no cover
     import _release_train_integration_helpers as _int_helpers  # type: ignore[no-redef]
     import _release_train_integration_sync as _int_sync  # type: ignore[no-redef]
+    from _release_train_attestation_helpers import CycleAuditMemo, build_single_audit_memo_key, maybe_prefetch_tail_messages  # type: ignore[no-redef]
 
 from release_train_git_utils import merge_tree_conflicts as _merge_tree_conflicts, replay_verified_commits
 from release_train_common import is_positive_int, read_local_commit_messages
@@ -713,6 +715,35 @@ def _valid_record_shas(records: Sequence[Mapping[str, Any]], *, skip_hard_blocke
     }
 
 
+def _invoke_single_audit_with_memo(
+    cycle_memo: Any, memo_key: Optional[Tuple[str, ...]], cand: Any, raw_sha: str,
+    run_single: Callable[[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]], None],
+    v_out: List[Dict[str, Any]], u_out: List[Dict[str, Any]], ba_out: List[Dict[str, Any]],
+    *, idx: int, order_map: Optional[Dict[str, int]],
+) -> None:
+    if memo_key is None:
+        run_single(v_out, u_out, ba_out)
+        return
+    cached = cycle_memo.get_single_audit(memo_key)
+    if cached is not None:
+        if order_map is not None:
+            order_map.setdefault(raw_sha, idx)
+        for src, dst in zip(cached, (v_out, u_out, ba_out)):
+            for rec in src:
+                rec["commit"] = copy.deepcopy(cand)
+                dst.append(rec)
+        return
+    v_tmp: List[Dict[str, Any]] = []
+    u_tmp: List[Dict[str, Any]] = []
+    ba_tmp: List[Dict[str, Any]] = []
+    run_single(v_tmp, u_tmp, ba_tmp)
+    if not any(is_transient_audit_record(u) or u.get("metadata_validation_error") for u in u_tmp):
+        cycle_memo.put_single_audit(memo_key, v_tmp, u_tmp, ba_tmp)
+    v_out.extend(v_tmp)
+    u_out.extend(u_tmp)
+    ba_out.extend(ba_tmp)
+
+
 def audit_integrated_commits(
     commits: Sequence[Any],
     fetch_pr_meta: Callable[[int], Any],
@@ -753,83 +784,32 @@ def audit_integrated_commits(
     eff_compliance = _resolve_audit_sync_compliance(repo, sync_pr_compliance)
 
     def _audit_one(
-        cand: Any,
-        v_out: List[Dict[str, Any]],
-        u_out: List[Dict[str, Any]],
-        ba_out: List[Dict[str, Any]],
-        *,
-        idx: int = 0,
-        order_map: Optional[Dict[str, int]] = None,
+        cand: Any, v_out: List[Dict[str, Any]], u_out: List[Dict[str, Any]], ba_out: List[Dict[str, Any]],
+        *, idx: int = 0, order_map: Optional[Dict[str, int]] = None,
     ) -> None:
         raw_sha = str(cand.get("sha") or "").strip().lower() if isinstance(cand, Mapping) else ""
-        memo_key = None
-        if cycle_memo is not None and _HEX40_RE.fullmatch(raw_sha):
-            memo_key = (
-                os.path.realpath(repo_dir) if repo_dir else "",
-                str(repo or "").strip().lower(),
-                str(integration_branch or ""),
-                str(main_sha or "").strip().lower(),
-                raw_sha,
-                _commit_subject(cand),
-                str(cand.get("message") or "") if isinstance(cand, Mapping) else "",
-            )
-            cached = cycle_memo.get_single_audit(memo_key)
-            if cached is not None:
-                if order_map is not None:
-                    order_map.setdefault(raw_sha, idx)
-                cv, cu, cba = cached
-                v_out.extend(cv)
-                u_out.extend(cu)
-                ba_out.extend(cba)
-                return
-        if memo_key is None:
+        memo_key = build_single_audit_memo_key(
+            repo_dir=repo_dir, repo=repo, integration_branch=integration_branch, main_sha=main_sha,
+            commit_sha=raw_sha, subject=_commit_subject(cand),
+            message=str(cand.get("message") or "") if isinstance(cand, Mapping) else "",
+            sync_pr_compliance=eff_compliance,
+            has_commit_trusted_fn=verify_commit_trusted_fn is not None,
+            has_ancestor_base_fn=verify_ancestor_release_base is not None,
+            has_earlier_bases_fn=list_earlier_release_bases is not None,
+            has_prs_for_commit_fn=fetch_prs_for_commit is not None,
+            has_resolve_pr_fn=resolve_pr_number is not None,
+        ) if (cycle_memo is not None and _HEX40_RE.fullmatch(raw_sha)) else None
+        def _run_s(vo: List[Dict[str, Any]], uo: List[Dict[str, Any]], bao: List[Dict[str, Any]]) -> None:
             _audit_single_integrated_commit(
-                cand,
-                fetch_pr_meta,
-                verify_evidence,
-                repo_dir=repo_dir,
-                fetch_prs_for_commit=fetch_prs_for_commit,
-                resolve_pr_number=resolve_pr_number,
-                integration_branch=integration_branch,
-                verify_ancestor_release_base=verify_ancestor_release_base,
-                main_sha=main_sha,
-                list_earlier_release_bases=list_earlier_release_bases,
-                verified=v_out,
-                unverified=u_out,
-                blocked_attestors=ba_out,
-                commit_order=order_map,
-                idx=idx,
-                verify_commit_trusted_fn=verify_commit_trusted_fn,
+                cand, fetch_pr_meta, verify_evidence, repo_dir=repo_dir,
+                fetch_prs_for_commit=fetch_prs_for_commit, resolve_pr_number=resolve_pr_number,
+                integration_branch=integration_branch, verify_ancestor_release_base=verify_ancestor_release_base,
+                main_sha=main_sha, list_earlier_release_bases=list_earlier_release_bases,
+                verified=vo, unverified=uo, blocked_attestors=bao,
+                commit_order=order_map, idx=idx, verify_commit_trusted_fn=verify_commit_trusted_fn,
                 sync_pr_compliance=eff_compliance,
             )
-            return
-        v_tmp: List[Dict[str, Any]] = []
-        u_tmp: List[Dict[str, Any]] = []
-        ba_tmp: List[Dict[str, Any]] = []
-        _audit_single_integrated_commit(
-            cand,
-            fetch_pr_meta,
-            verify_evidence,
-            repo_dir=repo_dir,
-            fetch_prs_for_commit=fetch_prs_for_commit,
-            resolve_pr_number=resolve_pr_number,
-            integration_branch=integration_branch,
-            verify_ancestor_release_base=verify_ancestor_release_base,
-            main_sha=main_sha,
-            list_earlier_release_bases=list_earlier_release_bases,
-            verified=v_tmp,
-            unverified=u_tmp,
-            blocked_attestors=ba_tmp,
-            commit_order=order_map,
-            idx=idx,
-            verify_commit_trusted_fn=verify_commit_trusted_fn,
-            sync_pr_compliance=eff_compliance,
-        )
-        if not any(is_transient_audit_record(u) or u.get("metadata_validation_error") for u in u_tmp):
-            cycle_memo.put_single_audit(memo_key, v_tmp, u_tmp, ba_tmp)
-        v_out.extend(v_tmp)
-        u_out.extend(u_tmp)
-        ba_out.extend(ba_tmp)
+        _invoke_single_audit_with_memo(cycle_memo, memo_key, cand, raw_sha, _run_s, v_out, u_out, ba_out, idx=idx, order_map=order_map)
 
     for idx, commit in enumerate(commits):
         prev_u = len(unverified)
@@ -847,8 +827,7 @@ def audit_integrated_commits(
         verified_shas = _valid_record_shas(verified)
         unverified_shas = _valid_record_shas(unverified) | (_valid_record_shas(blocked_attestors, skip_hard_blocked=True) - verified_shas)
         if unverified_shas:
-            if cycle_memo is not None:
-                cycle_memo.prefetch_commit_messages(repo_dir, tail_commit_shas, read_local_commit_messages)
+            maybe_prefetch_tail_messages(cycle_memo, repo_dir, tail_commit_shas, read_local_commit_messages)
             tail_verified: List[Dict[str, Any]] = []
             tail_unverified: List[Dict[str, Any]] = []
             for raw_tail_sha in tail_commit_shas:
@@ -960,7 +939,11 @@ def make_rest_commit_trust_verifier(
                 parsed = json.loads(raw)
             except (ValueError, TypeError):
                 parsed = None
-            if isinstance(parsed, dict):
+            if (
+                isinstance(parsed, dict)
+                and str(parsed.get("sha") or "").strip().lower() == norm
+                and isinstance(parsed.get("commit"), Mapping)
+            ):
                 cycle_memo.put_rest_commit_trust(repo, norm, trusted)
         return trusted
 
