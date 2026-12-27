@@ -107,7 +107,7 @@ def run_gh_with_retry(
 
 def fetch_pr_snapshot_via_gh(repo: str, pr_number: int, *, cfg: Mapping[str, Any]) -> dict[str, Any]:
     raw = run_gh_with_retry(
-        ["gh", "pr", "view", str(pr_number), "-R", repo, "--json", "title,body,headRefOid,comments,labels"],
+        ["gh", "pr", "view", str(pr_number), "-R", repo, "--json", "title,body,headRefOid,labels"],
         max_retries=int(cfg["gh_max_retries"]), timeout=float(cfg["subprocess_timeout_s"]),
     )
     try:
@@ -116,6 +116,24 @@ def fetch_pr_snapshot_via_gh(repo: str, pr_number: int, *, cfg: Mapping[str, Any
         raise EvidenceCliError(f"malformed gh pr view JSON: {exc}", error_kind="transient_github_error") from exc
     if not isinstance(data, dict):
         raise EvidenceCliError("malformed gh pr view payload: expected JSON object", error_kind="transient_github_error")
+    gh_mod = _load_ci("release_train_github")
+    gh_cli = gh_mod.GitHubCLI(repo)
+    gh_cli._run_with_transient_retry = lambda argv, **_kw: run_gh_with_retry(
+        list(argv),
+        max_retries=int(cfg["gh_max_retries"]),
+        timeout=float(cfg["subprocess_timeout_s"]),
+    )
+    try:
+        raw_comments = gh_cli.list_pr_comments(pr_number)
+    except EvidenceCliError:
+        raise
+    except Exception as exc:
+        raise EvidenceCliError(f"failed to list paginated PR comments: {exc}", error_kind="transient_github_error") from exc
+    data["comments"] = [
+        {**c, "url": str(c.get("html_url") or c.get("url") or "")}
+        for c in raw_comments
+        if isinstance(c, dict)
+    ]
     return data
 
 
@@ -229,9 +247,26 @@ def handle_gemini_receipts(
     for role, sid, prov, prompt, reply in slots:
         if not is_gemini_fn(prov):
             continue
+        verify_req = {
+            "review_id": sid, "repo": repo, "pr_number": pr_number, "head_sha": head_sha,
+            "reviewer_slot": role, "expected_prompt_sha256": sha256_fn(prompt),
+            "expected_reply_sha256": sha256_fn(reply), "inline_reply": reply,
+        }
         if apply and not skip_record:
-            invoke_gemini_receipt_cmd("record-pr-review", {"review_id": sid, "repo": repo, "pr_number": pr_number, "head_sha": head_sha, "reviewer_slot": role, "prompt": prompt, "reply": reply}, cfg=cfg)
-        invoke_gemini_receipt_cmd("verify", {"review_id": sid, "repo": repo, "pr_number": pr_number, "head_sha": head_sha, "reviewer_slot": role, "expected_prompt_sha256": sha256_fn(prompt), "expected_reply_sha256": sha256_fn(reply), "inline_reply": reply}, cfg=cfg)
+            # Fail-Closed idempotency: verify first; skip duplicate record-pr-review ONLY when an
+            # exact, already-valid receipt verifies cleanly. Missing or invalid receipts fall through
+            # to record-pr-review followed by mandatory post-record verify.
+            try:
+                invoke_gemini_receipt_cmd("verify", verify_req, cfg=cfg)
+                continue
+            except EvidenceCliError:
+                pass
+            invoke_gemini_receipt_cmd(
+                "record-pr-review",
+                {"review_id": sid, "repo": repo, "pr_number": pr_number, "head_sha": head_sha, "reviewer_slot": role, "prompt": prompt, "reply": reply},
+                cfg=cfg,
+            )
+        invoke_gemini_receipt_cmd("verify", verify_req, cfg=cfg)
     return "verified"
 
 

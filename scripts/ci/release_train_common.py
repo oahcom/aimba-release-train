@@ -751,8 +751,12 @@ _DOMAIN_REJECTED_FAIL_CLOSED_SUFFIX_RE = re.compile(r"^[ \t]+fail[- \t]+closed(?
 _TECH_INPUT_REJECTED_PREFIX_RE = re.compile(r"\b(?:inputs?|payloads?|tokens?|headers?|request_body|arguments?|args?|configs?|schemas?|retry-after|timeouts?|values?|fields?|params?|parameters?|entries|entry|records?|queries|query|options?|flags?)\b(?:[^.\n]{0,32}?\b(?:is|are|was|were|be|been))?[ \t]+$", re.IGNORECASE)
 _DECISION_SUBJECT_REJECTED_PREFIX_RE = re.compile(r"\b(?:pr|pull[ \t]+request|changes?|patch(?:es)?|merge[sd]?|reviews?|reviewers?|submissions?|verdicts?|decisions?|requests?|releases?|owners?)\b", re.IGNORECASE)
 VERDICT_RELAX_HYPHEN_TECH_TERMS_ENV = "AIMBA_VERDICT_RELAX_HYPHEN_TECH_TERMS"
+# Fail-Closed whitelist: only allow full safe compound identifiers/phrases for
+# owner-reject isolation checks; never allow bare `owner-reject` or `owner-rejected`.
 _HYPHEN_TECH_REJECT_WHITELIST_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_-])(?:aimba-)?owner-reject(?:ed)?(?:-isolation)?(?![A-Za-z0-9_-])"
+    r"(?i)(?<![A-Za-z0-9_-])"
+    r"(?:(?:aimba-)?owner-reject(?:-|[ \t]+)isolation|(?:zero|no)[ \t]+owner-reject[ \t]+markers?)"
+    r"(?![A-Za-z0-9_-])"
 )
 
 

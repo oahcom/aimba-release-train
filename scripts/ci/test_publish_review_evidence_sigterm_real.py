@@ -86,6 +86,9 @@ class PublishReviewEvidenceSigtermRealTests(unittest.TestCase):
                 fake_bin / "gh",
                 f"""#!{sys.executable}
 import json, sys
+if sys.argv[1:2] == ["api"] and any("/comments" in a for a in sys.argv[1:]):
+    print(json.dumps([[]]))
+    sys.exit(0)
 print(json.dumps({{"body": "Clean PR body\\n", "headRefOid": {str(ctx["sha"])!r}, "comments": [], "labels": []}}))
 """,
                 executable=True,
@@ -155,6 +158,10 @@ st = json.loads(st_p.read_text(encoding="utf-8"))
 args = sys.argv[1:]
 if args[:2] == ["pr", "view"]:
     print(json.dumps({{"body": "Clean PR body\\n", "headRefOid": {str(ctx["sha"])!r}, "comments": st["comments"], "labels": st["labels"]}}))
+elif args[:1] == ["api"] and any("/comments" in a for a in args):
+    cs = st["comments"]
+    pages = [cs[i:i + 100] for i in range(0, len(cs), 100)] or [[]]
+    print(json.dumps(pages))
 elif args[:2] == ["pr", "comment"]:
     body = sys.stdin.read()
     url = f"https://github.com/oahcom/AiMemoryBrainArchitecture/pull/4860#issuecomment-{{len(st['comments']) + 1}}"

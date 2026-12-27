@@ -241,5 +241,54 @@ class ReleaseTrainVerdictParserTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     parse_strict_final_verdict(pr_4860_reply)
 
+    def test_p1_1_strict_owner_reject_whitelist_and_fail_closed_boundaries(self) -> None:
+        from scripts.ci.release_train import parse_strict_final_verdict
+
+        # Bare owner-reject / owner-rejected (including case, Markdown list, colon, punctuation variants)
+        # MUST fail closed even when followed by FINAL_VERDICT: APPROVE.
+        for bad in (
+            "Please do owner-reject on this PR.\n\nFINAL_VERDICT: APPROVE",
+            "This PR is owner-rejected.\n\nFINAL_VERDICT: APPROVE",
+            "Notes: Owner-Reject\nFINAL_VERDICT: APPROVE",
+            "Notes: OWNER-REJECT\nFINAL_VERDICT: APPROVE",
+            "This PR is OWNER-REJECTED.\n\nFINAL_VERDICT: APPROVE",
+            "- owner-reject\nFINAL_VERDICT: APPROVE",
+            "* Owner-Rejected\nFINAL_VERDICT: APPROVE",
+            "owner-reject: yes\nFINAL_VERDICT: APPROVE",
+            "Summary (owner-reject).\nFINAL_VERDICT: APPROVE",
+            "owner-rejected!\nFINAL_VERDICT: APPROVE",
+            "Added owner-reject marker on this PR.\nFINAL_VERDICT: APPROVE",
+            "Verdict: owner-reject-isolation\nFINAL_VERDICT: APPROVE",
+            "Decision: aimba-owner-reject-isolation\nFINAL_VERDICT: APPROVE",
+            # Unstructured (no Markdown heading) prose with `auto-reject` or verb `rejects`
+            # remains fail-closed to prevent spoofing bypasses like `Auto-Reject: yes`.
+            "Verified auto-reject guard works properly.\n\nFINAL_VERDICT: APPROVE",
+            "The parser rejects malformed input cleanly.\n\nFINAL_VERDICT: APPROVE",
+            "Verdict: auto-reject\nFINAL_VERDICT: APPROVE",
+            "Auto-Reject: yes\nFINAL_VERDICT: APPROVE",
+            "This PR is rejected\nFINAL_VERDICT: APPROVE",
+            "I reject this PR\nFINAL_VERDICT: APPROVE",
+        ):
+            ok, reason = parse_strict_final_verdict(bad)
+            self.assertFalse(ok, f"Expected FAIL-CLOSED for {bad!r}, got PASS ({reason})")
+
+        # Exact full safe compound identifiers and properly heading-scoped technical prose pass cleanly.
+        for good in (
+            "Checked aimba-owner-reject-isolation marker.\n\nFINAL_VERDICT: APPROVE",
+            "Checked owner-reject-isolation guard.\n\nFINAL_VERDICT: APPROVE",
+            "Checked OWNER-REJECT-ISOLATION guard.\n\nFINAL_VERDICT: APPROVE",
+            "2. Owner-Reject Isolation: confirmed no owner-reject marker found.\nFINAL_VERDICT: APPROVE",
+            (
+                "## Verification\n"
+                "Verified auto-reject guard works properly.\n"
+                "The parser rejects malformed input cleanly.\n\n"
+                "## Final Verdict\n"
+                "FINAL_VERDICT: APPROVE\n"
+            ),
+        ):
+            ok, reason = parse_strict_final_verdict(good)
+            self.assertTrue(ok, f"Expected PASS for {good!r}, got FAIL ({reason})")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -282,6 +282,10 @@ st = json.loads(state_p.read_text(encoding="utf-8"))
 args = sys.argv[1:]
 if args[:2] == ["pr", "view"]:
     print(json.dumps({{"body": "Clean PR body for docs/en/a.md\\n", "headRefOid": {sha!r}, "comments": st["comments"], "labels": st["labels"]}}))
+elif args[:1] == ["api"] and any("/comments" in a for a in args):
+    cs = st["comments"]
+    pages = [cs[i:i + 100] for i in range(0, len(cs), 100)] or [[]]
+    print(json.dumps(pages))
 elif args[:2] == ["pr", "comment"]:
     body = sys.stdin.read()
     url = f"https://github.com/oahcom/AiMemoryBrainArchitecture/pull/4860#issuecomment-{{len(st['comments']) + 1}}"
@@ -438,6 +442,10 @@ st = json.loads(state_p.read_text(encoding="utf-8"))
 args = sys.argv[1:]
 if args[:2] == ["pr", "view"]:
     print(json.dumps({{"body": {pr_body_text!r}, "headRefOid": {sha!r}, "comments": st["comments"], "labels": st["labels"]}}))
+elif args[:1] == ["api"] and any("/comments" in a for a in args):
+    cs = st["comments"]
+    pages = [cs[i:i + 100] for i in range(0, len(cs), 100)] or [[]]
+    print(json.dumps(pages))
 elif args[:2] == ["pr", "comment"]:
     body = sys.stdin.read()
     url = f"https://github.com/oahcom/AiMemoryBrainArchitecture/pull/4860#issuecomment-{{len(st['comments']) + 1}}"
@@ -729,6 +737,9 @@ def validate_evidence_payload(raw: str):
                 fake_bin / "gh",
                 f"""#!{sys.executable}
 import json, sys
+if sys.argv[1:2] == ["api"] and any("/comments" in a for a in sys.argv[1:]):
+    print(json.dumps([[]]))
+    sys.exit(0)
 print(json.dumps({{"body": "LIVE DIFFERENT REMOTE PR BODY\\n", "headRefOid": {sha!r}, "comments": [], "labels": []}}))
 """,
             )
@@ -851,6 +862,10 @@ st_p = Path({str(state_file)!r})
 st = json.loads(st_p.read_text(encoding="utf-8"))
 if sys.argv[1:3] == ["pr", "view"]:
     print(json.dumps(st))
+elif sys.argv[1:2] == ["api"] and any("/comments" in a for a in sys.argv[1:]):
+    cs = st["comments"]
+    pages = [cs[i:i + 100] for i in range(0, len(cs), 100)] or [[]]
+    print(json.dumps(pages))
 elif sys.argv[1:3] == ["pr", "comment"]:
     body = sys.stdin.read()
     url = f"https://github.com/oahcom/AiMemoryBrainArchitecture/pull/4860#issuecomment-{{len(st['comments']) + 1}}"
@@ -989,6 +1004,10 @@ st_p = Path({str(state_file)!r})
 st = json.loads(st_p.read_text(encoding="utf-8"))
 if sys.argv[1:3] == ["pr", "view"]:
     print(json.dumps(st))
+elif sys.argv[1:2] == ["api"] and any("/comments" in a for a in sys.argv[1:]):
+    cs = st["comments"]
+    pages = [cs[i:i + 100] for i in range(0, len(cs), 100)] or [[]]
+    print(json.dumps(pages))
 elif sys.argv[1:3] == ["pr", "comment"]:
     url = f"https://github.com/oahcom/AiMemoryBrainArchitecture/pull/4860#issuecomment-{{len(st['comments']) + 1}}"
     st["comments"].append({{"url": url, "body": sys.stdin.read()}})
@@ -1318,6 +1337,123 @@ class TestPublishReviewEvidenceCliRound4(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("--skip-record-receipt", proc.stderr)
+
+    def test_p2_4_paginated_over_100_comments_and_idempotent_label_resume_skips_duplicate_record(self) -> None:
+        """Verify #488 P2-4: >100 PR comments pagination via list_pr_comments & idempotent receipt verify-first."""
+        with tempfile.TemporaryDirectory(prefix="art_p2_4_") as td:
+            root = Path(td)
+            repo_dir = root / "repo"
+            repo_dir.mkdir()
+            sha = _init_git_repo(repo_dir, "feat: p2-4 paginated comments and idempotent resume")
+            db_path = root / "work-items.sqlite3"
+            _r4_create_somcp_db(db_path)
+            pr_body_text = "## Summary\n- Paginated >100 comments & idempotent receipt test\n"
+            env, record_log, state_file = _r4_make_fake_env(root, db_path=db_path, sha=sha, pr_body_text=pr_body_text)
+
+            # Seed 110 unrelated comments BEFORE evidence comment so evidence lands on page 2 (>100),
+            # and configure fake gh `pr edit` to fail once (simulating label failure after comment post).
+            st = json.loads(state_file.read_text(encoding="utf-8"))
+            st["comments"] = [
+                {"html_url": f"https://github.com/oahcom/AiMemoryBrainArchitecture/pull/4860#issuecomment-{i}", "body": f"noise comment {i}"}
+                for i in range(1, 111)
+            ]
+            st["fail_label_once"] = True
+            state_file.write_text(json.dumps(st), encoding="utf-8")
+
+            gh_path = Path(env["PATH"].split(os.pathsep)[0]) / "gh"
+            _write_exec(
+                gh_path,
+                f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+st_p = Path({str(state_file)!r})
+st = json.loads(st_p.read_text(encoding="utf-8"))
+args = sys.argv[1:]
+if args[:2] == ["pr", "view"]:
+    # Explicitly omit comments from pr view to prove fetch_pr_snapshot_via_gh relies on paginated REST API.
+    print(json.dumps({{"title": st["title"], "body": st["body"], "headRefOid": st["headRefOid"], "labels": st["labels"]}}))
+elif args[:1] == ["api"] and any("/comments" in a for a in args):
+    assert "--paginate" in args and "--slurp" in args, f"expected --paginate --slurp, got {{args}}"
+    cs = st["comments"]
+    pages = [cs[i:i + 100] for i in range(0, len(cs), 100)] or [[]]
+    print(json.dumps(pages))
+elif args[:2] == ["pr", "comment"]:
+    url = f"https://github.com/oahcom/AiMemoryBrainArchitecture/pull/4860#issuecomment-{{len(st['comments']) + 1}}"
+    st["comments"].append({{"html_url": url, "url": f"https://api.github.com/comments/{{len(st['comments']) + 1}}", "body": sys.stdin.read()}})
+    st_p.write_text(json.dumps(st), encoding="utf-8")
+    print(url)
+elif args[:2] == ["pr", "edit"]:
+    if st.get("fail_label_once"):
+        st["fail_label_once"] = False
+        st_p.write_text(json.dumps(st), encoding="utf-8")
+        print("HTTP 422 simulated label failure", file=sys.stderr)
+        sys.exit(1)
+    st["labels"].append({{"name": "ready-for-release"}})
+    st_p.write_text(json.dumps(st), encoding="utf-8")
+    print("labeled")
+else:
+    sys.exit(2)
+""",
+            )
+
+            p1, p2, r1, r2 = root / "p1.txt", root / "p2.txt", root / "r1.txt", root / "r2.txt"
+            p1.write_text(f"Review oahcom/AiMemoryBrainArchitecture PR #4860 head {sha}", encoding="utf-8")
+            p2.write_text(f"Independent review oahcom/AiMemoryBrainArchitecture PR #4860 head {sha}", encoding="utf-8")
+            r1.write_text("Reviewer 1 check OK.\nFINAL_VERDICT: APPROVE\n", encoding="utf-8")
+            r2.write_text("Reviewer 2 check OK.\nFINAL_VERDICT: APPROVE\n", encoding="utf-8")
+
+            base_cmd = [
+                sys.executable, str(CLI_PATH), "submit",
+                "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4860",
+                "--repo-dir", str(repo_dir), "--head-sha", sha,
+                "--worker-session", "opencode-worker-p2-4",
+                "--reviewer-1", "gemini-r1-p2-4", "--reviewer-2", "gemini-r2-p2-4",
+                "--reviewer-1-account", "acct-a", "--reviewer-2-account", "acct-b",
+                "--reviewer-1-prompt-file", str(p1), "--reviewer-1-reply-file", str(r1),
+                "--reviewer-2-prompt-file", str(p2), "--reviewer-2-reply-file", str(r2),
+                "--review-provider", "gemini", "--session-db", str(db_path),
+                "--apply", "--add-ready-label", "--json",
+            ]
+
+            # Run 1: records 2 receipts, posts comment #111 (page 2), then fails on label.
+            res1 = subprocess.run(base_cmd, env=env, capture_output=True, text=True, check=False)
+            self.assertNotEqual(res1.returncode, 0)
+            self.assertEqual(len(json.loads(state_file.read_text(encoding="utf-8"))["comments"]), 111)
+            def _count_rec() -> int:
+                if not record_log.is_file():
+                    return 0
+                return sum(
+                    1 for line in record_log.read_text(encoding="utf-8").splitlines()
+                    if line.strip() and json.loads(line).get("subcommand") == "record-pr-review"
+                )
+            rec_count_1 = _count_rec()
+            self.assertEqual(rec_count_1, 2)
+
+            # Run 2: exact idempotent re-run WITHOUT --skip-record-receipt.
+            # Must find existing evidence comment on page 2 (>100 comments), skip duplicate
+            # record-pr-review (verify-first passed), skip duplicate comment, and add label!
+            res2 = subprocess.run(base_cmd, env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(res2.returncode, 0, res2.stderr + res2.stdout)
+            out2 = json.loads(res2.stdout)
+            self.assertTrue(out2["comment_skipped_idempotent"])
+            self.assertTrue(out2["label_added"])
+            self.assertEqual(
+                out2["comment_url"],
+                "https://github.com/oahcom/AiMemoryBrainArchitecture/pull/4860#issuecomment-111",
+            )
+            self.assertEqual(len(json.loads(state_file.read_text(encoding="utf-8"))["comments"]), 111)
+            rec_count_2 = _count_rec()
+            self.assertEqual(rec_count_2, rec_count_1, "idempotent resume must not invoke duplicate record-pr-review")
+
+            # Run 3: Fail-closed check — missing receipt with --skip-record-receipt MUST fail.
+            cmd_missing = [
+                *base_cmd, "--skip-record-receipt",
+            ]
+            idx_r1 = cmd_missing.index("gemini-r1-p2-4")
+            cmd_missing[idx_r1] = "gemini-r1-nonexistent"
+            res3 = subprocess.run(cmd_missing, env=env, capture_output=True, text=True, check=False)
+            self.assertNotEqual(res3.returncode, 0)
+            self.assertIn("svc-gemini-receipts verify failed", res3.stderr)
 
 
 if __name__ == "__main__":
