@@ -123,9 +123,11 @@ def discover_older_release_bases_with_prs(
     list_diag = getattr(gh, "list_open_prs_for_diagnostics", None)
     if not callable(list_diag):
         return [yesterday_branch], {}, False
+    diag_params = inspect.signature(list_diag).parameters
+    diag_kw = {k: v for k, v in (("fields", "number,baseRefName"), ("fail_on_truncation", True)) if k in diag_params}
     candidates: Dict[Any, str] = {}
     prs_by_base: Dict[str, List[int]] = {}
-    for pr in list_diag() or ():
+    for pr in list_diag(**diag_kw) or ():
         if not isinstance(pr, Mapping):
             continue
         base = str(pr.get("baseRefName") or "").strip()
@@ -136,8 +138,7 @@ def discover_older_release_bases_with_prs(
         num = pr.get("number")
         if isinstance(num, int) and not isinstance(num, bool) and num > 0:
             prs_by_base.setdefault(base, []).append(num)
-    for base in prs_by_base:
-        prs_by_base[base] = sorted(set(prs_by_base[base]))
+    prs_by_base = {b: sorted(set(nums)) for b, nums in prs_by_base.items()}
     return [candidates[d] for d in sorted(candidates)], prs_by_base, True
 
 

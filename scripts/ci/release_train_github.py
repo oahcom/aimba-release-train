@@ -310,11 +310,11 @@ class GitHubCLI:
         ], input_text=json.dumps({"sha": sha, "force": False}))
 
     def list_open_prs_by_base(self, base: str) -> List[Dict[str, Any]]:
-        out = self._run_with_transient_retry([
-            "gh", "pr", "list", "-R", self.repo, "--base", base,
-            "--state", "open", "--limit", "1000", "--json", "number",
-        ])
-        return json.loads(out)
+        out = self._run_with_transient_retry(["gh", "pr", "list", "-R", self.repo, "--base", base, "--state", "open", "--limit", "1000", "--json", "number"])
+        items = json.loads(out)
+        if isinstance(items, list) and len(items) >= 1000:
+            raise RuntimeError(f"Fail-Closed: list_open_prs_by_base({base!r}) returned {len(items)} open PRs (reached --limit 1000) for {self.repo}")
+        return items
 
     def retarget_pr_base(self, pr_number: int, new_base: str) -> None:
         if self.dry_run:
@@ -338,15 +338,15 @@ class GitHubCLI:
                 return None
             raise
 
-    def list_open_prs_for_diagnostics(self) -> List[Dict[str, Any]]:
-        """Fetch read-only open-PR issue/base metadata for integration diagnostics."""
-        out = self._run_with_transient_retry([
-            "gh", "pr", "list", "-R", self.repo, "--state", "open",
-            "--limit", "1000", "--json", "number,baseRefName,closingIssuesReferences,files",
-        ])
+    def list_open_prs_for_diagnostics(self, *, fields: str = "number,baseRefName,closingIssuesReferences,files", fail_on_truncation: bool = False) -> List[Dict[str, Any]]:
+        """Fetch read-only open-PR metadata for integration diagnostics or rollover base discovery."""
+        out = self._run_with_transient_retry(["gh", "pr", "list", "-R", self.repo, "--state", "open", "--limit", "1000", "--json", fields])
         items = json.loads(out)
         if isinstance(items, list) and len(items) >= 1000:
-            print(f"[release-train] WARNING: list_open_prs_for_diagnostics returned {len(items)} open PRs (reached --limit 1000); results may be truncated for {self.repo}", file=sys.stderr)
+            msg = f"list_open_prs_for_diagnostics returned {len(items)} open PRs (reached --limit 1000); results may be truncated for {self.repo}"
+            if fail_on_truncation:
+                raise RuntimeError(f"Fail-Closed: {msg}")
+            print(f"[release-train] WARNING: {msg}", file=sys.stderr)
         return items
 
     def tag_exists(self, tag: str) -> bool:

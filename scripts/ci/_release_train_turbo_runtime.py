@@ -488,6 +488,7 @@ def run_cycle_streaming(
     max_captured_stdout_bytes: Optional[int] = None,
     sigkill_reap_timeout_seconds: Optional[float] = None,
     post_exit_pipe_drain_seconds: Optional[float] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> tuple[int, str, str]:
     """Run a single cycle in its own session, inheriting stderr and tee-streaming stdout."""
     eff_grace = resolve_stop_grace_seconds(stop_grace_seconds)
@@ -497,13 +498,7 @@ def run_cycle_streaming(
     eff_reap_timeout = resolve_sigkill_reap_timeout_seconds(sigkill_reap_timeout_seconds)
     eff_post_exit_pipe_drain = resolve_post_exit_pipe_drain_seconds(post_exit_pipe_drain_seconds)
     cycle_deadline = time.monotonic() + eff_cycle_timeout
-    proc = subprocess.Popen(
-        list(full_cmd),
-        stdout=subprocess.PIPE,
-        stderr=None,
-        bufsize=0,
-        start_new_session=True,
-    )
+    proc = subprocess.Popen(list(full_cmd), stdout=subprocess.PIPE, stderr=None, bufsize=0, start_new_session=True, env=env)
     pgid = proc.pid
     set_active_proc(proc)
     stop_deadline: Optional[float] = None

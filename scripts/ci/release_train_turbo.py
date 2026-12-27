@@ -244,6 +244,7 @@ class TurboSupervisor:
         self._stop_signum: int = int(signal.SIGTERM)
         self._stop_requested_at: Optional[float] = None
         self._active_release_branch: Optional[str] = None
+        self._pre_cycle_rollover_branch: Optional[str] = None
         self._wakeup_rfd, self._wakeup_wfd = create_nonblocking_pipe()
         self._bg_wakeup_rfd, self._bg_wakeup_wfd = create_nonblocking_pipe()
         self._active_proc: Optional[subprocess.Popen[str]] = None
@@ -338,17 +339,8 @@ class TurboSupervisor:
         def _set_proc(p: Optional[subprocess.Popen[str]]) -> None:
             self._active_proc = p
 
-        return _turbo_helpers.run_cycle_streaming(
-            list(cmd),
-            set_active_proc=_set_proc,
-            is_stop_requested=lambda: self._stop_requested,
-            poll_interval_seconds=self.poll_interval_seconds,
-            wakeup_rfd=self._wakeup_rfd,
-            get_stop_signum=lambda: self._stop_signum,
-            cycle_timeout_seconds=self.cycle_timeout_seconds,
-            max_captured_stdout_bytes=self.max_captured_stdout_bytes,
-            sigkill_reap_timeout_seconds=self.sigkill_reap_timeout_seconds,
-        )
+        child_env = {**os.environ, "AIMBA_ROLLOVER_RETARGET_DONE_BRANCH": self._pre_cycle_rollover_branch} if self._pre_cycle_rollover_branch else None
+        return _turbo_helpers.run_cycle_streaming(list(cmd), set_active_proc=_set_proc, is_stop_requested=lambda: self._stop_requested, poll_interval_seconds=self.poll_interval_seconds, wakeup_rfd=self._wakeup_rfd, get_stop_signum=lambda: self._stop_signum, cycle_timeout_seconds=self.cycle_timeout_seconds, max_captured_stdout_bytes=self.max_captured_stdout_bytes, sigkill_reap_timeout_seconds=self.sigkill_reap_timeout_seconds, env=child_env)
 
 
     def _run_interruptible_gh(
@@ -568,6 +560,7 @@ class TurboSupervisor:
         cst_date = current_cst_date(self._now_utc_fn())
         has_tx = has_pending_tx_checkpoint(self.lock_file)
         resolved_hook_branch: Optional[str] = None
+        pre_cycle_rollover_branch: Optional[str] = None
         if not has_tx and self._pre_cycle_hooks_fn is not None:
             try:
                 hook_res = self._pre_cycle_hooks_fn(cst_date)
@@ -583,6 +576,8 @@ class TurboSupervisor:
                 return "stop_requested", 0.0
             if isinstance(hook_res, Mapping) and hook_res.get("active_release_branch"):
                 resolved_hook_branch = str(hook_res["active_release_branch"]).strip() or None
+            if isinstance(hook_res, Mapping) and hook_res.get("rollover_retarget") is not None:
+                pre_cycle_rollover_branch = resolved_hook_branch or f"release/{cst_date}"
             if self._stop_requested:
                 _turbo_helpers.log_turbo_event("cycle_end", cst_date=cst_date, action="stop_requested", retry_class="none", blocker_kind="none", sleep_seconds=0.0, exit_code="none")
                 return "stop_requested", 0.0
@@ -615,8 +610,10 @@ class TurboSupervisor:
             scripts_sha=_turbo_helpers.resolve_scripts_sha(),
         )
         try:
+            self._pre_cycle_rollover_branch = pre_cycle_rollover_branch
             exit_code, stdout, _stderr = self._run_cycle_fn(self.release_train_cmd, cst_date)
         finally:
+            self._pre_cycle_rollover_branch = None
             self._finish_owner_gate_bg_cycle()
         post_tx = has_pending_tx_checkpoint(self.lock_file)
         if self._stop_requested:

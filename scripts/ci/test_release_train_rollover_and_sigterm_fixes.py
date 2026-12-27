@@ -1138,5 +1138,101 @@ class Issue486RolloverRetargetIntegrationTests(unittest.TestCase):
         self.assertEqual(len(items2), 1)
         self.assertEqual(err2.getvalue(), "")
 
+    def test_rollover_base_discovery_omits_unused_fields_and_fail_closes_on_1000_limit(self) -> None:
+        from datetime import date
+        from scripts.ci._release_train_integration_helpers import discover_older_release_bases_with_prs
+        from scripts.ci.release_train_github import GitHubCLI
+
+        gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture", dry_run=False)
+        seen_cmds: list[list[str]] = []
+
+        def _fake_ok(cmd: list[str]) -> str:
+            seen_cmds.append(list(cmd))
+            return json.dumps([{"number": 4855, "baseRefName": "release/2026-12-25"}])
+
+        with mock.patch.object(gh, "_run_with_transient_retry", side_effect=_fake_ok):
+            bases, prs_by_base, used_diag = discover_older_release_bases_with_prs(
+                gh, date(2026, 12, 26), "release/2026-12-25"
+            )
+        self.assertTrue(used_diag)
+        self.assertEqual(bases, ["release/2026-12-25"])
+        self.assertEqual(prs_by_base, {"release/2026-12-25": [4855]})
+        self.assertEqual(len(seen_cmds), 1)
+        json_fields = seen_cmds[0][seen_cmds[0].index("--json") + 1]
+        self.assertEqual(json_fields, "number,baseRefName")
+        self.assertNotIn("closingIssuesReferences", json_fields)
+        self.assertNotIn("files", json_fields)
+
+        full_1000 = json.dumps([{"number": i + 1, "baseRefName": "release/2026-12-25"} for i in range(1000)])
+        with mock.patch.object(gh, "_run_with_transient_retry", return_value=full_1000):
+            with self.assertRaises(RuntimeError) as ctx1:
+                discover_older_release_bases_with_prs(gh, date(2026, 12, 26), "release/2026-12-25")
+        self.assertIn("Fail-Closed", str(ctx1.exception))
+        self.assertIn("--limit 1000", str(ctx1.exception))
+
+        with mock.patch.object(gh, "_run_with_transient_retry", return_value=full_1000):
+            with self.assertRaises(RuntimeError) as ctx2:
+                gh.list_open_prs_by_base("release/2026-12-25")
+        self.assertIn("Fail-Closed", str(ctx2.exception))
+        self.assertIn("--limit 1000", str(ctx2.exception))
+
+    def test_turbo_cycle_runs_rollover_retarget_only_once_while_standalone_cli_still_runs(self) -> None:
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+        from scripts.ci import release_train_stages as stages
+        from scripts.ci import release_train_turbo as turbo
+
+        # 1) Real TurboSupervisor child process receives AIMBA_ROLLOVER_RETARGET_DONE_BRANCH when pre-cycle ran rollover.
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env_out = tmp / "child_env.json"
+            child_script = tmp / "check_env.py"
+            child_script.write_text(
+                "import json, os, pathlib, sys\n"
+                "pathlib.Path(sys.argv[1]).write_text(json.dumps({'done': os.environ.get('AIMBA_ROLLOVER_RETARGET_DONE_BRANCH')}), encoding='utf-8')\n"
+                "print(json.dumps({'status': 'idle', 'promoted': False}))\n",
+                encoding="utf-8",
+            )
+            identity = turbo.compute_work_identity(
+                cst_date="2026-12-26", main_sha="a" * 40, today_branch="release/2026-12-26",
+                today_branch_sha="b" * 40, eligible_prs=(),
+            )
+            sup = turbo.TurboSupervisor(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                release_train_cmd=(sys.executable, str(child_script), str(env_out)),
+                lock_file=str(tmp / "t.lock"),
+                baseline_digest_path=tmp / "d.md",
+                now_utc_fn=lambda: datetime(2026, 12, 25, 20, 0, tzinfo=timezone.utc),
+                pre_cycle_hooks_fn=lambda _d: {
+                    "active_release_branch": "release/2026-12-26",
+                    "main_sync_blocked": False,
+                    "rollover_retarget": {"status": "no_op"},
+                },
+                fetch_work_identity_fn=lambda _d: identity,
+                health_check_fn=lambda: turbo.HealthCheckResult(healthy=True, reason="ok"),
+            )
+            try:
+                sup.run_once()
+            finally:
+                sup.close()
+            self.assertEqual(json.loads(env_out.read_text(encoding="utf-8"))["done"], "release/2026-12-26")
+            self.assertIsNone(os.environ.get("AIMBA_ROLLOVER_RETARGET_DONE_BRANCH"))
+
+        # 2) _run_stage_rollover_retarget skips matching branch, still runs on new-day branch and standalone CLI.
+        calls: list[str] = []
+        fake_rt = SimpleNamespace(
+            retarget_rollover_open_prs=lambda _gh, tb, dry_run=False: (calls.append(tb), {"status": "no_op"})[1]
+        )
+        fake_gh = SimpleNamespace()
+        with mock.patch.dict(os.environ, {"AIMBA_ROLLOVER_RETARGET_DONE_BRANCH": "release/2026-12-26"}):
+            stages._run_stage_rollover_retarget(fake_rt, fake_gh, "release/2026-12-26", dry_run=False)
+            self.assertEqual(calls, [])
+            stages._run_stage_rollover_retarget(fake_rt, fake_gh, "release/2026-12-27", dry_run=False)
+            self.assertEqual(calls, ["release/2026-12-27"])
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AIMBA_ROLLOVER_RETARGET_DONE_BRANCH", None)
+            stages._run_stage_rollover_retarget(fake_rt, fake_gh, "release/2026-12-26", dry_run=False)
+            self.assertEqual(calls, ["release/2026-12-27", "release/2026-12-26"])
+
 if __name__ == "__main__":
     unittest.main()

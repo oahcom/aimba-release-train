@@ -11,6 +11,7 @@ import threading
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -28,6 +29,10 @@ from scripts.ci import _release_train_turbo_lifecycle as turbo_lc
 from scripts.ci import pr_owner_gate as owner_gate
 from scripts.ci import release_train_turbo as turbo
 from scripts.ci.owner_gate_state import PRGateAction
+
+
+def _fixed_now_utc_2026_12_26() -> datetime:
+    return datetime(2026, 12, 25, 20, 0, tzinfo=timezone.utc)  # 2026-12-26 04:00 CST
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -165,6 +170,7 @@ class TestOwnerGateAntiStarvationAndEnvBounds(unittest.TestCase):
                 owner_gate_bg_loop_enabled=True,
                 owner_gate_bg_interval_seconds=0.12,
                 owner_gate_bg_max_runs_per_cycle=3,
+                now_utc_fn=_fixed_now_utc_2026_12_26,
             )
             buf = io.StringIO()
             try:
@@ -203,6 +209,7 @@ class TestOwnerGateAntiStarvationAndEnvBounds(unittest.TestCase):
                 owner_gate_bg_loop_enabled=False,
                 owner_gate_bg_interval_seconds=0.05,
                 owner_gate_bg_max_runs_per_cycle=5,
+                now_utc_fn=_fixed_now_utc_2026_12_26,
             )
             try:
                 sup1.run_once()
@@ -223,6 +230,7 @@ class TestOwnerGateAntiStarvationAndEnvBounds(unittest.TestCase):
                 owner_gate_bg_fn=_bg_fn,
                 owner_gate_bg_loop_enabled=True,
                 owner_gate_bg_interval_seconds=0.05,
+                now_utc_fn=_fixed_now_utc_2026_12_26,
             )
             try:
                 act, _ = sup2.run_once()
@@ -243,6 +251,7 @@ class TestOwnerGateAntiStarvationAndEnvBounds(unittest.TestCase):
                 baseline_digest_path=tmp / "d3.md",
                 pre_cycle_hooks_fn=lambda d: {"active_release_branch": f"release/{d}", "main_sync_blocked": True, "main_sync_wait_mode": "permanent"},
                 owner_gate_bg_fn=_bg_fn,
+                now_utc_fn=_fixed_now_utc_2026_12_26,
             )
             try:
                 act3, _ = sup3.run_once()
@@ -302,6 +311,7 @@ class TestOwnerGateAntiStarvationAndEnvBounds(unittest.TestCase):
                 owner_gate_bg_loop_enabled=True,
                 owner_gate_bg_interval_seconds=0.08,
                 owner_gate_bg_max_runs_per_cycle=5,
+                now_utc_fn=_fixed_now_utc_2026_12_26,
             )
             try:
                 act1, _ = sup.run_once()
@@ -359,6 +369,7 @@ class TestOwnerGateAntiStarvationAndEnvBounds(unittest.TestCase):
                 owner_gate_bg_loop_enabled=True,
                 owner_gate_bg_interval_seconds=0.08,
                 owner_gate_bg_max_runs_per_cycle=5,
+                now_utc_fn=_fixed_now_utc_2026_12_26,
             )
             try:
                 sup2.run_once()  # fast cycle ends while bg tick 1 is still blocked

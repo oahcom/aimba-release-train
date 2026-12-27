@@ -123,6 +123,8 @@ def _resolve_session_verifier(cfg: TrainRunConfig, rt: Any) -> Optional[Callable
 
 
 def _run_stage_rollover_retarget(rt: Any, gh: Any, tb: str, *, dry_run: bool) -> None:
+    if (os.environ.get("AIMBA_ROLLOVER_RETARGET_DONE_BRANCH") or "").strip() == tb:
+        return
     retarget_rollover_fn = getattr(rt, "retarget_rollover_open_prs", None)
     if not callable(retarget_rollover_fn) or type(gh).__module__.startswith("unittest.mock"):
         return

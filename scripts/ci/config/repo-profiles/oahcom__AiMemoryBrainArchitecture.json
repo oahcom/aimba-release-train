@@ -64,7 +64,7 @@
     ],
     "zero_diff_body_required_lines": [
       "BILINGUAL-MANIFEST: COMPLETE",
-      "- Semantic parity reviewed by: aimba-release-train"
+      "- Semantic parity reviewed by: Architecture Governance"
     ],
     "zero_diff_audit_files": [
       {

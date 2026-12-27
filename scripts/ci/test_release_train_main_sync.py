@@ -1453,6 +1453,166 @@ class TestMainSyncLogic(unittest.TestCase):
             rti.make_rest_commit_trust_verifier(retry_err, "oahcom/AiMemoryBrainArchitecture")(sha)
         self.assertEqual((retry_err.retry_calls, retry_err.raw_calls), (1, 0))
 
+    def test_pr_4870_architecture_governance_compliant_zero_diff_needs_no_repair(self) -> None:
+        import repo_profile as rp
+
+        prof = rp.get_repo_profile("oahcom/AiMemoryBrainArchitecture")
+        assert prof.sync_pr_compliance is not None
+        self.assertIn(
+            "- Semantic parity reviewed by: Architecture Governance",
+            prof.sync_pr_compliance.zero_diff_body_required_lines,
+        )
+        main_sha = "a" * 40
+        audit_files = [
+            "14-ai-development/reports/main-sync-aaaaaaaaaaaa-to-2026-12-26.md",
+            "docs/en/14-ai-development/reports/main-sync-aaaaaaaaaaaa-to-2026-12-26.md",
+            "docs/zh-CN/14-ai-development/reports/main-sync-aaaaaaaaaaaa-to-2026-12-26.md",
+        ]
+        pr_4870_style = {
+            "number": 4870,
+            "labels": [{"name": "sync-main-to-release"}, {"name": "no-issue-required"}],
+            "files": [{"path": p} for p in audit_files],
+            "body": (
+                f"Automated back-sync of `main` (`{main_sha[:12]}`) into `release/2026-12-26`.\n\n"
+                "- Mode: Clean merge with zero conflicts.\n"
+                "- Linear history safe: merge via `--squash` after required PR Gate checks pass.\n\n"
+                f"- Audit record files: {', '.join(f'`{p}`' for p in audit_files)}\n\n"
+                "BILINGUAL-MANIFEST: COMPLETE\n"
+                "- Semantic parity reviewed by: Architecture Governance\n"
+                f"- Pairs covered: {audit_files[0]} (en/zh-CN)\n"
+                "Related issue(s): NONE\n\n"
+                f"Synced-Main-SHA: {main_sha}\n"
+            ),
+        }
+        self.assertEqual(
+            rp.open_sync_pr_needs_compliance_repair(pr_4870_style, compliance=prof.sync_pr_compliance),
+            (False, False),
+        )
+
+    def test_compliance_metadata_repair_preserves_conflict_mode_and_fail_closes(self) -> None:
+        _git(self.work, "checkout", "main")
+        (self.work / "conflict_meta.txt").write_text("hotfix\n", encoding="utf-8")
+        _git(self.work, "add", "conflict_meta.txt")
+        _git(self.work, "commit", "-m", "fix: hotfix for conflict mode test")
+        _git(self.work, "push", "origin", "main")
+        main_sha = _git(self.work, "rev-parse", "origin/main")
+        head_oid = "d" * 40
+        trusted_commits = [{"oid": head_oid, "authors": [{"login": "oahcom"}], "messageBody": f"Synced-Main-SHA: {main_sha}"}]
+
+        def _run_repair_with_body(pr_num: int, orig_body: str) -> tuple[msync.MainSyncResult, str]:
+            edit_calls: list[list[str]] = []
+            pr = {
+                "number": pr_num,
+                "url": f"https://github.com/oahcom/AiMemoryBrainArchitecture/pull/{pr_num}",
+                "author": {"login": "oahcom"},
+                "isCrossRepository": False,
+                "headRefOid": head_oid,
+                "mergeable": "MERGEABLE",
+                "commits": trusted_commits,
+                "body": orig_body,
+                "labels": [{"name": "sync-main-to-release"}],
+                "files": [{"path": "conflict_meta.txt"}],
+                "statusCheckRollup": [{"name": "PR Gate", "status": "COMPLETED", "conclusion": "FAILURE"}],
+            }
+
+            def _fake_gh(args: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+                edit_calls.append(list(args))
+                return subprocess.CompletedProcess(args, 0, "", "")
+
+            res = msync.sync_main_to_active_release(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                repo_dir=self.work,
+                active_release_branch="release/2026-12-13",
+                required_checks=("PR Gate",),
+                trusted_logins=("oahcom",),
+                find_open_sync_pr_fn=lambda *_a, **_k: pr,
+                gh_run_fn=_fake_gh,
+                merge_sync_pr_fn=lambda *_a, **_k: None,
+            )
+            self.assertEqual(len(edit_calls), 1)
+            return res, edit_calls[0][edit_calls[0].index("--body") + 1]
+
+        # 1) Conflict back-sync PR must preserve conflict Mode line (never rewritten to Clean merge).
+        res_conflict, body_conflict = _run_repair_with_body(
+            4880,
+            "- Mode: Resolved merge conflicts via AI conflict resolver (preserving main hotfix logic).\n"
+            f"Synced-Main-SHA: {main_sha}\n",
+        )
+        self.assertEqual(res_conflict.action, "pr_updated")
+        self.assertTrue(res_conflict.had_conflicts)
+        self.assertIn("- Mode: Resolved merge conflicts via AI conflict resolver (preserving main hotfix logic).", body_conflict)
+        self.assertNotIn("Clean merge with zero conflicts.", body_conflict)
+
+        # 2) Missing Mode line fails closed to had_conflicts=True.
+        res_unknown, body_unknown = _run_repair_with_body(4881, f"Synced-Main-SHA: {main_sha}\n")
+        self.assertTrue(res_unknown.had_conflicts)
+        self.assertIn("Resolved merge conflicts via AI conflict resolver", body_unknown)
+
+        # 3) Explicit Clean merge line preserves had_conflicts=False.
+        res_clean, body_clean = _run_repair_with_body(
+            4882,
+            f"- Mode: Clean merge with zero conflicts.\nSynced-Main-SHA: {main_sha}\n",
+        )
+        self.assertFalse(res_clean.had_conflicts)
+        self.assertIn("- Mode: Clean merge with zero conflicts.", body_clean)
+
+    def test_corrupt_compliance_repair_ledger_returns_structured_permanent_block(self) -> None:
+        from scripts.ci import _release_train_turbo_helpers as turbo_helpers
+
+        _git(self.work, "checkout", "main")
+        (self.work / "ledger_corrupt.txt").write_text("hotfix\n", encoding="utf-8")
+        _git(self.work, "add", "ledger_corrupt.txt")
+        _git(self.work, "commit", "-m", "fix: trigger compliance ledger read")
+        _git(self.work, "push", "origin", "main")
+        main_sha = _git(self.work, "rev-parse", "origin/main")
+        head_oid = "e" * 40
+        ledger_path = Path(f"{self.work}.sync-compliance-repairs.json")
+        corrupt_raw = "{corrupt-json-not-auto-reset"
+        ledger_path.write_text(corrupt_raw, encoding="utf-8")
+
+        broken_pr = {
+            "number": 4890,
+            "url": "https://github.com/oahcom/AiMemoryBrainArchitecture/pull/4890",
+            "author": {"login": "oahcom"},
+            "isCrossRepository": False,
+            "headRefOid": head_oid,
+            "mergeable": "MERGEABLE",
+            "commits": [{"oid": head_oid, "authors": [{"login": "oahcom"}], "messageBody": f"Synced-Main-SHA: {main_sha}"}],
+            "body": f"Synced-Main-SHA: {main_sha}",
+            "labels": [{"name": "sync-main-to-release"}],
+            "files": [{"path": "ledger_corrupt.txt"}],
+            "statusCheckRollup": [{"name": "PR Gate", "status": "COMPLETED", "conclusion": "FAILURE"}],
+        }
+        res = msync.sync_main_to_active_release(
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_dir=self.work,
+            active_release_branch="release/2026-12-13",
+            required_checks=("PR Gate",),
+            trusted_logins=("oahcom",),
+            find_open_sync_pr_fn=lambda *_a, **_k: broken_pr,
+            merge_sync_pr_fn=lambda *_a, **_k: None,
+        )
+        self.assertEqual(res.action, "compliance_ledger_corrupt")
+        self.assertTrue(res.blocked)
+        self.assertEqual(res.wait_mode, "permanent")
+        self.assertEqual(res.pr_number, 4890)
+        self.assertIn("compliance repair ledger corrupt or unreadable", res.detail)
+        # Must NOT swallow or auto-reset the corrupted file on disk.
+        self.assertEqual(ledger_path.read_text(encoding="utf-8"), corrupt_raw)
+
+        summary = turbo_helpers.run_pre_cycle_governance_hooks(
+            repo="oahcom/AiMemoryBrainArchitecture",
+            cst_date="2026-12-13",
+            repo_dir=self.work,
+            main_sync_fn=lambda **_kw: res,
+            run_owner_gate=False,
+            run_release_protection=False,
+            allow_rollover_retarget=False,
+        )
+        self.assertTrue(summary["main_sync_blocked"])
+        self.assertEqual(summary["main_sync_wait_mode"], "permanent")
+        self.assertEqual(summary["main_sync"]["action"], "compliance_ledger_corrupt")
+
 
 if __name__ == "__main__":
     unittest.main()

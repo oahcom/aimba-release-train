@@ -28,6 +28,7 @@ sys.modules.setdefault("scripts.ci.release_train_main_sync", sys.modules[__name_
 
 from scripts.ci._release_train_integration_helpers import _is_valid_release_branch_date
 from scripts.ci._release_train_git_probes import _is_ancestor_prefix_evolution_path, _ls_tree_entry_z
+from scripts.ci._release_train_state_io import StateIOError
 from scripts.ci._release_train_turbo_runtime import parse_bounded_int_env
 from scripts.ci.release_train_common import parse_ordered_status_check_rollup
 from scripts.ci.release_train_git_utils import _HEX40_RE, _is_git_ancestor, has_synced_main_trailer, managed_repo_lock
@@ -71,7 +72,7 @@ _EMPTY_CHERRY_PICK_PHRASES = ("the previous cherry-pick is now empty", "nothing 
 class MainSyncResult:
     action: str; active_release_branch: str; sync_branch: str
     main_sha: str = ""; release_sha: str = ""; pr_number: int | None = None
-    had_conflicts: bool = False; detail: str = ""
+    had_conflicts: bool = False; detail: str = ""; blocked: bool = False; wait_mode: str = "none"
 
 
 def sync_branch_for_release(active_release_branch: str) -> str:
@@ -777,6 +778,16 @@ def _sync_result_detail(pending_commit_repair_pr: int | None, audit_paths: Seque
     return "compliance_applied" if audit_paths else ""
 
 
+def _cleanup_wt_parent(wt_parent: Path | None) -> None:
+    if wt_parent is not None:
+        shutil.rmtree(wt_parent, ignore_errors=True)
+
+
+def _ledger_corrupt_result(active_release_branch: str, sync_branch: str, *, main_sha: str = "", release_sha: str = "", open_pr: Mapping[str, Any] | None = None, pr_number: int | None = None, had_conflicts: bool = False, exc: BaseException) -> MainSyncResult:
+    pr_num = pr_number if pr_number is not None else (int(open_pr["number"]) if open_pr is not None else None)
+    return MainSyncResult(action="compliance_ledger_corrupt", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, pr_number=pr_num, had_conflicts=had_conflicts, detail=f"compliance repair ledger corrupt or unreadable: {exc}", blocked=True, wait_mode="permanent")
+
+
 def _handle_existing_open_sync_pr(
     open_pr: Mapping[str, Any], *, repo: str, repo_path: Path, active_release_branch: str, sync_branch: str,
     main_sha: str, release_sha: str, req_checks: Sequence[str], compliance: SyncPrCompliance | None,
@@ -795,15 +806,19 @@ def _handle_existing_open_sync_pr(
     detail = ""
     if needs_meta or needs_commit:
         repair_state = Path(f"{repo_path}.sync-compliance-repairs.json")
-        if has_sync_repair_attempt_remaining(repair_state, repo=repo, pr_number=pr_num, main_sha=main_sha, max_attempts=max_repairs):
-            if needs_meta and not needs_commit:
+        try:
+            has_remaining = has_sync_repair_attempt_remaining(repair_state, repo=repo, pr_number=pr_num, main_sha=main_sha, max_attempts=max_repairs)
+            if has_remaining and needs_meta and not needs_commit:
                 audit_paths = filter_compliance_audit_paths(extract_pr_file_paths(open_pr), compliance)
                 pr_kw = _sync_pr_extra_kwargs(create_or_update_pr_fn, gh_run_fn=gh_run_fn, compliance=compliance, audit_paths=audit_paths, open_pr=open_pr)
-                create_or_update_pr_fn(repo, sync_branch=sync_branch, active_release_branch=active_release_branch, main_sha=main_sha, had_conflicts=False, existing_pr_number=pr_num, **pr_kw)
+                had_conflicts = not any(ln.strip() in {"- Mode: Clean merge with zero conflicts.", "Clean merge with zero conflicts."} for ln in str(open_pr.get("body") or "").splitlines())
+                create_or_update_pr_fn(repo, sync_branch=sync_branch, active_release_branch=active_release_branch, main_sha=main_sha, had_conflicts=had_conflicts, existing_pr_number=pr_num, **pr_kw)
                 try_consume_sync_repair_attempt(repair_state, repo=repo, pr_number=pr_num, main_sha=main_sha, max_attempts=max_repairs)
-                return MainSyncResult(action="pr_updated", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, pr_number=pr_num, detail="compliance_metadata_repaired")
-        else:
-            detail = "compliance_repair_cap_reached"
+                return MainSyncResult(action="pr_updated", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, pr_number=pr_num, had_conflicts=had_conflicts, detail="compliance_metadata_repaired")
+            if not has_remaining:
+                detail = "compliance_repair_cap_reached"
+        except StateIOError as exc:
+            return _ledger_corrupt_result(active_release_branch, sync_branch, main_sha=main_sha, release_sha=release_sha, pr_number=pr_num, exc=exc)
     return MainSyncResult(action="pr_checks_failed" if state == "failed" else "pr_pending", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, pr_number=pr_num, detail=detail)
 
 
@@ -846,6 +861,8 @@ def sync_main_to_active_release(
     wt_dir: Path | None = None
     pending_commit_repair_pr: int | None = None
     handle_open_pr_outside_lock = False
+    main_sha = release_sha = ""
+    open_pr: dict[str, Any] | None = None
     try:
         with managed_repo_lock(repo_path):
             if fetch_remote:
@@ -898,22 +915,18 @@ def sync_main_to_active_release(
                 if add_wt.returncode != 0:
                     raise RuntimeError(f"git worktree add failed: {add_wt.stderr.strip()[:200]}")
     except TimeoutError as exc:
-        if wt_parent is not None:
-            shutil.rmtree(wt_parent, ignore_errors=True)
+        _cleanup_wt_parent(wt_parent)
         return MainSyncResult(action="lock_timeout", active_release_branch=active_release_branch, sync_branch=sync_branch, detail=str(exc))
+    except StateIOError as exc:
+        _cleanup_wt_parent(wt_parent)
+        return _ledger_corrupt_result(active_release_branch, sync_branch, main_sha=main_sha, release_sha=release_sha, open_pr=open_pr, exc=exc)
     except BaseException:
-        if wt_parent is not None:
-            shutil.rmtree(wt_parent, ignore_errors=True)
+        _cleanup_wt_parent(wt_parent)
         raise
 
     if handle_open_pr_outside_lock:
         assert open_pr is not None
-        return _handle_existing_open_sync_pr(
-            open_pr, repo=repo, repo_path=repo_path, active_release_branch=active_release_branch,
-            sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, req_checks=req_checks,
-            compliance=eff_compliance, max_repairs=max_repairs, merge_sync_pr_fn=merge_sync_pr_fn,
-            create_or_update_pr_fn=create_or_update_pr_fn, gh_run_fn=gh_run_fn,
-        )
+        return _handle_existing_open_sync_pr(open_pr, repo=repo, repo_path=repo_path, active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, req_checks=req_checks, compliance=eff_compliance, max_repairs=max_repairs, merge_sync_pr_fn=merge_sync_pr_fn, create_or_update_pr_fn=create_or_update_pr_fn, gh_run_fn=gh_run_fn)
 
     had_conflicts = False
     try:
@@ -956,23 +969,14 @@ def sync_main_to_active_release(
         except Exception as exc:
             return MainSyncResult(action="push_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, had_conflicts=had_conflicts, detail=str(exc))
         if pending_commit_repair_pr is not None:
-            try_consume_sync_repair_attempt(
-                Path(f"{repo_path}.sync-compliance-repairs.json"),
-                repo=repo, pr_number=pending_commit_repair_pr, main_sha=main_sha, max_attempts=max_repairs,
-            )
+            try:
+                try_consume_sync_repair_attempt(Path(f"{repo_path}.sync-compliance-repairs.json"), repo=repo, pr_number=pending_commit_repair_pr, main_sha=main_sha, max_attempts=max_repairs)
+            except StateIOError as exc:
+                return _ledger_corrupt_result(active_release_branch, sync_branch, main_sha=main_sha, release_sha=release_sha, pr_number=pending_commit_repair_pr, had_conflicts=had_conflicts, exc=exc)
         existing_num = int(open_pr["number"]) if (open_pr is not None and not bool(open_pr.get("isCrossRepository")) and _pr_author_login(open_pr) in trusted) else None
         pr_kw = _sync_pr_extra_kwargs(create_or_update_pr_fn, gh_run_fn=gh_run_fn, compliance=eff_compliance, audit_paths=audit_paths, open_pr=open_pr)
-        pr_num = create_or_update_pr_fn(
-            repo, sync_branch=sync_branch, active_release_branch=active_release_branch,
-            main_sha=main_sha, had_conflicts=had_conflicts, existing_pr_number=existing_num,
-            **pr_kw,
-        )
-        return MainSyncResult(
-            action="pr_updated" if existing_num is not None else "pr_created",
-            active_release_branch=active_release_branch, sync_branch=sync_branch,
-            main_sha=main_sha, release_sha=release_sha, pr_number=pr_num, had_conflicts=had_conflicts,
-            detail=_sync_result_detail(pending_commit_repair_pr, audit_paths),
-        )
+        pr_num = create_or_update_pr_fn(repo, sync_branch=sync_branch, active_release_branch=active_release_branch, main_sha=main_sha, had_conflicts=had_conflicts, existing_pr_number=existing_num, **pr_kw)
+        return MainSyncResult(action="pr_updated" if existing_num is not None else "pr_created", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, pr_number=pr_num, had_conflicts=had_conflicts, detail=_sync_result_detail(pending_commit_repair_pr, audit_paths))
     finally:
         if wt_dir is not None:
             try:
@@ -980,5 +984,4 @@ def sync_main_to_active_release(
                     _run_git(["worktree", "remove", "--force", str(wt_dir)], cwd=repo_path, timeout=_CLEANUP_GIT_TIMEOUT_SECONDS, allow_during_cleanup=True)
             except TimeoutError:
                 pass
-        if wt_parent is not None:
-            shutil.rmtree(wt_parent, ignore_errors=True)
+        _cleanup_wt_parent(wt_parent)
