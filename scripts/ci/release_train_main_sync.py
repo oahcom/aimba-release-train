@@ -50,6 +50,7 @@ SYNCED_TRAILER_RE = re.compile(r"(?im)^Synced-Main-SHA:\s*([0-9a-f]{40})\s*$")
 CHERRY_PICK_FOOTER_RE = re.compile(r"(?m)^\(cherry picked from commit ([0-9a-f]{40})\)$")
 CONFLICT_MARKER_RE = re.compile(r"^(<{7}\s|={7}\s*$|>{7}\s)", re.MULTILINE)
 FAILED_CHECK_CONCLUSIONS = frozenset({"failure", "cancelled", "timed_out", "action_required", "startup_failure", "stale"})
+IN_FLIGHT_CHECK_STATUSES = frozenset({"IN_PROGRESS", "QUEUED", "PENDING", "WAITING", "REQUESTED", "EXPECTED"})
 REGULAR_FILE_MODES = frozenset({"100644", "100755"})
 MAX_CONFLICT_FILE_CHARS = 20000
 DEFAULT_SYNC_GIT_NAME = "oahcom"
@@ -240,21 +241,39 @@ def _is_mid_relay_cherry_pick_only(repo_dir: Path, *, main_sha: str, release_sha
     return True
 
 
+def _is_check_entry_in_flight(entry: Mapping[str, Any]) -> bool:
+    status = str(entry.get("status") or "").strip().upper()
+    state = str(entry.get("state") or "").strip().upper()
+    conclusion = str(entry.get("conclusion") or "").strip().upper()
+    if status in IN_FLIGHT_CHECK_STATUSES or state in {"PENDING", "EXPECTED"}:
+        return True
+    return bool(status) and status != "COMPLETED" and not conclusion and not state
+
+
 def _evaluate_sync_pr_checks(pr: Mapping[str, Any], *, required_checks: Sequence[str]) -> str:
     """Return 'ready_to_merge' | 'failed' | 'pending' using shared rollup parser."""
     mergeable = str(pr.get("mergeable") or "").strip().upper()
-    if mergeable == "CONFLICTING":
+    merge_state = str(pr.get("mergeStateStatus") or "").strip().upper()
+    if mergeable == "CONFLICTING" or merge_state == "DIRTY":
         return "failed"
     raw_checks = [c for c in (pr.get("statusCheckRollup") or ()) if isinstance(c, Mapping)]
+    in_flight = {
+        name
+        for c in raw_checks
+        if (name := str(c.get("name") or c.get("context") or "")) and _is_check_entry_in_flight(c)
+    }
     conclusions = parse_ordered_status_check_rollup(raw_checks)
     all_green = True
     for req in required_checks:
+        if req in in_flight:
+            all_green = False
+            continue
         val = conclusions.get(req, "")
         if val in FAILED_CHECK_CONCLUSIONS:
             return "failed"
         if val != "success":
             all_green = False
-    return "ready_to_merge" if (all_green and mergeable == "MERGEABLE") else "pending"
+    return "ready_to_merge" if (all_green and mergeable == "MERGEABLE" and merge_state == "CLEAN") else "pending"
 
 
 def _default_find_open_sync_pr(
@@ -264,7 +283,7 @@ def _default_find_open_sync_pr(
     proc = _run_gh_with(gh_run_fn, [
         "pr", "list", "--repo", repo, "--head", sync_branch, "--base", active_release_branch,
         "--state", "open", "--limit", "20",
-        "--json", "number,body,headRefOid,mergeable,statusCheckRollup,author,commits,isCrossRepository",
+        "--json", "number,body,headRefOid,mergeable,mergeStateStatus,statusCheckRollup,author,commits,isCrossRepository",
     ])
     if proc.returncode != 0:
         raise RuntimeError(f"gh pr list sync PR failed (rc={proc.returncode}): {proc.stderr.strip()[:300]}")

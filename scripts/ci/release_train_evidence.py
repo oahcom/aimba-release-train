@@ -207,6 +207,14 @@ def _set_marker(out: Optional[Dict[str, Any]], data: Mapping[str, Any]) -> None:
         out.clear()
         out.update(data)
 
+def _format_evidence_rejection_hint(repo: Optional[str], pr_number: Optional[int]) -> str:
+    r = (repo or "<owner/repo>").strip() or "<owner/repo>"
+    p = str(pr_number) if (isinstance(pr_number, int) and not isinstance(pr_number, bool) and pr_number > 0) else "<PR>"
+    return (
+        f" (hint: run `python3 scripts/ci/publish_review_evidence.py prompt-check --repo {r} --pr {p} --prompt-file <path>` "
+        f"and `python3 scripts/ci/publish_review_evidence.py submit --repo {r} --pr {p} ... --apply`)"
+    )
+
 def verify_review_evidence(
     comments: Sequence[str], head_sha: str, *, session_verifier: Optional[Callable[[Dict[str, str], str], Tuple[bool, str]]] = None,
     pr_number: Optional[int] = None, repo: Optional[str] = None, integration_commit_sha: Optional[str] = None,
@@ -278,7 +286,10 @@ def verify_review_evidence(
                 unknown_failure = msg
             elif kind == "fail" and first_failure is None:
                 first_failure = msg
-    return (False, unknown_failure) if unknown_failure is not None else (False, first_failure or f"missing valid AIMBA_REVIEW_EVIDENCE for head {head_sha[:12]}")
+    if unknown_failure is not None:
+        return False, unknown_failure
+    base_err = first_failure or f"missing valid AIMBA_REVIEW_EVIDENCE for head {head_sha[:12]}"
+    return False, f"{base_err}{_format_evidence_rejection_hint(repo, pr_number)}"
 
 def _git(repo_dir: str, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["git", *args], cwd=repo_dir, capture_output=True, text=True, check=False, timeout=60)

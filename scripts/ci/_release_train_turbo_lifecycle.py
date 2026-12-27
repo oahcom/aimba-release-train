@@ -664,6 +664,7 @@ def run_turbo_cli(
             eval_cmd=args.chatgpt_eval_cmd,
             session_db=args.session_db,
             run_owner_gate=False,
+            allow_rollover_retarget=not sup.is_rollover_retarget_done_for_date(d),
             stop_requested_fn=lambda: sup._stop_requested,
             gh_cli_factory=lambda repo, dry_run=False: sup._build_interruptible_gh_cli(dry_run=dry_run),
             gh_run_fn=lambda argv_gh, timeout=30: sup._run_interruptible_gh(argv_gh, timeout_seconds=timeout),

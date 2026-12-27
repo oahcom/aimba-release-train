@@ -293,8 +293,10 @@ def publish_review_evidence(
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Generate, locally self-verify, and publish canonical 11-field AIMBA_REVIEW_EVIDENCE.",
-        epilog="Subcommands: `prompt-check --help` (pre-review check) | `submit --help` (verify, record & publish).",
+        usage="%(prog)s {prompt-check,submit} [options] | %(prog)s [legacy flat flags]",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Canonical AIMBA_REVIEW_EVIDENCE CLI (recommended subcommands):\n  prompt-check  Pre-review prompt/body/trailer check: publish_review_evidence.py prompt-check --repo <owner/repo> --pr <N> --prompt-file <path>\n  submit        Verify, record receipts, render Schema V2 & publish: publish_review_evidence.py submit --repo <owner/repo> --pr <N> --worker-session <id> --reviewer-1 <id> --reviewer-2 <id> ... [--apply]\nRun `<subcommand> --help` for full flags. Flat flags below are legacy direct mode.",
+        epilog="Subcommands: `prompt-check --help` | `submit --help`.",
     )
     for flag, kw in (
         ("--repo", {"required": True}), ("--pr", {"type": int, "required": True, "dest": "pr_number"}), ("--head-sha", {"default": None}),

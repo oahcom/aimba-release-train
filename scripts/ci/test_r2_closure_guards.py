@@ -5,7 +5,13 @@ from __future__ import annotations
 
 import hashlib
 import io
+import datetime as dt
+import json
+import os
+import stat
+import subprocess
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
@@ -22,6 +28,7 @@ import _release_train_auto_merge_helpers as auto_merge_helpers  # noqa: E402
 import _release_train_integration_helpers as integration_helpers  # noqa: E402
 import _release_train_turbo_lifecycle as turbo_lifecycle  # noqa: E402
 import release_train_common as common  # noqa: E402
+import release_train_evidence as evidence_mod  # noqa: E402
 import release_train_evidence_cli as evidence_cli  # noqa: E402
 import release_train_phase2 as phase2  # noqa: E402
 import release_train_turbo as turbo  # noqa: E402
@@ -33,6 +40,15 @@ class ParseBoolEnvUnifiedTests(unittest.TestCase):
         self.assertFalse(common._is_verdict_relax_hyphen_tech_terms_enabled({"AIMBA_VERDICT_RELAX_HYPHEN_TECH_TERMS": "0"}))
         with self.assertRaises(ValueError):
             common._is_verdict_relax_hyphen_tech_terms_enabled({"AIMBA_VERDICT_RELAX_HYPHEN_TECH_TERMS": "true"})
+
+    def test_parse_strict_final_verdict_validates_relax_env_unconditionally_at_entry(self) -> None:
+        with mock.patch.dict(os.environ, {"AIMBA_VERDICT_RELAX_HYPHEN_TECH_TERMS": "maybe"}, clear=False):
+            with self.assertRaises(ValueError):
+                common.parse_strict_final_verdict("All good.\n\nFINAL_VERDICT: APPROVE")
+            with self.assertRaises(ValueError):
+                common.parse_strict_final_verdict("")
+        with mock.patch.dict(os.environ, {"AIMBA_VERDICT_RELAX_HYPHEN_TECH_TERMS": "0"}, clear=False):
+            self.assertEqual(common.parse_strict_final_verdict("All good.\n\nFINAL_VERDICT: APPROVE"), (True, "ok"))
 
     def test_operational_toggles_warn_and_return_false_on_invalid(self) -> None:
         cases = [
@@ -184,10 +200,6 @@ class HandleGeminiReceiptsBoundaryTests(unittest.TestCase):
         self.assertEqual(res, "verified")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class EvidenceSubmitHeadShaGuardTests(unittest.TestCase):
     def test_submit_apply_rejects_head_sha_mismatch_against_remote(self) -> None:
         from unittest import mock
@@ -227,3 +239,111 @@ class EvidenceSubmitHeadShaGuardTests(unittest.TestCase):
                     apply=True,
                 )
         self.assertIn("head_sha mismatch", str(ctx.exception))
+
+
+class Issue505ClosureGuardsTests(unittest.TestCase):
+    def test_turbo_persists_rollover_retarget_per_cst_date_across_main_sync_pending(self) -> None:
+        current_now = [dt.datetime(2026, 12, 27, 7, 0, tzinfo=dt.timezone.utc)]  # 2026-12-27 15:00 CST
+        allow_flags: list[bool] = []
+        seen_child_branches: list[str | None] = []
+        cycle_idx = [0]
+
+        def _hooks(d: str) -> dict[str, object]:
+            allow = not sup.is_rollover_retarget_done_for_date(d)
+            allow_flags.append(allow)
+            cycle_idx[0] += 1
+            res: dict[str, object] = {
+                "active_release_branch": f"release/{d}",
+                "main_sync_blocked": cycle_idx[0] in (1, 2),
+                "main_sync_wait_mode": "waiting" if cycle_idx[0] in (1, 2) else "none",
+            }
+            if allow:
+                res["rollover_retarget"] = {"status": "no_open_prs"}
+            return res
+
+        with tempfile.TemporaryDirectory() as td:
+            sup = turbo.TurboSupervisor(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                release_train_cmd=("python3", "-c", "pass"),
+                lock_file=str(Path(td) / "rt.lock"),
+                idle_poll_seconds=1.0,
+                pre_cycle_hooks_fn=_hooks,
+                now_utc_fn=lambda: current_now[0],
+                health_check_fn=lambda: turbo.HealthCheckResult(healthy=True, reason="ok"),
+                digest_wait_fn=lambda _sha: turbo.DigestCheckResult(ready=True, reason="ok"),
+                fetch_work_identity_fn=lambda d: turbo.WorkIdentity(d, "a" * 40, f"release/{d}", "b" * 40, (1,)),
+                run_cycle_fn=lambda _cmd, _d: (seen_child_branches.append(sup._pre_cycle_rollover_branch), (0, '{"status":"idle","retry_class":"idle"}', ""))[1],
+            )
+            try:
+                # Cycle 1 (2026-12-27): wait_main_sync_pending, rollover runs once and persists.
+                act1, _ = sup.run_once()
+                self.assertEqual(act1, "wait_main_sync_pending")
+                self.assertTrue(sup.is_rollover_retarget_done_for_date("2026-12-27"))
+                # Cycle 2 (same CST date): still wait_main_sync_pending, rollover skipped!
+                act2, _ = sup.run_once()
+                self.assertEqual(act2, "wait_main_sync_pending")
+                # Cycle 3 (same CST date): main_sync clears, child still inherits done branch.
+                sup.run_once()
+                self.assertEqual(seen_child_branches, ["release/2026-12-27"])
+                # Cycle 4 (next CST date 2026-12-28): rollover runs fresh.
+                current_now[0] = dt.datetime(2026, 12, 28, 7, 0, tzinfo=dt.timezone.utc)
+                self.assertFalse(sup.is_rollover_retarget_done_for_date("2026-12-28"))
+                sup.run_once()
+                self.assertTrue(sup.is_rollover_retarget_done_for_date("2026-12-28"))
+                self.assertEqual(allow_flags, [True, False, False, True])
+            finally:
+                sup.close()
+
+    def test_publish_review_evidence_help_leads_with_subcommands(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, str(_CI_DIR / "publish_review_evidence.py"), "--help"],
+            capture_output=True, text=True, check=False, timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        first_screen = "\n".join(proc.stdout.splitlines()[:15])
+        self.assertIn("prompt-check", first_screen)
+        self.assertIn("submit", first_screen)
+
+    def test_verify_review_evidence_rejection_includes_publish_cli_hint(self) -> None:
+        ok, reason = evidence_mod.verify_review_evidence(
+            [], "a" * 40, repo="oahcom/AiMemoryBrainArchitecture", pr_number=4900,
+        )
+        self.assertFalse(ok)
+        self.assertIn("missing valid AIMBA_REVIEW_EVIDENCE", reason)
+        self.assertIn("publish_review_evidence.py prompt-check --repo oahcom/AiMemoryBrainArchitecture --pr 4900", reason)
+        self.assertIn("publish_review_evidence.py submit --repo oahcom/AiMemoryBrainArchitecture --pr 4900", reason)
+
+    def test_ensure_sqlite_db_readable_somcp_ro_helper_real_subprocess(self) -> None:
+        worker_uuid = "11111111-2222-3333-4444-555555555555"
+        with tempfile.TemporaryDirectory() as td:
+            missing_db = Path(td) / "work-items.sqlite3"
+            # Without helper deployed, fail-closed with WAL explanation.
+            with self.assertRaises(evidence_cli.EvidenceCliError) as ctx_no:
+                evidence_cli.ensure_sqlite_db_readable(
+                    missing_db, worker_session=worker_uuid,
+                    cfg={"somcp_ro_cmd": str(Path(td) / "absent-helper"), "use_sudo": False, "subprocess_timeout_s": 10},
+                )
+            self.assertIn("WAL", str(ctx_no.exception))
+            # With real executable parameterized helper (JSON stdin, no SQL):
+            helper = Path(td) / "svc-somcp-provenance-ro"
+            helper.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "req = json.loads(sys.stdin.read())\n"
+                f"print(json.dumps({{'exists': req.get('conversation_id') == {worker_uuid!r}}}))\n",
+                encoding="utf-8",
+            )
+            helper.chmod(helper.stat().st_mode | stat.S_IXUSR)
+            evidence_cli.ensure_sqlite_db_readable(
+                missing_db, worker_session=worker_uuid,
+                cfg={"somcp_ro_cmd": str(helper), "use_sudo": False, "subprocess_timeout_s": 10},
+            )
+            with self.assertRaises(evidence_cli.EvidenceCliError):
+                evidence_cli.ensure_sqlite_db_readable(
+                    missing_db, worker_session="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                    cfg={"somcp_ro_cmd": str(helper), "use_sudo": False, "subprocess_timeout_s": 10},
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()

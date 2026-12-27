@@ -23,9 +23,11 @@ for _alias in ("release_train_evidence_cli", "scripts.ci.release_train_evidence_
 _HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 EXPECTED_SESSION_DB = "/var/lib/so-mcp/work-items.sqlite3"
 DEFAULT_EVIDENCE_CLI_RECEIPT_CMD = "/usr/local/sbin/svc-gemini-receipts"
+DEFAULT_EVIDENCE_CLI_SOMCP_RO_CMD = "/usr/local/sbin/svc-somcp-provenance-ro"
 EVIDENCE_CLI_SUBPROCESS_TIMEOUT_S_ENV = "AIMBA_EVIDENCE_CLI_SUBPROCESS_TIMEOUT_S"
 EVIDENCE_CLI_GH_MAX_RETRIES_ENV = "AIMBA_EVIDENCE_CLI_GH_MAX_RETRIES"
 EVIDENCE_CLI_RECEIPT_CMD_ENV = "AIMBA_EVIDENCE_CLI_RECEIPT_CMD"
+EVIDENCE_CLI_SOMCP_RO_CMD_ENV = "AIMBA_EVIDENCE_CLI_SOMCP_RO_CMD"
 EVIDENCE_CLI_USE_SUDO_ENV = "AIMBA_EVIDENCE_CLI_USE_SUDO"
 EVIDENCE_CLI_ENABLE_TARGET_PREFLIGHT_ENV = "AIMBA_EVIDENCE_CLI_ENABLE_TARGET_PREFLIGHT"
 EVIDENCE_CLI_MAX_COMMENT_BYTES_ENV = "AIMBA_EVIDENCE_CLI_MAX_COMMENT_BYTES"
@@ -88,10 +90,16 @@ def load_evidence_cli_config(env: Mapping[str, str] | None = None) -> dict[str, 
         raise EvidenceCliError(
             f"invalid {EVIDENCE_CLI_RECEIPT_CMD_ENV}={receipt_cmd!r}: must be a non-empty absolute path"
         )
+    somcp_ro_cmd = (em.get(EVIDENCE_CLI_SOMCP_RO_CMD_ENV) or DEFAULT_EVIDENCE_CLI_SOMCP_RO_CMD).strip()
+    if not somcp_ro_cmd or not Path(somcp_ro_cmd).is_absolute():
+        raise EvidenceCliError(
+            f"invalid {EVIDENCE_CLI_SOMCP_RO_CMD_ENV}={somcp_ro_cmd!r}: must be a non-empty absolute path"
+        )
     return {
         "subprocess_timeout_s": timeout_s,
         "gh_max_retries": gh_retries,
         "receipt_cmd": receipt_cmd,
+        "somcp_ro_cmd": somcp_ro_cmd,
         "use_sudo": bool(use_sudo),
         "enable_target_preflight": bool(enable_target),
         "max_comment_bytes": max_bytes,
@@ -364,9 +372,43 @@ def check_gemini_receipt_head_sha_protocol(
             )
 
 
-def ensure_sqlite_db_readable(db_path: Path, *, worker_session: str | None = None) -> None:
+def _check_worker_via_somcp_ro(worker_session: str, *, cfg: Mapping[str, Any]) -> bool:
+    ev_mod = _load_ci("release_train_evidence")
+    sid = worker_session.strip()
+    if not ev_mod.UUID_SESSION_RE.fullmatch(sid):
+        raise EvidenceCliError(f"worker_session {sid!r} is not a valid ChatGPT UUID")
+    ro_cmd = str(cfg.get("somcp_ro_cmd") or DEFAULT_EVIDENCE_CLI_SOMCP_RO_CMD)
+    if not os.path.isfile(ro_cmd):
+        return False
+    cmd = ["sudo", "-n", ro_cmd, "check-worker"] if cfg.get("use_sudo") else [ro_cmd, "check-worker"]
+    proc = run_evidence_subprocess(
+        cmd,
+        input_text=json.dumps({"conversation_id": sid}, ensure_ascii=False),
+        timeout=float(cfg.get("subprocess_timeout_s", 60)),
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
+        raise EvidenceCliError(f"svc-somcp-provenance-ro check-worker failed (rc={proc.returncode}): {detail}")
+    try:
+        parsed = json.loads((proc.stdout or "{}").strip() or "{}")
+    except ValueError as exc:
+        raise EvidenceCliError(f"svc-somcp-provenance-ro returned non-JSON: {(proc.stdout or '')[:200]}") from exc
+    if not isinstance(parsed, dict) or parsed.get("exists") is not True:
+        raise EvidenceCliError(f"worker_session {sid} has no succeeded execution record in so-mcp")
+    return True
+
+
+def ensure_sqlite_db_readable(
+    db_path: Path, *, worker_session: str | None = None, cfg: Mapping[str, Any] | None = None,
+) -> None:
     if not (os.path.isfile(db_path) and os.access(db_path, os.R_OK)):
-        raise EvidenceCliError(f"session provenance DB is not readable at {db_path} (required for ChatGPT slot/worker verification)")
+        if worker_session and cfg is not None and _check_worker_via_somcp_ro(worker_session, cfg=cfg):
+            return
+        raise EvidenceCliError(
+            f"session provenance DB is not readable at {db_path} (required for ChatGPT slot/worker verification; "
+            "so-mcp work-items.sqlite3 uses WAL mode so svc-db-ro immutable=1 is unsafe — deploy parameterized "
+            "svc-somcp-provenance-ro or run with direct read access / gemini review_provider)"
+        )
     if worker_session:
         con: sqlite3.Connection | None = None
         try:
@@ -750,7 +792,7 @@ def run_evidence_submit(
             raise EvidenceCliError(tb_err)
     needs_sqlite = (not (g1 and g2)) or worker_is_uuid
     if needs_sqlite:
-        ensure_sqlite_db_readable(db_path, worker_session=worker_session if worker_is_uuid else None)
+        ensure_sqlite_db_readable(db_path, worker_session=worker_session if worker_is_uuid else None, cfg=cfg)
     receipt_state = handle_gemini_receipts(slots=slots, repo=clean_repo, pr_number=pr_number, head_sha=clean_sha, apply=apply, skip_record=skip_record_receipt, cfg=cfg, is_gemini_fn=ev_mod.is_gemini_review_provider, sha256_fn=ev_mod.sha256_text)
     sv = ev_mod.make_sqlite_session_verifier(db_path, repo=clean_repo) if (needs_sqlite and (apply or skip_record_receipt or not (g1 or g2))) else None
     if sv is not None:
