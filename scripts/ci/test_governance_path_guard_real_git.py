@@ -215,3 +215,40 @@ def test_dir_symlink_gitlink_rename_delete_case_and_dot_seg(tmp_path: Path) -> N
             PATTERNS,
         )
         assert len(esc_hits) == 1 and esc_hits[0].matched_pattern == "<symlink-escape>", (win_target, esc_hits)
+
+    # R3 F-01: gitlink still caught even when repo sets diff.ignoreSubmodules=all
+    _git(repo, "config", "diff.ignoreSubmodules", "all")
+    sub_sha = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "rm", "-r", "--cached", ".github/workflows")
+    _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{sub_sha},.github/workflows")
+    _git(repo, "commit", "-m", "add gitlink under ignoreSubmodules=all")
+    h15 = _git(repo, "rev-parse", "HEAD")
+    gl_ign_hits = gpg.match_protected_governance_paths(
+        gpg.collect_pr_governance_diff_entries(repo, h14, h15),
+        PATTERNS,
+    )
+    assert any(h.path == ".github/workflows" and h.matched_pattern == ".github/workflows/**" for h in gl_ign_hits), gl_ign_hits
+
+    # R3 F-03: wildcard directory segments in protected patterns match ancestor dir symlinks/gitlinks
+    wc_hits = gpg.match_protected_governance_paths(
+        [
+            gpg.GovernanceDiffEntry(path="scripts/ci", change_type="A", new_mode="120000", symlink_target="../evil_ci"),
+            gpg.GovernanceDiffEntry(path="docs/link", change_type="A", new_mode="120000", symlink_target="../a"),
+        ],
+        ("scripts/*/config/release-owners.json", "*/*.yml"),
+    )
+    assert len(wc_hits) == 2, wc_hits
+
+    # R3 F-04: direct raw absolute/drive paths hit <path-traversal>
+    abs_hits = gpg.match_protected_governance_paths(
+        [("A", "/etc/passwd"), ("A", r"C:\Windows\win.ini")],
+        PATTERNS,
+    )
+    assert [h.matched_pattern for h in abs_hits] == ["<path-traversal>", "<path-traversal>"], abs_hits
+
+    # R3 F-06: newline inside symlink target returns structured <symlink-escape> (not ValueError)
+    nl_hits = gpg.match_protected_governance_paths(
+        [gpg.GovernanceDiffEntry(path="docs/nl", change_type="A", new_mode="120000", symlink_target="../.github/workflows/ci.yml\n")],
+        PATTERNS,
+    )
+    assert len(nl_hits) == 1 and nl_hits[0].matched_pattern == "<symlink-escape>", nl_hits

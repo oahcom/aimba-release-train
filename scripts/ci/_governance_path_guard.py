@@ -103,9 +103,14 @@ def _read_symlink_target(repo_root: Path, commit_sha: str, rel_path: str, timeou
     return proc.stdout.decode("utf-8", errors="surrogateescape")
 
 
+def _is_raw_absolute_path(raw_path: str) -> bool:
+    norm = raw_path.replace("\\", "/")
+    return norm.startswith("/") or bool(_DRIVE_LETTER_RE.match(norm))
+
+
 def _resolve_symlink_path(link_path: str, target: str) -> tuple[str | None, bool]:
-    if not target or "\x00" in target:
-        return None, True
+    if not target or any(ord(ch) < 32 or ord(ch) == 127 for ch in target):
+        return target, True
     norm_t = target.replace("\\", "/")
     if norm_t.startswith("/") or _DRIVE_LETTER_RE.match(norm_t):
         return target, True
@@ -118,19 +123,33 @@ def _resolve_symlink_path(link_path: str, target: str) -> tuple[str | None, bool
     return _normalize_rel_posix(joined), False
 
 
+def _compile_segment_regex(seg: str) -> re.Pattern[str]:
+    parts: list[str] = ["^"]
+    for ch in seg:
+        if ch == "*":
+            parts.append("[^/]*")
+        elif ch == "?":
+            parts.append("[^/]")
+        else:
+            parts.append(re.escape(ch))
+    parts.append("$")
+    return re.compile("".join(parts), re.IGNORECASE)
+
+
 def _is_ancestor_of_pattern(cand: str, pat: str) -> bool:
     if cand in ("", "."):
         return True
-    pat_parts = pat.lower().split("/")
-    lit_parts: list[str] = []
-    for seg in pat_parts:
-        if "*" in seg or "?" in seg:
-            break
-        lit_parts.append(seg)
-    if not lit_parts:
-        return pat.startswith("**/")
-    cand_parts = cand.lower().split("/")
-    return len(cand_parts) <= len(lit_parts) and lit_parts[: len(cand_parts)] == cand_parts
+    pat_parts = pat.split("/")
+    cand_parts = cand.split("/")
+    for idx, c_seg in enumerate(cand_parts):
+        if idx >= len(pat_parts):
+            return False
+        p_seg = pat_parts[idx]
+        if p_seg == "**":
+            return True
+        if not _compile_segment_regex(p_seg).fullmatch(c_seg):
+            return False
+    return True
 
 
 def _match_candidate(cand: str, compiled: Sequence[tuple[str, re.Pattern[str]]], *, is_dir_like: bool) -> str | None:
@@ -173,7 +192,11 @@ def collect_pr_governance_diff_entries(
     if b == h:
         return ()
     proc = subprocess.run(
-        ["git", "-c", "core.quotePath=false", "diff", "--raw", "--no-abbrev", "-z", "-M", "-C", "--no-ext-diff", b, h],
+        [
+            "git", "-c", "core.quotePath=false", "diff",
+            "--raw", "--no-abbrev", "-z", "-M", "-C", "--no-ext-diff", "--ignore-submodules=none",
+            b, h,
+        ],
         cwd=str(repo_root),
         env=_git_env(),
         capture_output=True,
@@ -229,6 +252,11 @@ def match_protected_governance_paths(
     compiled = [compile_governance_glob(p) for p in protected_patterns]
     hits: list[GovernancePathHit] = []
     for raw in diff_entries:
+        raw_path = raw.path if isinstance(raw, GovernanceDiffEntry) else raw[1]
+        raw_ctype = raw.change_type if isinstance(raw, GovernanceDiffEntry) else raw[0]
+        if _is_raw_absolute_path(raw_path):
+            hits.append(GovernancePathHit(path=raw_path, matched_pattern="<path-traversal>", change_type=raw_ctype))
+            continue
         if isinstance(raw, GovernanceDiffEntry):
             entry = GovernanceDiffEntry(
                 path=_normalize_rel_posix(raw.path),
@@ -243,7 +271,7 @@ def match_protected_governance_paths(
             hits.append(GovernancePathHit(path=entry.path, matched_pattern=direct_hit, change_type=ctype))
             continue
         for cand in candidates:
-            if cand.startswith("/") or ".." in cand.split("/"):
+            if ".." in cand.split("/"):
                 hits.append(GovernancePathHit(path=entry.path, matched_pattern="<path-traversal>", change_type=ctype))
                 break
             matched = _match_candidate(cand, compiled, is_dir_like=is_dir_like)

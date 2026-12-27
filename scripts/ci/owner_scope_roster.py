@@ -69,12 +69,18 @@ _V3_RESERVED_OWNER_IDS = frozenset(
 )
 
 
-_V3_REPO_RE = re.compile(r"^(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?$)[A-Za-z0-9_.-]+$")
+_V3_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 def _validate_v3_release_owners_config(data: Mapping[str, Any], owners: Mapping[str, Any], chief: str, source: str) -> None:
     repo = data.get("repo")
-    if not isinstance(repo, str) or not _V3_REPO_RE.fullmatch(repo) or repo.lower().endswith(".git"):
+    if (
+        not isinstance(repo, str)
+        or not _V3_REPO_RE.fullmatch(repo)
+        or ".." in repo
+        or repo.lower().endswith(".git")
+        or normalize_repo_id(repo) != repo.lower()
+    ):
         raise ValueError(f"Invalid v3 release owners config ({source}): missing or non-canonical repo {repo!r}")
     for oid in owners:
         if not isinstance(oid, str) or not _V3_OWNER_ID_RE.fullmatch(oid) or oid in _V3_RESERVED_OWNER_IDS:
