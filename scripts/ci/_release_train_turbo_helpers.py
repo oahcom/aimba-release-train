@@ -88,8 +88,8 @@ def check_baseline_digest(
             for required in ("head_sha", "required_contexts", "architecture_red_lines"):
                 if required not in payload:
                     raise ValueError(f"missing required key {required}")
-            if not isinstance(payload["required_contexts"], list) or not isinstance(payload["architecture_red_lines"], list):
-                raise ValueError("required_contexts and architecture_red_lines must be arrays")
+            if not isinstance(payload["required_contexts"], list) or not isinstance(payload["architecture_red_lines"], dict):
+                raise ValueError("required_contexts must be an array and architecture_red_lines must be an object")
             raw_sha = payload.get("head_sha")
             found_sha = raw_sha.strip() if isinstance(raw_sha, str) else ""
         except (json.JSONDecodeError, UnicodeError, ValueError, TypeError) as exc:

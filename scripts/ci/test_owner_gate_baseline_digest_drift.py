@@ -1,6 +1,7 @@
 """Regression tests for Owner Gate baseline_digest synchronization drift."""
 from __future__ import annotations
 
+import hashlib
 import json
 import multiprocessing
 import os
@@ -42,7 +43,10 @@ class TestBaselineDigestParsing(unittest.TestCase):
             payload = {
                 "head_sha": MAIN,
                 "required_contexts": ["pr-gate"],
-                "architecture_red_lines": ["no-admin"],
+                "architecture_red_lines": {
+                    "ghost_modules_owner_crate": "memory-runtime",
+                    "forbidden_new_crates": ["Memory Lifecycle Manager"],
+                },
             }
             path.write_text(json.dumps(payload), encoding="utf-8")
             self.assertTrue(turbo_helpers.check_baseline_digest(path, expected_main_sha=MAIN).ready)
@@ -53,6 +57,18 @@ class TestBaselineDigestParsing(unittest.TestCase):
             path.write_text(json.dumps(payload), encoding="utf-8")
             invalid = turbo_helpers.check_baseline_digest(path, expected_main_sha=MAIN)
             self.assertEqual(invalid.reason, "digest_head_sha_invalid")
+            payload["head_sha"] = MAIN
+            payload["architecture_red_lines"] = ["no-admin"]
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            list_shape = turbo_helpers.check_baseline_digest(path, expected_main_sha=MAIN)
+            self.assertFalse(list_shape.ready)
+            self.assertEqual(list_shape.reason, "digest_invalid_json:ValueError")
+            payload["architecture_red_lines"] = {"ghost_modules_owner_crate": "memory-runtime"}
+            payload["required_contexts"] = "pr-gate"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            bad_contexts = turbo_helpers.check_baseline_digest(path, expected_main_sha=MAIN)
+            self.assertFalse(bad_contexts.ready)
+            self.assertEqual(bad_contexts.reason, "digest_invalid_json:ValueError")
             path.write_text(json.dumps({"head_sha": MAIN}), encoding="utf-8")
             malformed = turbo_helpers.check_baseline_digest(path, expected_main_sha=MAIN)
             self.assertTrue(malformed.reason.startswith("digest_invalid_json:"))
@@ -60,13 +76,48 @@ class TestBaselineDigestParsing(unittest.TestCase):
     def test_json_stale_and_markdown_compatibility(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "baseline_digest.md"
-            path.write_text(json.dumps({"head_sha": MAIN, "required_contexts": [], "architecture_red_lines": []}), encoding="utf-8")
+            path.write_text(json.dumps({"head_sha": MAIN, "required_contexts": [], "architecture_red_lines": {}}), encoding="utf-8")
             st = path.stat()
             os.utime(path, (st.st_atime, st.st_mtime - 4000))
             stale = turbo_helpers.check_baseline_digest(path, expected_main_sha=MAIN, max_age_seconds=3600)
             self.assertEqual(stale.reason, "digest_stale")
             path.write_text(f"# Baseline\nhead_sha: `{MAIN}`\n", encoding="utf-8")
             self.assertTrue(turbo_helpers.check_baseline_digest(path, expected_main_sha=MAIN).ready)
+
+    def test_real_amba_generator_output_is_accepted(self) -> None:
+        """Consume exact bytes emitted by AMBA scripts/ci/generate_baseline_digest.py.
+
+        Source: oahcom/AiMemoryBrainArchitecture@60b097b67e39f79fe25176f1498e1b452bc10473
+        Generator line 319 emits architecture_red_lines as a JSON object (dict).
+        Fixture generated with:
+            python3 scripts/ci/generate_baseline_digest.py --repo-root <AMBA> --output <file>
+        Raw-byte SHA-256 is asserted below to pin fixture provenance.
+        """
+        fixture = Path(__file__).resolve().parent / "fixtures" / "baseline_digest_amba_60b097b.json"
+        raw = fixture.read_bytes()
+        self.assertEqual(
+            hashlib.sha256(raw).hexdigest(),
+            "e284e414bfecdbf6bd2738aca2ed4db241feb12e357e4aa4c4d50e24835d744a",
+        )
+        payload = json.loads(raw.decode("utf-8"))
+        self.assertEqual(payload["head_sha"], "60b097b67e39f79fe25176f1498e1b452bc10473")
+        self.assertIsInstance(payload["architecture_red_lines"], dict)
+        self.assertEqual(payload["architecture_red_lines"]["ghost_modules_owner_crate"], "memory-runtime")
+        self.assertIsInstance(payload["required_contexts"], list)
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "baseline_digest.md"
+            path.write_bytes(raw)
+            ready = turbo_helpers.check_baseline_digest(
+                path, expected_main_sha=payload["head_sha"], max_age_seconds=3600,
+            )
+            self.assertTrue(ready.ready, ready)
+            self.assertEqual(ready.reason, "ok")
+            self.assertEqual(ready.head_sha, payload["head_sha"])
+            mismatch = turbo_helpers.check_baseline_digest(
+                path, expected_main_sha="f" * 40, max_age_seconds=3600,
+            )
+            self.assertFalse(mismatch.ready)
+            self.assertEqual(mismatch.reason, "digest_head_sha_mismatch")
 
 
 class TestBaselineDigestDriftState(unittest.TestCase):
@@ -171,7 +222,7 @@ class TestBaselineDigestDriftState(unittest.TestCase):
     def test_repeated_digest_drift_wait_is_bounded_and_explicitly_deferred(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "baseline_digest.md"
-            path.write_text(json.dumps({"head_sha": HEAD, "required_contexts": [], "architecture_red_lines": []}), encoding="utf-8")
+            path.write_text(json.dumps({"head_sha": HEAD, "required_contexts": [], "architecture_red_lines": {}}), encoding="utf-8")
             started = time.monotonic()
             result = turbo_helpers.wait_for_baseline_digest(
                 path, expected_main_sha=MAIN, timeout_seconds=1, poll_interval_seconds=0.05,
@@ -215,7 +266,7 @@ class TestOwnerGateDispatchBaselinePreflight(unittest.TestCase):
             digest_path.write_text(json.dumps({
                 "head_sha": HEAD,
                 "required_contexts": [],
-                "architecture_red_lines": [],
+                "architecture_red_lines": {},
             }), encoding="utf-8")
             with mock.patch.dict(os.environ, {
                 "AIMBA_BASELINE_DIGEST_PATH": str(digest_path),
