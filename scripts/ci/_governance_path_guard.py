@@ -16,6 +16,7 @@ _RAW_HEADER_RE = re.compile(
     r"(?P<old_sha>[0-9a-f]{40,64})\s+(?P<new_sha>[0-9a-f]{40,64})\s+"
     r"(?P<status>[A-Z][0-9]*)$"
 )
+_DRIVE_LETTER_RE = re.compile(r"^[A-Za-z]:")
 _SYMLINK_MODE = "120000"
 _GITLINK_MODE = "160000"
 
@@ -105,20 +106,41 @@ def _read_symlink_target(repo_root: Path, commit_sha: str, rel_path: str, timeou
 def _resolve_symlink_path(link_path: str, target: str) -> tuple[str | None, bool]:
     if not target or "\x00" in target:
         return None, True
-    if target.startswith("/"):
+    norm_t = target.replace("\\", "/")
+    if norm_t.startswith("/") or _DRIVE_LETTER_RE.match(norm_t):
         return target, True
     parent = posixpath.dirname(_normalize_rel_posix(link_path))
-    joined = posixpath.normpath(posixpath.join(parent, target.replace("\\", "/")))
+    joined = posixpath.normpath(posixpath.join(parent, norm_t))
     if joined == ".." or joined.startswith("../"):
         return joined, True
+    if joined == ".":
+        return ".", False
     return _normalize_rel_posix(joined), False
+
+
+def _is_ancestor_of_pattern(cand: str, pat: str) -> bool:
+    if cand in ("", "."):
+        return True
+    pat_parts = pat.lower().split("/")
+    lit_parts: list[str] = []
+    for seg in pat_parts:
+        if "*" in seg or "?" in seg:
+            break
+        lit_parts.append(seg)
+    if not lit_parts:
+        return pat.startswith("**/")
+    cand_parts = cand.lower().split("/")
+    return len(cand_parts) <= len(lit_parts) and lit_parts[: len(cand_parts)] == cand_parts
 
 
 def _match_candidate(cand: str, compiled: Sequence[tuple[str, re.Pattern[str]]], *, is_dir_like: bool) -> str | None:
     for pat, rx in compiled:
         if rx.fullmatch(cand):
             return pat
-        if is_dir_like and pat.endswith("/**") and rx.fullmatch(cand + "/"):
+        if is_dir_like and (
+            (pat.endswith("/**") and rx.fullmatch(cand + "/"))
+            or _is_ancestor_of_pattern(cand, pat)
+        ):
             return pat
     return None
 
@@ -126,13 +148,14 @@ def _match_candidate(cand: str, compiled: Sequence[tuple[str, re.Pattern[str]]],
 def _build_entry(
     repo_root: Path,
     commit_sha: str,
-    rel_path: str,
+    raw_rel_path: str,
     change_type: str,
     mode: str,
     timeout: float,
 ) -> GovernanceDiffEntry:
-    target = _read_symlink_target(repo_root, commit_sha, rel_path, timeout) if mode == _SYMLINK_MODE else None
-    return GovernanceDiffEntry(path=rel_path, change_type=change_type, new_mode=mode, symlink_target=target)
+    norm_path = _normalize_rel_posix(raw_rel_path)
+    target = _read_symlink_target(repo_root, commit_sha, raw_rel_path, timeout) if mode == _SYMLINK_MODE else None
+    return GovernanceDiffEntry(path=norm_path, change_type=change_type, new_mode=mode, symlink_target=target)
 
 
 def collect_pr_governance_diff_entries(
@@ -170,19 +193,20 @@ def collect_pr_governance_diff_entries(
         old_mode, new_mode = m.group("old_mode"), m.group("new_mode")
         idx += 1
         if status_code in ("R", "C"):
-            old_p = _normalize_rel_posix(tokens[idx])
-            new_p = _normalize_rel_posix(tokens[idx + 1])
+            raw_old, raw_new = tokens[idx], tokens[idx + 1]
             idx += 2
-            entries.append(_build_entry(repo_root, b, old_p, status_code, old_mode, timeout))
-            entries.append(_build_entry(repo_root, h, new_p, status_code, new_mode, timeout))
+            entries.append(_build_entry(repo_root, b, raw_old, status_code, old_mode, timeout))
+            entries.append(_build_entry(repo_root, h, raw_new, status_code, new_mode, timeout))
         elif status_code == "D":
-            path_p = _normalize_rel_posix(tokens[idx])
+            raw_p = tokens[idx]
             idx += 1
-            entries.append(_build_entry(repo_root, b, path_p, status_code, old_mode, timeout))
+            entries.append(_build_entry(repo_root, b, raw_p, status_code, old_mode, timeout))
         else:
-            path_p = _normalize_rel_posix(tokens[idx])
+            raw_p = tokens[idx]
             idx += 1
-            entries.append(_build_entry(repo_root, h, path_p, status_code, new_mode, timeout))
+            if old_mode in (_SYMLINK_MODE, _GITLINK_MODE) and status_code != "A":
+                entries.append(_build_entry(repo_root, b, raw_p, status_code, old_mode, timeout))
+            entries.append(_build_entry(repo_root, h, raw_p, status_code, new_mode, timeout))
     return tuple(entries)
 
 
@@ -191,7 +215,7 @@ def _entry_candidates(entry: GovernanceDiffEntry) -> tuple[tuple[str, ...], str,
         resolved, escapes = _resolve_symlink_path(entry.path, entry.symlink_target or "")
         if escapes:
             return (), "SYMLINK", True, "<symlink-escape>"
-        return (entry.path, resolved or entry.path), "SYMLINK", True, None
+        return (entry.path, resolved if resolved is not None else entry.path), "SYMLINK", True, None
     return (entry.path,), entry.change_type, entry.new_mode == _GITLINK_MODE, None
 
 
@@ -205,9 +229,15 @@ def match_protected_governance_paths(
     compiled = [compile_governance_glob(p) for p in protected_patterns]
     hits: list[GovernancePathHit] = []
     for raw in diff_entries:
-        entry = raw if isinstance(raw, GovernanceDiffEntry) else GovernanceDiffEntry(
-            path=_normalize_rel_posix(raw[1]), change_type=raw[0]
-        )
+        if isinstance(raw, GovernanceDiffEntry):
+            entry = GovernanceDiffEntry(
+                path=_normalize_rel_posix(raw.path),
+                change_type=raw.change_type,
+                new_mode=raw.new_mode,
+                symlink_target=raw.symlink_target,
+            )
+        else:
+            entry = GovernanceDiffEntry(path=_normalize_rel_posix(raw[1]), change_type=raw[0])
         candidates, ctype, is_dir_like, direct_hit = _entry_candidates(entry)
         if direct_hit is not None:
             hits.append(GovernancePathHit(path=entry.path, matched_pattern=direct_hit, change_type=ctype))

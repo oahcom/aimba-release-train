@@ -69,10 +69,13 @@ _V3_RESERVED_OWNER_IDS = frozenset(
 )
 
 
+_V3_REPO_RE = re.compile(r"^(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?$)[A-Za-z0-9_.-]+$")
+
+
 def _validate_v3_release_owners_config(data: Mapping[str, Any], owners: Mapping[str, Any], chief: str, source: str) -> None:
     repo = data.get("repo")
-    if not isinstance(repo, str) or normalize_repo_id(repo) is None:
-        raise ValueError(f"Invalid v3 release owners config ({source}): missing or invalid repo {repo!r}")
+    if not isinstance(repo, str) or not _V3_REPO_RE.fullmatch(repo) or repo.lower().endswith(".git"):
+        raise ValueError(f"Invalid v3 release owners config ({source}): missing or non-canonical repo {repo!r}")
     for oid in owners:
         if not isinstance(oid, str) or not _V3_OWNER_ID_RE.fullmatch(oid) or oid in _V3_RESERVED_OWNER_IDS:
             raise ValueError(f"Invalid v3 owner ID {oid!r} ({source}): must match ^[A-Z][A-Z0-9_]{{0,15}}$ and not be reserved")
