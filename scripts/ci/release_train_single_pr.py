@@ -28,11 +28,14 @@ for _k in ("release_train_single_pr", "scripts.ci.release_train_single_pr"):
 
 from _single_pr_owner_gate import (
     check_deploy_cycle_budget,
-    check_pr_governance_paths_blocked,
     check_profile_allows_auto_squash,
-    resolve_effective_protected_paths,
+    check_single_pr_files_gates as _check_pr_files_gates,
+    emit_deploy_deferred_health,
+    pending_deploy_path_for,
     resolve_min_deploy_budget_seconds,
+    try_recover_pending_deploy,
     verify_single_pr_owner_gate_receipt,
+    write_pending_deploy_marker,
 )
 from owner_gate_state import verify_trusted_p0_hotfix_actor
 from release_train_check_runs import check_run_recency_key
@@ -96,6 +99,7 @@ class _Cand:
     labels: frozenset[str]
     mergeable: Any
     mergeable_state: str
+    base_sha: str = ""
 
 
 def _flatten(raw: Any) -> list[dict[str, Any]]:
@@ -151,6 +155,7 @@ def _norm(raw: Mapping[str, Any]) -> Optional[_Cand]:
         labels=labels,
         mergeable=raw.get("mergeable"),
         mergeable_state=str(raw.get("mergeable_state") or raw.get("mergeStateStatus") or "").strip().lower(),
+        base_sha=str(base.get("sha") or raw.get("baseRefOid") or "").strip().lower(),
     )
 
 
@@ -427,35 +432,6 @@ def _verify_review_gate(
             prior_reason=rec_reason, verify_evidence_fn=verify_evidence_fn,
         )
     return ok_rec, rec_reason
-
-
-def _check_pr_files_gates(gh: Any, repo: str, pr: _Cand, prof: Any) -> tuple[bool, str]:
-    raw_f = gh._run_with_transient_retry(
-        ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/pulls/{pr.number}/files?per_page=100"]
-    )
-    file_entries = _flatten(raw_f)
-    protected = resolve_effective_protected_paths(profile=prof)
-    ok_gov, gov_reason = check_pr_governance_paths_blocked(
-        protected_patterns=protected,
-        file_entries=file_entries,
-    )
-    if not ok_gov:
-        return False, gov_reason
-    dp = prof.post_merge_deploy
-    if dp.deploy_unit_globs or dp.lockfile_globs:
-        changed = [
-            str(entry[k]).strip()
-            for entry in file_entries
-            for k in ("filename", "previous_filename")
-            if isinstance(entry.get(k), str) and entry[k].strip()
-        ]
-        hit = _match_glob(changed, dp.deploy_unit_globs)
-        if hit is not None:
-            return False, f"blocked_deploy_unit_glob:{hit}"
-        hit = _match_glob(changed, dp.lockfile_globs)
-        if hit is not None:
-            return False, f"blocked_lockfile_glob:{hit}"
-    return True, "ok"
 
 
 def _check_gates(
@@ -840,11 +816,22 @@ def _finalize_merge_and_deploy(
         raise RuntimeError(f"Merge completed without valid merge SHA for {repo} PR #{sel.number}")
 
     if deploy_deferred_reason is not None:
+        pd_path = pending_deploy_path_for(cb)
+        try:
+            write_pending_deploy_marker(
+                pd_path, repo=repo, pr_number=sel.number, head_sha=sel.head_sha,
+                merge_sha=merged_sha, service=svc, reason=deploy_deferred_reason,
+            )
+        except Exception as exc:
+            if cb:
+                _safe_write_cb(cb, _build_cb_payload(repo, sel, merged_sha, svc, f"pending_deploy_persist_failed:{exc}", reason="deploy_deferred_persist_failed"))
+            raise RuntimeError(f"Post-merge deploy deferred and marker persist failed: {exc}") from exc
+        emit_deploy_deferred_health(repo, merged_sha, deploy_deferred_reason)
         return {
             "mode": "single_pr_squash", "repo": repo, "status": "merged_deploy_deferred", "promoted": True,
             "retry_class": "blocked_transient", "retry_after_seconds": 60, "blocker_kind": "deploy_budget",
             "pr_number": sel.number, "head_sha": sel.head_sha, "merge_sha": merged_sha,
-            "trusted_p0_hotfix": is_hf, "deploy_service": svc,
+            "trusted_p0_hotfix": is_hf, "deploy_service": svc, "pending_deploy_path": str(pd_path),
             "deployed": False, "deploy_deferred_reason": deploy_deferred_reason, "skipped_prs": sk_out,
         }
     return {
@@ -923,6 +910,13 @@ def run_single_pr_squash(
             else ShutdownSignalGuard()
         )
         with guard_cm as signal_guard:
+            pd_res = try_recover_pending_deploy(
+                repo, prof, cb, dry_run=dry_run, cycle_deadline=cycle_deadline, clock_fn=clock_fn,
+                min_deploy_budget=min_deploy_budget, deploy_runner_fn=deploy_runner_fn,
+                cand_cls=_Cand, run_deploy_fn=_run_deploy, emit_cycle_ok_fn=_emit_health_v1_cycle_ok,
+            )
+            if pd_res is not None:
+                return pd_res
             gh = github_cli_cls(repo, dry_run=dry_run)
             from gh_transient_retry import check_github_rate_limit_budget
 
@@ -985,5 +979,6 @@ def run_single_pr_squash(
                 cycle_deadline=cycle_deadline, clock_fn=clock_fn,
                 min_deploy_budget_seconds=min_deploy_budget,
             )
-            _emit_health_v1_cycle_ok()
+            if res.get("status") != "merged_deploy_deferred":
+                _emit_health_v1_cycle_ok()
             return res

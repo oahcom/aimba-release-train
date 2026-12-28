@@ -337,7 +337,7 @@ def validate_single_pr_squash_profile(
         raise RepoProfileError(
             f"{src}.required_ci: single_pr_squash requires required_ci.source='inline_checks' with non-empty checks"
         )
-    if profile.schema_version < 2 and profile.merge_strategy.require_linked_issue:
+    if profile.merge_strategy.require_linked_issue:
         raise RepoProfileError(
             f"{src}.merge_strategy.require_linked_issue: single_pr_squash does not support require_linked_issue=true"
         )
