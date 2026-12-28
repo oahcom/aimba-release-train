@@ -110,7 +110,7 @@ from release_train_selection import (
     load_required_checks, resolve_max_commits, resolve_min_commits,
     resolve_tail_drain_seconds, select_eligible_prs,
 )
-from _release_train_batch_floor import batch_floor_result_fields, classify_run_with_batch_floor, deferred_promotion_stub, evaluate_run_batch_floor
+from _release_train_batch_floor import batch_floor_result_fields, classify_run_with_batch_floor, deferred_promotion_stub, evaluate_run_batch_floor, promotion_meta_result_fields
 from release_train_stages import (
     ApprovalStageResult, IntegrationAuditContext, RehearsalContext, TrainRunConfig,
     build_dry_run_result, prepare_staging_workspace, stage_preflight_and_branch, stage_promotion_and_rotation,
@@ -384,7 +384,7 @@ def run_release_train(
         promoted, release_tag = promotion.promoted, promotion.release_tag
         run_state, is_blocked, blocking_reason, floor_wait = classify_run_with_batch_floor(
             floor_decision, rts, promoted=promoted, main_sha=main_sha,
-            last_good_sha=last_good_sha, approval_decision=approval_decision, ejected=ejected,
+            last_good_sha=last_good_sha, approval_decision=approval_decision, ejected=ejected, idempotent_noop=bool(phase2_meta.get("promotion_idempotent_noop", False)),
         )
         classify_retry_outcome = _load_classify_retry_outcome()
         retry_class, retry_after_seconds, blocker_kind = classify_retry_outcome(
@@ -424,7 +424,7 @@ def run_release_train(
             "impacted_module_owners": impacted_module_owners,
             "chief_owner": chief_owner,
             **ra.approval_decision_result_fields(approval_decision),
-            "approval_diagnostics": approval_diagnostics,
+            "approval_diagnostics": approval_diagnostics, **promotion_meta_result_fields(phase2_meta),
             "accepted_prs": accepted,
             "ejected_prs": ejected,
             "blocking_ancestors": blocking_ancestors_payload,

@@ -11,10 +11,12 @@ sys.modules.setdefault("scripts.ci.release_train_evidence", sys.modules[__name__
 
 if __package__:
     from ._release_train_diff_fingerprint import check_pr_evidence_inheritance
+    from ._release_train_tree_prefix_skip import _collect_diff_tree_patch_ids
     from . import release_train_common as _common
     from . import release_train_receipt_ledger as _ledger
 else:
     from _release_train_diff_fingerprint import check_pr_evidence_inheritance
+    from _release_train_tree_prefix_skip import _collect_diff_tree_patch_ids
     import release_train_common as _common
     import release_train_receipt_ledger as _ledger
 
@@ -326,12 +328,14 @@ def _single_parent(sha: str, repo_dir: str) -> str | None:
     fields = res.stdout.split() if res.returncode == 0 else []
     return fields[1].lower() if len(fields) == 2 and all(HEX40_RE.fullmatch(f) for f in fields) else None
 def compute_commit_patch_id(sha: str, repo_dir: str) -> str | None:
-    diff = _git(repo_dir, "diff-tree", "-p", "--binary", "--no-commit-id", sha)
-    if diff.returncode != 0 or not diff.stdout:
+    """Compute verbatim patch-id for one commit via shared diff-tree helper; None on error/no-diff."""
+    norm = sha.strip().lower() if isinstance(sha, str) else ""
+    if not HEX40_RE.fullmatch(norm):
         return None
-    patch = subprocess.run(["git", "patch-id", "--verbatim"], cwd=repo_dir, input=diff.stdout, capture_output=True, text=True, check=False, timeout=60)
-    fields = patch.stdout.split() if patch.returncode == 0 else []
-    return fields[0].lower() if fields and HEX40_RE.fullmatch(fields[0]) else None
+    try:
+        return _collect_diff_tree_patch_ids(repo_dir, [norm], reverse=False).get(norm)
+    except (OSError, subprocess.SubprocessError, RuntimeError):
+        return None
 _patch_id = compute_commit_patch_id
 
 def verify_replay_patch_id(commit_sha: str, merge_sha: str, pr_state: str, *, repo_dir: str, fetch_commit: Callable[[str], Any] | None = None) -> tuple[bool, str]:

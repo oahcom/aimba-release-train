@@ -268,11 +268,21 @@ def run_decoupled_promotion_with_owner_gate(
         phase2_meta_out["issue_close_summary"] = dict(
             getattr(split_result, "issue_close_summary", None) or {}
         )
+        phase2_meta_out["promotion_diagnostics"] = list(getattr(split_result, "diagnostics", ()) or ())
+        phase2_meta_out["promotion_idempotent_noop"] = _is_all_candidates_idempotent_noop(split_result, candidates)
     final_sha = split_result.promoted_main if split_result.promoted else last_good_sha
     return (
         final_sha, accepted, approval_decision, approval_diagnostics,
         impacted_module_owners, chief_owner, split_result.release_tag, split_result.promoted,
     )
+
+
+def _is_all_candidates_idempotent_noop(split_result: Any, candidates: Sequence[Any]) -> bool:
+    if getattr(split_result, "promoted", True) or (getattr(split_result, "accepted_prs", ()) or ()) or (getattr(split_result, "ejected", ()) or ()):
+        return False
+    skipped_ids = {int(p) for p in (getattr(split_result, "skipped_idempotent_prs", ()) or ()) if p is not None}
+    cand_ids = {int(c.number) for c in candidates}
+    return bool(cand_ids) and cand_ids <= skipped_ids
 
 
 def _build_promotion_candidates(

@@ -1,5 +1,5 @@
 {
-  "prod_total_sloc": 45546,
+  "prod_total_sloc": 46132,
   "prod_file_count": 81,
   "max_function_cc": 25,
   "max_function_depth": 5,
@@ -75,7 +75,6 @@
     "release_train_selection.py:_emit_integration_diagnostics_impl": 30,
     "release_train_selection_replay.py:_audit_with_isolation_slot_budget": 36,
     "release_train_selection_replay.py:_initialize_and_top_up_staging_branch": 47,
-    "release_train_signal_guard.py:run_cancellable_subprocess": 42,
     "release_train_single_pr.py:_check_gates": 45,
     "release_train_single_pr.py:_unlock_merge_and_relock": 32,
     "release_train_single_pr.py:_verify_receipts": 26,
