@@ -411,16 +411,23 @@ def _merge_main_into_today_branch(
                 file=sys.stderr,
             )
             return False
-        merge = _run_phase2_git(
-            [
-                "-c", "user.name=aimba-release-train",
-                "-c", "user.email=release-train@aimba.local",
-                "merge", "--no-ff", "--no-edit",
-                "-m", f"chore(release-train): merge main ({target_sha[:12]}) into {today_branch}",
-                target_sha,
-            ],
-            cwd=cwd, timeout=120,
-        )
+        try:
+            merge = _run_phase2_git(
+                [
+                    "-c", "user.name=aimba-release-train",
+                    "-c", "user.email=release-train@aimba.local",
+                    "merge", "--no-ff", "--no-edit",
+                    "-m", f"chore(release-train): merge main ({target_sha[:12]}) into {today_branch}",
+                    target_sha,
+                ],
+                cwd=cwd, timeout=120,
+            )
+        except BaseException:
+            try:
+                _run_phase2_git(["merge", "--abort"], cwd=cwd, timeout=60, allow_during_cleanup=True)
+            except Exception:
+                pass
+            raise
         if merge.returncode != 0:
             _run_phase2_git(["merge", "--abort"], cwd=cwd, timeout=60, allow_during_cleanup=True)
             print(
