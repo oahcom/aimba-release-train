@@ -16,6 +16,7 @@ from scripts.ci import _release_train_attestation_helpers as cm
 from scripts.ci import release_train_common as rtc
 from scripts.ci import release_train_git_utils as rtgu
 from scripts.ci import release_train_integration as rti
+from scripts.ci.repo_profile import SyncPrCompliance, ZeroDiffAuditFile
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -121,32 +122,94 @@ class CycleAuditMemoUnitTests(unittest.TestCase):
     def test_rest_trust_verifier_does_not_cache_errors_or_bad_json(self) -> None:
         memo = cm.CycleAuditMemo(enabled=True, max_entries=64)
         sha = "d" * 40
-        err_payload = json.dumps({"message": "Not Found", "status": "404"})
+        sha_untrusted = "e" * 40
+        err_404_payload = json.dumps({"message": "Not Found", "status": "404"})
+        err_422_payload = json.dumps({"message": "No commit found for SHA", "status": "422"})
         trusted_payload = json.dumps({
             "sha": sha,
             "commit": {"author": {"name": "bot"}},
             "author": {"login": "oahcom"},
             "committer": {"login": "web-flow"},
         })
+        untrusted_payload = json.dumps({
+            "sha": sha_untrusted,
+            "commit": {"author": {"name": "stranger"}},
+            "author": {"login": "untrusted-bot"},
+            "committer": {"login": "web-flow"},
+        })
         gh = _FakeGH([
             RuntimeError("HTTP 502 Bad Gateway"),
             "not-json",
-            err_payload,
+            err_404_payload,
+            err_422_payload,
             trusted_payload,
-            trusted_payload,
+            untrusted_payload,
         ])
-        with mock.patch("scripts.ci._release_train_locking_helpers.is_rest_commit_json_trusted", side_effect=lambda raw, _s: '"commit"' in raw):
-            verify = rti.make_rest_commit_trust_verifier(gh, "oahcom/AiMemoryBrainArchitecture", cycle_memo=memo)
-            with self.assertRaises(RuntimeError):
-                verify(sha)
-            self.assertFalse(memo.get_rest_commit_trust("oahcom/AiMemoryBrainArchitecture", sha)[0])
-            self.assertFalse(verify(sha))  # malformed JSON not cached
-            self.assertFalse(memo.get_rest_commit_trust("oahcom/AiMemoryBrainArchitecture", sha)[0])
-            self.assertFalse(verify(sha))  # 404 JSON error dict lacking sha/commit not cached
-            self.assertFalse(memo.get_rest_commit_trust("oahcom/AiMemoryBrainArchitecture", sha)[0])
-            self.assertTrue(verify(sha))   # valid commit payload caches
-            self.assertTrue(verify(sha))
-            self.assertEqual(len(gh.calls), 4)
+        # Exercise the real is_rest_commit_json_trusted implementation (no mock patch).
+        verify = rti.make_rest_commit_trust_verifier(gh, "oahcom/AiMemoryBrainArchitecture", cycle_memo=memo)
+        with self.assertRaises(RuntimeError):
+            verify(sha)
+        self.assertFalse(memo.get_rest_commit_trust("oahcom/AiMemoryBrainArchitecture", sha)[0])
+        self.assertFalse(verify(sha))  # malformed JSON not cached
+        self.assertFalse(memo.get_rest_commit_trust("oahcom/AiMemoryBrainArchitecture", sha)[0])
+        self.assertFalse(verify(sha))  # 404 JSON error dict lacking sha/commit not cached
+        self.assertFalse(memo.get_rest_commit_trust("oahcom/AiMemoryBrainArchitecture", sha)[0])
+        self.assertFalse(verify(sha))  # 422 JSON error dict lacking sha/commit not cached
+        self.assertFalse(memo.get_rest_commit_trust("oahcom/AiMemoryBrainArchitecture", sha)[0])
+        self.assertTrue(verify(sha))   # valid trusted commit payload caches True
+        self.assertTrue(verify(sha))
+        self.assertEqual(memo.get_rest_commit_trust("oahcom/AiMemoryBrainArchitecture", sha), (True, True))
+        self.assertFalse(verify(sha_untrusted))  # valid untrusted commit payload caches False
+        self.assertFalse(verify(sha_untrusted))
+        self.assertEqual(memo.get_rest_commit_trust("oahcom/AiMemoryBrainArchitecture", sha_untrusted), (True, False))
+        self.assertEqual(len(gh.calls), 6)
+
+    def test_sync_pr_compliance_changes_single_audit_memo_key_without_repr(self) -> None:
+        memo = cm.CycleAuditMemo(enabled=True, max_entries=64)
+        comp_off = SyncPrCompliance(enabled=False, zero_diff_audit_files=())
+        comp_a = SyncPrCompliance(
+            enabled=True,
+            zero_diff_audit_files=(
+                ZeroDiffAuditFile(path_template="docs/audit/a-{main_short}.md", allowed_path_prefix="docs/audit"),
+            ),
+        )
+        comp_diff_tpl = SyncPrCompliance(
+            enabled=True,
+            zero_diff_audit_files=(
+                ZeroDiffAuditFile(path_template="docs/audit/b-{main_short}.md", allowed_path_prefix="docs/audit"),
+            ),
+        )
+        comp_diff_prefix = SyncPrCompliance(
+            enabled=True,
+            zero_diff_audit_files=(
+                ZeroDiffAuditFile(path_template="docs/audit/a-{main_short}.md", allowed_path_prefix="docs"),
+            ),
+        )
+        # Fingerprint must use structured fields, never ZeroDiffAuditFile repr().
+        fp_a = ah._compliance_fingerprint(comp_a)
+        self.assertNotIn("ZeroDiffAuditFile", fp_a)
+        self.assertIn("docs/audit", fp_a)
+        self.assertIn("docs/audit/a-{main_short}.md", fp_a)
+
+        def _key(comp: object) -> tuple[str, ...]:
+            return ah.build_single_audit_memo_key(
+                repo_dir="/tmp/r", repo="o/r", integration_branch="release/2026-12-27",
+                main_sha="a" * 40, commit_sha="b" * 40, subject="s", message="body",
+                sync_pr_compliance=comp, has_commit_trusted_fn=True, has_ancestor_base_fn=False,
+                has_earlier_bases_fn=False, has_prs_for_commit_fn=False, has_resolve_pr_fn=False,
+            )
+
+        k_none, k_off = _key(None), _key(comp_off)
+        k_a, k_tpl, k_prefix = _key(comp_a), _key(comp_diff_tpl), _key(comp_diff_prefix)
+        self.assertEqual(k_none, k_off)
+        self.assertEqual(len({k_none, k_a, k_tpl, k_prefix}), 4)
+
+        # Verify changing compliance does not hit stale single_audit memo entry.
+        memo.put_single_audit(k_a, [{"commit": {"sha": "b" * 40}, "tag": "a"}], [], [])
+        self.assertIsNotNone(memo.get_single_audit(k_a))
+        self.assertIsNone(memo.get_single_audit(k_tpl))
+        self.assertIsNone(memo.get_single_audit(k_prefix))
+        self.assertIsNone(memo.get_single_audit(k_off))
 
     def test_single_audit_preserves_current_cand_and_separates_callback_flags(self) -> None:
         memo = cm.CycleAuditMemo(enabled=True, max_entries=64)
@@ -251,6 +314,75 @@ class CycleAuditMemoRealGitTests(unittest.TestCase):
         hit, msg = memo.get_commit_message(str(self.repo), self.att_sha)
         self.assertTrue(hit)
         self.assertIn("aimba-retroactive-attestation", msg or "")
+
+    def test_maybe_prefetch_tail_messages_with_one_bad_sha_degrades_safely(self) -> None:
+        # read_local_commit_messages runs `git show` per <=200-SHA chunk and returns {} on non-zero rc,
+        # so one missing SHA drops the entire chunk from prefetch (existing all-or-nothing gap).
+        # Verify nothing bad/partial is cached and single-SHA fallback still works correctly.
+        memo = cm.CycleAuditMemo(enabled=True, max_entries=64)
+        bad_sha = "f" * 40
+        direct = rtc.read_local_commit_messages(str(self.repo), [self.bare_sha, bad_sha, self.att_sha])
+        self.assertEqual(direct, {})
+
+        ah.maybe_prefetch_tail_messages(
+            memo, str(self.repo), [self.bare_sha, bad_sha, self.att_sha], rtc.read_local_commit_messages,
+        )
+        self.assertEqual(memo.stats()["entries"]["commit_message"], 0)
+        self.assertEqual(memo.get_commit_message(str(self.repo), bad_sha), (False, None))
+
+        # Per-commit fallback fetches good SHAs and caches them, while bad_sha stays uncached.
+        good_msg = ah._read_git_commit_message(str(self.repo), self.att_sha, cycle_memo=memo)
+        self.assertIn("aimba-retroactive-attestation", good_msg or "")
+        self.assertTrue(memo.get_commit_message(str(self.repo), self.att_sha)[0])
+        self.assertIsNone(ah._read_git_commit_message(str(self.repo), bad_sha, cycle_memo=memo))
+        self.assertEqual(memo.get_commit_message(str(self.repo), bad_sha), (False, None))
+
+    def test_audit_integrated_commits_recomputes_when_sync_pr_compliance_changes(self) -> None:
+        memo = cm.CycleAuditMemo(enabled=True, max_entries=64)
+        comp_a = SyncPrCompliance(
+            enabled=True,
+            zero_diff_audit_files=(
+                ZeroDiffAuditFile(path_template="docs/audit/a-{main_short}.md", allowed_path_prefix="docs/audit"),
+            ),
+        )
+        comp_b = SyncPrCompliance(
+            enabled=True,
+            zero_diff_audit_files=(
+                ZeroDiffAuditFile(path_template="docs/audit/b-{main_short}.md", allowed_path_prefix="docs/audit"),
+            ),
+        )
+        meta_calls = 0
+
+        def _fetch_meta(pr_num: int) -> dict:
+            nonlocal meta_calls
+            meta_calls += 1
+            return {
+                "number": pr_num,
+                "state": "MERGED",
+                "mergedAt": "2026-12-20T00:00:00Z",
+                "baseRefName": "release/2026-12-27",
+                "headRefOid": "3" * 40,
+                "mergeCommit": {"oid": self.att_sha},
+                "labels": [],
+                "comments": [],
+            }
+
+        cand = [{"sha": self.att_sha, "subject": "fix(x): ok (#4186)"}]
+        v1, u1 = rti.audit_integrated_commits(
+            cand, _fetch_meta, lambda _m: (True, "ok"),
+            repo_dir=str(self.repo), integration_branch="release/2026-12-27",
+            main_sha=self.main_sha, repo="oahcom/AiMemoryBrainArchitecture",
+            sync_pr_compliance=comp_a, cycle_memo=memo,
+        )
+        v2, u2 = rti.audit_integrated_commits(
+            cand, _fetch_meta, lambda _m: (True, "ok"),
+            repo_dir=str(self.repo), integration_branch="release/2026-12-27",
+            main_sha=self.main_sha, repo="oahcom/AiMemoryBrainArchitecture",
+            sync_pr_compliance=comp_b, cycle_memo=memo,
+        )
+        self.assertEqual((len(v1), u1, len(v2), u2), (1, [], 1, []))
+        self.assertEqual(meta_calls, 2)
+        self.assertEqual(memo.stats()["entries"]["single_audit"], 2)
 
     def test_expanding_window_reuses_single_audit_and_updates_retroactive_attribution(self) -> None:
         memo = cm.CycleAuditMemo(enabled=True, max_entries=128)
