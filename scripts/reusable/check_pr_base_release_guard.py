@@ -514,7 +514,10 @@ def main(argv: list[str] | None = None) -> int:
         head_hotfix_bad = _check_date_branch(event["number"], head_ref, "head", "hotfix/", valid_hotfix_branch, today_cst) is not None
         if release_mode == "daily_batch_ff" and ((base_ref == default_branch and not head_hotfix_bad) or (base_date is not None and base_date <= today_cst)):
             active, active_problem, release_tips = discover_remote_releases(today=today_cst)
-        check_commits = (release_mode == "daily_batch_ff" and base_date is not None and base_date <= today_cst and base_ref == active)
+        check_commits = (
+            (release_mode == "single_pr_squash" and base_ref == default_branch)
+            or (release_mode == "daily_batch_ff" and base_date is not None and base_date <= today_cst and base_ref == active)
+        )
         msgs = _read_pr_commit_messages(event.get("base_sha"), event.get("head_sha")) if check_commits else []
         code, message = evaluate(
             event, active, today=today_cst, active_problem=active_problem, release_tips=release_tips,

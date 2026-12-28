@@ -53,7 +53,7 @@ concurrency:
 jobs:
   pr-release-gate:
     name: Multi-Repo PR Release Gate
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -61,22 +61,73 @@ jobs:
       pull-requests: read
       id-token: write
     steps:
-      - name: Checkout trusted control-plane reusable scripts
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install crypto dependencies
+        run: python3 -m pip install --no-cache-dir "PyJWT>=2.10,<3" "cryptography>=44,<48"
+
+      - name: Resolve pinned control-plane SHA from verified OIDC job_workflow_ref
+        id: cp_ref
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, sys, urllib.parse, urllib.request
+          import jwt
+          from jwt.algorithms import RSAAlgorithm
+          ISSUER = "https://token.actions.githubusercontent.com"
+          JWKS_URL = f"{ISSUER}/.well-known/jwks"
+          AUD = "aimba-control-plane-sha"
+          REF_RE = re.compile(r"\Aoahcom/aimba-release-train/\.github/workflows/reusable-pr-release-gate\.yml@([0-9a-f]{40})\Z")
+          class _NoRedir(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *a, **kw): return None
+          opener = urllib.request.build_opener(_NoRedir())
+          oidc_url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "").strip()
+          oidc_tok = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "").strip()
+          if not oidc_url.startswith("https://") or not oidc_tok:
+              sys.exit("::error::OIDC token environment unavailable; refusing mutable ref fallback.")
+          p = urllib.parse.urlsplit(oidc_url)
+          q = [(k, v) for k, v in urllib.parse.parse_qsl(p.query, keep_blank_values=True) if k != "audience"] + [("audience", AUD)]
+          req = urllib.request.Request(urllib.parse.urlunsplit(p._replace(query=urllib.parse.urlencode(q))), headers={"Authorization": f"Bearer {oidc_tok}", "Accept": "application/json"})
+          with opener.open(req, timeout=10) as resp:
+              tok = json.loads(resp.read().decode("utf-8")).get("value", "")
+          hdr = jwt.get_unverified_header(tok)
+          if hdr.get("alg") != "RS256" or not isinstance(hdr.get("kid"), str):
+              sys.exit("::error::Invalid OIDC JWT header.")
+          with opener.open(JWKS_URL, timeout=10) as resp:
+              keys = json.loads(resp.read().decode("utf-8")).get("keys", [])
+          jwk_item = next((k for k in keys if k.get("kid") == hdr["kid"] and k.get("kty") == "RSA"), None)
+          if jwk_item is None:
+              sys.exit("::error::OIDC JWKS key not found.")
+          pub = RSAAlgorithm.from_jwk(json.dumps(jwk_item))
+          claims = jwt.decode(tok, key=pub, algorithms=["RS256"], audience=AUD, issuer=ISSUER, leeway=30, options={"require": ["iss", "aud", "exp", "nbf", "iat", "job_workflow_ref"]})
+          m = REF_RE.fullmatch(str(claims.get("job_workflow_ref") or ""))
+          if not m:
+              sys.exit("::error::Caller must pin reusable-pr-release-gate.yml to a 40-hex commit SHA.")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"sha={m.group(1)}\n")
+          PY
+
+      - name: Checkout trusted control-plane reusable scripts at exact pinned SHA
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: oahcom/aimba-release-train
-          ref: main
+          ref: ${{ steps.cp_ref.outputs.sha }}
           path: _control_plane
           sparse-checkout: scripts/reusable
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Checkout target PR base and head objects safely
+      - name: Checkout target PR base commit safely (full commit graph, blobless)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           path: _target_repo
-          fetch-depth: 1
+          fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
 
       - name: Fetch PR base and head commits into target repo
@@ -91,29 +142,27 @@ jobs:
         run: |
           set -euo pipefail
           auth_hdr="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
-          git -C _target_repo -c core.hooksPath=/dev/null -c "http.${GITHUB_SERVER_URL}/.extraheader=${auth_hdr}" \
+          git -C _target_repo -c core.hooksPath=/dev/null -c core.fsmonitor=false -c "http.${GITHUB_SERVER_URL}/.extraheader=${auth_hdr}" \
             fetch --no-tags --filter=blob:none origin "+refs/heads/${PR_BASE_REF}:refs/remotes/origin/${PR_BASE_REF}" "${PR_HEAD_SHA}" \
-            || git -C _target_repo -c core.hooksPath=/dev/null -c "http.${GITHUB_SERVER_URL}/.extraheader=${auth_hdr}" \
+            || git -C _target_repo -c core.hooksPath=/dev/null -c core.fsmonitor=false -c "http.${GITHUB_SERVER_URL}/.extraheader=${auth_hdr}" \
             fetch --no-tags --filter=blob:none origin "+refs/heads/${PR_BASE_REF}:refs/remotes/origin/${PR_BASE_REF}" "refs/pull/${PR_NUMBER}/head"
-
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-
-      - name: Install receipt verification dependency
-        run: python3 -m pip install --no-cache-dir "cryptography>=44,<48"
 
       - name: Run PR Base Release Guard
         env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
           AIMBA_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           AIMBA_RELEASE_MODE: ${{ inputs.release_mode }}
           GITHUB_EVENT_PATH: ${{ github.event_path }}
         shell: bash
         run: |
           set -euo pipefail
+          auth_hdr="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
           cd _target_repo
-          env -u PYTHONPATH python3 ../_control_plane/scripts/reusable/check_pr_base_release_guard.py "$GITHUB_EVENT_PATH"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="$auth_hdr" \
+            env -u PYTHONPATH python3 ../_control_plane/scripts/reusable/check_pr_base_release_guard.py "$GITHUB_EVENT_PATH"
 
       - name: Run Release Boarding Preflight
         env:

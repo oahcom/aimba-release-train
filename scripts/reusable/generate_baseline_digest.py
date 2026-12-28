@@ -143,17 +143,31 @@ def generate_digest(
     if not _HEX40_RE.fullmatch(head_sha):
         raise ValueError(f"Invalid HEAD commit SHA: {head_sha!r}")
 
-    ctx_path = required_contexts_path if required_contexts_path is not None else (root / DEFAULT_REQUIRED_CONTEXTS_PATH)
+    ctx_raw = str(required_contexts_path) if required_contexts_path is not None else str(DEFAULT_REQUIRED_CONTEXTS_PATH)
+    ctx_path = _resolve_repo_relative(root, ctx_raw)
+    assert ctx_path is not None
     contexts = load_required_contexts(ctx_path)
     if red_lines is not None:
         eff_red_lines = _validate_nonempty_str_list(red_lines, "architecture_red_lines")
     elif red_lines_path is not None:
-        eff_red_lines = load_architecture_red_lines(red_lines_path)
+        eff_rl_path = _resolve_repo_relative(root, str(red_lines_path))
+        assert eff_rl_path is not None
+        eff_red_lines = load_architecture_red_lines(eff_rl_path)
     else:
         raise ValueError("Either red_lines or red_lines_path must be provided.")
 
-    eff_allowlist_path = allowlist_path if allowlist_path is not None else (root / DEFAULT_ALLOWLIST_PATH)
-    exemptions = load_active_allowlist(eff_allowlist_path) if allowlist_path is not None or eff_allowlist_path.is_file() else []
+    if allowlist_path is not None:
+        eff_allowlist_path = _resolve_repo_relative(root, str(allowlist_path))
+        assert eff_allowlist_path is not None
+        exemptions = load_active_allowlist(eff_allowlist_path)
+    else:
+        default_al_raw = root / DEFAULT_ALLOWLIST_PATH
+        if default_al_raw.exists() or default_al_raw.is_symlink():
+            eff_allowlist_path = _resolve_repo_relative(root, str(DEFAULT_ALLOWLIST_PATH))
+            assert eff_allowlist_path is not None
+            exemptions = load_active_allowlist(eff_allowlist_path)
+        else:
+            exemptions = []
 
     document: dict[str, Any] = {
         "format_version": FORMAT_VERSION,

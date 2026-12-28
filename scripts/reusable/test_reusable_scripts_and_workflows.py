@@ -57,6 +57,12 @@ FORBIDDEN_IDENTITY_INPUTS = frozenset({
 })
 _USES_PIN_RE = re.compile(r"^[^@]+@[0-9a-f]{40}$")
 _INLINE_EXPR_RE = re.compile(r"\$\{\{\s*(?:inputs|github\.event)\.")
+_ALLOWED_CHECKOUT_REFS = frozenset({
+    "${{ steps.cp_ref.outputs.sha }}",
+    "${{ github.sha }}",
+    "${{ github.event.pull_request.base.sha }}",
+})
+_HEX40_PIN_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 class _FakeHttpResp(io.BytesIO):
@@ -133,11 +139,23 @@ class TestReusableStaticBudgetsAndWorkflowSecurity(unittest.TestCase):
                         with_cfg = step.get("with") or {}
                         if step["uses"].startswith("actions/checkout@"):
                             self.assertIs(with_cfg.get("persist-credentials"), False, f"{name}:{job_name} must disable persist-credentials")
+                            ref_val = str(with_cfg.get("ref") or "").strip()
+                            self.assertTrue(
+                                bool(_HEX40_PIN_RE.fullmatch(ref_val)) or ref_val in _ALLOWED_CHECKOUT_REFS,
+                                f"{name}:{job_name} checkout ref must be immutable SHA or verified cp_ref output, got {ref_val!r}",
+                            )
+                            self.assertNotEqual(f"{name}:{job_name}", "reusable-baseline-digest.yml:publish-baseline-digest")
                     if "run" in step:
                         self.assertIsNone(
                             _INLINE_EXPR_RE.search(step["run"]),
                             f"{name}:{job_name} directly interpolates inputs/event into run shell",
                         )
+                        if f"{name}:{job_name}" == "reusable-baseline-digest.yml:publish-baseline-digest" and "git " in step["run"]:
+                            self.assertIn("core.hooksPath=/dev/null", step["run"])
+                            self.assertIn("core.fsmonitor=false", step["run"])
+                        if f"{name}:{job_name}" == "reusable-pr-release-gate.yml:pr-release-gate" and "check_pr_base_release_guard.py" in step["run"]:
+                            self.assertIn("GIT_CONFIG_COUNT=1", step["run"])
+                            self.assertIn(".extraheader", step["run"])
 
 
 class TestReusableScriptsBehavior(unittest.TestCase):
@@ -302,6 +320,164 @@ class TestReusableScriptsBehavior(unittest.TestCase):
             target_branch_pattern=preflight.resolve_target_branch_pattern("^trunk$"),
         )
         self.assertEqual(p_rc, 0)
+
+    def test_base_guard_main_single_pr_squash_reads_commits_real_git(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _git(repo, "init", "-b", "trunk")
+            (repo / "f.txt").write_text("base\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "base")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "checkout", "-b", "feat/sup")
+            (repo / "f.txt").write_text("v2\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "feat: bad\n\nAimba-Supersedes-Commit: deadbeef")
+            bad_head = _git(repo, "rev-parse", "HEAD")
+            ev_path = repo / "event.json"
+            ev_path.write_text(json.dumps({
+                "pull_request": {
+                    "number": 11, "title": "t", "body": "",
+                    "base": {"ref": "trunk", "sha": base_sha, "repo": {"full_name": "oahcom/demo"}},
+                    "head": {"ref": "feat/sup", "sha": bad_head, "repo": {"full_name": "oahcom/demo"}},
+                    "labels": [],
+                },
+            }), encoding="utf-8")
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(repo)
+                with mock.patch.dict(os.environ, {
+                    base_guard.DEFAULT_BRANCH_ENV: "trunk",
+                    base_guard.RELEASE_MODE_ENV: "single_pr_squash",
+                }, clear=False):
+                    self.assertEqual(base_guard.main([str(ev_path)]), 1)
+
+                _git(repo, "checkout", "-b", "feat/att", base_sha)
+                (repo / "a.txt").write_text("1\n", encoding="utf-8")
+                _git(repo, "add", ".")
+                _git(repo, "commit", "-m", "fix one\n\nRefs #99")
+                c1 = _git(repo, "rev-parse", "HEAD")
+                (repo / "b.txt").write_text("2\n", encoding="utf-8")
+                _git(repo, "add", ".")
+                _git(repo, "commit", "-m", "fix two\n\nRefs #99")
+                c2 = _git(repo, "rev-parse", "HEAD")
+                att_ok = json.dumps({"version": 1, "attested_commits": [c1, c2], "reason": "single issue"})
+                ev_path.write_text(json.dumps({
+                    "pull_request": {
+                        "number": 12, "title": "t", "body": f"Refs #99\n<!-- aimba-retroactive-attestation: {att_ok} -->",
+                        "base": {"ref": "trunk", "sha": base_sha, "repo": {"full_name": "oahcom/demo"}},
+                        "head": {"ref": "feat/att", "sha": c2, "repo": {"full_name": "oahcom/demo"}},
+                        "labels": [],
+                    },
+                }), encoding="utf-8")
+                with mock.patch.dict(os.environ, {
+                    base_guard.DEFAULT_BRANCH_ENV: "trunk",
+                    base_guard.RELEASE_MODE_ENV: "single_pr_squash",
+                }, clear=False):
+                    self.assertEqual(base_guard.main([str(ev_path)]), 0)
+            finally:
+                os.chdir(old_cwd)
+
+    def test_generate_digest_blocks_default_path_symlink_escape(self) -> None:
+        with tempfile.TemporaryDirectory() as outer, tempfile.TemporaryDirectory() as inner:
+            outside_ctx = Path(outer) / "ctx.json"
+            outside_ctx.write_text(json.dumps(["secret"]), encoding="utf-8")
+            repo = Path(inner)
+            _git(repo, "init", "-b", "main")
+            cfg_dir = repo / "scripts" / "ci" / "config"
+            cfg_dir.mkdir(parents=True)
+            link = cfg_dir / "main-required-contexts.json"
+            try:
+                os.symlink(outside_ctx, link)
+            except (OSError, NotImplementedError):
+                if os.name == "posix":
+                    raise
+                with self.assertRaises(ValueError):
+                    gen_digest.generate_digest(
+                        repo, repo="oahcom/demo",
+                        required_contexts_path=Path("../ctx.json"),
+                        red_lines=["rule"],
+                    )
+                return
+            (repo / "r.txt").write_text("x\n", encoding="utf-8")
+            _git(repo, "add", "r.txt")
+            _git(repo, "commit", "-m", "init")
+            with self.assertRaises(ValueError):
+                gen_digest.generate_digest(repo, repo="oahcom/demo", red_lines=["rule"])
+
+    def test_owner_gate_trigger_only_cli_and_preflight_inheritance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _git(repo, "init", "-b", "trunk")
+            (repo / "a.txt").write_text("v1\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "base")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "checkout", "-b", "feat")
+            (repo / "a.txt").write_text("v2\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "feat")
+            feat_sha = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "checkout", "trunk")
+            (repo / "m.txt").write_text("m\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "trunk-move")
+            new_base = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "checkout", "feat")
+            _git(repo, "merge", "--no-ff", "-m", "sync", "trunk")
+            synced_sha = _git(repo, "rev-parse", "HEAD")
+
+            ev = {
+                "number": 9, "base_ref": "trunk", "base_sha": new_base, "head_ref": "feat",
+                "head_sha": synced_sha, "repo": "oahcom/demo", "author": "dev",
+                "is_same_repo": True, "draft": False, "labels": ["ready-for-release"],
+            }
+            ev_payload = json.dumps({
+                "head_sha": feat_sha, "verdict": "APPROVE_2X",
+                "worker_session": "11111111-1111-4111-8111-111111111111",
+                "reviewer_1": "22222222-2222-4222-8222-222222222222",
+                "reviewer_2": "33333333-3333-4333-8333-333333333333",
+            })
+            comments = [{"author_association": "OWNER", "user": {"login": "oahcom"}, "body": f"<!-- AIMBA_REVIEW_EVIDENCE: {ev_payload} -->"}]
+            rc_inh, _ = preflight.evaluate_preflight(
+                ev, comments_loader=lambda: comments, repo_root=repo, base_ref=new_base,
+                target_branch_pattern=preflight.resolve_target_branch_pattern("^trunk$"),
+            )
+            self.assertEqual(rc_inh, 0)
+
+            bad_after = comments + [{"author_association": "OWNER", "user": {"login": "oahcom"}, "body": f'<!-- AIMBA_REVIEW_EVIDENCE: {{"head_sha":"{synced_sha}","verdict":"REJECT"}} -->'}]
+            rc_rej, _ = preflight.evaluate_preflight(
+                ev, comments_loader=lambda: bad_after, repo_root=repo, base_ref=new_base,
+                target_branch_pattern=preflight.resolve_target_branch_pattern("^trunk$"),
+            )
+            self.assertEqual(rc_rej, 1)
+
+            ev_file = repo / "ev.json"
+            ev_file.write_text(json.dumps({
+                "pull_request": {
+                    "number": 9, "draft": False,
+                    "base": {"ref": "trunk", "sha": new_base, "repo": {"full_name": "oahcom/demo"}},
+                    "head": {"ref": "feat", "sha": synced_sha, "repo": {"full_name": "oahcom/demo"}},
+                    "user": {"login": "dev"},
+                },
+            }), encoding="utf-8")
+            with mock.patch.object(owner_gate, "fetch_pr_commits", return_value=[]), \
+                 mock.patch.object(owner_gate, "fetch_pr_comments", return_value=[]), \
+                 mock.patch.dict(os.environ, {
+                     "GITHUB_TOKEN": "tok",
+                     owner_gate.TARGET_BRANCH_PATTERN_ENV: "^trunk$",
+                     owner_gate.TRIGGER_URL_ENV: "",
+                 }, clear=False):
+                self.assertEqual(owner_gate.main(["--trigger-only", str(ev_file)]), 0)
+            with mock.patch.object(owner_gate, "fetch_pr_commits", return_value=[]), \
+                 mock.patch.object(owner_gate, "fetch_pr_comments", return_value=[]), \
+                 mock.patch.object(owner_gate, "trigger_owner_gate_if_configured", return_value=(False, "http_500")), \
+                 mock.patch.dict(os.environ, {
+                     "GITHUB_TOKEN": "tok",
+                     owner_gate.TARGET_BRANCH_PATTERN_ENV: "^trunk$",
+                     owner_gate.TRIGGER_URL_ENV: "https://trigger.example/v1",
+                 }, clear=False):
+                self.assertEqual(owner_gate.main(["--trigger-only", str(ev_file)]), 1)
 
 
 if __name__ == "__main__":
