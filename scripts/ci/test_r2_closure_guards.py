@@ -341,6 +341,13 @@ class Issue505ClosureGuardsTests(unittest.TestCase):
                     self.end_headers()
                     self.wfile.write(b"not-json")
                     return
+                if parsed.path == "/oversized":
+                    payload = b'{"ok":true,"exists":true,"pad":"' + (b"x" * 70000) + b'"}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
                 qs = urlparse.parse_qs(parsed.query)
                 cid = (qs.get("conversation_id") or [""])[0]
                 if mode_map and cid in mode_map:
@@ -587,6 +594,123 @@ class Issue505ClosureGuardsTests(unittest.TestCase):
         self.assertIn("git_fingerprint_unknown: git object unavailable", reason)
         self.assertIn("publish_review_evidence.py prompt-check --repo oahcom/AiMemoryBrainArchitecture --pr 509", reason)
         self.assertIn("publish_review_evidence.py submit --repo oahcom/AiMemoryBrainArchitecture --pr 509", reason)
+
+
+    def test_somcp_http_bypasses_http_proxy_and_enforces_bounded_read(self) -> None:
+        worker_uuid = "11111111-2222-3333-4444-555555555555"
+        srv, t, base_url, hits = self._start_provenance_server(worker_uuid)
+        try:
+            proxy_env = {"HTTP_PROXY": "http://127.0.0.1:1", "http_proxy": "http://127.0.0.1:1"}
+            with mock.patch.dict(os.environ, proxy_env, clear=False):
+                self.assertTrue(
+                    evidence_cli._check_worker_via_somcp_http(
+                        worker_uuid,
+                        cfg={"somcp_provenance_url": f"{base_url}/internal/provenance/worker-exists", "somcp_provenance_timeout_s": 5.0},
+                    )
+                )
+            self.assertTrue(any(f"conversation_id={worker_uuid}" in h for h in hits))
+
+            # Oversized response (> 65536 bytes) fails closed explicitly
+            with self.assertRaises(evidence_cli.EvidenceCliError) as ctx_big:
+                evidence_cli._check_worker_via_somcp_http(
+                    worker_uuid,
+                    cfg={"somcp_provenance_url": f"{base_url}/oversized", "somcp_provenance_timeout_s": 5.0},
+                )
+            self.assertIn("exceeded 65536 bytes", str(ctx_big.exception))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
+
+    def test_ensure_sqlite_db_readable_preserves_not_readable_and_http_reason(self) -> None:
+        worker_uuid = "11111111-2222-3333-4444-555555555555"
+        with tempfile.TemporaryDirectory() as td:
+            missing_db = Path(td) / "work-items.sqlite3"
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.bind(("127.0.0.1", 0))
+                closed_port = sock.getsockname()[1]
+            with self.assertRaises(evidence_cli.EvidenceCliError) as ctx_conn:
+                evidence_cli.ensure_sqlite_db_readable(
+                    missing_db, worker_session=worker_uuid,
+                    cfg={"somcp_provenance_url": f"http://127.0.0.1:{closed_port}/internal/provenance/worker-exists", "somcp_provenance_timeout_s": 1.0},
+                )
+            msg_conn = str(ctx_conn.exception)
+            self.assertIn(f"session provenance DB is not readable at {missing_db}", msg_conn)
+            self.assertIn("failed", msg_conn)
+
+            srv, t, base_url, _ = self._start_provenance_server(worker_uuid)
+            try:
+                with self.assertRaises(evidence_cli.EvidenceCliError) as ctx_miss:
+                    evidence_cli.ensure_sqlite_db_readable(
+                        missing_db, worker_session="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                        cfg={"somcp_provenance_url": f"{base_url}/internal/provenance/worker-exists", "somcp_provenance_timeout_s": 5.0},
+                    )
+                msg_miss = str(ctx_miss.exception)
+                self.assertIn(f"session provenance DB is not readable at {missing_db}", msg_miss)
+                self.assertIn("no succeeded execution record", msg_miss)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
+    def test_validate_loopback_http_url_rejects_userinfo_and_fragment(self) -> None:
+        bad_urls = (
+            "http://user:pass@127.0.0.1:8791/internal/provenance/worker-exists",
+            "http://user@127.0.0.1:8791/internal/provenance/worker-exists",
+            "http://@127.0.0.1:8791/internal/provenance/worker-exists",
+            "http://127.0.0.1:8791/internal/provenance/worker-exists#frag",
+            "http://127.0.0.1:8791/internal/provenance/worker-exists#",
+        )
+        for bad_url in bad_urls:
+            with self.subTest(bad_url=bad_url):
+                with self.assertRaises(evidence_cli.EvidenceCliError) as ctx:
+                    evidence_cli._validate_loopback_http_url(bad_url)
+                self.assertIn("loopback http URL", str(ctx.exception))
+
+    def test_http_session_verifier_rejects_invalid_pr_number(self) -> None:
+        verifier = evidence_cli._make_http_session_verifier(
+            evidence_mod,
+            cfg={"somcp_provenance_url": "http://127.0.0.1:8791/internal/provenance/worker-exists", "somcp_provenance_timeout_s": 5.0},
+            repo="oahcom/AiMemoryBrainArchitecture",
+            worker_is_uuid=False,
+        )
+        with mock.patch.object(evidence_cli, "invoke_gemini_receipt_cmd") as mock_cmd:
+            for bad_pr in ("", "0", "-5", "abc", "²", "12a"):
+                with self.subTest(bad_pr=bad_pr):
+                    ok, reason = verifier(
+                        {"pr_number": bad_pr, "review_provider": "gemini", "reviewer_1": "g1", "reviewer_2": "g2"},
+                        "a" * 40,
+                    )
+                    self.assertFalse(ok)
+                    self.assertIn("invalid pr_number", reason)
+            mock_cmd.assert_not_called()
+
+    def test_somcp_http_lowercases_uppercase_uuid_and_checks_echoed_conversation_id(self) -> None:
+        lower_uuid = "11111111-2222-3333-4444-abcdefabcdef"
+        upper_uuid = lower_uuid.upper()
+        other_uuid = "99999999-8888-7777-6666-fedcbafedcba"
+        srv, t, base_url, hits = self._start_provenance_server(
+            lower_uuid,
+            mode_map={
+                lower_uuid: json.dumps({"ok": True, "exists": True, "conversation_id": lower_uuid}),
+                other_uuid: json.dumps({"ok": True, "exists": True, "conversation_id": lower_uuid}),
+            },
+        )
+        try:
+            url = f"{base_url}/internal/provenance/worker-exists"
+            cfg = {"somcp_provenance_url": url, "somcp_provenance_timeout_s": 5.0}
+            self.assertTrue(evidence_cli._check_worker_via_somcp_http(upper_uuid, cfg=cfg))
+            self.assertTrue(any(f"conversation_id={lower_uuid}" in h for h in hits))
+            self.assertFalse(any(upper_uuid in h for h in hits))
+
+            # Mismatched echoed conversation_id fails closed even when ok=true, exists=true
+            with self.assertRaises(evidence_cli.EvidenceCliError) as ctx_mismatch:
+                evidence_cli._check_worker_via_somcp_http(other_uuid, cfg=cfg)
+            self.assertIn("conversation_id mismatch", str(ctx_mismatch.exception))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
 
 
 if __name__ == "__main__":
