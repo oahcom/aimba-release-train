@@ -380,6 +380,33 @@ def test_cross_repo_isolation_detects_nesting_same_repo_and_real_symlink(tmp_pat
 
 def test_existing_checked_in_v1_profiles_still_load_cleanly() -> None:
     prof_dir = Path(__file__).resolve().parent / "config" / "repo-profiles"
-    for p in sorted(prof_dir.glob("*.json")):
-        loaded = load_repo_profile(p)
+    expected_v1 = {
+        "oahcom__AiMemoryBrainArchitecture.json",
+        "oahcom__chatgpt-session-ops.json",
+        "oahcom__aimba-release-train.json",
+    }
+    expected_v2_disabled = {
+        "oahcom__AiMemoryBrain.json",
+        "oahcom__ai-memory-adapter.json",
+        "oahcom__vm43-ops.json",
+        "oahcom__auto-swicth-ip.json",
+        "oahcom__9router.json",
+        "oahcom__mc-decision-knowledge.json",
+        "oahcom__opencode-supervisor.json",
+    }
+    files = {p.name: p for p in sorted(prof_dir.glob("*.json"))}
+    assert set(files) == expected_v1 | expected_v2_disabled
+
+    for name in sorted(expected_v1):
+        loaded = load_repo_profile(files[name])
         assert loaded.schema_version == 1
+        assert loaded.v2_ext is None
+
+    for name in sorted(expected_v2_disabled):
+        loaded = load_repo_profile(files[name])
+        assert loaded.schema_version == 2
+        assert loaded.v2_ext is not None
+        assert loaded.enabled is False
+        assert loaded.branch_protection.lock_main is False
+        assert loaded.branch_protection.watchdog_enabled is False
+        assert loaded.v2_ext.oidc_trigger.enabled is False
