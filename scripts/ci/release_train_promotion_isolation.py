@@ -152,20 +152,16 @@ class SubsetProbeCache:
         self._verified: Dict[Tuple[Any, ...], str] = {}
 
     def record(self, key: Tuple[Any, ...], sha: str) -> None:
-        with self._lock:
-            self._verified[key] = sha
+        with self._lock: self._verified[key] = sha
 
     def get(self, key: Tuple[Any, ...]) -> Optional[str]:
-        with self._lock:
-            return self._verified.get(key)
+        with self._lock: return self._verified.get(key)
 
     def __getitem__(self, key: Tuple[Any, ...]) -> str:
-        with self._lock:
-            return self._verified[key]
+        with self._lock: return self._verified[key]
 
     def __contains__(self, key: Tuple[Any, ...]) -> bool:
-        with self._lock:
-            return key in self._verified
+        with self._lock: return key in self._verified
 
 
 def run_bisect_probe(
@@ -175,12 +171,7 @@ def run_bisect_probe(
     subset_key: Callable[[Sequence[Any]], Tuple[Any, ...]],
     bisect_fn: Callable[..., Tuple[List[Any], List[Tuple[Any, List[str]]]]] = bisect_batch,
     cache: Optional[SubsetProbeCache] = None,
-    probe_pair: Optional[
-        Callable[
-            [Sequence[Any], Sequence[Any]],
-            Tuple[Tuple[bool, List[str], Optional[str]], Tuple[bool, List[str], Optional[str]]],
-        ]
-    ] = None,
+    probe_pair: Optional[Callable[[Sequence[Any], Sequence[Any]], Tuple[Tuple[bool, List[str], Optional[str]], Tuple[bool, List[str], Optional[str]]]]] = None,
 ) -> Tuple[List[Any], List[Tuple[Any, List[str]]], SubsetProbeCache]:
     """Run bisect_fn over items with unified thread-safe subset-result caching."""
     probe_cache = cache if cache is not None else SubsetProbeCache()
@@ -388,32 +379,20 @@ def _probe_promotion_subset(
 def _run_pair_ci_probes(
     left_spec: Tuple[str, Sequence[Any], Tuple[bool, List[str], Optional[str]]],
     right_spec: Tuple[str, Sequence[Any], Tuple[bool, List[str], Optional[str]]],
-    *,
-    verify_candidate_ci: Callable[..., Tuple[bool, List[str]]],
-    lane_sem: threading.Semaphore,
-    stagger_seconds: float,
-    outer_cancel: Optional[threading.Event] = None,
+    *, verify_candidate_ci: Callable[..., Tuple[bool, List[str]]], lane_sem: threading.Semaphore,
+    stagger_seconds: float, outer_cancel: Optional[threading.Event] = None,
 ) -> Tuple[Tuple[bool, List[str], Optional[str]], Tuple[bool, List[str], Optional[str]]]:
     return run_pair_ci_probes(
-        left_spec, right_spec,
-        verify_candidate_ci=verify_candidate_ci, lane_sem=lane_sem,
+        left_spec, right_spec, verify_candidate_ci=verify_candidate_ci, lane_sem=lane_sem,
         stagger_seconds=stagger_seconds, queue_timeout_check_fn=_is_ci_queue_timeout,
         queue_timeout_exc_cls=CIQueueTimeoutError, outer_cancel=outer_cancel,
     )
 
 
 def _prescreen_chunk_replay_conflicts(
-    *,
-    chunk_units: Sequence[Tuple[Any, ...]],
-    chunk_base: str,
-    repo_dir: str,
-    staging_branch: str,
-    candidate_commits: Dict[Tuple[int, str], List[str]],
-    orig_order: Dict[Tuple[int, str], int],
-    total_candidates: int,
-    conflict_shas: Set[str],
-    conflict_prs: Set[int],
-    isolated_failure_cls: type,
+    *, chunk_units: Sequence[Tuple[Any, ...]], chunk_base: str, repo_dir: str, staging_branch: str,
+    candidate_commits: Dict[Tuple[int, str], List[str]], orig_order: Dict[Tuple[int, str], int],
+    total_candidates: int, conflict_shas: Set[str], conflict_prs: Set[int], isolated_failure_cls: type,
     convergence_ref: Optional[str] = None,
     baseline_cache: Optional[Dict[Tuple[str, str], Tuple[bool, frozenset[str]]]] = None,
     baseline_cache_max_entries: Optional[int] = None,
@@ -540,18 +519,10 @@ def _run_chunk_bisect_and_verify(
         )
 
     prescreened_units, pre_ejected = _prescreen_chunk_replay_conflicts(
-        chunk_units=chunk_units,
-        chunk_base=chunk_base,
-        repo_dir=repo_dir,
-        staging_branch=staging_branch,
-        candidate_commits=candidate_commits,
-        orig_order=orig_order,
-        total_candidates=total_candidates,
-        conflict_shas=conflict_shas,
-        conflict_prs=conflict_prs,
-        isolated_failure_cls=isolated_failure_cls,
-        convergence_ref=convergence_ref,
-        baseline_cache=baseline_cache,
+        chunk_units=chunk_units, chunk_base=chunk_base, repo_dir=repo_dir, staging_branch=staging_branch,
+        candidate_commits=candidate_commits, orig_order=orig_order, total_candidates=total_candidates,
+        conflict_shas=conflict_shas, conflict_prs=conflict_prs, isolated_failure_cls=isolated_failure_cls,
+        convergence_ref=convergence_ref, baseline_cache=baseline_cache,
         baseline_cache_max_entries=baseline_cache_max_entries,
     )
     if not prescreened_units:

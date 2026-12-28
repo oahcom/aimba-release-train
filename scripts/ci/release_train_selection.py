@@ -275,9 +275,7 @@ def bisect_batch(
     batch: Sequence[Any],
     test_subset: Callable[[Sequence[Any]], Tuple[bool, List[str]]],
     *,
-    test_pair: Optional[
-        Callable[[Sequence[Any], Sequence[Any]], Tuple[Tuple[bool, List[str]], Tuple[bool, List[str]]]]
-    ] = None,
+    test_pair: Optional[Callable[[Sequence[Any], Sequence[Any]], Tuple[Tuple[bool, List[str]], Tuple[bool, List[str]]]]] = None,
 ) -> Tuple[List[Any], List[Tuple[Any, List[str]]]]:
     """Speculative batch verifier with automatic bisect on failure."""
     if test_pair is not None:
