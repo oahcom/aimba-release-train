@@ -1,10 +1,12 @@
 """Real temporary-Git integration tests for decoupled release-train promotion split."""
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -268,6 +270,52 @@ class PromotionSplitIntegrationTests(unittest.TestCase):
         self.assertFalse(r3.promoted)
         self.assertEqual(r3.skipped_idempotent_prs, (501, 502, 503))
         self.assertEqual(len(self.gh.pushes), pushes_before)
+
+    def test_5b_all_candidates_already_promoted_logs_event_and_surfaces_diagnostics(self) -> None:
+        c1 = self._make_candidate_commit(511, "p1.txt", "one\n")
+        c2 = self._make_candidate_commit(512, "p2.txt", "two\n")
+        approved = {c1.head_sha, c2.head_sha}
+        r1 = promote_decoupled_batch(
+            self.gh,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_dir=str(self.work),
+            today_branch=self.today,
+            tag_base="v2026.12.09",
+            candidates=[c1, c2],
+            lock_path=self.lock_path,
+            required_checks=("rust-workspace-test",),
+            review_verifier=_make_review_verifier(approved),
+            verify_candidate_ci=lambda _sha, _subset: (True, []),
+            now=self.now,
+        )
+        self.assertTrue(r1.promoted)
+
+        stderr_buf = io.StringIO()
+        with redirect_stderr(stderr_buf):
+            r2 = promote_decoupled_batch(
+                self.gh,
+                repo="oahcom/AiMemoryBrainArchitecture",
+                repo_dir=str(self.work),
+                today_branch=self.today,
+                tag_base="v2026.12.09",
+                candidates=[c1, c2],
+                lock_path=self.lock_path,
+                required_checks=("rust-workspace-test",),
+                review_verifier=_make_review_verifier(approved),
+                verify_candidate_ci=lambda _sha, _subset: (True, []),
+                now=self.now,
+            )
+        self.assertFalse(r2.promoted)
+        self.assertEqual(r2.skipped_idempotent_prs, (511, 512))
+        self.assertEqual(r2.ejected, ())
+        self.assertIn("skipped_idempotent_prs=#511,#512", r2.diagnostics)
+        log_output = stderr_buf.getvalue()
+        self.assertIn("event=promotion_skipped_all_candidates", log_output)
+        self.assertIn("skipped_idempotent_prs=#511,#512", log_output)
+        self.assertIn("skipped_idempotent_count=2", log_output)
+        self.assertIn("evidence_failures=0", log_output)
+        self.assertIn("invalid_failures=0", log_output)
+        self.assertIn("idempotent_noop=true", log_output)
 
     def test_6_forbids_future_release_branch_fail_closed(self) -> None:
         c1 = self._make_candidate_commit(601, "future.txt", "nope\n")

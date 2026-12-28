@@ -126,9 +126,23 @@ class ReleaseTrainPromotionEntryUnitTests(unittest.TestCase):
         with redirect_stderr(err), mock.patch.object(pkg_entry, "notify_rejected_integrated_prs") as mn:
             res = pkg_entry.run_decoupled_promotion_with_owner_gate(g, **self._gkw(integrated_prs=[_pr(n, f"{n % 10}" * 40) for n in range(200, 206)], batch_size=6, ejected=ej, skipped=sk, phase2_meta_out=meta, promote_fn=lambda *_a, **_k: fake))
         self.assertTrue(res[7])
-        self.assertEqual(([p for p, _ in g.calls], [e["number"] for e in ej], sk, meta), ([203, 204], [201, 202, 203, 204], [(205, "already_promoted_patch_id")], {"today_branch_converged": True, "issue_close_summary": {}}))
+        self.assertEqual(([p for p, _ in g.calls], [e["number"] for e in ej], sk, meta), ([203, 204], [201, 202, 203, 204], [(205, "already_promoted_patch_id")], {"today_branch_converged": True, "issue_close_summary": {}, "promotion_diagnostics": [], "promotion_idempotent_noop": False}))
         self.assertIn("PR #203", err.getvalue())
         self.assertEqual(mn.call_args.args[1], [201])
+
+        # All candidates already promoted (skipped_idempotent, nothing else) -> idempotent no-op flag + diagnostics surfaced.
+        meta2: Dict[str, Any] = {}
+        noop = PromotionSplitResult(
+            False, "a" * 40, "a" * 40, "release/2026-12-12", None, (), (), (205,), (),
+            ("skipped_idempotent_prs=#205",),
+        )
+        res2 = pkg_entry.run_decoupled_promotion_with_owner_gate(
+            _GH(), **self._gkw(phase2_meta_out=meta2, promote_fn=lambda *_a, **_k: noop),
+        )
+        self.assertEqual(
+            (res2[7], meta2["promotion_idempotent_noop"], meta2["promotion_diagnostics"]),
+            (False, True, ["skipped_idempotent_prs=#205"]),
+        )
 
 
 if __name__ == "__main__":
