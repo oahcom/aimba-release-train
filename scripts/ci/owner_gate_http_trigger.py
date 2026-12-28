@@ -35,15 +35,18 @@ for _p in (_REPO_ROOT, _CI_DIR):
 
 from scripts.ci._eval_concurrency_pool import (
     DEFAULT_EVAL_SLOTS_DB_PATH,
+    DEFAULT_JTI_REPLAY_DB_PATH,
     EVAL_SLOTS_DB_PATH_ENV,
     EvalPoolConfig,
     EvalSlotConfigError,
-    _BUSY_TIMEOUT_MS,
-    _ensure_pool_file_mode,
+    ISOLATED_REVIEW_RUNNER as _ISOLATED_REVIEW_RUNNER,
+    OIDCJtiReplayStore,
+    _JTI_RETENTION_MARGIN_SECONDS,
+    _JWT_LEEWAY_SECONDS,
+    _OUTCOME_SENTINEL,
     _parse_bounded_int as _pool_parse_bounded_int,
-    _rollback_quietly,
-    _validate_pool_db_path,
     acquire_eval_slot,
+    make_isolated_pre_review_runner,
     resolve_eval_pool_config,
 )
 from scripts.ci._release_train_turbo_helpers import emit_aimba_health_v1, parse_bounded_float_env
@@ -62,15 +65,11 @@ from scripts.ci.pr_owner_gate import (
 )
 from scripts.ci.release_train_github import build_github_git_env
 from scripts.ci.release_train_locking import resolve_optional_repo_profile, resolve_repo_trusted_logins
-from scripts.ci.release_train_signal_guard import ShutdownSignalGuard, run_cancellable_subprocess
+from scripts.ci.release_train_signal_guard import ShutdownSignalGuard
 from scripts.ci.repo_profile import DEFAULT_REPO_PROFILES_DIR, RepoProfile, load_all_repo_profiles
 
 ISSUER = "https://token.actions.githubusercontent.com"
 DEFAULT_JWKS_URL = "https://token.actions.githubusercontent.com/.well-known/jwks"
-_JWT_LEEWAY_SECONDS = 30
-_JTI_RETENTION_MARGIN_SECONDS = 60
-_OUTCOME_SENTINEL = "__AIMBA_OWNER_OUTCOME__:"
-DEFAULT_JTI_REPLAY_DB_PATH = "/var/lib/aimba-release-train/oidc_jti_replay.sqlite3"
 JTI_REPLAY_DB_PATH_ENV = "AIMBA_OWNER_GATE_OIDC_JTI_DB_PATH"
 HTTP_MAX_WORKERS_ENV = "AIMBA_OWNER_GATE_HTTP_MAX_WORKERS"
 HTTP_MAX_QUEUE_ENV = "AIMBA_OWNER_GATE_HTTP_MAX_QUEUE"
@@ -119,72 +118,6 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def _open_pinned_url(url: str, timeout: float) -> Any:
     return urllib.request.build_opener(_NoRedirect()).open(url, timeout=timeout)
-
-
-class OIDCJtiReplayStore:
-    """SQLite WAL single-use jti anti-replay store (zero raw os.open on DB/sidecars)."""
-
-    def __init__(self, db_path: Path | str = DEFAULT_JTI_REPLAY_DB_PATH) -> None:
-        p = Path(db_path)
-        if not p.is_absolute() or ".." in p.parts or not p.name or any(ord(c) < 32 or ord(c) == 127 for c in str(p)):
-            raise ValueError(f"Unsafe OIDC jti replay DB path: {db_path!r}")
-        self.db_path = p
-
-    def _connect(self) -> sqlite3.Connection:
-        _validate_pool_db_path(self.db_path, create_parent=True)
-        con = sqlite3.connect(str(self.db_path), timeout=_BUSY_TIMEOUT_MS / 1000.0, isolation_level=None)
-        try:
-            con.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
-            row = con.execute("PRAGMA journal_mode").fetchone()
-            if not row or str(row[0]).strip().lower() != "wal":
-                con.execute("PRAGMA journal_mode=WAL")
-            con.execute("PRAGMA synchronous=FULL")
-            con.execute(
-                "CREATE TABLE IF NOT EXISTS oidc_jti_replay ("
-                "  jti TEXT PRIMARY KEY,"
-                "  repo TEXT NOT NULL,"
-                "  exp_epoch INTEGER NOT NULL,"
-                "  seen_at INTEGER NOT NULL"
-                ")"
-            )
-            con.execute("CREATE INDEX IF NOT EXISTS idx_oidc_jti_exp ON oidc_jti_replay(exp_epoch)")
-        except BaseException:
-            con.close()
-            raise
-        _ensure_pool_file_mode(self.db_path)
-        return con
-
-    def claim(self, jti: str, repo: str, exp_epoch: int | float, *, now_epoch: int | None = None) -> bool:
-        """Atomically record jti; returns False if already seen (replay), raises ValueError on invalid inputs."""
-        if not isinstance(jti, str) or not (1 <= len(jti) <= 256) or any(ord(c) < 32 or ord(c) == 127 for c in jti):
-            raise ValueError("Invalid OIDC jti claim")
-        if isinstance(exp_epoch, bool) or not isinstance(exp_epoch, (int, float)) or not math.isfinite(float(exp_epoch)):
-            raise ValueError("Invalid OIDC exp claim")
-        now_i = int(time.time()) if now_epoch is None else int(now_epoch)
-        exp_i = int(exp_epoch)
-        if exp_i < now_i - _JTI_RETENTION_MARGIN_SECONDS:
-            raise ValueError("Expired OIDC jti claim")
-        con = self._connect()
-        try:
-            con.execute("BEGIN IMMEDIATE")
-            try:
-                con.execute("DELETE FROM oidc_jti_replay WHERE exp_epoch <= ?", (now_i - _JTI_RETENTION_MARGIN_SECONDS,))
-                con.execute(
-                    "INSERT INTO oidc_jti_replay(jti, repo, exp_epoch, seen_at) VALUES (?, ?, ?, ?)",
-                    (jti, repo.lower(), exp_i, now_i),
-                )
-                con.execute("COMMIT")
-                _ensure_pool_file_mode(self.db_path)
-                return True
-            except sqlite3.IntegrityError:
-                _rollback_quietly(con)
-                _ensure_pool_file_mode(self.db_path)
-                return False
-            except BaseException:
-                _rollback_quietly(con)
-                raise
-        finally:
-            con.close()
 
 
 @dataclass(frozen=True)
@@ -457,45 +390,13 @@ def _resolve_dispatch_eval_pool_config(attempt_state_path: Path | None, eval_slo
     return resolve_eval_pool_config(base_env)
 
 
-_ISOLATED_REVIEW_RUNNER = (
-    "import dataclasses, json, sys; from pathlib import Path; "
-    "d = json.loads(sys.stdin.read()); "
-    "sys.path[:0] = [d['repo_root_mod'], d['ci_dir']]; "
-    "from scripts.ci.pr_owner_gate import _default_run_owner_review; "
-    "from scripts.ci.owner_gate_state import OwnerReviewOutcome; "
-    "out = _default_run_owner_review(d['repo'], d['pr'], eval_cmd=d['eval_cmd'], repo_root=Path(d['repo_root']), "
-    "session_db=d['session_db'], abort_grace_seconds=d['abort_grace_seconds']); "
-    "print(d['sentinel'] + json.dumps({'ok': True, 'outcome': dataclasses.asdict(out)}), flush=True)"
-)
-
-
 def _make_isolated_pre_review_runner(ro_tok: str, base_env: Mapping[str, str] | None) -> Callable[..., OwnerReviewOutcome]:
     ro_env = _gh_env_with_token(ro_tok, base_env)
     ro_env.pop("AIMBA_PRE_REVIEW_ONLY_GH_TOKEN", None)
-
-    def _run(repo: str, pr: Mapping[str, Any], **kw: Any) -> OwnerReviewOutcome:
-        if kw.get("stop_requested_fn") is not None and kw["stop_requested_fn"]():
-            raise InterruptedError("stop requested before isolated pre_review_only owner review")
-        req = {
-            "repo_root_mod": _REPO_ROOT, "ci_dir": _CI_DIR, "sentinel": _OUTCOME_SENTINEL,
-            "repo": repo, "pr": dict(pr), "eval_cmd": kw.get("eval_cmd") or "",
-            "repo_root": str(kw.get("repo_root") or _REPO_ROOT),
-            "session_db": None if kw.get("session_db") is None else str(kw["session_db"]),
-            "abort_grace_seconds": kw.get("abort_grace_seconds"),
-        }
-        proc = run_cancellable_subprocess(
-            [sys.executable, "-c", _ISOLATED_REVIEW_RUNNER],
-            env=ro_env, input_text=json.dumps(req), timeout=600.0,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"isolated pre_review_only review failed rc={proc.returncode}: {(proc.stderr or proc.stdout)[:240]}")
-        for line in reversed((proc.stdout or "").splitlines()):
-            if line.startswith(_OUTCOME_SENTINEL):
-                parsed = json.loads(line.removeprefix(_OUTCOME_SENTINEL))
-                return OwnerReviewOutcome(**parsed["outcome"])
-        raise RuntimeError("isolated pre_review_only review missing outcome sentinel")
-
-    return _run
+    return make_isolated_pre_review_runner(
+        ro_env, repo_root_mod=_REPO_ROOT, ci_dir=_CI_DIR,
+        runner_code_fn=lambda: _ISOLATED_REVIEW_RUNNER, base_env=base_env,
+    )
 
 
 def _apply_pre_review_only_policy(

@@ -858,9 +858,10 @@ def run_single_pr_squash(
 ) -> Dict[str, Any]:
     if repo.strip().lower() in FORBIDDEN_AUTO_MERGE_REPOS:
         raise RuntimeError(f"forbidden repo: {repo}")
+    env_pdir = (os.environ.get("AIMBA_REPO_PROFILES_DIR") or "").strip()
     prof = get_repo_profile(
         repo,
-        profiles_dir if profiles_dir is not None else DEFAULT_REPO_PROFILES_DIR,
+        profiles_dir if profiles_dir is not None else (Path(env_pdir) if env_pdir else DEFAULT_REPO_PROFILES_DIR),
     )
     if prof.enabled is not True:
         raise RuntimeError(f"profile.enabled is false for {prof.repo}")

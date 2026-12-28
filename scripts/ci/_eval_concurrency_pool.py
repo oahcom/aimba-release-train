@@ -665,3 +665,171 @@ def acquire_eval_slot(
         hb_stop.set()
         hb_thread.join(timeout=2.0)
         _release_lease_best_effort(lease)
+
+
+DEFAULT_JTI_REPLAY_DB_PATH = "/var/lib/aimba-release-train/oidc_jti_replay.sqlite3"
+_JWT_LEEWAY_SECONDS = 30
+_JTI_RETENTION_MARGIN_SECONDS = 60
+PRE_REVIEW_TIMEOUT_ENV = "AIMBA_OWNER_GATE_PRE_REVIEW_TIMEOUT_SECONDS"
+PRE_REVIEW_TIMEOUT_BOUNDS = (30, 1200)
+_OUTCOME_SENTINEL = "__AIMBA_OWNER_OUTCOME__:"
+
+
+class OIDCJtiReplayStore:
+    """SQLite WAL single-use jti anti-replay store (zero raw os.open on DB/sidecars)."""
+
+    def __init__(self, db_path: Path | str = DEFAULT_JTI_REPLAY_DB_PATH) -> None:
+        p = Path(db_path)
+        if not p.is_absolute() or ".." in p.parts or not p.name or _has_control_chars(str(p)):
+            raise ValueError(f"Unsafe OIDC jti replay DB path: {db_path!r}")
+        self.db_path = p
+
+    def _connect(self) -> sqlite3.Connection:
+        _validate_pool_db_path(self.db_path, create_parent=True)
+        con = sqlite3.connect(str(self.db_path), timeout=_BUSY_TIMEOUT_MS / 1000.0, isolation_level=None)
+        try:
+            con.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+            row = con.execute("PRAGMA journal_mode").fetchone()
+            if not row or str(row[0]).strip().lower() != "wal":
+                con.execute("PRAGMA journal_mode=WAL")
+            con.execute("PRAGMA synchronous=FULL")
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS oidc_jti_replay ("
+                "  jti TEXT PRIMARY KEY,"
+                "  repo TEXT NOT NULL,"
+                "  exp_epoch INTEGER NOT NULL,"
+                "  seen_at INTEGER NOT NULL"
+                ")"
+            )
+            con.execute("CREATE INDEX IF NOT EXISTS idx_oidc_jti_exp ON oidc_jti_replay(exp_epoch)")
+        except BaseException:
+            con.close()
+            raise
+        _ensure_pool_file_mode(self.db_path)
+        return con
+
+    def claim(self, jti: str, repo: str, exp_epoch: int | float, *, now_epoch: int | None = None) -> bool:
+        """Atomically record jti; returns False if already seen within exp + leeway margin."""
+        if not isinstance(jti, str) or not (1 <= len(jti) <= 256) or _has_control_chars(jti):
+            raise ValueError("Invalid OIDC jti claim")
+        if isinstance(exp_epoch, bool) or not isinstance(exp_epoch, (int, float)) or not math.isfinite(float(exp_epoch)):
+            raise ValueError("Invalid OIDC exp claim")
+        now_i = int(time.time()) if now_epoch is None else int(now_epoch)
+        exp_i = int(exp_epoch)
+        if exp_i < now_i - _JTI_RETENTION_MARGIN_SECONDS:
+            raise ValueError("Expired OIDC jti claim")
+        con = self._connect()
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            try:
+                con.execute("DELETE FROM oidc_jti_replay WHERE exp_epoch <= ?", (now_i - _JTI_RETENTION_MARGIN_SECONDS,))
+                con.execute(
+                    "INSERT INTO oidc_jti_replay(jti, repo, exp_epoch, seen_at) VALUES (?, ?, ?, ?)",
+                    (jti, repo.lower(), exp_i, now_i),
+                )
+                con.execute("COMMIT")
+                _ensure_pool_file_mode(self.db_path)
+                return True
+            except sqlite3.IntegrityError:
+                _rollback_quietly(con)
+                _ensure_pool_file_mode(self.db_path)
+                return False
+            except BaseException:
+                _rollback_quietly(con)
+                raise
+        finally:
+            con.close()
+
+
+ISOLATED_REVIEW_RUNNER = (
+    "import dataclasses, json, sys; from pathlib import Path; "
+    "d = json.loads(sys.stdin.read()); "
+    "sys.path[:0] = [d['repo_root_mod'], d['ci_dir']]; "
+    "from scripts.ci.pr_owner_gate import _default_run_owner_review; "
+    "try:\n"
+    "    out = _default_run_owner_review(d['repo'], d['pr'], eval_cmd=d['eval_cmd'], repo_root=Path(d['repo_root']), "
+    "session_db=d['session_db'], abort_grace_seconds=d['abort_grace_seconds'])\n"
+    "    print(d['sentinel'] + json.dumps({'ok': True, 'outcome': dataclasses.asdict(out)}), flush=True)\n"
+    "except Exception as exc:\n"
+    "    print(d['sentinel'] + json.dumps({'ok': False, 'error_type': type(exc).__name__, 'error': str(exc)[:400]}), flush=True)\n"
+    "    sys.exit(1)\n"
+)
+
+
+def _raise_isolated_error(parsed: Mapping[str, Any]) -> None:
+    from owner_gate_state import PreDispatchBudgetExhaustedError, TransientOwnerReviewError
+    etype = str(parsed.get("error_type") or "")
+    msg = str(parsed.get("error") or "isolated pre_review_only review failed")
+    exc_map = {
+        "TransientOwnerReviewError": TransientOwnerReviewError,
+        "PreDispatchBudgetExhaustedError": PreDispatchBudgetExhaustedError,
+        "InterruptedError": InterruptedError,
+    }
+    raise exc_map.get(etype, RuntimeError)(msg)
+
+
+def _resolve_pre_review_timeout(base_env: Optional[Mapping[str, str]]) -> float:
+    eff = os.environ if base_env is None else base_env
+    try:
+        return float(_parse_bounded_int(eff, PRE_REVIEW_TIMEOUT_ENV, 600, PRE_REVIEW_TIMEOUT_BOUNDS[0], PRE_REVIEW_TIMEOUT_BOUNDS[1]))
+    except EvalSlotConfigError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def make_isolated_pre_review_runner(
+    ro_env: dict[str, str],
+    *,
+    repo_root_mod: str,
+    ci_dir: str,
+    runner_code_fn: Callable[[], str],
+    base_env: Optional[Mapping[str, str]] = None,
+) -> Callable[..., Any]:
+    """Run _default_run_owner_review in a read-only-token subprocess preserving transient error semantics."""
+    import json
+    from owner_gate_state import OwnerReviewOutcome
+    from release_train_signal_guard import run_cancellable_subprocess
+
+    timeout_sec = _resolve_pre_review_timeout(base_env)
+
+    def _run(repo: str, pr: Mapping[str, Any], **kw: Any) -> OwnerReviewOutcome:
+        stop_fn = kw.get("stop_requested_fn")
+        if stop_fn is not None and stop_fn():
+            raise InterruptedError("stop requested before isolated pre_review_only owner review")
+        cancel_evt = threading.Event()
+        watch_stop = threading.Event()
+        watcher: Optional[threading.Thread] = None
+        if stop_fn is not None:
+            def _watch() -> None:
+                while not watch_stop.wait(0.1):
+                    if stop_fn():
+                        cancel_evt.set()
+                        return
+            watcher = threading.Thread(target=_watch, name="pre-review-cancel-watch", daemon=True)
+            watcher.start()
+        req = {
+            "repo_root_mod": repo_root_mod, "ci_dir": ci_dir, "sentinel": _OUTCOME_SENTINEL,
+            "repo": repo, "pr": dict(pr), "eval_cmd": kw.get("eval_cmd") or "",
+            "repo_root": str(kw.get("repo_root") or repo_root_mod),
+            "session_db": None if kw.get("session_db") is None else str(kw["session_db"]),
+            "abort_grace_seconds": kw.get("abort_grace_seconds"),
+        }
+        try:
+            proc = run_cancellable_subprocess(
+                [sys.executable, "-c", runner_code_fn()],
+                env=ro_env, input_text=json.dumps(req), timeout=timeout_sec, cancel_event=cancel_evt,
+            )
+        finally:
+            watch_stop.set()
+            if watcher is not None:
+                watcher.join(timeout=1.0)
+        for line in reversed((proc.stdout or "").splitlines()):
+            if line.startswith(_OUTCOME_SENTINEL):
+                parsed = json.loads(line.removeprefix(_OUTCOME_SENTINEL))
+                if parsed.get("ok") is True:
+                    return OwnerReviewOutcome(**parsed["outcome"])
+                _raise_isolated_error(parsed)
+        if proc.returncode != 0:
+            raise RuntimeError(f"isolated pre_review_only review failed rc={proc.returncode}: {(proc.stderr or proc.stdout)[:240]}")
+        raise RuntimeError("isolated pre_review_only review missing outcome sentinel")
+
+    return _run

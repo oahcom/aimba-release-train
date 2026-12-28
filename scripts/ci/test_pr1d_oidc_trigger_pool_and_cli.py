@@ -428,6 +428,25 @@ class TestMultiRepoOidcTriggerAndJti(unittest.TestCase):
                 out = runner(REPO_RO, {"number": 7}, eval_cmd="/bin/true", repo_root=root)
             self.assertEqual((out.status, out.summary), ("passed", "isolated-ok"))
 
+            # P2-1: structured transient error propagation + bounded timeout env + stop_requested_fn cancel
+            from owner_gate_state import PreDispatchBudgetExhaustedError, TransientOwnerReviewError
+            for err_name, err_cls in (
+                ("TransientOwnerReviewError", TransientOwnerReviewError),
+                ("PreDispatchBudgetExhaustedError", PreDispatchBudgetExhaustedError),
+                ("InterruptedError", InterruptedError),
+            ):
+                err_code = (
+                    f"import json, sys; d = json.loads(sys.stdin.read()); "
+                    f"print(d['sentinel'] + json.dumps({{'ok': False, 'error_type': {err_name!r}, 'error': 'sim-{err_name}'}}), flush=True); sys.exit(1)"
+                )
+                with mock.patch.object(trig, "_ISOLATED_REVIEW_RUNNER", err_code):
+                    with self.assertRaises(err_cls):
+                        runner(REPO_RO, {"number": 7}, eval_cmd="/bin/true", repo_root=root)
+            with self.assertRaises(ValueError):
+                trig._make_isolated_pre_review_runner("ro-secret-token", {"AIMBA_OWNER_GATE_PRE_REVIEW_TIMEOUT_SECONDS": "9999"})
+            with self.assertRaises(InterruptedError):
+                runner(REPO_RO, {"number": 7}, eval_cmd="/bin/true", repo_root=root, stop_requested_fn=lambda: True)
+
     def test_pre_review_only_requires_distinct_token_and_suppresses_writes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -499,7 +518,7 @@ class TestMultiRepoOidcTriggerAndJti(unittest.TestCase):
                 "Path(sys.argv[1]).write_text(str(p.pid), encoding=\"utf-8\"); time.sleep(60)'; "
                 "cfg = t.OwnerGateHttpTriggerConfig(host='127.0.0.1', port=0, jwks_url=jwks_url, multi_repo_mode=True, profiles_dir=pdir, jti_replay_db_path=jti_db, eval_slots_db_path=slots_db, stop_grace_seconds=5.0); "
                 "profs = {p.repo.lower(): p for p in load_all_repo_profiles(pdir)}; "
-                "pr_obj = {'number': 42, 'title': 't', 'state': 'OPEN', 'isDraft': False, 'baseRefName': 'main', 'baseRefOid': 'b'*40, 'headRefName': 'f', 'headRefOid': '3'*40, 'isCrossRepository': False, 'author': {'login': 'oahcom'}, 'labels': []}; "
+                "pr_obj = {'number': 42, 'title': 't', 'state': 'OPEN', 'isDraft': False, 'baseRefName': 'main', 'baseRefOid': 'b'*40, 'headRefName': 'f', 'headRefOid': '3'*40, 'isCrossRepository': False, 'author': {'login': 'oahcom'}, 'labels': []}\n"
                 "with ShutdownSignalGuard(cleanup_budget_seconds=5.0) as guard:\n"
                 "    def _rev(*a, **kw):\n"
                 "        run_cancellable_subprocess([sys.executable, '-c', gc_code, str(marker)], timeout=30.0, guard=guard)\n"
@@ -522,7 +541,8 @@ class TestMultiRepoOidcTriggerAndJti(unittest.TestCase):
             try:
                 assert proc.stdout is not None
                 line = proc.stdout.readline().strip()
-                self.assertTrue(line.startswith("[aimba-health-v1] "), f"unexpected stdout: {line!r}")
+                err_tail = proc.stderr.read() if not line else ""
+                self.assertTrue(line.startswith("[aimba-health-v1] "), f"unexpected stdout: {line!r} stderr={err_tail!r}")
                 self.assertEqual(json.loads(line.removeprefix("[aimba-health-v1] "))["state"], "ready")
                 port_line = proc.stdout.readline().strip()
                 self.assertTrue(port_line.startswith("PORT:"), f"unexpected port line: {port_line!r}")
@@ -590,9 +610,10 @@ class TestMultiRepoOidcTriggerAndJti(unittest.TestCase):
             return mock.Mock(returncode=0, stdout='{"status":"ok"}', stderr="")
 
         with mock.patch("release_train_signal_guard.run_cancellable_subprocess", side_effect=_fake_run):
-            res = lh._default_run_single_pr_subprocess(REPO_A, "/tmp/a.lock", dry_run=True, session_db=None, timeout_seconds=120.0)
+            res = lh._default_run_single_pr_subprocess(REPO_A, "/tmp/a.lock", dry_run=True, session_db=None, timeout_seconds=120.0, profiles_dir="/custom/profiles")
         self.assertEqual(res, {"status": "ok"})
         self.assertEqual(captured["env"][lh.SINGLE_PR_REMAINING_BUDGET_ENV], "120.0")
+        self.assertEqual(captured["env"]["AIMBA_REPO_PROFILES_DIR"], "/custom/profiles")
 
         # Verify run_single_pr_squash parses AIMBA_SINGLE_PR_REMAINING_BUDGET_SECONDS and rejects invalid values
         with tempfile.TemporaryDirectory() as td:
@@ -608,6 +629,8 @@ class TestMultiRepoOidcTriggerAndJti(unittest.TestCase):
             with mock.patch.dict(os.environ, {lh.SINGLE_PR_REMAINING_BUDGET_ENV: "9999"}):
                 with self.assertRaises(ValueError):
                     sp.run_single_pr_squash(REPO_A, profiles_dir=pdir)
+            with mock.patch.dict(os.environ, {"AIMBA_REPO_PROFILES_DIR": str(pdir)}):
+                self.assertIsNotNone(rl.resolve_optional_repo_profile(REPO_A))
 
 
 class TestMultiRepoCliAndP3Fixes(unittest.TestCase):

@@ -344,7 +344,8 @@ def _acquire_watchdog_lock(
 
 
 def resolve_optional_repo_profile(repo: str, *, profile: Optional[RepoProfile] = None, profiles_dir: Optional[Path] = None) -> Optional[RepoProfile]:
-    return profile if profile is not None else next((c for c in load_all_repo_profiles(profiles_dir or DEFAULT_REPO_PROFILES_DIR) if c.repo.lower() == repo.strip().lower()), None)
+    eff_dir = profiles_dir or (Path(raw) if (raw := (os.environ.get("AIMBA_REPO_PROFILES_DIR") or "").strip()) else DEFAULT_REPO_PROFILES_DIR)
+    return profile if profile is not None else next((c for c in load_all_repo_profiles(eff_dir) if c.repo.lower() == repo.strip().lower()), None)
 
 def _reconcile_main_with_profile(gh: Any, checks: Sequence[str], specs: Optional[Sequence[Tuple[str, int]]], p: Optional[RepoProfile], *, allow_during_cleanup: bool = False) -> None:
     import inspect

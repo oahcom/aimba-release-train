@@ -368,6 +368,7 @@ def ensure_locks_all(
 
 def _default_run_single_pr_subprocess(
     repo: str, lock_file: str, *, dry_run: bool, session_db: str | None, timeout_seconds: float,
+    profiles_dir: str | Path | None = None,
 ) -> Dict[str, Any]:
     from release_train_signal_guard import run_cancellable_subprocess
     cmd = [sys.executable, str(Path(__file__).resolve().parent / "release_train.py"), "--repo", repo, "--lock-file", lock_file]
@@ -378,6 +379,8 @@ def _default_run_single_pr_subprocess(
     eff_to = max(0.1, float(timeout_seconds))
     child_env = dict(os.environ)
     child_env[SINGLE_PR_REMAINING_BUDGET_ENV] = f"{eff_to:.1f}"
+    if profiles_dir is not None:
+        child_env["AIMBA_REPO_PROFILES_DIR"] = str(profiles_dir)
     proc = run_cancellable_subprocess(cmd, env=child_env, timeout=eff_to)
     if proc.returncode != 0:
         raise RuntimeError(f"rc={proc.returncode}: {(proc.stderr or proc.stdout or '').strip()[:240]}")
@@ -429,7 +432,8 @@ def run_all_single_pr(
         per_repo_timeout_seconds if per_repo_timeout_seconds is not None else eff_env.get(SINGLE_PR_PER_REPO_TIMEOUT_ENV),
         name=SINGLE_PR_PER_REPO_TIMEOUT_ENV, default=480, lo=60, hi=1200,
     )
-    eligible, skipped = _partition_single_pr_profiles(load_all_repo_profiles(DEFAULT_REPO_PROFILES_DIR if profiles_dir is None else profiles_dir))
+    eff_pdir = DEFAULT_REPO_PROFILES_DIR if profiles_dir is None else profiles_dir
+    eligible, skipped = _partition_single_pr_profiles(load_all_repo_profiles(eff_pdir))
     rot_path = Path(rotation_state_file)
     ordered = _rotate_profiles(eligible, _read_rotation_last_repo(rot_path))
     deadline = float(clock_fn()) + float(budget)
@@ -445,7 +449,10 @@ def run_all_single_pr(
         _write_rotation_last_repo(rot_path, prof.repo)
         repo_to = min(float(per_repo_to), rem)
         try:
-            res = runner(prof.repo, prof.state_isolation.lock_file, dry_run=dry_run, session_db=session_db, timeout_seconds=repo_to)
+            call_kw: Dict[str, Any] = {"dry_run": dry_run, "session_db": session_db, "timeout_seconds": repo_to}
+            if run_repo_fn is None and profiles_dir is not None:
+                call_kw["profiles_dir"] = eff_pdir
+            res = runner(prof.repo, prof.state_isolation.lock_file, **call_kw)
             results.append({"repo": prof.repo, "status": "ok", "result": res})
         except Exception as exc:
             failed_count += 1

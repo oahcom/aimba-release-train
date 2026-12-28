@@ -211,7 +211,10 @@ def stage_preflight_and_branch(
         if lbl.strip().lower() in {str(x).strip().lower() for x in (getattr(pr, "labels", None) or ())} and (not to or verify_trusted_p0_hotfix_actor(cfg.repo, pr.number, label=lbl, trusted_logins=tl, fetch_events_fn=evf)[0]): thf.add(pr.number)
     sel_kw: Dict[str, Any] = {}
     if prof is not None and getattr(prof, "v2_ext", None) is not None and hasattr(gh, "_run_with_transient_retry"):
-        from _single_pr_owner_gate import check_batch_pr_governance_paths
+        try:
+            from scripts.ci._single_pr_owner_gate import check_batch_pr_governance_paths
+        except ImportError:
+            from _single_pr_owner_gate import check_batch_pr_governance_paths  # type: ignore[no-redef]
         sel_kw["governance_path_verifier"] = lambda pr: check_batch_pr_governance_paths(gh, cfg.repo, pr, prof)
     elig, skip = rt.select_eligible_prs(
         prs,
