@@ -88,25 +88,14 @@ def collect_promoted_patch_ids(
     repo_dir: str,
     promoted_ref: str = "origin/main",
     *,
-    lookback: int = 200,
+    lookback: Optional[int] = None,
 ) -> Set[str]:
-    """Collect stable git patch-ids already present on promoted_ref for cross-round idempotency."""
-    if lookback < 1:
-        raise ValueError("lookback must be >= 1")
-    rev = _run_git(repo_dir, ["rev-list", "--no-merges", "-n", str(lookback), promoted_ref])
-    if rev.returncode != 0:
-        raise RuntimeError(
-            f"Fail-Closed: cannot inspect {promoted_ref} history for patch-id idempotency: {rev.stderr.strip()}"
-        )
-    patch_ids: Set[str] = set()
-    for line in rev.stdout.splitlines():
-        sha = line.strip().lower()
-        if not _HEX40_RE.fullmatch(sha):
-            continue
-        pid = _patch_id(sha, repo_dir)
-        if pid:
-            patch_ids.add(pid)
-    return patch_ids
+    """Collect net active git patch-ids on promoted_ref after chronological revert cancellation."""
+    try:
+        from scripts.ci._release_train_tree_prefix_skip import collect_net_promoted_patch_ids
+    except ImportError:  # pragma: no cover
+        from _release_train_tree_prefix_skip import collect_net_promoted_patch_ids  # type: ignore[no-redef]
+    return collect_net_promoted_patch_ids(repo_dir, promoted_ref, lookback=lookback)
 
 
 try:
@@ -385,6 +374,23 @@ def _guard_origin_main_unchanged(
         )
 
 
+def _log_skipped_all_candidates(
+    skipped_idempotent: Sequence[PromotionCandidate],
+    evidence_failures: Sequence[IsolatedFailure],
+    invalid_failures: Sequence[IsolatedFailure],
+    all_ejected: Sequence[IsolatedFailure],
+) -> None:
+    """Emit structured event when every candidate exits before isolation."""
+    print(
+        "[release-train] event=promotion_skipped_all_candidates "
+        f"skipped_idempotent_prs={','.join(f'#{c.pr_number}' for c in skipped_idempotent)} "
+        f"skipped_idempotent_count={len(skipped_idempotent)} "
+        f"evidence_failures={len(evidence_failures)} invalid_failures={len(invalid_failures)} "
+        f"idempotent_noop={'true' if (skipped_idempotent and not all_ejected) else 'false'}",
+        file=sys.stderr, flush=True,
+    )
+
+
 def promote_decoupled_batch(
     gh: Any,
     *,
@@ -399,7 +405,7 @@ def promote_decoupled_batch(
     verify_candidate_ci: Callable[[str, Sequence[PromotionCandidate]], Tuple[bool, List[str]]],
     session_verifier: Optional[Callable[..., Any]] = None,
     batch_size: int = 4,
-    idempotency_lookback: int = 200,
+    idempotency_lookback: Optional[int] = None,
     expected_main_sha: Optional[str] = None,
     now: Optional[datetime] = None,
     write_tx_checkpoint: Callable[[Path, Dict[str, Any]], Any] = _write_tx_checkpoint,
@@ -469,6 +475,7 @@ def promote_decoupled_batch(
     )
     all_ejected: List[IsolatedFailure] = [*invalid_failures, *evidence_failures]
     if not verified:
+        _log_skipped_all_candidates(skipped_idempotent, evidence_failures, invalid_failures, all_ejected)
         return _make_unpromoted_result(
             main_before=main_before,
             today_branch=today_branch,

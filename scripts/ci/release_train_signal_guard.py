@@ -13,9 +13,11 @@ Key safety invariants:
 """
 from __future__ import annotations
 
+import locale
 import math
 import os
 import re
+import selectors
 import signal
 import subprocess
 import sys
@@ -361,30 +363,184 @@ def _is_cancelled(guard: Optional[ShutdownSignalGuard], cancel_event: Optional[t
     return cancel_event is not None and cancel_event.is_set()
 
 
-def run_cancellable_subprocess(
+def _resolve_subprocess_io(
+    input_text: Optional[str], input_bytes: Optional[bytes], text: bool,
+) -> Tuple[Any, Any]:
+    if not isinstance(text, bool):
+        raise ValueError("text must be a bool")
+    if text:
+        if input_bytes is not None:
+            raise ValueError("input_bytes requires text=False")
+        if input_text is not None and not isinstance(input_text, str):
+            raise TypeError("input_text must be str or None when text=True")
+        return input_text, ""
+    if input_text is not None:
+        raise ValueError("input_text requires text=True")
+    if input_bytes is not None and not isinstance(input_bytes, (bytes, bytearray)):
+        raise TypeError("input_bytes must be bytes or None when text=False")
+    return input_bytes, b""
+
+
+def _close_stream_quietly(stream: Any) -> None:
+    if stream is None:
+        return
+    try:
+        stream.close()
+    except OSError:
+        pass
+
+
+def _check_loop_deadline(
     argv: Sequence[str],
-    *,
-    cwd: Optional[str] = None,
-    env: Optional[Mapping[str, str]] = None,
-    input_text: Optional[str] = None,
-    timeout: Optional[float] = 120.0,
-    guard: Optional[ShutdownSignalGuard] = None,
-    cancel_event: Optional[threading.Event] = None,
-    poll_interval: float = 0.1,
-    grace_seconds: float = 2.0,
-    allow_during_cleanup: bool = False,
-) -> subprocess.CompletedProcess[str]:
-    """Run argv in its own process group (start_new_session=True on POSIX) with cooperative cancellation."""
+    timeout_val: Optional[float],
+    deadline: Optional[float],
+    active_guard: Optional[ShutdownSignalGuard],
+    cancel_event: Optional[threading.Event],
+    allow_during_cleanup: bool,
+    poll_interval: float,
+) -> Tuple[Optional[float], float]:
+    if _is_cancelled(active_guard, cancel_event):
+        if not allow_during_cleanup:
+            raise RunCancelledError(f"cancelled during subprocess: {argv[0] if argv else ''}")
+        if active_guard is not None and active_guard.is_cancelled():
+            rem_budget = active_guard.remaining_cleanup_budget(floor_seconds=0.0)
+            if rem_budget <= 0.0:
+                raise RunCancelledError(
+                    f"cleanup budget exhausted during subprocess: {argv[0] if argv else ''}"
+                )
+            budget_deadline = time.monotonic() + rem_budget
+            deadline = min(deadline, budget_deadline) if deadline is not None else budget_deadline
+    wait_step = max(0.02, float(poll_interval))
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(list(argv), timeout_val or 0.0)
+        wait_step = min(wait_step, remaining)
+    return deadline, wait_step
+
+
+def _unregister_and_close(sel: selectors.BaseSelector, fileobj: Any) -> None:
+    try:
+        sel.unregister(fileobj)
+    except (KeyError, ValueError):
+        pass
+    _close_stream_quietly(fileobj)
+
+
+def _drain_pipe_event(
+    sel: selectors.BaseSelector,
+    key: selectors.SelectorKey,
+    view: memoryview,
+    in_offset: int,
+    out_chunks: list[bytes],
+    err_chunks: list[bytes],
+) -> int:
+    if key.data == "stdin":
+        try:
+            written = os.write(key.fd, view[in_offset:in_offset + 65536])
+        except (BlockingIOError, InterruptedError):
+            return in_offset
+        except OSError:
+            _unregister_and_close(sel, key.fileobj)
+            return len(view)
+        if written <= 0 or in_offset + written >= len(view):
+            _unregister_and_close(sel, key.fileobj)
+            return len(view)
+        return in_offset + written
+    try:
+        chunk = os.read(key.fd, 65536)
+    except (BlockingIOError, InterruptedError):
+        return in_offset
+    if not chunk:
+        _unregister_and_close(sel, key.fileobj)
+        return in_offset
+    (out_chunks if key.data == "stdout" else err_chunks).append(chunk)
+    return in_offset
+
+
+def _communicate_posix_with_stdin(
+    proc: subprocess.Popen[bytes],
+    raw_send: bytes,
+    argv: Sequence[str],
+    timeout_val: Optional[float],
+    deadline: Optional[float],
+    active_guard: Optional[ShutdownSignalGuard],
+    cancel_event: Optional[threading.Event],
+    allow_during_cleanup: bool,
+    poll_interval: float,
+) -> Tuple[bytes, bytes]:
+    """Stream stdin/stdout/stderr via non-blocking selectors to avoid CPython >64KB pipe deadlock."""
+    view = memoryview(raw_send)
+    in_offset = 0
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    with selectors.DefaultSelector() as sel:
+        if proc.stdin is not None:
+            if not raw_send:
+                _close_stream_quietly(proc.stdin)
+            else:
+                os.set_blocking(proc.stdin.fileno(), False)
+                sel.register(proc.stdin, selectors.EVENT_WRITE, "stdin")
+        for stream, tag in ((proc.stdout, "stdout"), (proc.stderr, "stderr")):
+            if stream is not None:
+                os.set_blocking(stream.fileno(), False)
+                sel.register(stream, selectors.EVENT_READ, tag)
+        while sel.get_map():
+            deadline, wait_step = _check_loop_deadline(
+                argv, timeout_val, deadline, active_guard, cancel_event, allow_during_cleanup, poll_interval,
+            )
+            try:
+                events = sel.select(wait_step)
+            except InterruptedError:
+                continue
+            for key, _mask in events:
+                in_offset = _drain_pipe_event(sel, key, view, in_offset, out_chunks, err_chunks)
+    while proc.poll() is None:
+        deadline, wait_step = _check_loop_deadline(
+            argv, timeout_val, deadline, active_guard, cancel_event, allow_during_cleanup, poll_interval,
+        )
+        try:
+            proc.wait(timeout=wait_step)
+        except subprocess.TimeoutExpired:
+            continue
+    return b"".join(out_chunks), b"".join(err_chunks)
+
+
+def _start_stdin_feeder(stream: Any, raw_send: bytes) -> threading.Thread:
+    def _feed() -> None:
+        view = memoryview(raw_send)
+        offset = 0
+        try:
+            while offset < len(view):
+                offset += stream.write(view[offset:offset + 65536])
+        except (OSError, ValueError):
+            pass
+        finally:
+            _close_stream_quietly(stream)
+
+    thread = threading.Thread(target=_feed, daemon=True)
+    thread.start()
+    return thread
+
+
+def _decode_subprocess_output(data: bytes, encoding: str) -> str:
+    return data.decode(encoding).replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _validate_timeout_and_preflight(
+    argv: Sequence[str],
+    timeout: Optional[float],
+    active_guard: Optional[ShutdownSignalGuard],
+    cancel_event: Optional[threading.Event],
+    allow_during_cleanup: bool,
+) -> Optional[float]:
+    timeout_val: Optional[float] = None
     if timeout is not None:
         if isinstance(timeout, bool):
             raise ValueError(f"invalid timeout={timeout!r}: must be a positive finite number")
         timeout_val = float(timeout)
         if not math.isfinite(timeout_val) or timeout_val <= 0:
             raise ValueError(f"invalid timeout={timeout!r}: must be > 0 and finite")
-    else:
-        timeout_val = None
-
-    active_guard = guard if guard is not None else get_active_signal_guard()
     if _is_cancelled(active_guard, cancel_event):
         if not allow_during_cleanup:
             raise RunCancelledError(f"cancelled before launching subprocess: {argv[0] if argv else ''}")
@@ -395,12 +551,84 @@ def run_cancellable_subprocess(
                     f"cleanup budget exhausted before launching subprocess: {argv[0] if argv else ''}"
                 )
             timeout_val = min(timeout_val, rem_budget) if timeout_val is not None else rem_budget
+    return timeout_val
 
+
+def _run_communicate_loop(
+    proc: subprocess.Popen[Any],
+    argv: Sequence[str],
+    timeout_val: Optional[float],
+    deadline: Optional[float],
+    active_guard: Optional[ShutdownSignalGuard],
+    cancel_event: Optional[threading.Event],
+    allow_during_cleanup: bool,
+    poll_interval: float,
+    decode_text_enc: str,
+    empty_out: Any,
+) -> Tuple[Any, Any]:
+    while True:
+        deadline, wait_step = _check_loop_deadline(
+            argv, timeout_val, deadline, active_guard, cancel_event, allow_during_cleanup, poll_interval,
+        )
+        try:
+            out_raw, err_raw = proc.communicate(input=None, timeout=wait_step)
+        except subprocess.TimeoutExpired:
+            continue
+        if decode_text_enc:
+            return _decode_subprocess_output(out_raw or b"", decode_text_enc), _decode_subprocess_output(err_raw or b"", decode_text_enc)
+        return out_raw or empty_out, err_raw or empty_out
+
+
+def _cleanup_failed_subprocess(
+    proc: subprocess.Popen[Any],
+    pgid: int,
+    active_guard: Optional[ShutdownSignalGuard],
+    grace_seconds: float,
+    feeder: Optional[threading.Thread],
+    stdin_stream: Any,
+) -> None:
+    eff_grace = float(grace_seconds)
+    if active_guard is not None:
+        eff_grace = min(eff_grace, active_guard.remaining_cleanup_budget(floor_seconds=0.1))
+    terminate_process_group(proc, pgid=pgid, grace_seconds=eff_grace)
+    if feeder is not None:
+        feeder.join(timeout=0.5)
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        _close_stream_quietly(stream)
+    if stdin_stream is not None and (feeder is None or not feeder.is_alive()):
+        _close_stream_quietly(stdin_stream)
+
+
+def run_cancellable_subprocess(
+    argv: Sequence[str],
+    *,
+    cwd: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+    input_text: Optional[str] = None,
+    input_bytes: Optional[bytes] = None,
+    text: bool = True,
+    timeout: Optional[float] = 120.0,
+    guard: Optional[ShutdownSignalGuard] = None,
+    cancel_event: Optional[threading.Event] = None,
+    poll_interval: float = 0.1,
+    grace_seconds: float = 2.0,
+    allow_during_cleanup: bool = False,
+) -> subprocess.CompletedProcess[Any]:
+    """Run argv in its own process group (start_new_session=True on POSIX) with cooperative cancellation."""
+    send_data, empty_out = _resolve_subprocess_io(input_text, input_bytes, text)
+    active_guard = guard if guard is not None else get_active_signal_guard()
+    timeout_val = _validate_timeout_and_preflight(argv, timeout, active_guard, cancel_event, allow_during_cleanup)
+
+    # Use raw bytes when stdin is piped so multi-poll streaming never hits CPython's
+    # Popen.communicate(input=None) >64KB pipe deadlock across TimeoutExpired retries.
+    use_raw_stdin = send_data is not None
+    text_enc = locale.getpreferredencoding(False) if (use_raw_stdin and text) else ""
+    raw_send = (send_data.encode(text_enc) if text else bytes(send_data)) if use_raw_stdin else b""
     popen_kwargs: Dict[str, Any] = {
-        "stdin": subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+        "stdin": subprocess.PIPE if use_raw_stdin else subprocess.DEVNULL,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
-        "text": True,
+        "text": False if use_raw_stdin else text,
         "cwd": cwd,
         "env": None if env is None else dict(env),
     }
@@ -413,44 +641,37 @@ def run_cancellable_subprocess(
         active_guard.registry.register(proc, pgid=pgid)
 
     deadline = (time.monotonic() + timeout_val) if timeout_val is not None else None
-    first = True
+    feeder: Optional[threading.Thread] = None
+    stdin_stream: Any = None
     try:
-        while True:
-            if _is_cancelled(active_guard, cancel_event):
-                if not allow_during_cleanup:
-                    raise RunCancelledError(f"cancelled during subprocess: {argv[0] if argv else ''}")
-                if active_guard is not None and active_guard.is_cancelled():
-                    rem_budget = active_guard.remaining_cleanup_budget(floor_seconds=0.0)
-                    if rem_budget <= 0.0:
-                        raise RunCancelledError(
-                            f"cleanup budget exhausted during subprocess: {argv[0] if argv else ''}"
-                        )
-                    budget_deadline = time.monotonic() + rem_budget
-                    deadline = min(deadline, budget_deadline) if deadline is not None else budget_deadline
-            wait_step = max(0.02, float(poll_interval))
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise subprocess.TimeoutExpired(list(argv), timeout_val or 0.0)
-                wait_step = min(wait_step, remaining)
-            try:
-                out, err = proc.communicate(input=input_text if first else None, timeout=wait_step)
-                return subprocess.CompletedProcess(list(argv), proc.returncode, out or "", err or "")
-            except subprocess.TimeoutExpired:
-                first = False
+        if use_raw_stdin and _IS_POSIX:
+            out_b, err_b = _communicate_posix_with_stdin(
+                proc, raw_send, argv, timeout_val, deadline,
+                active_guard, cancel_event, allow_during_cleanup, poll_interval,
+            )
+            out: Any = _decode_subprocess_output(out_b, text_enc) if text else out_b
+            err: Any = _decode_subprocess_output(err_b, text_enc) if text else err_b
+            return subprocess.CompletedProcess(list(argv), proc.returncode, out or empty_out, err or empty_out)
+        if use_raw_stdin and proc.stdin is not None:
+            # Detach stdin ownership so Windows Popen._communicate(input=None) cannot
+            # close proc.stdin while the feeder thread is still writing to it.
+            stdin_stream = proc.stdin
+            proc.stdin = None
+            if not raw_send:
+                _close_stream_quietly(stdin_stream)
+            else:
+                feeder = _start_stdin_feeder(stdin_stream, raw_send)
+        out, err = _run_communicate_loop(
+            proc, argv, timeout_val, deadline, active_guard, cancel_event,
+            allow_during_cleanup, poll_interval, text_enc, empty_out,
+        )
+        return subprocess.CompletedProcess(list(argv), proc.returncode, out, err)
     except BaseException:
-        eff_grace = float(grace_seconds)
-        if active_guard is not None:
-            eff_grace = min(eff_grace, active_guard.remaining_cleanup_budget(floor_seconds=0.1))
-        terminate_process_group(proc, pgid=pgid, grace_seconds=eff_grace)
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
+        _cleanup_failed_subprocess(proc, pgid, active_guard, grace_seconds, feeder, stdin_stream)
         raise
     finally:
+        if feeder is not None:
+            feeder.join(timeout=0.5)
         if active_guard is not None:
             active_guard.registry.unregister(proc)
 
