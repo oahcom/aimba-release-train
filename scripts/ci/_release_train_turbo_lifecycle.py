@@ -28,11 +28,18 @@ try:
 except ImportError:  # pragma: no cover
     import _release_train_turbo_helpers as _turbo_helpers  # type: ignore[no-redef]
 try:
+    from scripts.ci.gh_transient_retry import is_not_found_error, run_with_transient_retry
+except ImportError:  # pragma: no cover
+    from gh_transient_retry import is_not_found_error, run_with_transient_retry  # type: ignore[no-redef]
+try:
     from scripts.ci.release_train_github import GitHubCLI
     from scripts.ci.release_train_phase2 import derive_ref_update_lock_path, resolve_target_release_branch
 except ImportError:  # pragma: no cover
     from release_train_github import GitHubCLI  # type: ignore[no-redef]
     from release_train_phase2 import derive_ref_update_lock_path, resolve_target_release_branch  # type: ignore[no-redef]
+
+_WORK_IDENTITY_RETRY_ATTEMPTS = 4
+_WORK_IDENTITY_RETRY_BACKOFF_SECONDS = 1.0
 
 CST_TZ = ZoneInfo("Asia/Shanghai")
 DEFAULT_LOCK_FILE = "/var/lib/aimba-release-train/release-train.lock"
@@ -463,6 +470,72 @@ def build_interruptible_gh_cli(
     return _InterruptibleGitHubCLI(repo, dry_run=dry_run)
 
 
+def _run_work_identity_gh_with_retry(
+    run_gh_fn: Callable[..., subprocess.CompletedProcess[str]],
+    argv: Sequence[str],
+    *,
+    label: str,
+    allow_not_found: bool = False,
+    attempts: int = _WORK_IDENTITY_RETRY_ATTEMPTS,
+    backoff_seconds: float = _WORK_IDENTITY_RETRY_BACKOFF_SECONDS,
+    gh_query_timeout_seconds: Optional[float] = None,
+    stop_requested_fn: Optional[Callable[[], bool]] = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> subprocess.CompletedProcess[str]:
+    eff_backoff = backoff_seconds
+    deadline: Optional[float] = None
+    if (
+        gh_query_timeout_seconds is not None
+        and not isinstance(gh_query_timeout_seconds, bool)
+        and math.isfinite(gh_query_timeout_seconds)
+        and gh_query_timeout_seconds > 0
+    ):
+        eff_backoff = min(backoff_seconds, gh_query_timeout_seconds)
+        deadline = time.monotonic() + max(0.8, gh_query_timeout_seconds * 2.5)
+
+    last_exc: list[BaseException] = []
+
+    def _bounded_sleep(delay: float) -> None:
+        if stop_requested_fn is not None and stop_requested_fn():
+            raise InterruptedError(f"stop requested during {label} retry backoff")
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                if last_exc:
+                    raise last_exc[-1]
+                raise TimeoutError(f"{label} timed out (retry budget exhausted)")
+            delay = min(delay, rem)
+        sleep_fn(delay)
+        if stop_requested_fn is not None and stop_requested_fn():
+            raise InterruptedError(f"stop requested during {label} retry backoff")
+
+    def _call() -> subprocess.CompletedProcess[str]:
+        if stop_requested_fn is not None and stop_requested_fn():
+            raise InterruptedError(f"stop requested before {label}")
+        try:
+            p = run_gh_fn(list(argv))
+        except (InterruptedError, _turbo_helpers.UnreapedChildProcessError):
+            raise
+        except Exception as exc:
+            last_exc[:] = [exc]
+            raise
+        if p.returncode != 0:
+            stderr = (p.stderr or "").strip()
+            if allow_not_found and (is_not_found_error(stderr) or "404" in stderr or "Not Found" in stderr):
+                return p
+            err = RuntimeError(f"{label} failed (rc={p.returncode}): {stderr}")
+            last_exc[:] = [err]
+            raise err
+        return p
+
+    return run_with_transient_retry(
+        _call,
+        attempts=attempts,
+        backoff_seconds=eff_backoff,
+        sleep_fn=_bounded_sleep,
+    )
+
+
 def fetch_work_identity(
     repo: str,
     cst_date: str,
@@ -470,19 +543,30 @@ def fetch_work_identity(
     gh_pr_list_limit: int,
     run_gh_fn: Callable[..., subprocess.CompletedProcess[str]],
     build_gh_cli_fn: Callable[[], GitHubCLI],
+    gh_query_timeout_seconds: Optional[float] = None,
+    stop_requested_fn: Optional[Callable[[], bool]] = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> WorkIdentity:
     branch = f"release/{cst_date}"
     main_sha = ""
     branch_sha = ""
     eligible: list[int] = []
+    retry_kw: dict[str, Any] = {
+        "gh_query_timeout_seconds": gh_query_timeout_seconds,
+        "stop_requested_fn": stop_requested_fn,
+        "sleep_fn": sleep_fn,
+    }
     try:
-        p = run_gh_fn(["gh", "api", f"repos/{repo}/git/ref/heads/main", "--jq", ".object.sha"])
+        p = _run_work_identity_gh_with_retry(
+            run_gh_fn,
+            ["gh", "api", f"repos/{repo}/git/ref/heads/main", "--jq", ".object.sha"],
+            label="gh api main ref",
+            **retry_kw,
+        )
     except (InterruptedError, _turbo_helpers.UnreapedChildProcessError):
         raise
     except Exception as exc:
         raise WorkIdentityFetchError(f"failed to query main ref: {exc}") from exc
-    if p.returncode != 0:
-        raise WorkIdentityFetchError(f"gh api main ref failed (rc={p.returncode}): {p.stderr.strip()}")
     main_sha = p.stdout.strip().lower()
     if not _HEX_SHA_RE.fullmatch(main_sha):
         raise WorkIdentityFetchError(f"invalid main_sha returned: {main_sha!r}")
@@ -496,7 +580,13 @@ def fetch_work_identity(
     branch = sel.today_branch
     if sel.today_branch_exists:
         try:
-            p = run_gh_fn(["gh", "api", f"repos/{repo}/git/ref/heads/{branch}", "--jq", ".object.sha"])
+            p = _run_work_identity_gh_with_retry(
+                run_gh_fn,
+                ["gh", "api", f"repos/{repo}/git/ref/heads/{branch}", "--jq", ".object.sha"],
+                label=f"gh api {branch} ref",
+                allow_not_found=True,
+                **retry_kw,
+            )
         except (InterruptedError, _turbo_helpers.UnreapedChildProcessError):
             raise
         except Exception as exc:
@@ -505,21 +595,20 @@ def fetch_work_identity(
             branch_sha = p.stdout.strip().lower()
             if not _HEX_SHA_RE.fullmatch(branch_sha):
                 raise WorkIdentityFetchError(f"invalid {branch} branch_sha returned: {branch_sha!r}")
-        elif "404" not in (p.stderr or "") and "Not Found" not in (p.stderr or ""):
-            raise WorkIdentityFetchError(f"gh api {branch} ref failed (rc={p.returncode}): {p.stderr.strip()}")
         try:
-            p = run_gh_fn(
+            p = _run_work_identity_gh_with_retry(
+                run_gh_fn,
                 [
                     "gh", "pr", "list", "--repo", repo, "--base", branch,
                     "--state", "open", "--limit", str(gh_pr_list_limit), "--json", "number",
-                ]
+                ],
+                label="gh pr list",
+                **retry_kw,
             )
         except (InterruptedError, _turbo_helpers.UnreapedChildProcessError):
             raise
         except Exception as exc:
             raise WorkIdentityFetchError(f"failed to list open PRs for {branch}: {exc}") from exc
-        if p.returncode != 0:
-            raise WorkIdentityFetchError(f"gh pr list failed (rc={p.returncode}): {p.stderr.strip()}")
         try:
             items = json.loads(p.stdout or "[]")
         except json.JSONDecodeError as exc:

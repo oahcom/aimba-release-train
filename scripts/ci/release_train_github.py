@@ -40,11 +40,13 @@ from release_train_selection import (
     REQUIRED_CHECKS, REQUIRED_CHECKS_APP_ID, evaluate_checks,
 )
 try:
-    from scripts.ci.release_train_signal_guard import get_active_signal_guard, run_cancellable_subprocess
+    from scripts.ci.release_train_signal_guard import RunCancelledError, get_active_signal_guard, run_cancellable_subprocess
 except ImportError:  # pragma: no cover
-    from release_train_signal_guard import get_active_signal_guard, run_cancellable_subprocess  # type: ignore[no-redef]
+    from release_train_signal_guard import RunCancelledError, get_active_signal_guard, run_cancellable_subprocess  # type: ignore[no-redef]
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
+_CRITICAL_GH_RETRY_ATTEMPTS = 5
+_CRITICAL_GH_RETRY_BACKOFF_SECONDS = 1.0
 
 _AUTH_DEDUP_KEYS = frozenset({"http.https://github.com/.extraheader", "credential.helper"})
 
@@ -157,12 +159,22 @@ class GitHubCLI:
             retry_fn = run_with_transient_retry
         else:
             retry_fn = _gh_transient_retry_mod.run_with_transient_retry
+
+        def _cleanup_bounded_sleep(seconds: float) -> None:
+            guard = get_active_signal_guard()
+            if guard is not None and guard.is_cancelled():
+                rem = guard.remaining_cleanup_budget(floor_seconds=0.0)
+                if rem <= 0.0:
+                    raise RunCancelledError("cleanup budget exhausted during transient retry backoff")
+                seconds = min(seconds, rem)
+            time.sleep(seconds)
+
         return retry_fn(
             lambda: self._run(args, **run_kwargs),
             attempts=attempts,
             backoff_seconds=backoff_seconds,
             jitter_ratio=jitter_ratio,
-            sleep_fn=time.sleep,
+            sleep_fn=_cleanup_bounded_sleep if allow_during_cleanup else time.sleep,
             rate_limit_query_fn=(
                 (lambda: json.loads(self._run(["gh", "api", "rate_limit"], allow_during_cleanup=True)))
                 if allow_during_cleanup
@@ -223,6 +235,8 @@ class GitHubCLI:
         self._run_with_transient_retry(
             ["gh", "api", "-X", "PUT", f"repos/{self.repo}/branches/main/protection", "--input", "-"],
             input_text=json.dumps(payload),
+            attempts=_CRITICAL_GH_RETRY_ATTEMPTS,
+            backoff_seconds=_CRITICAL_GH_RETRY_BACKOFF_SECONDS,
             **extra_kw,
         )
 
@@ -244,6 +258,8 @@ class GitHubCLI:
              f"repos/{self.repo}/branches/{urllib.parse.quote(branch, safe='')}/protection",
              "--input", "-"],
             input_text=json.dumps(payload),
+            attempts=_CRITICAL_GH_RETRY_ATTEMPTS,
+            backoff_seconds=_CRITICAL_GH_RETRY_BACKOFF_SECONDS,
             **extra_kw,
         )
 
@@ -325,7 +341,7 @@ class GitHubCLI:
         out = self._run_with_transient_retry([
             "gh", "pr", "view", str(pr_number), "-R", self.repo,
             "--json", "number,title,body,headRefOid,createdAt,isDraft,labels,statusCheckRollup,comments,baseRefName,state,mergedAt,mergeCommit,closingIssuesReferences,files",
-        ])
+        ], attempts=_CRITICAL_GH_RETRY_ATTEMPTS, backoff_seconds=_CRITICAL_GH_RETRY_BACKOFF_SECONDS)
         return json.loads(out)
 
     def get_pr_metadata_for_integration_audit(self, pr_number: int) -> Optional[Dict[str, Any]]:
@@ -419,6 +435,8 @@ class GitHubCLI:
         self._run_with_transient_retry(
             ["gh", "api", "-X", "PUT", f"repos/{self.repo}/branches/{urllib.parse.quote(branch, safe='')}/protection", "--input", "-"],
             input_text=json.dumps(payload),
+            attempts=_CRITICAL_GH_RETRY_ATTEMPTS,
+            backoff_seconds=_CRITICAL_GH_RETRY_BACKOFF_SECONDS,
         )
 
     def set_branch_lock(self, branch: str, locked: bool) -> None:
@@ -475,7 +493,9 @@ class GitHubCLI:
 
     def get_check_runs(self, sha: str) -> List[Dict[str, Any]]:
         return fetch_check_runs(
-            lambda args: self._run_with_transient_retry(args, attempts=5, backoff_seconds=1.0),
+            lambda args: self._run_with_transient_retry(
+                args, attempts=_CRITICAL_GH_RETRY_ATTEMPTS, backoff_seconds=_CRITICAL_GH_RETRY_BACKOFF_SECONDS,
+            ),
             self.repo,
             sha,
         )
