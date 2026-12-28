@@ -23,6 +23,7 @@ except ModuleNotFoundError:
 DEFAULT_API_URL = "https://api.github.com"
 TIMEOUT_SECONDS = 20
 MAX_COMMENT_PAGES = 50
+MAX_GITHUB_API_BYTES = 10 * 1024 * 1024
 GIT_REPO_ROOT_ENV = "AIMBA_GIT_REPO_ROOT"
 BASE_REF_ENV = "AIMBA_BASE_REF"
 TARGET_BRANCH_PATTERN_ENV = "AIMBA_TARGET_BRANCH_PATTERN"
@@ -126,9 +127,30 @@ def is_valid_sync_branch(ref: str) -> bool:
     return bool(match and parse_iso_calendar_date(match.group(1)) is not None)
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
+def _open_no_redirect(req: urllib.request.Request, timeout: int = TIMEOUT_SECONDS) -> Any:
+    return urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout)
+
+
+def _read_bounded_json(resp: Any, expected_url: str, page: int, max_bytes: int = MAX_GITHUB_API_BYTES) -> Any:
+    geturl = getattr(resp, "geturl", None)
+    if callable(geturl):
+        final_url = geturl()
+        if final_url and final_url != expected_url:
+            raise PreflightError(f"Refused redirect while fetching PR comments (page {page})")
+    raw = resp.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise PreflightError(f"GitHub API comments response exceeded {max_bytes} bytes on page {page}")
+    return json.loads(raw.decode("utf-8"))
+
+
 def fetch_pr_comments(
     repo: str, pr_number: int, token: str, api_url: str = DEFAULT_API_URL,
-    opener: Callable[..., Any] = urllib.request.urlopen,
+    opener: Callable[..., Any] | None = None,
 ) -> list[dict[str, Any]]:
     if not token or not token.strip():
         raise PreflightError("GITHUB_TOKEN is required to read PR comments for AIMBA_REVIEW_EVIDENCE")
@@ -138,12 +160,13 @@ def fetch_pr_comments(
     }
     all_comments: list[dict[str, Any]] = []
     base = api_url.rstrip("/")
+    active_opener = _open_no_redirect if opener is None else opener
     for page in range(1, MAX_COMMENT_PAGES + 1):
         url = f"{base}/repos/{repo}/issues/{pr_number}/comments?per_page=100&page={page}"
         req = urllib.request.Request(url, headers=headers, method="GET")
         try:
-            with opener(req, timeout=TIMEOUT_SECONDS) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            with active_opener(req, timeout=TIMEOUT_SECONDS) as resp:
+                data = _read_bounded_json(resp, url, page)
         except (urllib.error.URLError, TimeoutError, OSError, UnicodeError, json.JSONDecodeError) as exc:
             raise PreflightError(f"Failed to fetch PR comments (page {page}): {exc}") from exc
         if not isinstance(data, list):

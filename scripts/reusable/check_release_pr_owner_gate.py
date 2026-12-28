@@ -491,10 +491,20 @@ def _validate_oidc_url(raw_url: str) -> str | None:
         return "oidc_url_not_https"
     if parsed.username is not None or parsed.password is not None or parsed.fragment or not parsed.hostname:
         return "oidc_url_invalid"
+    try:
+        if parsed.port not in (None, 443):
+            return "oidc_url_port_forbidden"
+    except ValueError:
+        return "oidc_url_invalid"
+    host = parsed.hostname.lower()
+    if _is_ip_literal(host) or not (
+        host == "token.actions.githubusercontent.com" or host.endswith(".actions.githubusercontent.com")
+    ):
+        return "oidc_url_host_forbidden"
     return None
 
 
-def _validate_audience(audience: str, allowed_hosts: frozenset[str]) -> str | None:
+def _validate_audience(audience: str, allowed_hosts: frozenset[str], allowed_paths: frozenset[str] | None = None) -> str | None:
     if not audience:
         return "oidc_audience_unset"
     parsed = urllib.parse.urlsplit(audience)
@@ -508,6 +518,8 @@ def _validate_audience(audience: str, allowed_hosts: frozenset[str]) -> str | No
     host = (parsed.hostname or "").lower()
     if not host or _is_ip_literal(host) or host not in allowed_hosts:
         return "oidc_audience_host_forbidden"
+    if allowed_paths is not None and parsed.path not in allowed_paths:
+        return "oidc_audience_path_forbidden"
     return None
 
 
@@ -550,7 +562,7 @@ def trigger_owner_gate_if_configured(
     oidc_err = _validate_oidc_url(oidc_url)
     if oidc_err is not None:
         return False, oidc_err
-    aud_err = _validate_audience(audience, allowed_hosts)
+    aud_err = _validate_audience(audience, allowed_hosts, allowed_paths)
     if aud_err is not None:
         return False, aud_err
     payload_obj, payload_err = _build_trigger_payload(event, github_sha)

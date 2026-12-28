@@ -259,11 +259,21 @@ jobs:
           "${safe_git[@]}" -C _pub_repo remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
           "${safe_git[@]}" -C _pub_repo config user.name "github-actions[bot]"
           "${safe_git[@]}" -C _pub_repo config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if "${safe_git[@]}" -C _pub_repo -c "http.${GITHUB_SERVER_URL}/.extraheader=${auth_hdr}" ls-remote --exit-code --heads origin baseline-digest >/dev/null 2>&1; then
+          ls_err="$(mktemp)"
+          trap 'rm -f "$ls_err"' EXIT
+          set +e
+          "${safe_git[@]}" -C _pub_repo -c "http.${GITHUB_SERVER_URL}/.extraheader=${auth_hdr}" ls-remote --exit-code --heads origin baseline-digest >/dev/null 2>"$ls_err"
+          ls_rc=$?
+          set -e
+          if [ "$ls_rc" -eq 0 ]; then
             "${safe_git[@]}" -C _pub_repo -c "http.${GITHUB_SERVER_URL}/.extraheader=${auth_hdr}" fetch --no-tags --depth 1 origin baseline-digest
             "${safe_git[@]}" -C _pub_repo checkout -B baseline-digest FETCH_HEAD
-          else
+          elif [ "$ls_rc" -eq 2 ]; then
             "${safe_git[@]}" -C _pub_repo checkout --orphan baseline-digest
+          else
+            cat "$ls_err" >&2
+            echo "::error::git ls-remote failed with exit code ${ls_rc}" >&2
+            exit "$ls_rc"
           fi
           "${safe_git[@]}" -C _pub_repo rm -rf . >/dev/null 2>&1 || true
           cp dist/baseline-digest.json _pub_repo/baseline-digest.json

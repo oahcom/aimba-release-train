@@ -289,14 +289,14 @@ class TestReusableScriptsBehavior(unittest.TestCase):
         def fake_opener(req, timeout=8):  # noqa: ARG001
             body = json.loads(req.data.decode("utf-8")) if req.data else None
             captured.append((req.full_url, body))
-            if "oidc.example" in req.full_url:
+            if "actions.githubusercontent.com" in req.full_url:
                 return _FakeHttpResp(json.dumps({"value": "jwt.tok.sig"}).encode("utf-8"), url=req.full_url)
             return _FakeHttpResp(b'{"ok":true}', status=202, url=req.full_url)
 
         base_env = {
             owner_gate.TRIGGER_URL_ENV: canonical_url,
             owner_gate.TRIGGER_AUDIENCE_ENV: canonical_url,
-            "ACTIONS_ID_TOKEN_REQUEST_URL": "https://oidc.example/token",
+            "ACTIONS_ID_TOKEN_REQUEST_URL": "https://token.actions.githubusercontent.com/token",
             "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "req-tok",
             "GITHUB_SHA": github_sha,
         }
@@ -326,12 +326,23 @@ class TestReusableScriptsBehavior(unittest.TestCase):
         with mock.patch.dict(os.environ, {**base_env, owner_gate.TRIGGER_AUDIENCE_ENV: "https://evil.example/aud"}, clear=False):
             self.assertEqual(owner_gate.trigger_owner_gate_if_configured(event, opener=fake_opener), (False, "oidc_audience_host_forbidden"))
 
+        with mock.patch.dict(os.environ, {**base_env, owner_gate.TRIGGER_AUDIENCE_ENV: "https://so-mcp.oachom0831.xyz/other"}, clear=False):
+            self.assertEqual(owner_gate.trigger_owner_gate_if_configured(event, opener=fake_opener), (False, "oidc_audience_path_forbidden"))
+
+        for bad_oidc_url, expected_err in (
+            ("https://evil.example/token", "oidc_url_host_forbidden"),
+            ("https://127.0.0.1/token", "oidc_url_host_forbidden"),
+            ("https://token.actions.githubusercontent.com:8443/token", "oidc_url_port_forbidden"),
+        ):
+            with mock.patch.dict(os.environ, {**base_env, "ACTIONS_ID_TOKEN_REQUEST_URL": bad_oidc_url}, clear=False):
+                self.assertEqual(owner_gate.trigger_owner_gate_if_configured(event, opener=fake_opener), (False, expected_err), bad_oidc_url)
+
         for bad_allow in ("*", "", "127.0.0.1"):
             with mock.patch.dict(os.environ, {**base_env, owner_gate.ALLOWED_TRIGGER_HOSTS_ENV: bad_allow}, clear=False):
                 self.assertEqual(owner_gate.trigger_owner_gate_if_configured(event, opener=fake_opener), (False, "trigger_allowlist_invalid"))
 
         def redir_opener(req, timeout=8):  # noqa: ARG001
-            if "oidc.example" in req.full_url:
+            if "actions.githubusercontent.com" in req.full_url:
                 return _FakeHttpResp(json.dumps({"value": "jwt.tok.sig"}).encode("utf-8"), url=req.full_url)
             raise owner_gate.urllib.error.HTTPError(req.full_url, 302, "Found", {}, io.BytesIO(b""))
 
@@ -339,7 +350,7 @@ class TestReusableScriptsBehavior(unittest.TestCase):
             self.assertEqual(owner_gate.trigger_owner_gate_if_configured(event, opener=redir_opener), (False, "http_302"))
 
         def err403_opener(req, timeout=8):  # noqa: ARG001
-            if "oidc.example" in req.full_url:
+            if "actions.githubusercontent.com" in req.full_url:
                 return _FakeHttpResp(json.dumps({"value": "jwt.tok.sig"}).encode("utf-8"), url=req.full_url)
             raise owner_gate.urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(b""))
 
@@ -347,7 +358,7 @@ class TestReusableScriptsBehavior(unittest.TestCase):
             self.assertEqual(owner_gate.trigger_owner_gate_if_configured(event, opener=err403_opener), (False, "http_403"))
 
         def moved_resp_opener(req, timeout=8):  # noqa: ARG001
-            if "oidc.example" in req.full_url:
+            if "actions.githubusercontent.com" in req.full_url:
                 return _FakeHttpResp(json.dumps({"value": "jwt.tok.sig"}).encode("utf-8"), url=req.full_url)
             return _FakeHttpResp(b'{"ok":true}', status=200, url="https://evil.example/stolen")
 
@@ -565,6 +576,18 @@ class TestReusableScriptsBehavior(unittest.TestCase):
             owner_gate.fetch_pr_commits("oahcom/demo", 1, "tok", opener=redir)
         with self.assertRaisesRegex(owner_gate.GateError, "exceeded"):
             owner_gate.fetch_pr_commits("oahcom/demo", 1, "tok", opener=huge)
+
+        # Verify boarding preflight fetch_pr_comments enforces _NoRedirect + 10 MiB cap.
+        self.assertIsNone(preflight._NoRedirect().redirect_request(None, None, 302, "Found", {}, "https://evil.example"))
+        with self.assertRaisesRegex(preflight.PreflightError, "Refused redirect"):
+            preflight.fetch_pr_comments("oahcom/demo", 1, "tok", opener=redir)
+        with self.assertRaisesRegex(preflight.PreflightError, "exceeded"):
+            preflight.fetch_pr_comments("oahcom/demo", 1, "tok", opener=huge)
+
+        # Verify reusable-baseline-digest.yml preserves non-0/2 ls-remote exit codes.
+        digest_wf = (WORKFLOWS_DIR / "reusable-baseline-digest.yml").read_text(encoding="utf-8")
+        self.assertIn('elif [ "$ls_rc" -eq 2 ]; then', digest_wf)
+        self.assertIn('exit "$ls_rc"', digest_wf)
 
     def test_reusable_vs_control_plane_ci_parity(self) -> None:
         from scripts.ci import _release_train_diff_fingerprint as ci_fp
