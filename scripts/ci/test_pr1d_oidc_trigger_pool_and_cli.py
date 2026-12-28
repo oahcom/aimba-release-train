@@ -887,6 +887,44 @@ class TestPr1dAuditFixRegressions(unittest.TestCase):
                 res = rtp.run_ci_contract_check(repo_root)
             self.assertTrue(res["ok"])
 
+    def test_profiles_dir_env_unification_legacy_alias_and_conflict(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+        self.assertEqual(trig.PROFILES_DIR_ENV, "AIMBA_REPO_PROFILES_DIR")
+        self.assertEqual(trig.LEGACY_PROFILES_DIR_ENV, "AIMBA_OWNER_GATE_PROFILES_DIR")
+
+        # 1. Canonical AIMBA_REPO_PROFILES_DIR enables multi_repo_mode without deprecation warning.
+        buf1 = io.StringIO()
+        with redirect_stderr(buf1):
+            cfg1 = trig.OwnerGateHttpTriggerConfig.from_env({"AIMBA_REPO_PROFILES_DIR": "/opt/profiles"})
+        self.assertTrue(cfg1.multi_repo_mode)
+        self.assertEqual(cfg1.profiles_dir, Path("/opt/profiles"))
+        self.assertEqual(buf1.getvalue(), "")
+
+        # 2. Legacy AIMBA_OWNER_GATE_PROFILES_DIR remains compatible with deprecation warning.
+        buf2 = io.StringIO()
+        with redirect_stderr(buf2):
+            cfg2 = trig.OwnerGateHttpTriggerConfig.from_env({"AIMBA_OWNER_GATE_PROFILES_DIR": "/legacy/profiles"})
+        self.assertTrue(cfg2.multi_repo_mode)
+        self.assertEqual(cfg2.profiles_dir, Path("/legacy/profiles"))
+        self.assertIn("AIMBA_OWNER_GATE_PROFILES_DIR is deprecated", buf2.getvalue())
+
+        # 3. Both set to equal values succeeds silently; conflicting values fail closed.
+        buf3 = io.StringIO()
+        with redirect_stderr(buf3):
+            cfg3 = trig.OwnerGateHttpTriggerConfig.from_env({
+                "AIMBA_REPO_PROFILES_DIR": "/same/profiles",
+                "AIMBA_OWNER_GATE_PROFILES_DIR": "/same/profiles",
+            })
+        self.assertEqual(cfg3.profiles_dir, Path("/same/profiles"))
+        self.assertEqual(buf3.getvalue(), "")
+        with self.assertRaises(ValueError) as ctx:
+            trig.OwnerGateHttpTriggerConfig.from_env({
+                "AIMBA_REPO_PROFILES_DIR": "/canonical/profiles",
+                "AIMBA_OWNER_GATE_PROFILES_DIR": "/legacy/profiles",
+            })
+        self.assertIn("conflicting AIMBA_REPO_PROFILES_DIR", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

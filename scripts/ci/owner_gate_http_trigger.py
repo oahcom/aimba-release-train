@@ -75,7 +75,8 @@ JTI_REPLAY_DB_PATH_ENV = "AIMBA_OWNER_GATE_OIDC_JTI_DB_PATH"
 HTTP_MAX_WORKERS_ENV = "AIMBA_OWNER_GATE_HTTP_MAX_WORKERS"
 HTTP_MAX_QUEUE_ENV = "AIMBA_OWNER_GATE_HTTP_MAX_QUEUE"
 HTTP_STOP_GRACE_ENV = "AIMBA_OWNER_GATE_HTTP_STOP_GRACE_SECONDS"
-PROFILES_DIR_ENV = "AIMBA_OWNER_GATE_PROFILES_DIR"
+PROFILES_DIR_ENV = "AIMBA_REPO_PROFILES_DIR"
+LEGACY_PROFILES_DIR_ENV = "AIMBA_OWNER_GATE_PROFILES_DIR"
 MULTI_REPO_ENV = "AIMBA_OWNER_GATE_MULTI_REPO"
 ALLOWED_JOSE_HEADERS = frozenset({"alg", "kid", "typ", "x5t"})
 MAX_BODY_BYTES = MAX_TOKEN_BYTES = 16384
@@ -121,6 +122,17 @@ def _open_pinned_url(url: str, timeout: float) -> Any:
     return urllib.request.build_opener(_NoRedirect()).open(url, timeout=timeout)
 
 
+def _resolve_profiles_dir_env(eff: Mapping[str, str]) -> str:
+    canonical = (eff.get(PROFILES_DIR_ENV) or "").strip()
+    legacy = (eff.get(LEGACY_PROFILES_DIR_ENV) or "").strip()
+    if canonical and legacy and canonical != legacy:
+        raise ValueError(f"conflicting {PROFILES_DIR_ENV}={canonical!r} and deprecated {LEGACY_PROFILES_DIR_ENV}={legacy!r}")
+    if legacy and not canonical:
+        print(f"[owner-gate-http] WARNING: {LEGACY_PROFILES_DIR_ENV} is deprecated; use {PROFILES_DIR_ENV}", file=sys.stderr)
+        return legacy
+    return canonical
+
+
 @dataclass(frozen=True)
 class OwnerGateHttpTriggerConfig:
     host: str = "127.0.0.1"
@@ -152,7 +164,7 @@ class OwnerGateHttpTriggerConfig:
         owner = (eff.get("AIMBA_OWNER_GATE_OIDC_ALLOWED_OWNER") or repo.split("/", 1)[0]).strip()
         wf = (eff.get("AIMBA_OWNER_GATE_OIDC_WORKFLOW_PATH") or ".github/workflows/owner-gate-oidc-trigger.yml").strip().lstrip("/")
         aud = (eff.get("AIMBA_OWNER_GATE_OIDC_AUDIENCE") or "https://so-mcp.oachom0831.xyz/v1/owner-gate/trigger").strip()
-        raw_pdir = (eff.get(PROFILES_DIR_ENV) or "").strip()
+        raw_pdir = _resolve_profiles_dir_env(eff)
         multi_repo = bool(raw_pdir) or (eff.get(MULTI_REPO_ENV) or "").strip().lower() in _TRUTHY
         profiles_dir = Path(raw_pdir) if raw_pdir else (DEFAULT_REPO_PROFILES_DIR if multi_repo else None)
         jti_db = Path((eff.get(JTI_REPLAY_DB_PATH_ENV) or "").strip() or DEFAULT_JTI_REPLAY_DB_PATH)
@@ -895,6 +907,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     for k, v in overrides:
         if v is not None:
             eff_env[k] = v
+    if args.profiles_dir is not None:
+        eff_env.pop(LEGACY_PROFILES_DIR_ENV, None)
     if args.multi_repo:
         eff_env[MULTI_REPO_ENV] = "1"
     cfg = OwnerGateHttpTriggerConfig.from_env(eff_env)
