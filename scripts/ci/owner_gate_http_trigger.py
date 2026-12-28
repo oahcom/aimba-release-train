@@ -37,8 +37,10 @@ from scripts.ci._eval_concurrency_pool import (
     DEFAULT_EVAL_SLOTS_DB_PATH,
     EVAL_SLOTS_DB_PATH_ENV,
     EvalPoolConfig,
+    EvalSlotConfigError,
     _BUSY_TIMEOUT_MS,
     _ensure_pool_file_mode,
+    _parse_bounded_int as _pool_parse_bounded_int,
     _rollback_quietly,
     _validate_pool_db_path,
     acquire_eval_slot,
@@ -60,11 +62,14 @@ from scripts.ci.pr_owner_gate import (
 )
 from scripts.ci.release_train_github import build_github_git_env
 from scripts.ci.release_train_locking import resolve_optional_repo_profile, resolve_repo_trusted_logins
-from scripts.ci.release_train_signal_guard import ShutdownSignalGuard
+from scripts.ci.release_train_signal_guard import ShutdownSignalGuard, run_cancellable_subprocess
 from scripts.ci.repo_profile import DEFAULT_REPO_PROFILES_DIR, RepoProfile, load_all_repo_profiles
 
 ISSUER = "https://token.actions.githubusercontent.com"
 DEFAULT_JWKS_URL = "https://token.actions.githubusercontent.com/.well-known/jwks"
+_JWT_LEEWAY_SECONDS = 30
+_JTI_RETENTION_MARGIN_SECONDS = 60
+_OUTCOME_SENTINEL = "__AIMBA_OWNER_OUTCOME__:"
 DEFAULT_JTI_REPLAY_DB_PATH = "/var/lib/aimba-release-train/oidc_jti_replay.sqlite3"
 JTI_REPLAY_DB_PATH_ENV = "AIMBA_OWNER_GATE_OIDC_JTI_DB_PATH"
 HTTP_MAX_WORKERS_ENV = "AIMBA_OWNER_GATE_HTTP_MAX_WORKERS"
@@ -91,16 +96,10 @@ def _validate_pinned_jwks_url(raw: str | None) -> str:
 
 
 def _parse_bounded_int(raw: str | None, *, name: str, default: int, lo: int, hi: int) -> int:
-    text = (raw or "").strip()
-    if not text:
-        return default
     try:
-        val = int(text)
-    except ValueError as exc:
-        raise ValueError(f"Invalid integer for {name}={raw!r}") from exc
-    if val < lo or val > hi:
-        raise ValueError(f"{name}={val} out of bounds [{lo}, {hi}]")
-    return val
+        return _pool_parse_bounded_int({name: raw or ""}, name, default, lo, hi)
+    except EvalSlotConfigError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def is_http_trigger_enabled(env: Mapping[str, str] | None = None) -> bool:
@@ -163,13 +162,13 @@ class OIDCJtiReplayStore:
             raise ValueError("Invalid OIDC exp claim")
         now_i = int(time.time()) if now_epoch is None else int(now_epoch)
         exp_i = int(exp_epoch)
-        if exp_i < now_i - 60:
+        if exp_i < now_i - _JTI_RETENTION_MARGIN_SECONDS:
             raise ValueError("Expired OIDC jti claim")
         con = self._connect()
         try:
             con.execute("BEGIN IMMEDIATE")
             try:
-                con.execute("DELETE FROM oidc_jti_replay WHERE exp_epoch <= ?", (now_i,))
+                con.execute("DELETE FROM oidc_jti_replay WHERE exp_epoch <= ?", (now_i - _JTI_RETENTION_MARGIN_SECONDS,))
                 con.execute(
                     "INSERT INTO oidc_jti_replay(jti, repo, exp_epoch, seen_at) VALUES (?, ?, ?, ?)",
                     (jti, repo.lower(), exp_i, now_i),
@@ -319,7 +318,7 @@ def _decode_verified_jwt(token: str, config: OwnerGateHttpTriggerConfig, jwks: J
                 or ("x5t" in hdr and (not isinstance(x5t, str) or not (0 < len(x5t) <= 256)))):
             raise OIDCError("OIDC_TOKEN_INVALID")
         claims = jwt.decode(
-            token, key=jwks.get(hdr["kid"]), algorithms=["RS256"], audience=config.audience, issuer=ISSUER, leeway=30,
+            token, key=jwks.get(hdr["kid"]), algorithms=["RS256"], audience=config.audience, issuer=ISSUER, leeway=_JWT_LEEWAY_SECONDS,
             options={"require": list(required_claims)},
         )
     except OIDCError:
@@ -363,7 +362,7 @@ def _verify_multi_repo_claims(
     token_pr = int(match.group(1))
     if token_pr <= 0:
         raise OIDCError("OIDC_CLAIM_MISMATCH")
-    if "ref" in claims and claims.get("ref") != f"refs/pull/{token_pr}/merge":
+    if claims.get("ref") != f"refs/pull/{token_pr}/merge":
         raise OIDCError("OIDC_CLAIM_MISMATCH")
     return token_pr
 
@@ -381,7 +380,7 @@ def verify_oidc_token(
             raise OIDCError("OIDC_REPO_NOT_ENABLED")
         claims = _decode_verified_jwt(
             token, config, jwks,
-            required_claims=("iss", "aud", "exp", "nbf", "iat", "jti", "sha", "repository", "repository_owner", "job_workflow_ref", "workflow_ref"),
+            required_claims=("iss", "aud", "exp", "nbf", "iat", "jti", "sha", "ref", "repository", "repository_owner", "job_workflow_ref", "workflow_ref"),
         )
         return claims, _verify_multi_repo_claims(claims, profile, payload_github_sha=payload_github_sha)
     claims = _decode_verified_jwt(
@@ -458,6 +457,47 @@ def _resolve_dispatch_eval_pool_config(attempt_state_path: Path | None, eval_slo
     return resolve_eval_pool_config(base_env)
 
 
+_ISOLATED_REVIEW_RUNNER = (
+    "import dataclasses, json, sys; from pathlib import Path; "
+    "d = json.loads(sys.stdin.read()); "
+    "sys.path[:0] = [d['repo_root_mod'], d['ci_dir']]; "
+    "from scripts.ci.pr_owner_gate import _default_run_owner_review; "
+    "from scripts.ci.owner_gate_state import OwnerReviewOutcome; "
+    "out = _default_run_owner_review(d['repo'], d['pr'], eval_cmd=d['eval_cmd'], repo_root=Path(d['repo_root']), "
+    "session_db=d['session_db'], abort_grace_seconds=d['abort_grace_seconds']); "
+    "print(d['sentinel'] + json.dumps({'ok': True, 'outcome': dataclasses.asdict(out)}), flush=True)"
+)
+
+
+def _make_isolated_pre_review_runner(ro_tok: str, base_env: Mapping[str, str] | None) -> Callable[..., OwnerReviewOutcome]:
+    ro_env = _gh_env_with_token(ro_tok, base_env)
+    ro_env.pop("AIMBA_PRE_REVIEW_ONLY_GH_TOKEN", None)
+
+    def _run(repo: str, pr: Mapping[str, Any], **kw: Any) -> OwnerReviewOutcome:
+        if kw.get("stop_requested_fn") is not None and kw["stop_requested_fn"]():
+            raise InterruptedError("stop requested before isolated pre_review_only owner review")
+        req = {
+            "repo_root_mod": _REPO_ROOT, "ci_dir": _CI_DIR, "sentinel": _OUTCOME_SENTINEL,
+            "repo": repo, "pr": dict(pr), "eval_cmd": kw.get("eval_cmd") or "",
+            "repo_root": str(kw.get("repo_root") or _REPO_ROOT),
+            "session_db": None if kw.get("session_db") is None else str(kw["session_db"]),
+            "abort_grace_seconds": kw.get("abort_grace_seconds"),
+        }
+        proc = run_cancellable_subprocess(
+            [sys.executable, "-c", _ISOLATED_REVIEW_RUNNER],
+            env=ro_env, input_text=json.dumps(req), timeout=600.0,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"isolated pre_review_only review failed rc={proc.returncode}: {(proc.stderr or proc.stdout)[:240]}")
+        for line in reversed((proc.stdout or "").splitlines()):
+            if line.startswith(_OUTCOME_SENTINEL):
+                parsed = json.loads(line.removeprefix(_OUTCOME_SENTINEL))
+                return OwnerReviewOutcome(**parsed["outcome"])
+        raise RuntimeError("isolated pre_review_only review missing outcome sentinel")
+
+    return _run
+
+
 def _apply_pre_review_only_policy(
     clean_repo: str,
     profile: RepoProfile,
@@ -467,12 +507,14 @@ def _apply_pre_review_only_policy(
     fetch_pr_fn: Callable[[str, int], Mapping[str, Any]],
     get_comments_fn: Callable[[str, int], Sequence[Mapping[str, Any]]],
     post_comment_fn: Callable[[str, int, str], None],
-) -> tuple[Callable[[str, int], Mapping[str, Any]], Callable[[str, int], Sequence[Mapping[str, Any]]], Callable[[str, int, str], None], Callable[..., int], Callable[[str, int], None]]:
+    run_owner_review_fn: Callable[..., OwnerReviewOutcome],
+) -> tuple[Callable[[str, int], Mapping[str, Any]], Callable[[str, int], Sequence[Mapping[str, Any]]], Callable[[str, int, str], None], Callable[..., int], Callable[[str, int], None], Callable[..., OwnerReviewOutcome]]:
     verifier = permission_verifier or assert_readonly_comment_token_permissions
     ro_tok = resolve_repo_github_token(clean_repo, profile, env=env, permission_verifier=verifier)
     eff_fetch = (lambda r, n: _default_fetch_single_pr(r, n, github_token=ro_tok, base_env=env)) if fetch_pr_fn is _default_fetch_single_pr else fetch_pr_fn
     eff_comments = (lambda r, n: _token_scoped_get_comments(r, n, token=ro_tok, base_env=env)) if get_comments_fn is _default_get_pr_comments else get_comments_fn
     eff_post = (lambda r, n, b: _token_scoped_post_comment(r, n, b, token=ro_tok, base_env=env)) if post_comment_fn is _default_post_pr_comment else post_comment_fn
+    eff_review = _make_isolated_pre_review_runner(ro_tok, env) if run_owner_review_fn is _default_run_owner_review else run_owner_review_fn
 
     def _suppressed_rerun(*_args: Any, **_kwargs: Any) -> int:
         print(f"[owner-gate-http] pre_review_only write suppressed: rerun skipped for {clean_repo}", file=sys.stderr)
@@ -481,7 +523,7 @@ def _apply_pre_review_only_policy(
     def _suppressed_remove_label(repo_arg: str, pr_arg: int) -> None:
         print(f"[owner-gate-http] pre_review_only write suppressed: remove-label skipped for {repo_arg}#{pr_arg}", file=sys.stderr)
 
-    return eff_fetch, eff_comments, eff_post, _suppressed_rerun, _suppressed_remove_label
+    return eff_fetch, eff_comments, eff_post, _suppressed_rerun, _suppressed_remove_label, eff_review
 
 
 def _is_dispatch_pr_eligible(
@@ -492,7 +534,7 @@ def _is_dispatch_pr_eligible(
     if profile is not None:
         if not re.search(profile.merge_strategy.target_branch_pattern, base_ref):
             return False
-        if bool(pr.get("isDraft")) or bool(pr.get("isCrossRepository")):
+        if bool(pr.get("isDraft") or pr.get("draft")) or bool(pr.get("isCrossRepository")):
             return False
         if profile.merge_strategy.mode == "single_pr_squash":
             return True
@@ -529,11 +571,12 @@ def dispatch_single_pr_owner_gate(
     )
     if is_owner_gate_inflight(clean_repo, pr_number, clean_sha, attempt_state_path=eff_state_path):
         return {"repo": clean_repo, "pr_number": pr_number, "head_sha": clean_sha, "status": "in_progress", "deduped": True}
-    eff_fetch, eff_comments, eff_post, eff_rerun, eff_remove = fetch_pr_fn, get_comments_fn, post_comment_fn, rerun_pr_gate_fn, remove_retry_label_fn
+    eff_fetch, eff_comments, eff_post, eff_rerun, eff_remove, eff_review = fetch_pr_fn, get_comments_fn, post_comment_fn, rerun_pr_gate_fn, remove_retry_label_fn, run_owner_review_fn
     if eff_prof is not None and getattr(eff_prof, "v2_ext", None) is not None and eff_prof.v2_ext.pre_review_only:
-        eff_fetch, eff_comments, eff_post, eff_rerun, eff_remove = _apply_pre_review_only_policy(
+        eff_fetch, eff_comments, eff_post, eff_rerun, eff_remove, eff_review = _apply_pre_review_only_policy(
             clean_repo, eff_prof, env=env, permission_verifier=permission_verifier,
             fetch_pr_fn=fetch_pr_fn, get_comments_fn=get_comments_fn, post_comment_fn=post_comment_fn,
+            run_owner_review_fn=run_owner_review_fn,
         )
     pr = dict(eff_fetch(clean_repo, pr_number))
     pr_state = str(pr.get("state") or "").strip().upper()
@@ -553,7 +596,7 @@ def dispatch_single_pr_owner_gate(
         action: PRGateAction = evaluate_pr_owner_gate(
             clean_repo, pr, comments=list(eff_comments(clean_repo, pr_number)), trusted_logins=trusted, eval_cmd=eval_cmd,
             repo_root=repo_root, attempt_state_path=eff_state_path,
-            run_owner_review_fn=run_owner_review_fn, post_comment_fn=eff_post, rerun_pr_gate_fn=eff_rerun,
+            run_owner_review_fn=eff_review, post_comment_fn=eff_post, rerun_pr_gate_fn=eff_rerun,
             remove_retry_label_fn=eff_remove, stop_requested_fn=stop_requested_fn, session_db=session_db,
             shutdown_deadline_fn=shutdown_deadline_fn, abort_grace_seconds=abort_grace_seconds,
         )
@@ -634,17 +677,27 @@ class _OwnerGateTriggerHandler(BaseHTTPRequestHandler):
         self._send_json(status, {"error": exc.code})
 
     def _post_multi_repo(self, owner: "OwnerGateHttpTriggerServer", token: str, length: int) -> None:
+        # Authenticate JWT signature and required envelope claims BEFORE payload routing/profile lookup
+        try:
+            claims = _decode_verified_jwt(
+                token, owner.config, owner.jwks,
+                required_claims=("iss", "aud", "exp", "nbf", "iat", "jti", "sha", "ref", "repository", "repository_owner", "job_workflow_ref", "workflow_ref"),
+            )
+        except OIDCError as exc:
+            return self._handle_oidc_error(exc)
         parsed, err = self._read_trigger_payload(length, require_github_sha=True)
         if err is not None:
             return self._send_json(err[0], {"error": err[1]})
         assert parsed is not None
         repo, pr_num, sha, gh_sha = parsed
         profile = owner.lookup_profile(repo)
+        if profile is None:
+            return self._send_json(403, {"error": "OIDC_REPO_NOT_ENABLED"})
         try:
-            claims, token_pr = verify_oidc_token(token, owner.config, owner.jwks, profile=profile, payload_github_sha=gh_sha)
+            token_pr = _verify_multi_repo_claims(claims, profile, payload_github_sha=gh_sha)
         except OIDCError as exc:
             return self._handle_oidc_error(exc)
-        if profile is None or repo != profile.repo or pr_num != token_pr:
+        if repo != profile.repo or pr_num != token_pr:
             return self._send_json(403, {"error": "OIDC_PAYLOAD_MISMATCH"})
         try:
             claimed = owner.jti_store.claim(str(claims["jti"]), repo, claims["exp"])
@@ -701,8 +754,11 @@ class OwnerGateHttpTriggerServer:
         attempt_state_path: Path | None = None,
         profiles: Mapping[str, RepoProfile] | None = None,
         jti_store: OIDCJtiReplayStore | None = None,
+        env: Mapping[str, str] | None = None,
+        permission_verifier: Callable[[str, str], None] | None = None,
     ) -> None:
         self.config, self.dispatch_fn = config, dispatch_fn
+        self.env, self.permission_verifier = env, permission_verifier
         self.attempt_state_path = (
             attempt_state_path
             if attempt_state_path is not None
@@ -813,8 +869,11 @@ class OwnerGateHttpTriggerServer:
 
     def start(self) -> None:
         if self.config.multi_repo_mode:
+            verifier = self.permission_verifier or assert_readonly_comment_token_permissions
             seen: set[Path] = set()
             for prof in self.profiles.values():
+                if getattr(prof, "v2_ext", None) is not None and prof.v2_ext.pre_review_only and prof.v2_ext.oidc_trigger.enabled:
+                    resolve_repo_github_token(prof.repo, prof, env=self.env, permission_verifier=verifier)
                 sp = Path(prof.state_isolation.attempt_state_file)
                 if sp not in seen:
                     cleanup_stale_inflight_locks(sp)
@@ -877,7 +936,7 @@ def _build_cli_dispatch_fn(
             repo_root=repo_root, eval_cmd=eval_cmd, session_db=session_db,
             attempt_state_path=state_path, profile=prof, eval_slots_db_path=cfg.eval_slots_db_path,
             stop_requested_fn=guard.is_cancelled,
-            shutdown_deadline_fn=lambda: time.monotonic() + guard.remaining_cleanup_budget(),
+            shutdown_deadline_fn=lambda: (time.monotonic() + guard.remaining_cleanup_budget()) if guard.is_cancelled() else None,
             abort_grace_seconds=cfg.stop_grace_seconds,
         )
     return _dispatch
@@ -922,6 +981,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             cfg,
             dispatch_fn=_build_cli_dispatch_fn(cfg, eval_cmd=args.eval_cmd, session_db=args.session_db, profiles=profiles, guard=guard),
             profiles=profiles if cfg.multi_repo_mode else None,
+            env=eff_env,
         )
         srv.start()
         emit_aimba_health_v1("ready")

@@ -217,6 +217,23 @@ def evaluate_pr_owner_gate(
     if not _try_acquire_owner_gate_inflight(repo, pr_number, head_sha, attempt_state_path):
         return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="in_progress_deduped")
     try:
+        from scripts.ci._eval_concurrency_pool import EVAL_SLOTS_DB_PATH_ENV, acquire_eval_slot, is_eval_slot_held_by_thread, resolve_eval_pool_config
+        raw_pool = (os.environ.get(EVAL_SLOTS_DB_PATH_ENV) or "").strip()
+        if raw_pool:
+            pcfg = resolve_eval_pool_config()
+            if not is_eval_slot_held_by_thread(pcfg.db_path, repo):
+                with acquire_eval_slot(repo, owner_label=f"pr#{pr_number}", config=pcfg, stop_requested_fn=stop_requested_fn):
+                    return _evaluate_pr_owner_gate_locked(
+                        repo, pr, comments=comments, trusted_logins=trusted_logins,
+                        eval_cmd=eval_cmd, repo_root=repo_root, attempt_state_path=attempt_state_path,
+                        run_owner_review_fn=run_owner_review_fn, post_comment_fn=post_comment_fn,
+                        rerun_pr_gate_fn=rerun_pr_gate_fn, remove_retry_label_fn=remove_retry_label_fn,
+                        stop_requested_fn=stop_requested_fn, session_db=session_db, session_verifier=session_verifier,
+                        dispatch_semaphore=dispatch_semaphore, submit_stagger_fn=submit_stagger_fn,
+                        cycle_deadline=cycle_deadline, min_dispatch_budget_seconds=min_dispatch_budget_seconds,
+                        clock_fn=clock_fn, shutdown_deadline_fn=shutdown_deadline_fn,
+                        abort_grace_seconds=abort_grace_seconds,
+                    )
         return _evaluate_pr_owner_gate_locked(
             repo, pr, comments=comments, trusted_logins=trusted_logins,
             eval_cmd=eval_cmd, repo_root=repo_root, attempt_state_path=attempt_state_path,

@@ -83,6 +83,8 @@ def _mint_v2_oidc(
     }
     if ref is not None:
         payload["ref"] = ref
+    else:
+        payload["ref"] = f"refs/pull/{pr_num}/merge"
     return jwt.encode(payload, priv, algorithm="RS256", headers={"kid": "pr1d-kid-1", "typ": "JWT"})
 
 
@@ -345,9 +347,86 @@ class TestMultiRepoOidcTriggerAndJti(unittest.TestCase):
                 self.assertEqual(dispatched, [(REPO_A, 42, HEAD_SHA)])
                 c2, b2 = _post(tok_ok, base_body)
                 self.assertEqual((c2, b2["error"]), (401, "OIDC_TOKEN_REPLAYED"))
+
+                # P2-1: invalid JWT targeting unknown repo must return 401 BEFORE profile lookup (no repo enum)
+                c_bad, b_bad = _post("not.a.jwt", {"repo": "oahcom/nonexistent", "pr_number": 1, "head_sha": HEAD_SHA, "github_sha": GH_SHA})
+                self.assertEqual((c_bad, b_bad["error"]), (401, "OIDC_TOKEN_INVALID"))
+
+                # P2-1: token missing required 'ref' claim must be rejected Fail-Closed
+                now_ts = int(time.time())
+                no_ref_tok = jwt.encode(
+                    {
+                        "iss": trig.ISSUER, "aud": cfg.audience, "iat": now_ts, "nbf": now_ts - 5, "exp": now_ts + 300,
+                        "jti": "j-no-ref", "sha": GH_SHA, "repository": REPO_A, "repository_owner": "oahcom",
+                        "job_workflow_ref": f"{WF_PREFIX}{PINNED_WF_SHA}",
+                        "workflow_ref": f"{REPO_A}/.github/workflows/owner-gate.yml@refs/pull/42/merge",
+                    },
+                    priv, algorithm="RS256", headers={"kid": "pr1d-kid-1", "typ": "JWT"},
+                )
+                c_nr, b_nr = _post(no_ref_tok, base_body)
+                self.assertEqual((c_nr, b_nr["error"]), (401, "OIDC_TOKEN_INVALID"))
+
                 self.assertIsNotNone(prof_a.v2_ext)
             finally:
                 srv.stop()
+
+    def test_jti_replay_leeway_window_restart_persistence_and_multiprocess_race(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            jti_db = Path(td) / "oidc_jti_replay.sqlite3"
+            store1 = trig.OIDCJtiReplayStore(jti_db)
+            # P0-1: exp=1000 must stay blocked throughout [999, 1030+] leeway window and only purge past exp+60
+            self.assertTrue(store1.claim("jti-lw", REPO_A, 1000, now_epoch=999))
+            for ts in (1001, 1002, 1030, 1059):
+                self.assertFalse(store1.claim("jti-lw", REPO_A, 1000, now_epoch=ts), f"replayed at now={ts}")
+            # Restart persistence via fresh store instance
+            store2 = trig.OIDCJtiReplayStore(jti_db)
+            self.assertFalse(store2.claim("jti-lw", REPO_A, 1000, now_epoch=1030))
+            # After leeway + margin, expired row is safely purged and reclaimable
+            self.assertTrue(store2.claim("jti-lw", REPO_A, 2000, now_epoch=1061))
+
+            # Real 4-process concurrent jti claim race: strictly 1 True, 3 False
+            exp_now = int(time.time()) + 300
+            racer_code = (
+                f"import sys; sys.path[:0] = [{str(_REPO_ROOT)!r}, {str(_CI_DIR)!r}]; "
+                "from scripts.ci.owner_gate_http_trigger import OIDCJtiReplayStore; "
+                "print('WIN' if OIDCJtiReplayStore(sys.argv[1]).claim('race-jti', 'oahcom/repo-alpha', int(sys.argv[2])) else 'DUP')"
+            )
+            procs = [subprocess.Popen([sys.executable, "-c", racer_code, str(jti_db), str(exp_now)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(4)]
+            res_pairs = [(p.communicate(timeout=15), p.returncode) for p in procs]
+            outs = [pair[0][0].strip() for pair in res_pairs]
+            self.assertTrue(all(rc == 0 for _o, rc in res_pairs), res_pairs)
+            self.assertEqual(outs.count("WIN"), 1, outs)
+            self.assertEqual(outs.count("DUP"), 3, outs)
+
+    def test_pre_review_only_startup_probe_and_isolated_owner_review_env(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdir = root / "profiles"
+            pdir.mkdir()
+            _write_v2_profile(pdir, root / "state", repo=REPO_RO, enabled=False, pre_review_only=True, oidc_enabled=True, watchdog_enabled=False)
+            cfg = trig.OwnerGateHttpTriggerConfig(
+                host="127.0.0.1", port=0, multi_repo_mode=True, profiles_dir=pdir,
+                jti_replay_db_path=root / "jti.sqlite3", eval_slots_db_path=root / "slots.sqlite3",
+            )
+            # P0-2: start() MUST fail closed before listening when pre_review_only token missing
+            srv_bad = trig.OwnerGateHttpTriggerServer(cfg, dispatch_fn=lambda *a: {"status": "ok"}, env={"GH_TOKEN": "admin-tok"}, permission_verifier=lambda r, t: None)
+            with self.assertRaises(Exception):
+                srv_bad.start()
+            self.assertIsNone(srv_bad._httpd)
+
+            # P0-2: isolated _default_run_owner_review runner strips admin token and exposes only ro_tok
+            runner = trig._make_isolated_pre_review_runner("ro-secret-token", {"GH_TOKEN": "admin-secret", "GITHUB_TOKEN": "admin-secret", "AIMBA_PRE_REVIEW_ONLY_GH_TOKEN": "ro-secret-token"})
+            probe_code = (
+                "import dataclasses, json, os, sys; from pathlib import Path; "
+                "d = json.loads(sys.stdin.read()); "
+                "assert os.environ.get('GH_TOKEN') == 'ro-secret-token', os.environ.get('GH_TOKEN'); "
+                "assert os.environ.get('GITHUB_TOKEN') == 'ro-secret-token', os.environ.get('GITHUB_TOKEN'); "
+                "assert 'AIMBA_PRE_REVIEW_ONLY_GH_TOKEN' not in os.environ; "
+                "print(d['sentinel'] + json.dumps({'ok': True, 'outcome': {'status': 'passed', 'summary': 'isolated-ok'}}), flush=True)"
+            )
+            with mock.patch.object(trig, "_ISOLATED_REVIEW_RUNNER", probe_code):
+                out = runner(REPO_RO, {"number": 7}, eval_cmd="/bin/true", repo_root=root)
+            self.assertEqual((out.status, out.summary), ("passed", "isolated-ok"))
 
     def test_pre_review_only_requires_distinct_token_and_suppresses_writes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -395,35 +474,140 @@ class TestMultiRepoOidcTriggerAndJti(unittest.TestCase):
             self.assertEqual(pool.list_active_eval_slots(slots_db), [])
 
     @unittest.skipUnless(os.name == "posix", "POSIX SIGTERM signal semantics required")
-    def test_standalone_daemon_emits_ready_and_exits_cleanly_on_sigterm(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+    def test_standalone_daemon_busy_sigterm_reaps_grandchild_and_releases_eval_slot(self) -> None:
+        priv, jwk = _make_rsa()
+        with tempfile.TemporaryDirectory() as td, _JWKSServer(jwk) as jwks_srv:
             root = Path(td)
             pdir = root / "profiles"
             pdir.mkdir()
             _write_v2_profile(pdir, root / "state", repo=REPO_A, oidc_enabled=True)
+            slots_db = root / "slots.sqlite3"
+            jti_db = root / "jti.sqlite3"
+            marker = root / "grandchild.pid"
+            # Run real OwnerGateHttpTriggerServer + ShutdownSignalGuard in child process
+            daemon_code = (
+                "import json, sys, time; from pathlib import Path; "
+                f"sys.path[:0] = [{str(_REPO_ROOT)!r}, {str(_CI_DIR)!r}]; "
+                "from scripts.ci import owner_gate_http_trigger as t; "
+                "from scripts.ci._release_train_turbo_helpers import emit_aimba_health_v1; "
+                "from scripts.ci.owner_gate_state import OwnerReviewOutcome; "
+                "from scripts.ci.release_train_signal_guard import ShutdownSignalGuard, run_cancellable_subprocess; "
+                "from scripts.ci.repo_profile import load_all_repo_profiles; "
+                "pdir, jwks_url, jti_db, slots_db, marker = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), Path(sys.argv[5]); "
+                "gc_code = 'import subprocess, sys, time; from pathlib import Path; "
+                "p = subprocess.Popen([sys.executable, \"-c\", \"import time; time.sleep(60)\"]); "
+                "Path(sys.argv[1]).write_text(str(p.pid), encoding=\"utf-8\"); time.sleep(60)'; "
+                "cfg = t.OwnerGateHttpTriggerConfig(host='127.0.0.1', port=0, jwks_url=jwks_url, multi_repo_mode=True, profiles_dir=pdir, jti_replay_db_path=jti_db, eval_slots_db_path=slots_db, stop_grace_seconds=5.0); "
+                "profs = {p.repo.lower(): p for p in load_all_repo_profiles(pdir)}; "
+                "pr_obj = {'number': 42, 'title': 't', 'state': 'OPEN', 'isDraft': False, 'baseRefName': 'main', 'baseRefOid': 'b'*40, 'headRefName': 'f', 'headRefOid': '3'*40, 'isCrossRepository': False, 'author': {'login': 'oahcom'}, 'labels': []}; "
+                "with ShutdownSignalGuard(cleanup_budget_seconds=5.0) as guard:\n"
+                "    def _rev(*a, **kw):\n"
+                "        run_cancellable_subprocess([sys.executable, '-c', gc_code, str(marker)], timeout=30.0, guard=guard)\n"
+                "        return OwnerReviewOutcome(status='passed', summary='ok')\n"
+                "    def _disp(r, n, s):\n"
+                "        return t.dispatch_single_pr_owner_gate(repo=r, pr_number=n, head_sha=s, repo_root=pdir, eval_cmd='/bin/true', profile=profs[r.lower()], eval_slots_db_path=slots_db, stop_requested_fn=guard.is_cancelled, fetch_pr_fn=lambda *a: pr_obj, get_comments_fn=lambda *a: [], run_owner_review_fn=_rev, post_comment_fn=lambda *a: None, rerun_pr_gate_fn=lambda *a, **kw: 0, remove_retry_label_fn=lambda *a: None)\n"
+                "    srv = t.OwnerGateHttpTriggerServer(cfg, dispatch_fn=_disp, profiles=profs)\n"
+                "    srv.start()\n"
+                "    emit_aimba_health_v1('ready')\n"
+                "    print('PORT:' + str(srv.server_address[1]), flush=True)\n"
+                "    try:\n"
+                "        while not guard.is_cancelled(): time.sleep(0.05)\n"
+                "    finally:\n"
+                "        srv.stop(deadline_monotonic=time.monotonic() + guard.remaining_cleanup_budget())\n"
+            )
             proc = subprocess.Popen(
-                [
-                    sys.executable, str(_CI_DIR / "owner_gate_http_trigger.py"),
-                    "--host", "127.0.0.1", "--port", "0", "--multi-repo",
-                    "--profiles-dir", str(pdir),
-                    "--jti-db", str(root / "jti.sqlite3"),
-                    "--eval-slots-db", str(root / "slots.sqlite3"),
-                    "--stop-grace-seconds", "5",
-                ],
+                [sys.executable, "-c", daemon_code, str(pdir), jwks_srv.url, str(jti_db), str(slots_db), str(marker)],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
             try:
                 assert proc.stdout is not None
                 line = proc.stdout.readline().strip()
                 self.assertTrue(line.startswith("[aimba-health-v1] "), f"unexpected stdout: {line!r}")
-                evt = json.loads(line.removeprefix("[aimba-health-v1] "))
-                self.assertEqual(evt["state"], "ready")
+                self.assertEqual(json.loads(line.removeprefix("[aimba-health-v1] "))["state"], "ready")
+                port_line = proc.stdout.readline().strip()
+                self.assertTrue(port_line.startswith("PORT:"), f"unexpected port line: {port_line!r}")
+                port = int(port_line.removeprefix("PORT:"))
+                tok = _mint_v2_oidc(priv, jti="jti-busy-sigterm")
+                raw = json.dumps({"repo": REPO_A, "pr_number": 42, "head_sha": HEAD_SHA, "github_sha": GH_SHA}).encode("utf-8")
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("POST", "/v1/owner-gate/trigger", body=raw, headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json", "Content-Length": str(len(raw))})
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 202)
+                conn.close()
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    if marker.exists() and pool.list_active_eval_slots(slots_db):
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(marker.exists(), "grandchild pid marker not written")
+                gc_pid = int(marker.read_text(encoding="utf-8").strip())
+                self.assertEqual(len(pool.list_active_eval_slots(slots_db)), 1)
                 proc.send_signal(signal.SIGTERM)
                 self.assertEqual(proc.wait(timeout=10), 0)
+                dead = False
+                for _ in range(40):
+                    try:
+                        os.kill(gc_pid, 0)
+                        time.sleep(0.05)
+                    except ProcessLookupError:
+                        dead = True
+                        break
+                self.assertTrue(dead, f"grandchild pid={gc_pid} still alive after SIGTERM")
+                self.assertEqual(pool.list_active_eval_slots(slots_db), [])
             finally:
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait(timeout=5)
+
+    def test_eval_slot_heartbeat_renews_active_lease(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "eval_slots.sqlite3"
+            cfg = pool.EvalPoolConfig(db_path=db, max_concurrency=1, wait_timeout_seconds=10, lease_seconds=30, poll_seconds=0.05)
+            # With lease_seconds=30 and patched hb_interval or direct renew verification via _start_lease_heartbeat
+            with pool.acquire_eval_slot(REPO_A, config=cfg) as lease:
+                stop_evt = threading.Event()
+                now_box = {"t": time.time() + 10.0}
+                hb = pool._start_lease_heartbeat(
+                    lease, lease_seconds=45.0, interval_seconds=0.05,
+                    stop_event=stop_evt, stop_requested_fn=None, clock_fn=lambda: now_box["t"],
+                )
+                try:
+                    time.sleep(0.2)
+                    rows = pool.list_active_eval_slots(db)
+                    self.assertEqual(len(rows), 1)
+                    self.assertGreater(rows[0]["lease_expires_at"], lease.lease_expires_at)
+                finally:
+                    stop_evt.set()
+                    hb.join(timeout=2.0)
+
+    def test_run_all_single_pr_forwards_remaining_budget_to_child_env(self) -> None:
+        import _release_train_locking_helpers as lh
+        captured: dict[str, Any] = {}
+
+        def _fake_run(cmd: list[str], *, env: dict[str, str] | None = None, timeout: float = 0.0) -> Any:
+            captured["env"] = env
+            captured["timeout"] = timeout
+            return mock.Mock(returncode=0, stdout='{"status":"ok"}', stderr="")
+
+        with mock.patch("release_train_signal_guard.run_cancellable_subprocess", side_effect=_fake_run):
+            res = lh._default_run_single_pr_subprocess(REPO_A, "/tmp/a.lock", dry_run=True, session_db=None, timeout_seconds=120.0)
+        self.assertEqual(res, {"status": "ok"})
+        self.assertEqual(captured["env"][lh.SINGLE_PR_REMAINING_BUDGET_ENV], "120.0")
+
+        # Verify run_single_pr_squash parses AIMBA_SINGLE_PR_REMAINING_BUDGET_SECONDS and rejects invalid values
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdir = root / "profiles"
+            pdir.mkdir()
+            prof_path = _write_v2_profile(pdir, root / "state", repo=REPO_A, enabled=True)
+            doc = json.loads(prof_path.read_text(encoding="utf-8"))
+            doc["governance_flags"]["auto_squash_merge"] = True
+            doc["post_merge_deploy"]["deploy_service"] = "so-mcp"
+            doc["post_merge_deploy"]["circuit_breaker_path"] = str(root / "state" / "cb.json")
+            prof_path.write_text(json.dumps(doc), encoding="utf-8")
+            with mock.patch.dict(os.environ, {lh.SINGLE_PR_REMAINING_BUDGET_ENV: "9999"}):
+                with self.assertRaises(ValueError):
+                    sp.run_single_pr_squash(REPO_A, profiles_dir=pdir)
 
 
 class TestMultiRepoCliAndP3Fixes(unittest.TestCase):

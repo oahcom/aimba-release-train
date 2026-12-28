@@ -27,17 +27,21 @@ except ImportError:
 
 try:
     from scripts.ci._release_train_locking_helpers import (
-        build_skipped_train_active_result, compensate_today_branch_protection_failure,
-        load_active_checkpoint_state, reconcile_daily_branches,
-        reconcile_historical_release_branches, resolve_repo_trusted_logins,
-        resolve_today_branch_base_ref,
+        DEFAULT_SINGLE_PR_ROTATION_FILE, SINGLE_PR_CYCLE_BUDGET_ENV, SINGLE_PR_PER_REPO_TIMEOUT_ENV,
+        SINGLE_PR_REMAINING_BUDGET_ENV, _default_run_single_pr_subprocess, _handle_ensure_locks_cli,
+        build_skipped_train_active_result, compensate_today_branch_protection_failure, ensure_locks_all,
+        load_active_checkpoint_state, maybe_run_multi_repo_cli, reconcile_daily_branches,
+        reconcile_historical_release_branches, resolve_repo_trusted_logins, resolve_today_branch_base_ref,
+        run_all_single_pr,
     )
 except ImportError:
     from _release_train_locking_helpers import (  # type: ignore[no-redef]
-        build_skipped_train_active_result, compensate_today_branch_protection_failure,
-        load_active_checkpoint_state, reconcile_daily_branches,
-        reconcile_historical_release_branches, resolve_repo_trusted_logins,
-        resolve_today_branch_base_ref,
+        DEFAULT_SINGLE_PR_ROTATION_FILE, SINGLE_PR_CYCLE_BUDGET_ENV, SINGLE_PR_PER_REPO_TIMEOUT_ENV,
+        SINGLE_PR_REMAINING_BUDGET_ENV, _default_run_single_pr_subprocess, _handle_ensure_locks_cli,
+        build_skipped_train_active_result, compensate_today_branch_protection_failure, ensure_locks_all,
+        load_active_checkpoint_state, maybe_run_multi_repo_cli, reconcile_daily_branches,
+        reconcile_historical_release_branches, resolve_repo_trusted_logins, resolve_today_branch_base_ref,
+        run_all_single_pr,
     )
 
 try:
@@ -565,215 +569,3 @@ def _emergency_revert_tag_impl(
             "main_before": main_before,
             "main_after": cand_sha,
         }
-
-
-SINGLE_PR_CYCLE_BUDGET_ENV = "AIMBA_SINGLE_PR_CYCLE_BUDGET_SECONDS"
-SINGLE_PR_PER_REPO_TIMEOUT_ENV = "AIMBA_SINGLE_PR_PER_REPO_TIMEOUT_SECONDS"
-DEFAULT_SINGLE_PR_ROTATION_FILE = "/var/lib/aimba-release-train/single-pr-rotation.json"
-
-
-def _parse_bounded_cli_int(raw: Any, *, name: str, default: int, lo: int, hi: int) -> int:
-    if raw is None or (isinstance(raw, str) and not raw.strip()):
-        return default
-    if isinstance(raw, bool):
-        raise ValueError(f"Invalid integer for {name}={raw!r}")
-    try:
-        val = int(raw)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"Invalid integer for {name}={raw!r}") from exc
-    if val < lo or val > hi:
-        raise ValueError(f"{name}={val} out of bounds [{lo}, {hi}]")
-    return val
-
-
-def _rotate_profiles(profiles: Sequence[RepoProfile], last_repo: str | None) -> List[RepoProfile]:
-    ordered = sorted(profiles, key=lambda p: p.repo.lower())
-    if not ordered or not last_repo:
-        return ordered
-    target = last_repo.strip().lower()
-    for idx, prof in enumerate(ordered):
-        if prof.repo.lower() == target:
-            return [*ordered[idx + 1 :], *ordered[: idx + 1]]
-    return ordered
-
-
-def _read_rotation_last_repo(state_file: Path) -> Optional[str]:
-    try:
-        obj = read_json_object_nofollow(state_file, max_bytes=65536)
-    except (OSError, StateIOError, ValueError):
-        return None
-    if not isinstance(obj, dict):
-        return None
-    val = obj.get("last_repo")
-    return str(val).strip() if isinstance(val, str) and val.strip() else None
-
-
-def _write_rotation_last_repo(state_file: Path, last_repo: str) -> None:
-    try:
-        write_json_atomic(state_file, {"last_repo": last_repo, "updated_at": int(time.time())})
-    except (OSError, StateIOError) as exc:
-        print(f"[release-train] WARNING: failed to persist rotation cursor {state_file}: {exc}", file=sys.stderr)
-
-
-def ensure_locks_all(
-    *,
-    profiles_dir: str | Path = DEFAULT_REPO_PROFILES_DIR,
-    ensure_locks_fn: Callable[..., Dict[str, Any]],
-) -> Dict[str, Any]:
-    """Run watchdog branch-lock reconciliation across all watchdog_enabled repos with fault isolation."""
-    results: List[Dict[str, Any]] = []
-    skipped: List[Dict[str, str]] = []
-    failed_count = 0
-    for prof in load_all_repo_profiles(profiles_dir):
-        if prof.repo.strip().lower() in FORBIDDEN_AUTO_MERGE_REPOS:
-            skipped.append({"repo": prof.repo, "reason": "forbidden_repo"})
-            continue
-        if not prof.branch_protection.watchdog_enabled:
-            skipped.append({"repo": prof.repo, "reason": "watchdog_disabled"})
-            continue
-        try:
-            res = ensure_locks_fn(prof.repo, lock_file=prof.state_isolation.lock_file)
-            results.append({"repo": prof.repo, "status": "ok", "result": res})
-        except Exception as exc:
-            failed_count += 1
-            results.append({"repo": prof.repo, "status": "error", "error": f"{type(exc).__name__}: {exc}"[:300]})
-    return {
-        "mode": "ensure_locks_all",
-        "status": "ok" if failed_count == 0 else "partial_failure",
-        "results": results,
-        "skipped": skipped,
-        "failed_count": failed_count,
-    }
-
-
-def _default_run_single_pr_subprocess(
-    repo: str, lock_file: str, *, dry_run: bool, session_db: str | None, timeout_seconds: float,
-) -> Dict[str, Any]:
-    from release_train_signal_guard import run_cancellable_subprocess
-    cmd = [sys.executable, str(Path(__file__).resolve().parent / "release_train.py"), "--repo", repo, "--lock-file", lock_file]
-    if dry_run:
-        cmd.append("--dry-run")
-    if session_db:
-        cmd.extend(["--session-db", session_db])
-    proc = run_cancellable_subprocess(cmd, timeout=max(0.1, float(timeout_seconds)))
-    if proc.returncode != 0:
-        raise RuntimeError(f"rc={proc.returncode}: {(proc.stderr or proc.stdout or '').strip()[:240]}")
-    try:
-        parsed = json.loads(proc.stdout or "{}")
-        return parsed if isinstance(parsed, dict) else {"raw": parsed}
-    except json.JSONDecodeError:
-        return {"raw": (proc.stdout or "")[:240]}
-
-
-def _partition_single_pr_profiles(profiles: Sequence[RepoProfile]) -> Tuple[List[RepoProfile], List[Dict[str, str]]]:
-    eligible: List[RepoProfile] = []
-    skipped: List[Dict[str, str]] = []
-    for prof in profiles:
-        if prof.repo.strip().lower() in FORBIDDEN_AUTO_MERGE_REPOS:
-            skipped.append({"repo": prof.repo, "reason": "forbidden_repo"})
-        elif prof.merge_strategy.mode != "single_pr_squash":
-            skipped.append({"repo": prof.repo, "reason": f"mode:{prof.merge_strategy.mode}"})
-        elif not prof.enabled:
-            skipped.append({"repo": prof.repo, "reason": "disabled"})
-        elif getattr(prof, "v2_ext", None) is not None and prof.v2_ext.pre_review_only:
-            skipped.append({"repo": prof.repo, "reason": "pre_review_only"})
-        else:
-            eligible.append(prof)
-    return eligible, skipped
-
-
-def run_all_single_pr(
-    *,
-    profiles_dir: str | Path = DEFAULT_REPO_PROFILES_DIR,
-    rotation_state_file: str | Path = DEFAULT_SINGLE_PR_ROTATION_FILE,
-    dry_run: bool = False,
-    session_db: str | None = None,
-    cycle_budget_seconds: int | None = None,
-    per_repo_timeout_seconds: int | None = None,
-    run_repo_fn: Callable[..., Dict[str, Any]] | None = None,
-    clock_fn: Callable[[], float] = time.monotonic,
-    env: Optional[Mapping[str, str]] = None,
-) -> Dict[str, Any]:
-    """Run single_pr_squash repos in fair Round-Robin order with strict per-repo timeout and fault isolation."""
-    eff_env = os.environ if env is None else env
-    budget = _parse_bounded_cli_int(
-        cycle_budget_seconds if cycle_budget_seconds is not None else eff_env.get(SINGLE_PR_CYCLE_BUDGET_ENV),
-        name=SINGLE_PR_CYCLE_BUDGET_ENV, default=1800, lo=300, hi=3600,
-    )
-    per_repo_to = _parse_bounded_cli_int(
-        per_repo_timeout_seconds if per_repo_timeout_seconds is not None else eff_env.get(SINGLE_PR_PER_REPO_TIMEOUT_ENV),
-        name=SINGLE_PR_PER_REPO_TIMEOUT_ENV, default=480, lo=60, hi=1200,
-    )
-    eligible, skipped = _partition_single_pr_profiles(load_all_repo_profiles(profiles_dir))
-    rot_path = Path(rotation_state_file)
-    ordered = _rotate_profiles(eligible, _read_rotation_last_repo(rot_path))
-    deadline = float(clock_fn()) + float(budget)
-    runner = run_repo_fn or _default_run_single_pr_subprocess
-    results: List[Dict[str, Any]] = []
-    deferred: List[str] = []
-    failed_count = 0
-    for idx, prof in enumerate(ordered):
-        rem = deadline - float(clock_fn())
-        if rem <= 0.0:
-            deferred.extend(p.repo for p in ordered[idx:])
-            break
-        _write_rotation_last_repo(rot_path, prof.repo)
-        repo_to = min(float(per_repo_to), rem)
-        try:
-            res = runner(prof.repo, prof.state_isolation.lock_file, dry_run=dry_run, session_db=session_db, timeout_seconds=repo_to)
-            results.append({"repo": prof.repo, "status": "ok", "result": res})
-        except Exception as exc:
-            failed_count += 1
-            results.append({"repo": prof.repo, "status": "error", "error": f"{type(exc).__name__}: {exc}"[:300]})
-    return {
-        "mode": "run_all_single_pr",
-        "status": "ok" if failed_count == 0 else "partial_failure",
-        "cycle_budget_seconds": budget,
-        "per_repo_timeout_seconds": per_repo_to,
-        "results": results,
-        "skipped": skipped,
-        "deferred": deferred,
-        "failed_count": failed_count,
-    }
-
-
-def _handle_ensure_locks_cli(args: Any, argv: Optional[Sequence[str]], ensure_locks_fn: Callable[..., Dict[str, Any]], resolve_fn: Callable[[str], Any]) -> int:
-    raw_argv = sys.argv[1:] if argv is None else list(argv)
-    prof = None if any(a == "--lock-file" or a.startswith("--lock-file=") for a in raw_argv) else resolve_fn(args.repo)
-    lf = prof.state_isolation.lock_file if prof else args.lock_file
-    print(json.dumps(ensure_locks_fn(args.repo, lock_file=lf), ensure_ascii=False, indent=2))
-    return 0
-
-
-def maybe_run_multi_repo_cli(argv: Optional[Sequence[str]], *, ensure_locks_fn: Callable[..., Dict[str, Any]]) -> Optional[int]:
-    """Intercept --ensure-locks-all / --run-all-single-pr without disturbing single-repo CLI parsing."""
-    raw = list(sys.argv[1:] if argv is None else argv)
-    if "--ensure-locks-all" not in raw and "--run-all-single-pr" not in raw:
-        return None
-    import argparse
-    parser = argparse.ArgumentParser(description="Multi-repo AIMBA release train CLI")
-    parser.add_argument("--ensure-locks-all", action="store_true")
-    parser.add_argument("--run-all-single-pr", action="store_true")
-    parser.add_argument("--profiles-dir", default=str(DEFAULT_REPO_PROFILES_DIR))
-    parser.add_argument("--rotation-state-file", default=DEFAULT_SINGLE_PR_ROTATION_FILE)
-    parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--session-db", default=None)
-    parser.add_argument("--cycle-budget-seconds", type=int, default=None)
-    parser.add_argument("--per-repo-timeout-seconds", type=int, default=None)
-    args = parser.parse_args(raw)
-    if args.ensure_locks_all and args.run_all_single_pr:
-        print(json.dumps({"error": "mutually exclusive: --ensure-locks-all and --run-all-single-pr"}), file=sys.stderr)
-        return 2
-    from release_train_signal_guard import ShutdownSignalGuard
-    with ShutdownSignalGuard():
-        out = (
-            ensure_locks_all(profiles_dir=args.profiles_dir, ensure_locks_fn=ensure_locks_fn)
-            if args.ensure_locks_all
-            else run_all_single_pr(
-                profiles_dir=args.profiles_dir, rotation_state_file=args.rotation_state_file,
-                dry_run=args.dry_run, session_db=args.session_db,
-                cycle_budget_seconds=args.cycle_budget_seconds, per_repo_timeout_seconds=args.per_repo_timeout_seconds,
-            )
-        )
-    print(json.dumps(out, ensure_ascii=False, indent=2))
-    return 0 if out["failed_count"] == 0 else 1

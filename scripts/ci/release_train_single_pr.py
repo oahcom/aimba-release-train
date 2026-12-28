@@ -821,6 +821,19 @@ def _finalize_merge_and_deploy(
     }
 
 
+def _resolve_cycle_deadline_from_env(cycle_deadline: Optional[float], clock_fn: Callable[[], float]) -> Optional[float]:
+    if cycle_deadline is not None:
+        return cycle_deadline
+    import math
+    raw_rem = (os.environ.get("AIMBA_SINGLE_PR_REMAINING_BUDGET_SECONDS") or "").strip()
+    if not raw_rem:
+        return None
+    rem_val = float(raw_rem)
+    if not math.isfinite(rem_val) or rem_val <= 0.0 or rem_val > 3600.0:
+        raise ValueError(f"AIMBA_SINGLE_PR_REMAINING_BUDGET_SECONDS={raw_rem!r} out of bounds (0, 3600]")
+    return clock_fn() + rem_val
+
+
 def run_single_pr_squash(
     repo: str,
     *,
@@ -861,6 +874,7 @@ def run_single_pr_squash(
     except RepoProfileError as exc:
         raise RuntimeError(str(exc)) from exc
     min_deploy_budget = resolve_min_deploy_budget_seconds() if prof.post_merge_deploy.deploy_service else None
+    cycle_deadline = _resolve_cycle_deadline_from_env(cycle_deadline, clock_fn)
 
     cb = circuit_breaker_path or prof.post_merge_deploy.circuit_breaker_path
     if cb and os.path.lexists(cb):

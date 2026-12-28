@@ -8,6 +8,7 @@ import os
 import sqlite3
 import stat
 import sys
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -43,6 +44,38 @@ MAX_POLL_SECONDS = 10.0
 
 _BUSY_TIMEOUT_MS = 15000
 _MIN_WAITER_LEASE_SECONDS = (_BUSY_TIMEOUT_MS / 1000.0) + 15.0
+_THREAD_HELD_SLOTS = threading.local()
+
+
+def is_eval_slot_held_by_thread(db_path: Path, repo: str) -> bool:
+    """Return True if the current thread already holds an eval slot for (db_path, repo)."""
+    held: set[tuple[str, str]] = getattr(_THREAD_HELD_SLOTS, "keys", set())
+    return (os.path.normpath(str(db_path)), repo.strip().lower()) in held
+
+
+def _start_lease_heartbeat(
+    lease: EvalSlotLease,
+    *,
+    lease_seconds: float,
+    interval_seconds: float,
+    stop_event: threading.Event,
+    stop_requested_fn: Optional[Callable[[], bool]],
+    clock_fn: Callable[[], float],
+) -> threading.Thread:
+    def _beat() -> None:
+        while not stop_event.wait(interval_seconds):
+            if stop_requested_fn is not None and stop_requested_fn():
+                return
+            try:
+                if not renew_eval_slot(lease, lease_seconds=lease_seconds, clock_fn=clock_fn):
+                    return
+            except (EvalSlotError, sqlite3.Error, OSError) as exc:
+                print(f"[eval-pool] WARNING: lease renew failed slot={lease.slot_id}: {type(exc).__name__}: {exc}", file=sys.stderr)
+                return
+
+    t = threading.Thread(target=_beat, name=f"eval-slot-renew-{lease.slot_id}", daemon=True)
+    t.start()
+    return t
 _DB_FILE_MODE = 0o600
 _SIDECARS = ("", "-wal", "-shm", "-journal")
 _RETRYABLE_SQLITE_MARKERS = ("locked", "busy")
@@ -615,7 +648,20 @@ def acquire_eval_slot(
         _remove_waiter_best_effort(cfg.db_path, waiter_token)
         raise
 
+    hb_stop = threading.Event()
+    hb_interval = max(0.2, min(float(cfg.lease_seconds) / 3.0, 60.0))
+    hb_thread = _start_lease_heartbeat(
+        lease, lease_seconds=float(cfg.lease_seconds), interval_seconds=hb_interval,
+        stop_event=hb_stop, stop_requested_fn=stop_requested_fn, clock_fn=clock_fn,
+    )
+    held_key = (os.path.normpath(str(cfg.db_path)), norm_repo.lower())
+    held_set: set[tuple[str, str]] = getattr(_THREAD_HELD_SLOTS, "keys", None) or set()
+    _THREAD_HELD_SLOTS.keys = held_set
+    held_set.add(held_key)
     try:
         yield lease
     finally:
+        held_set.discard(held_key)
+        hb_stop.set()
+        hb_thread.join(timeout=2.0)
         _release_lease_best_effort(lease)
