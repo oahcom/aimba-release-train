@@ -16,9 +16,12 @@
   },
   "protected_governance_paths": [
     ".github/workflows/**",
-    "scripts/ci/config/release-owners.json",
-    "scripts/ci/config/main-required-contexts.json",
-    ".ai/owners/**"
+    ".ai/owners/**",
+    ".ai/BASELINE_PROMPT.md",
+    "tests/run_groups.py",
+    "pytest.ini",
+    "conftest.py",
+    "requirements.txt"
   ],
   "merge_strategy": {
     "mode": "single_pr_squash",
@@ -48,7 +51,12 @@
   "required_ci": {
     "source": "inline_checks",
     "file_path": null,
-    "checks": []
+    "checks": [
+      {
+        "context": "pytest-groups",
+        "app_id": 15368
+      }
+    ]
   },
   "branch_protection": {
     "lock_main": false,

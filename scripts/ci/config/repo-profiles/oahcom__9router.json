@@ -16,9 +16,14 @@
   },
   "protected_governance_paths": [
     ".github/workflows/**",
-    "scripts/ci/config/release-owners.json",
-    "scripts/ci/config/main-required-contexts.json",
-    ".ai/owners/**"
+    ".ai/owners/**",
+    ".ai/BASELINE_PROMPT.md",
+    "scripts/check-known-fails.mjs",
+    "tests/__baseline__/known-fails.txt",
+    "package.json",
+    "package-lock.json",
+    "vitest.config.mjs",
+    "eslint.config.mjs"
   ],
   "merge_strategy": {
     "mode": "single_pr_squash",
@@ -48,7 +53,12 @@
   "required_ci": {
     "source": "inline_checks",
     "file_path": null,
-    "checks": []
+    "checks": [
+      {
+        "context": "vitest-baseline",
+        "app_id": 15368
+      }
+    ]
   },
   "branch_protection": {
     "lock_main": false,

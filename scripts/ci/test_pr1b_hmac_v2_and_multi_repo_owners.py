@@ -293,8 +293,8 @@ def test_v3_build_owner_review_prompt_uses_multi_repo_contract_and_no_amba_noise
         "global_contract_path": "contract.md",
         "owners": {
             "CHIEF": {"role": "总主理人", "is_chief_owner": True, "prompt_path": "owners/sec.md"},
-            "SEC_OPS": {"role": "安全主理人", "path_prefixes": ["src/"], "prompt_path": "owners/sec.md"},
-            "QA_1": {"role": "质量主理人", "path_prefixes": ["tests/"], "prompt_path": "owners/sec.md"},
+            "SEC_OPS": {"role": "安全主理人", "is_chief_owner": False, "path_prefixes": ["src/"], "prompt_path": "owners/sec.md"},
+            "QA_1": {"role": "质量主理人", "is_chief_owner": False, "path_prefixes": ["tests/"], "prompt_path": "owners/sec.md"},
         },
     }
     prompt_text = ov.build_owner_review_prompt(

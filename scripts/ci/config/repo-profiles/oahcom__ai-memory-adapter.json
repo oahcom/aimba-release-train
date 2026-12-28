@@ -16,9 +16,12 @@
   },
   "protected_governance_paths": [
     ".github/workflows/**",
-    "scripts/ci/config/release-owners.json",
-    "scripts/ci/config/main-required-contexts.json",
-    ".ai/owners/**"
+    ".ai/owners/**",
+    ".ai/BASELINE_PROMPT.md",
+    "docs/governance/**",
+    "scripts/**",
+    "Cargo.toml",
+    "Cargo.lock"
   ],
   "merge_strategy": {
     "mode": "single_pr_squash",

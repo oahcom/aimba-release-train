@@ -85,6 +85,21 @@ def _validate_v3_release_owners_config(data: Mapping[str, Any], owners: Mapping[
             raise ValueError(f"Invalid v3 owner ID {oid!r} ({source}): must match ^[A-Z][A-Z0-9_]{{0,15}}$ and not be reserved")
     if chief not in owners:
         raise ValueError(f"Invalid v3 release owners config ({source}): chief_owner {chief!r} not in owners")
+    for oid, spec in owners.items():
+        role = spec.get("role")
+        if not isinstance(role, str) or not role.strip():
+            raise ValueError(f"Invalid v3 owner {oid!r} ({source}): missing non-empty role")
+        prompt_path = spec.get("prompt_path")
+        if not isinstance(prompt_path, str) or not prompt_path.strip():
+            raise ValueError(f"Invalid v3 owner {oid!r} ({source}): missing non-empty prompt_path")
+        _validate_repo_relative_path(prompt_path)
+        is_chief = spec.get("is_chief_owner")
+        if not isinstance(is_chief, bool) or is_chief is not (oid == chief):
+            raise ValueError(f"Invalid v3 owner {oid!r} ({source}): is_chief_owner must be {oid == chief}")
+        if "cross_cutting" in spec and not isinstance(spec["cross_cutting"], bool):
+            raise ValueError(f"Invalid v3 owner {oid!r} ({source}): cross_cutting must be bool")
+        if oid == chief and spec.get("cross_cutting") is True:
+            raise ValueError(f"Invalid v3 owner {oid!r} ({source}): chief_owner cannot be cross_cutting")
 
 
 def _validate_release_owners_config(data: Any, source: str) -> dict[str, Any]:

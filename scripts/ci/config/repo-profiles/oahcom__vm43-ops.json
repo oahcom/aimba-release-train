@@ -16,9 +16,15 @@
   },
   "protected_governance_paths": [
     ".github/workflows/**",
-    "scripts/ci/config/release-owners.json",
-    "scripts/ci/config/main-required-contexts.json",
-    ".ai/owners/**"
+    ".ai/owners/**",
+    ".ai/BASELINE_PROMPT.md",
+    "ops-manifest.json",
+    "apply.sh",
+    "check-drift.sh",
+    "sudoers.d/**",
+    "opt/provenance-verifier/**",
+    "tests/test_multi_repo_units.py",
+    "tests/test_provenance_verifier*.py"
   ],
   "merge_strategy": {
     "mode": "single_pr_squash",
