@@ -57,6 +57,7 @@ from scripts.ci._release_train_diff_fingerprint import (
 )
 from scripts.ci._release_train_integration_helpers import parse_retroactive_attestation_commits
 from scripts.ci.owner_gate_receipt_sig import maybe_sign_owner_gate_receipt
+from scripts.ci.release_train_signal_guard import RunCancelledError
 from scripts.ci.owner_gate_state import (
     DEFAULT_ABORT_SHUTDOWN_GRACE_SECONDS, DEFAULT_MIN_DISPATCH_BUDGET_SECONDS, DEFAULT_OWNER_MAX_WORKERS,
     DEFAULT_OWNER_RETRY_ATTEMPTS, MAX_TRANSIENT_ROLLBACKS_PER_ATTEMPT, P0_HOTFIX_LABEL, RETRY_LABEL,
@@ -338,7 +339,7 @@ def _evaluate_pr_owner_gate_locked(
                 run_no, head_sha, outcome.status, outcome.summary,
                 diff_fingerprint=receipt_fp, signature=receipt_sig,
             )
-        except InterruptedError:
+        except (InterruptedError, RunCancelledError):
             released = _release_reserved_attempt(attempt_state_path, repo, pr_number, run_no, head_sha)
             if not released:
                 print(f"[owner-gate] WARNING: PR #{pr_number} run {run_no} interrupt rollback failed; attempt kept fail-closed", file=sys.stderr)

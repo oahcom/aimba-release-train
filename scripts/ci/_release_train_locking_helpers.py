@@ -344,19 +344,29 @@ def ensure_locks_all(
     results: List[Dict[str, Any]] = []
     skipped: List[Dict[str, str]] = []
     failed_count = 0
-    for prof in load_all_repo_profiles(eff_dir):
-        if prof.repo.strip().lower() in FORBIDDEN_AUTO_MERGE_REPOS:
-            skipped.append({"repo": prof.repo, "reason": "forbidden_repo"})
-            continue
-        if not prof.branch_protection.watchdog_enabled:
-            skipped.append({"repo": prof.repo, "reason": "watchdog_disabled"})
-            continue
-        try:
-            res = ensure_locks_fn(prof.repo, lock_file=prof.state_isolation.lock_file)
-            results.append({"repo": prof.repo, "status": "ok", "result": res})
-        except Exception as exc:
-            failed_count += 1
-            results.append({"repo": prof.repo, "status": "error", "error": f"{type(exc).__name__}: {exc}"[:300]})
+    old_pdir = os.environ.get("AIMBA_REPO_PROFILES_DIR")
+    if profiles_dir is not None:
+        os.environ["AIMBA_REPO_PROFILES_DIR"] = str(eff_dir)
+    try:
+        for prof in load_all_repo_profiles(eff_dir):
+            if prof.repo.strip().lower() in FORBIDDEN_AUTO_MERGE_REPOS:
+                skipped.append({"repo": prof.repo, "reason": "forbidden_repo"})
+                continue
+            if not prof.branch_protection.watchdog_enabled:
+                skipped.append({"repo": prof.repo, "reason": "watchdog_disabled"})
+                continue
+            try:
+                res = ensure_locks_fn(prof.repo, lock_file=prof.state_isolation.lock_file)
+                results.append({"repo": prof.repo, "status": "ok", "result": res})
+            except Exception as exc:
+                failed_count += 1
+                results.append({"repo": prof.repo, "status": "error", "error": f"{type(exc).__name__}: {exc}"[:300]})
+    finally:
+        if profiles_dir is not None:
+            if old_pdir is None:
+                os.environ.pop("AIMBA_REPO_PROFILES_DIR", None)
+            else:
+                os.environ["AIMBA_REPO_PROFILES_DIR"] = old_pdir
     return {
         "mode": "ensure_locks_all",
         "status": "ok" if failed_count == 0 else "partial_failure",

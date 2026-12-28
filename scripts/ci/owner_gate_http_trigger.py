@@ -827,7 +827,12 @@ class OwnerGateHttpTriggerServer:
 def _build_cli_dispatch_fn(
     cfg: OwnerGateHttpTriggerConfig, *, eval_cmd: str, session_db: str | None,
     profiles: Mapping[str, RepoProfile], guard: ShutdownSignalGuard,
+    env: Mapping[str, str] | None = None,
 ) -> Callable[[str, int, str], dict[str, Any]]:
+    eff_env = dict(os.environ if env is None else env)
+    if cfg.profiles_dir is not None:
+        eff_env["AIMBA_REPO_PROFILES_DIR"] = str(cfg.profiles_dir)
+
     def _dispatch(repo: str, pr_number: int, head_sha: str) -> dict[str, Any]:
         prof = profiles.get(repo.lower())
         repo_root = Path(prof.v2_ext.sync_repo_dir) if (prof is not None and prof.v2_ext is not None) else Path(_REPO_ROOT)
@@ -836,6 +841,7 @@ def _build_cli_dispatch_fn(
             repo=repo, pr_number=pr_number, head_sha=head_sha,
             repo_root=repo_root, eval_cmd=eval_cmd, session_db=session_db,
             attempt_state_path=state_path, profile=prof, eval_slots_db_path=cfg.eval_slots_db_path,
+            env=eff_env,
             stop_requested_fn=guard.is_cancelled,
             shutdown_deadline_fn=lambda: (time.monotonic() + guard.remaining_cleanup_budget()) if guard.is_cancelled() else None,
             abort_grace_seconds=cfg.stop_grace_seconds,
@@ -878,9 +884,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     cfg = OwnerGateHttpTriggerConfig.from_env(eff_env)
     with ShutdownSignalGuard(cleanup_budget_seconds=cfg.stop_grace_seconds) as guard:
         profiles = {p.repo.lower(): p for p in load_all_repo_profiles(cfg.profiles_dir or DEFAULT_REPO_PROFILES_DIR)} if cfg.multi_repo_mode else {}
+        if cfg.profiles_dir is not None:
+            eff_env["AIMBA_REPO_PROFILES_DIR"] = str(cfg.profiles_dir)
         srv = OwnerGateHttpTriggerServer(
             cfg,
-            dispatch_fn=_build_cli_dispatch_fn(cfg, eval_cmd=args.eval_cmd, session_db=args.session_db, profiles=profiles, guard=guard),
+            dispatch_fn=_build_cli_dispatch_fn(cfg, eval_cmd=args.eval_cmd, session_db=args.session_db, profiles=profiles, guard=guard, env=eff_env),
             profiles=profiles if cfg.multi_repo_mode else None,
             env=eff_env,
         )

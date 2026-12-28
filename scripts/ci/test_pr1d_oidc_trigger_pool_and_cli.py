@@ -428,8 +428,32 @@ class TestMultiRepoOidcTriggerAndJti(unittest.TestCase):
                 out = runner(REPO_RO, {"number": 7}, eval_cmd="/bin/true", repo_root=root)
             self.assertEqual((out.status, out.summary), ("passed", "isolated-ok"))
 
-            # P2-1: structured transient error propagation + bounded timeout env + stop_requested_fn cancel
-            from owner_gate_state import PreDispatchBudgetExhaustedError, TransientOwnerReviewError
+            # BLOCKER-1: real unmocked ISOLATED_REVIEW_RUNNER must compile cleanly and run past syntax/import stage
+            compile(pool.ISOLATED_REVIEW_RUNNER, "<isolated-review-runner>", "exec")
+            with self.assertRaisesRegex(RuntimeError, "eval_cmd is not configured"):
+                runner(REPO_RO, {"number": 7, "baseRefOid": "1" * 40, "headRefOid": "2" * 40}, eval_cmd="", repo_root=root)
+
+            # P2-1 / P1-1: structured error propagation (incl. OwnerReviewProtocolBugError + tuple bug_diagnostics) + bounded timeout + cancel
+            from owner_gate_state import OwnerReviewProtocolBugError, PreDispatchBudgetExhaustedError, TransientOwnerReviewError
+            diag_code = (
+                "import json, sys; d = json.loads(sys.stdin.read()); "
+                "print(d['sentinel'] + json.dumps({'ok': True, 'outcome': {'status': 'passed', 'summary': 'ok', 'bug_diagnostics': [{'k': 'v'}]}}), flush=True)"
+            )
+            with mock.patch.object(trig, "_ISOLATED_REVIEW_RUNNER", diag_code):
+                out_diag = runner(REPO_RO, {"number": 7}, eval_cmd="/bin/true", repo_root=root)
+                self.assertIsInstance(out_diag.bug_diagnostics, tuple)
+                self.assertEqual(out_diag.bug_diagnostics, ({"k": "v"},))
+
+            bug_code = (
+                "import json, sys; d = json.loads(sys.stdin.read()); "
+                "print(d['sentinel'] + json.dumps({'ok': False, 'error_type': 'OwnerReviewProtocolBugError', 'error': 'bad-proto', 'bug_code': 'proto_x', 'pr_number': 7, 'bug_diagnostics': [{'d': 1}]}), flush=True); sys.exit(1)"
+            )
+            with mock.patch.object(trig, "_ISOLATED_REVIEW_RUNNER", bug_code):
+                with self.assertRaises(OwnerReviewProtocolBugError) as bctx:
+                    runner(REPO_RO, {"number": 7}, eval_cmd="/bin/true", repo_root=root)
+                self.assertEqual(bctx.exception.bug_code, "proto_x")
+                self.assertEqual(bctx.exception.bug_diagnostics, ({"d": 1},))
+
             for err_name, err_cls in (
                 ("TransientOwnerReviewError", TransientOwnerReviewError),
                 ("PreDispatchBudgetExhaustedError", PreDispatchBudgetExhaustedError),
@@ -446,6 +470,16 @@ class TestMultiRepoOidcTriggerAndJti(unittest.TestCase):
                 trig._make_isolated_pre_review_runner("ro-secret-token", {"AIMBA_OWNER_GATE_PRE_REVIEW_TIMEOUT_SECONDS": "9999"})
             with self.assertRaises(InterruptedError):
                 runner(REPO_RO, {"number": 7}, eval_cmd="/bin/true", repo_root=root, stop_requested_fn=lambda: True)
+
+            # P2-2: _build_cli_dispatch_fn forwards env & AIMBA_REPO_PROFILES_DIR
+            cfg_cli = trig.OwnerGateHttpTriggerConfig(host="127.0.0.1", port=0, multi_repo_mode=True, profiles_dir=pdir)
+            seen_env: dict[str, Any] = {}
+            with ShutdownSignalGuard(install_handlers=False) as g:
+                dfn = trig._build_cli_dispatch_fn(cfg_cli, eval_cmd="/bin/true", session_db=None, profiles={}, guard=g, env={"CUSTOM_K": "V"})
+                with mock.patch.object(trig, "dispatch_single_pr_owner_gate", side_effect=lambda **kw: seen_env.update(kw.get("env") or {}) or {"status": "ok"}):
+                    dfn(REPO_RO, 7, HEAD_SHA)
+            self.assertEqual(seen_env.get("CUSTOM_K"), "V")
+            self.assertEqual(seen_env.get("AIMBA_REPO_PROFILES_DIR"), str(pdir))
 
     def test_pre_review_only_requires_distinct_token_and_suppresses_writes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -524,7 +558,7 @@ class TestMultiRepoOidcTriggerAndJti(unittest.TestCase):
                 "        run_cancellable_subprocess([sys.executable, '-c', gc_code, str(marker)], timeout=30.0, guard=guard)\n"
                 "        return OwnerReviewOutcome(status='passed', summary='ok')\n"
                 "    def _disp(r, n, s):\n"
-                "        return t.dispatch_single_pr_owner_gate(repo=r, pr_number=n, head_sha=s, repo_root=pdir, eval_cmd='/bin/true', profile=profs[r.lower()], eval_slots_db_path=slots_db, stop_requested_fn=guard.is_cancelled, fetch_pr_fn=lambda *a: pr_obj, get_comments_fn=lambda *a: [], run_owner_review_fn=_rev, post_comment_fn=lambda *a: None, rerun_pr_gate_fn=lambda *a, **kw: 0, remove_retry_label_fn=lambda *a: None)\n"
+                "        return t.dispatch_single_pr_owner_gate(repo=r, pr_number=n, head_sha=s, repo_root=pdir, eval_cmd='/bin/true', profile=profs[r.lower()], attempt_state_path=Path(profs[r.lower()].state_isolation.attempt_state_file), eval_slots_db_path=slots_db, stop_requested_fn=guard.is_cancelled, fetch_pr_fn=lambda *a: pr_obj, get_comments_fn=lambda *a: [], run_owner_review_fn=_rev, post_comment_fn=lambda *a: None, rerun_pr_gate_fn=lambda *a, **kw: 0, remove_retry_label_fn=lambda *a: None)\n"
                 "    srv = t.OwnerGateHttpTriggerServer(cfg, dispatch_fn=_disp, profiles=profs)\n"
                 "    srv.start()\n"
                 "    emit_aimba_health_v1('ready')\n"
@@ -574,6 +608,11 @@ class TestMultiRepoOidcTriggerAndJti(unittest.TestCase):
                         break
                 self.assertTrue(dead, f"grandchild pid={gc_pid} still alive after SIGTERM")
                 self.assertEqual(pool.list_active_eval_slots(slots_db), [])
+                # P1-1: verify attempts.json has NO leaked in-progress reservation after busy SIGTERM
+                att_path = root / "state" / REPO_A.replace("/", "__") / "attempts.json"
+                if att_path.exists():
+                    att_data = json.loads(att_path.read_text(encoding="utf-8"))
+                    self.assertEqual(att_data.get("attempts", {}), {})
             finally:
                 if proc.poll() is None:
                     proc.kill()
@@ -644,7 +683,10 @@ class TestMultiRepoCliAndP3Fixes(unittest.TestCase):
             _write_v2_profile(pdir, root / "state", repo=REPO_RO, enabled=False, pre_review_only=True, watchdog_enabled=False)
             rot = root / "rotation.json"
 
+            seen_pdir_env: list[str | None] = []
+
             def _locks(repo: str, *, lock_file: str) -> dict[str, Any]:
+                seen_pdir_env.append(os.environ.get("AIMBA_REPO_PROFILES_DIR"))
                 if repo == REPO_A:
                     raise RuntimeError("boom-a")
                 return {"status": "reconciled", "lock_file": lock_file}
@@ -652,6 +694,8 @@ class TestMultiRepoCliAndP3Fixes(unittest.TestCase):
             lres = rl.ensure_locks_all(profiles_dir=pdir, ensure_locks_fn=_locks)
             self.assertEqual(lres["failed_count"], 1)
             self.assertEqual(lres["status"], "partial_failure")
+            self.assertEqual(seen_pdir_env, [str(pdir), str(pdir)])
+            self.assertIsNone(os.environ.get("AIMBA_REPO_PROFILES_DIR"))
             self.assertTrue(any(s["repo"] == REPO_RO for s in lres["skipped"]))
 
             seen1: list[str] = []
@@ -714,6 +758,14 @@ class TestMultiRepoCliAndP3Fixes(unittest.TestCase):
                 )
             cb_obj = json.loads(cb.read_text(encoding="utf-8"))
             self.assertIn("insufficient_deploy_budget", str(cb_obj.get("deploy_deferred_reason") or ""))
+
+        # P2-1: _run_git_bytes preserves surrogateescape bytes under active ShutdownSignalGuard
+        with ShutdownSignalGuard(install_handlers=False):
+            with mock.patch("scripts.ci.release_train_signal_guard.run_cancellable_subprocess") as mock_rcs:
+                mock_rcs.return_value = mock.Mock(returncode=0, stdout="bad\udcffname", stderr="")
+                raw = gpg._run_git_bytes(["status"], cwd=Path(tempfile.gettempdir()), timeout=5.0)
+                self.assertEqual(mock_rcs.call_args.kwargs.get("errors"), "surrogateescape")
+                self.assertEqual(raw, b"bad\xffname")
 
         with ShutdownSignalGuard(install_handlers=False) as guard:
             guard.request_cancel()

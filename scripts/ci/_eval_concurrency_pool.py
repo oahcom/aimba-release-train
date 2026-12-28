@@ -742,24 +742,39 @@ class OIDCJtiReplayStore:
 
 
 ISOLATED_REVIEW_RUNNER = (
-    "import dataclasses, json, sys; from pathlib import Path; "
-    "d = json.loads(sys.stdin.read()); "
-    "sys.path[:0] = [d['repo_root_mod'], d['ci_dir']]; "
-    "from scripts.ci.pr_owner_gate import _default_run_owner_review; "
+    "import dataclasses, json, sys\n"
+    "from pathlib import Path\n"
+    "d = json.loads(sys.stdin.read())\n"
+    "sys.path[:0] = [d['repo_root_mod'], d['ci_dir']]\n"
+    "from scripts.ci.pr_owner_gate import _default_run_owner_review\n"
     "try:\n"
-    "    out = _default_run_owner_review(d['repo'], d['pr'], eval_cmd=d['eval_cmd'], repo_root=Path(d['repo_root']), "
-    "session_db=d['session_db'], abort_grace_seconds=d['abort_grace_seconds'])\n"
+    "    out = _default_run_owner_review(\n"
+    "        d['repo'], d['pr'], eval_cmd=d['eval_cmd'], repo_root=Path(d['repo_root']),\n"
+    "        session_db=d['session_db'], abort_grace_seconds=d['abort_grace_seconds'],\n"
+    "    )\n"
     "    print(d['sentinel'] + json.dumps({'ok': True, 'outcome': dataclasses.asdict(out)}), flush=True)\n"
     "except Exception as exc:\n"
-    "    print(d['sentinel'] + json.dumps({'ok': False, 'error_type': type(exc).__name__, 'error': str(exc)[:400]}), flush=True)\n"
+    "    err = {'ok': False, 'error_type': type(exc).__name__, 'error': str(exc)[:400]}\n"
+    "    if hasattr(exc, 'bug_code'):\n"
+    "        err['bug_code'] = str(exc.bug_code)\n"
+    "        err['bug_diagnostics'] = [dict(x) for x in (getattr(exc, 'bug_diagnostics', ()) or ())]\n"
+    "        err['pr_number'] = int(getattr(exc, 'pr_number', 0) or 0)\n"
+    "    print(d['sentinel'] + json.dumps(err), flush=True)\n"
     "    sys.exit(1)\n"
 )
 
 
 def _raise_isolated_error(parsed: Mapping[str, Any]) -> None:
-    from owner_gate_state import PreDispatchBudgetExhaustedError, TransientOwnerReviewError
+    from owner_gate_state import OwnerReviewProtocolBugError, PreDispatchBudgetExhaustedError, TransientOwnerReviewError
     etype = str(parsed.get("error_type") or "")
     msg = str(parsed.get("error") or "isolated pre_review_only review failed")
+    if etype == "OwnerReviewProtocolBugError":
+        raise OwnerReviewProtocolBugError(
+            msg,
+            pr_number=int(parsed.get("pr_number") or 0),
+            bug_diagnostics=tuple(parsed.get("bug_diagnostics") or ()),
+            bug_code=str(parsed.get("bug_code") or "unknown_protocol_bug"),
+        )
     exc_map = {
         "TransientOwnerReviewError": TransientOwnerReviewError,
         "PreDispatchBudgetExhaustedError": PreDispatchBudgetExhaustedError,
@@ -813,11 +828,14 @@ def make_isolated_pre_review_runner(
             "session_db": None if kw.get("session_db") is None else str(kw["session_db"]),
             "abort_grace_seconds": kw.get("abort_grace_seconds"),
         }
+        from release_train_signal_guard import RunCancelledError
         try:
             proc = run_cancellable_subprocess(
                 [sys.executable, "-c", runner_code_fn()],
                 env=ro_env, input_text=json.dumps(req), timeout=timeout_sec, cancel_event=cancel_evt,
             )
+        except RunCancelledError as exc:
+            raise InterruptedError(str(exc)) from exc
         finally:
             watch_stop.set()
             if watcher is not None:
@@ -826,7 +844,10 @@ def make_isolated_pre_review_runner(
             if line.startswith(_OUTCOME_SENTINEL):
                 parsed = json.loads(line.removeprefix(_OUTCOME_SENTINEL))
                 if parsed.get("ok") is True:
-                    return OwnerReviewOutcome(**parsed["outcome"])
+                    outcome = dict(parsed["outcome"])
+                    if "bug_diagnostics" in outcome:
+                        outcome["bug_diagnostics"] = tuple(dict(x) for x in (outcome.get("bug_diagnostics") or ()))
+                    return OwnerReviewOutcome(**outcome)
                 _raise_isolated_error(parsed)
         if proc.returncode != 0:
             raise RuntimeError(f"isolated pre_review_only review failed rc={proc.returncode}: {(proc.stderr or proc.stdout)[:240]}")
