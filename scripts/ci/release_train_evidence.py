@@ -287,7 +287,7 @@ def verify_review_evidence(
             elif kind == "fail" and first_failure is None:
                 first_failure = msg
     if unknown_failure is not None:
-        return False, unknown_failure
+        return False, f"{unknown_failure}{_format_evidence_rejection_hint(repo, pr_number)}"
     base_err = first_failure or f"missing valid AIMBA_REVIEW_EVIDENCE for head {head_sha[:12]}"
     return False, f"{base_err}{_format_evidence_rejection_hint(repo, pr_number)}"
 

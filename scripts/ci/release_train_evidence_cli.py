@@ -378,9 +378,10 @@ def _check_worker_via_somcp_ro(worker_session: str, *, cfg: Mapping[str, Any]) -
     if not ev_mod.UUID_SESSION_RE.fullmatch(sid):
         raise EvidenceCliError(f"worker_session {sid!r} is not a valid ChatGPT UUID")
     ro_cmd = str(cfg.get("somcp_ro_cmd") or DEFAULT_EVIDENCE_CLI_SOMCP_RO_CMD)
-    if not os.path.isfile(ro_cmd):
+    use_sudo = bool(cfg.get("use_sudo", True))
+    if not use_sudo and not os.path.isfile(ro_cmd):
         return False
-    cmd = ["sudo", "-n", ro_cmd, "check-worker"] if cfg.get("use_sudo") else [ro_cmd, "check-worker"]
+    cmd = ["sudo", "-n", ro_cmd, "check-worker"] if use_sudo else [ro_cmd, "check-worker"]
     proc = run_evidence_subprocess(
         cmd,
         input_text=json.dumps({"conversation_id": sid}, ensure_ascii=False),
@@ -399,11 +400,17 @@ def _check_worker_via_somcp_ro(worker_session: str, *, cfg: Mapping[str, Any]) -
 
 
 def ensure_sqlite_db_readable(
-    db_path: Path, *, worker_session: str | None = None, cfg: Mapping[str, Any] | None = None,
-) -> None:
+    db_path: Path, *, worker_session: str | None = None, cfg: Mapping[str, Any] | None = None, requires_chatgpt_reviewer: bool = False,
+) -> bool:
     if not (os.path.isfile(db_path) and os.access(db_path, os.R_OK)):
+        if requires_chatgpt_reviewer:
+            raise EvidenceCliError(
+                f"session provenance DB is not readable at {db_path} (svc-somcp-provenance-ro only exposes metadata "
+                "for worker_session checks and does not expose request_json/result_json; ChatGPT reviewer slots require "
+                "direct read access to work-items.sqlite3 or dual gemini review_provider)"
+            )
         if worker_session and cfg is not None and _check_worker_via_somcp_ro(worker_session, cfg=cfg):
-            return
+            return False
         raise EvidenceCliError(
             f"session provenance DB is not readable at {db_path} (required for ChatGPT slot/worker verification; "
             "so-mcp work-items.sqlite3 uses WAL mode so svc-db-ro immutable=1 is unsafe — deploy parameterized "
@@ -424,6 +431,29 @@ def ensure_sqlite_db_readable(
                 con.close()
         if not row:
             raise EvidenceCliError(f"worker_session {worker_session.strip()} has no succeeded execution record in so-mcp")
+    return True
+
+
+def _make_helper_session_verifier(
+    ev_mod: Any, *, cfg: Mapping[str, Any], repo: str, worker_is_uuid: bool,
+) -> Callable[[Dict[str, str], str], Tuple[bool, str]]:
+    """Verify worker via svc-somcp-provenance-ro and dual Gemini receipts via svc-gemini-receipts without touching work-items.sqlite3."""
+    def _verify(evidence: Dict[str, str], head_sha: str) -> Tuple[bool, str]:
+        try:
+            if worker_is_uuid:
+                _check_worker_via_somcp_ro(str(evidence.get("worker_session") or ""), cfg=cfg)
+            norm_p, p1, p2, p_err = ev_mod.resolve_reviewer_providers(evidence.get("review_provider"), evidence.get("reviewer_1_provider"), evidence.get("reviewer_2_provider"))
+            if norm_p is None or not (ev_mod.is_gemini_review_provider(p1) and ev_mod.is_gemini_review_provider(p2)):
+                return False, p_err or "helper provenance verifier only supports dual Gemini reviewer slots"
+            pr_raw = str(evidence.get("pr_number") or "").strip()
+            pr_num, target_repo, clean_head = (int(pr_raw) if pr_raw.isdigit() else 0), (str(evidence.get("repo") or "").strip() or repo), str(head_sha or "").strip().lower()
+            for role in ("reviewer_1", "reviewer_2"):
+                invoke_gemini_receipt_cmd("verify", {"review_id": str(evidence.get(role) or "").strip(), "repo": target_repo, "pr_number": pr_num, "head_sha": clean_head, "reviewer_slot": role, "expected_prompt_sha256": str(evidence.get(f"{role}_prompt_sha256") or "").strip(), "expected_reply_sha256": str(evidence.get(f"{role}_reply_sha256") or "").strip(), "inline_reply": str(evidence.get(f"{role}_reply") or "")}, cfg=cfg)
+        except EvidenceCliError as exc:
+            return False, str(exc)
+        r1_d, r2_d = str(evidence.get("reviewer_1_reply_sha256") or "").strip().lower(), str(evidence.get("reviewer_2_reply_sha256") or "").strip().lower()
+        return (False, "reviewer_1 and reviewer_2 share identical reply_sha256 (duplicated review output)") if (r1_d and r2_d and r1_d == r2_d) else (True, "ok")
+    return _verify
 
 
 def build_submit_payload(
@@ -791,10 +821,15 @@ def run_evidence_submit(
         if not ok_tb:
             raise EvidenceCliError(tb_err)
     needs_sqlite = (not (g1 and g2)) or worker_is_uuid
-    if needs_sqlite:
-        ensure_sqlite_db_readable(db_path, worker_session=worker_session if worker_is_uuid else None, cfg=cfg)
+    db_direct_readable = ensure_sqlite_db_readable(
+        db_path, worker_session=worker_session if worker_is_uuid else None, cfg=cfg,
+        requires_chatgpt_reviewer=not (g1 and g2),
+    ) if needs_sqlite else True
     receipt_state = handle_gemini_receipts(slots=slots, repo=clean_repo, pr_number=pr_number, head_sha=clean_sha, apply=apply, skip_record=skip_record_receipt, cfg=cfg, is_gemini_fn=ev_mod.is_gemini_review_provider, sha256_fn=ev_mod.sha256_text)
-    sv = ev_mod.make_sqlite_session_verifier(db_path, repo=clean_repo) if (needs_sqlite and (apply or skip_record_receipt or not (g1 or g2))) else None
+    sv = (
+        (ev_mod.make_sqlite_session_verifier(db_path, repo=clean_repo) if db_direct_readable else _make_helper_session_verifier(ev_mod, cfg=cfg, repo=clean_repo, worker_is_uuid=worker_is_uuid))
+        if (needs_sqlite and (apply or skip_record_receipt or not (g1 or g2))) else None
+    )
     if sv is not None:
         ok_sv, sv_err = ev_mod.verify_review_evidence([comment_body], clean_sha, session_verifier=sv, pr_number=pr_number, repo=clean_repo, integration_commit_sha=clean_int, min_schema_version=ev_mod.LATEST_EVIDENCE_SCHEMA_VERSION)
         if not ok_sv:

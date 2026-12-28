@@ -344,6 +344,189 @@ class Issue505ClosureGuardsTests(unittest.TestCase):
                     cfg={"somcp_ro_cmd": str(helper), "use_sudo": False, "subprocess_timeout_s": 10},
                 )
 
+    def test_check_worker_via_somcp_ro_skips_isfile_when_use_sudo_true(self) -> None:
+        worker_uuid = "11111111-2222-3333-4444-555555555555"
+        seen_cmds: list[list[str]] = []
+
+        def _fake_run(argv, *, cwd=None, input_text=None, timeout=60.0):
+            seen_cmds.append(list(argv))
+            return subprocess.CompletedProcess(argv, 1, "", "sudo: permission denied")
+
+        with (
+            mock.patch.object(evidence_cli.os.path, "isfile", side_effect=AssertionError("os.path.isfile must not run when use_sudo=True")),
+            mock.patch.object(evidence_cli, "run_evidence_subprocess", side_effect=_fake_run),
+        ):
+            with self.assertRaises(evidence_cli.EvidenceCliError) as ctx:
+                evidence_cli._check_worker_via_somcp_ro(
+                    worker_uuid,
+                    cfg={"somcp_ro_cmd": "/nonexistent/restricted/svc-somcp-provenance-ro", "use_sudo": True, "subprocess_timeout_s": 10},
+                )
+        self.assertEqual(seen_cmds, [["sudo", "-n", "/nonexistent/restricted/svc-somcp-provenance-ro", "check-worker"]])
+        self.assertIn("rc=1", str(ctx.exception))
+        self.assertIn("sudo: permission denied", str(ctx.exception))
+
+    def test_run_evidence_submit_dual_gemini_uuid_worker_unreadable_db_e2e(self) -> None:
+        worker_uuid = "11111111-2222-3333-4444-555555555555"
+        rev1 = "gemini-r1-11111111"
+        rev2 = "gemini-r2-22222222"
+        repo = "oahcom/AiMemoryBrainArchitecture"
+        pr_num = 509
+        head_sha = "a" * 40
+        pr_body = "Clean PR body for PR #509"
+        p1 = f"Review PR #{pr_num} in {repo} head {head_sha} role reviewer_1 session {rev1}"
+        p2 = f"Review PR #{pr_num} in {repo} head {head_sha} role reviewer_2 session {rev2}"
+        r1 = "All checks passed cleanly for reviewer 1.\n\nFINAL_VERDICT: APPROVE"
+        r2 = "Independent review verified cleanly for reviewer 2.\n\nFINAL_VERDICT: APPROVE"
+
+        with tempfile.TemporaryDirectory() as td:
+            missing_db = Path(td) / "work-items.sqlite3"
+            somcp_stub = Path(td) / "svc-somcp-provenance-ro"
+            somcp_stub.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "req = json.loads(sys.stdin.read())\n"
+                f"print(json.dumps({{'exists': req.get('conversation_id') == {worker_uuid!r}}}))\n",
+                encoding="utf-8",
+            )
+            somcp_stub.chmod(somcp_stub.stat().st_mode | stat.S_IXUSR)
+            receipt_stub = Path(td) / "svc-gemini-receipts"
+            receipt_log = Path(td) / "receipt_calls.jsonl"
+            receipt_stub.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "sub = sys.argv[1]\n"
+                "req = json.loads(sys.stdin.read())\n"
+                f"with open({str(receipt_log)!r}, 'a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps({'sub': sub, 'slot': req.get('reviewer_slot'), 'review_id': req.get('review_id')}) + '\\n')\n"
+                "print(json.dumps({'ok': True}))\n",
+                encoding="utf-8",
+            )
+            receipt_stub.chmod(receipt_stub.stat().st_mode | stat.S_IXUSR)
+
+            env_patch = {
+                evidence_cli.EVIDENCE_CLI_SOMCP_RO_CMD_ENV: str(somcp_stub),
+                evidence_cli.EVIDENCE_CLI_RECEIPT_CMD_ENV: str(receipt_stub),
+                evidence_cli.EVIDENCE_CLI_USE_SUDO_ENV: "0",
+                evidence_cli.EVIDENCE_CLI_ENABLE_TARGET_PREFLIGHT_ENV: "0",
+            }
+            pr_snap = {"title": "Test PR", "body": pr_body, "headRefOid": head_sha, "comments": [], "labels": []}
+            with (
+                mock.patch.dict(os.environ, env_patch, clear=False),
+                mock.patch.object(evidence_cli, "fetch_pr_snapshot_via_gh", return_value=pr_snap),
+                mock.patch.object(evidence_cli, "read_optional_commit_message", return_value=("test commit\n", "file")),
+                mock.patch.object(evidence_cli, "post_pr_comment_via_gh", return_value="https://github.com/oahcom/AiMemoryBrainArchitecture/pull/509#issuecomment-1"),
+            ):
+                res = evidence_cli.run_evidence_submit(
+                    repo=repo, pr_number=pr_num, head_sha=head_sha, repo_dir=td,
+                    worker_session=worker_uuid, reviewer_1=rev1, reviewer_2=rev2,
+                    reviewer_1_account="r1@example.com", reviewer_2_account="r2@example.com",
+                    reviewer_1_prompt=p1, reviewer_1_reply=r1, reviewer_2_prompt=p2, reviewer_2_reply=r2,
+                    review_provider="gemini", reviewer_1_provider=None, reviewer_2_provider=None,
+                    pr_body_text=pr_body, commit_message_file=None, combine_with_commits=(),
+                    integration_commit_sha=None, db_path=missing_db, apply=True,
+                )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["published"])
+            self.assertEqual(res["receipt_state"], "verified")
+            logged = [json.loads(line) for line in receipt_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+            # 2 calls from handle_gemini_receipts (verify idempotency fast-path) + 2 calls from helper session verifier
+            self.assertEqual(len(logged), 4)
+            self.assertEqual({entry["sub"] for entry in logged}, {"verify"})
+            self.assertEqual([entry["slot"] for entry in logged[-2:]], ["reviewer_1", "reviewer_2"])
+
+            # Fail-closed when Gemini receipt verify fails inside the helper session verifier
+            bad_receipt_stub = Path(td) / "svc-gemini-receipts-bad"
+            bad_receipt_stub.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "sys.stderr.write('hmac tampered\\n')\n"
+                "sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            bad_receipt_stub.chmod(bad_receipt_stub.stat().st_mode | stat.S_IXUSR)
+            with (
+                mock.patch.dict(os.environ, {**env_patch, evidence_cli.EVIDENCE_CLI_RECEIPT_CMD_ENV: str(bad_receipt_stub)}, clear=False),
+                mock.patch.object(evidence_cli, "fetch_pr_snapshot_via_gh", return_value=pr_snap),
+                mock.patch.object(evidence_cli, "read_optional_commit_message", return_value=("test commit\n", "file")),
+            ):
+                with self.assertRaises(evidence_cli.EvidenceCliError) as ctx_bad:
+                    evidence_cli.run_evidence_submit(
+                        repo=repo, pr_number=pr_num, head_sha=head_sha, repo_dir=td,
+                        worker_session=worker_uuid, reviewer_1=rev1, reviewer_2=rev2,
+                        reviewer_1_account="r1@example.com", reviewer_2_account="r2@example.com",
+                        reviewer_1_prompt=p1, reviewer_1_reply=r1, reviewer_2_prompt=p2, reviewer_2_reply=r2,
+                        review_provider="gemini", reviewer_1_provider=None, reviewer_2_provider=None,
+                        pr_body_text=pr_body, commit_message_file=None, combine_with_commits=(),
+                        integration_commit_sha=None, db_path=missing_db, apply=True, skip_record_receipt=True,
+                    )
+                self.assertIn("hmac tampered", str(ctx_bad.exception))
+
+    def test_run_evidence_submit_chatgpt_reviewer_unreadable_db_fails_closed(self) -> None:
+        worker_uuid = "11111111-2222-3333-4444-555555555555"
+        rev1 = "22222222-3333-4444-5555-666666666666"
+        rev2 = "gemini-r2-33333333"
+        repo = "oahcom/AiMemoryBrainArchitecture"
+        pr_num = 509
+        head_sha = "b" * 40
+        pr_body = "Clean PR body"
+        p1 = f"Review PR #{pr_num} in {repo} head {head_sha} role reviewer_1 session {rev1}"
+        p2 = f"Review PR #{pr_num} in {repo} head {head_sha} role reviewer_2 session {rev2}"
+        r1 = "Approved by ChatGPT slot.\n\nFINAL_VERDICT: APPROVE"
+        r2 = "Approved by Gemini slot.\n\nFINAL_VERDICT: APPROVE"
+
+        with tempfile.TemporaryDirectory() as td:
+            missing_db = Path(td) / "work-items.sqlite3"
+            somcp_stub = Path(td) / "svc-somcp-provenance-ro"
+            somcp_stub.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "sys.stderr.write('should not be called for chatgpt reviewer slot\\n')\n"
+                "sys.exit(99)\n",
+                encoding="utf-8",
+            )
+            somcp_stub.chmod(somcp_stub.stat().st_mode | stat.S_IXUSR)
+            env_patch = {
+                evidence_cli.EVIDENCE_CLI_SOMCP_RO_CMD_ENV: str(somcp_stub),
+                evidence_cli.EVIDENCE_CLI_USE_SUDO_ENV: "0",
+                evidence_cli.EVIDENCE_CLI_ENABLE_TARGET_PREFLIGHT_ENV: "0",
+            }
+            pr_snap = {"title": "Test PR", "body": pr_body, "headRefOid": head_sha, "comments": [], "labels": []}
+            with (
+                mock.patch.dict(os.environ, env_patch, clear=False),
+                mock.patch.object(evidence_cli, "fetch_pr_snapshot_via_gh", return_value=pr_snap),
+                mock.patch.object(evidence_cli, "read_optional_commit_message", return_value=("test commit\n", "file")),
+            ):
+                with self.assertRaises(evidence_cli.EvidenceCliError) as ctx:
+                    evidence_cli.run_evidence_submit(
+                        repo=repo, pr_number=pr_num, head_sha=head_sha, repo_dir=td,
+                        worker_session=worker_uuid, reviewer_1=rev1, reviewer_2=rev2,
+                        reviewer_1_account="r1@example.com", reviewer_2_account="r2@example.com",
+                        reviewer_1_prompt=p1, reviewer_1_reply=r1, reviewer_2_prompt=p2, reviewer_2_reply=r2,
+                        review_provider=None, reviewer_1_provider="chatgpt", reviewer_2_provider="gemini",
+                        pr_body_text=pr_body, commit_message_file=None, combine_with_commits=(),
+                        integration_commit_sha=None, db_path=missing_db, apply=True,
+                    )
+            self.assertIn("svc-somcp-provenance-ro", str(ctx.exception))
+            self.assertIn("request_json/result_json", str(ctx.exception))
+            self.assertIn("direct read access", str(ctx.exception))
+
+    def test_verify_review_evidence_unknown_failure_includes_publish_cli_hint(self) -> None:
+        old_sha = "c" * 40
+        new_sha = "d" * 40
+        marker = evidence_mod.render_review_evidence_marker({"head_sha": old_sha, "verdict": "APPROVE_2X"})
+        with mock.patch.object(
+            evidence_mod, "check_pr_evidence_inheritance",
+            return_value=("unknown", "git object unavailable"),
+        ):
+            ok, reason = evidence_mod.verify_review_evidence(
+                [marker], new_sha, repo="oahcom/AiMemoryBrainArchitecture", pr_number=509,
+                repo_root=".", base_sha="e" * 40,
+            )
+        self.assertFalse(ok)
+        self.assertIn("git_fingerprint_unknown: git object unavailable", reason)
+        self.assertIn("publish_review_evidence.py prompt-check --repo oahcom/AiMemoryBrainArchitecture --pr 509", reason)
+        self.assertIn("publish_review_evidence.py submit --repo oahcom/AiMemoryBrainArchitecture --pr 509", reason)
+
 
 if __name__ == "__main__":
     unittest.main()
