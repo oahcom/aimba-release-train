@@ -403,7 +403,7 @@ class TestMultiRepoOidcTriggerAndJti(unittest.TestCase):
             root = Path(td)
             pdir = root / "profiles"
             pdir.mkdir()
-            _write_v2_profile(pdir, root / "state", repo=REPO_RO, enabled=False, pre_review_only=True, oidc_enabled=True, watchdog_enabled=False)
+            prof_path = _write_v2_profile(pdir, root / "state", repo=REPO_RO, enabled=False, pre_review_only=True, oidc_enabled=True, watchdog_enabled=False)
             cfg = trig.OwnerGateHttpTriggerConfig(
                 host="127.0.0.1", port=0, multi_repo_mode=True, profiles_dir=pdir,
                 jti_replay_db_path=root / "jti.sqlite3", eval_slots_db_path=root / "slots.sqlite3",
@@ -471,11 +471,15 @@ class TestMultiRepoOidcTriggerAndJti(unittest.TestCase):
             with self.assertRaises(InterruptedError):
                 runner(REPO_RO, {"number": 7}, eval_cmd="/bin/true", repo_root=root, stop_requested_fn=lambda: True)
 
-            # P2-2: _build_cli_dispatch_fn forwards env & AIMBA_REPO_PROFILES_DIR
+            # P2-2: _build_cli_dispatch_fn forwards env & AIMBA_REPO_PROFILES_DIR and fails closed without v2 sync_repo_dir
             cfg_cli = trig.OwnerGateHttpTriggerConfig(host="127.0.0.1", port=0, multi_repo_mode=True, profiles_dir=pdir)
+            prof_ro = load_repo_profile(prof_path)
             seen_env: dict[str, Any] = {}
             with ShutdownSignalGuard(install_handlers=False) as g:
-                dfn = trig._build_cli_dispatch_fn(cfg_cli, eval_cmd="/bin/true", session_db=None, profiles={}, guard=g, env={"CUSTOM_K": "V"})
+                dfn_missing = trig._build_cli_dispatch_fn(cfg_cli, eval_cmd="/bin/true", session_db=None, profiles={}, guard=g, env={"CUSTOM_K": "V"})
+                with self.assertRaisesRegex(ValueError, "sync_repo_dir"):
+                    dfn_missing(REPO_RO, 7, HEAD_SHA)
+                dfn = trig._build_cli_dispatch_fn(cfg_cli, eval_cmd="/bin/true", session_db=None, profiles={REPO_RO.lower(): prof_ro}, guard=g, env={"CUSTOM_K": "V"})
                 with mock.patch.object(trig, "dispatch_single_pr_owner_gate", side_effect=lambda **kw: seen_env.update(kw.get("env") or {}) or {"status": "ok"}):
                     dfn(REPO_RO, 7, HEAD_SHA)
             self.assertEqual(seen_env.get("CUSTOM_K"), "V")
@@ -638,6 +642,35 @@ class TestMultiRepoOidcTriggerAndJti(unittest.TestCase):
                 finally:
                     stop_evt.set()
                     hb.join(timeout=2.0)
+
+    def test_eval_slot_heartbeat_signals_lease_lost_on_renew_failure(self) -> None:
+        import sqlite3
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "eval_slots.sqlite3"
+            cfg = pool.EvalPoolConfig(db_path=db, max_concurrency=1, wait_timeout_seconds=10, lease_seconds=30, poll_seconds=0.05)
+            with pool.acquire_eval_slot(REPO_A, config=cfg) as lease:
+                lost = threading.Event()
+                stop_evt = threading.Event()
+                with mock.patch.object(pool, "renew_eval_slot", return_value=False):
+                    hb = pool._start_lease_heartbeat(
+                        lease, lease_seconds=30.0, interval_seconds=0.02,
+                        stop_event=stop_evt, stop_requested_fn=None, clock_fn=time.time,
+                        lease_lost_event=lost,
+                    )
+                    self.assertTrue(lost.wait(timeout=2.0))
+                    stop_evt.set()
+                    hb.join(timeout=2.0)
+            orig_hb = pool._start_lease_heartbeat
+
+            def _fast_hb(lease_obj, **kw):  # noqa: ANN001
+                kw["interval_seconds"] = 0.02
+                return orig_hb(lease_obj, **kw)
+
+            with self.assertRaisesRegex(pool.EvalSlotError, "lease lost"):
+                with mock.patch.object(pool, "renew_eval_slot", side_effect=sqlite3.OperationalError("database is locked")), \
+                     mock.patch.object(pool, "_start_lease_heartbeat", side_effect=_fast_hb):
+                    with pool.acquire_eval_slot(REPO_A, config=cfg):
+                        time.sleep(0.15)
 
     def test_run_all_single_pr_forwards_remaining_budget_to_child_env(self) -> None:
         import _release_train_locking_helpers as lh

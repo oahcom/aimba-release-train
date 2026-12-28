@@ -863,7 +863,12 @@ def _build_cli_dispatch_fn(
 
     def _dispatch(repo: str, pr_number: int, head_sha: str) -> dict[str, Any]:
         prof = profiles.get(repo.lower())
-        repo_root = Path(prof.v2_ext.sync_repo_dir) if (prof is not None and prof.v2_ext is not None) else Path(_REPO_ROOT)
+        if cfg.multi_repo_mode:
+            if prof is None or prof.v2_ext is None or not str(prof.v2_ext.sync_repo_dir or "").strip():
+                raise ValueError(f"Multi-repo dispatch requires v2 profile with sync_repo_dir for {repo!r}")
+            repo_root = Path(prof.v2_ext.sync_repo_dir)
+        else:
+            repo_root = Path(prof.v2_ext.sync_repo_dir) if (prof is not None and prof.v2_ext is not None) else Path(_REPO_ROOT)
         state_path = Path(prof.state_isolation.attempt_state_file) if (prof is not None and cfg.multi_repo_mode) else cfg.attempt_state_path
         return dispatch_single_pr_owner_gate(
             repo=repo, pr_number=pr_number, head_sha=head_sha,

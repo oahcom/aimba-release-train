@@ -61,6 +61,7 @@ def _start_lease_heartbeat(
     stop_event: threading.Event,
     stop_requested_fn: Optional[Callable[[], bool]],
     clock_fn: Callable[[], float],
+    lease_lost_event: Optional[threading.Event] = None,
 ) -> threading.Thread:
     def _beat() -> None:
         while not stop_event.wait(interval_seconds):
@@ -68,9 +69,14 @@ def _start_lease_heartbeat(
                 return
             try:
                 if not renew_eval_slot(lease, lease_seconds=lease_seconds, clock_fn=clock_fn):
+                    print(f"[eval-pool] ERROR: lease lost slot={lease.slot_id} repo={lease.repo}", file=sys.stderr)
+                    if lease_lost_event is not None:
+                        lease_lost_event.set()
                     return
             except (EvalSlotError, sqlite3.Error, OSError) as exc:
-                print(f"[eval-pool] WARNING: lease renew failed slot={lease.slot_id}: {type(exc).__name__}: {exc}", file=sys.stderr)
+                print(f"[eval-pool] ERROR: lease renew failed slot={lease.slot_id}: {type(exc).__name__}: {exc}", file=sys.stderr)
+                if lease_lost_event is not None:
+                    lease_lost_event.set()
                 return
 
     t = threading.Thread(target=_beat, name=f"eval-slot-renew-{lease.slot_id}", daemon=True)
@@ -649,10 +655,12 @@ def acquire_eval_slot(
         raise
 
     hb_stop = threading.Event()
+    lease_lost = threading.Event()
     hb_interval = max(0.2, min(float(cfg.lease_seconds) / 3.0, 60.0))
     hb_thread = _start_lease_heartbeat(
         lease, lease_seconds=float(cfg.lease_seconds), interval_seconds=hb_interval,
         stop_event=hb_stop, stop_requested_fn=stop_requested_fn, clock_fn=clock_fn,
+        lease_lost_event=lease_lost,
     )
     held_key = (os.path.normpath(str(cfg.db_path)), norm_repo.lower())
     held_set: set[tuple[str, str]] = getattr(_THREAD_HELD_SLOTS, "keys", None) or set()
@@ -665,6 +673,8 @@ def acquire_eval_slot(
         hb_stop.set()
         hb_thread.join(timeout=2.0)
         _release_lease_best_effort(lease)
+    if lease_lost.is_set():
+        raise EvalSlotError(f"Global eval slot lease lost during execution slot={lease.slot_id} repo={lease.repo}")
 
 
 DEFAULT_JTI_REPLAY_DB_PATH = "/var/lib/aimba-release-train/oidc_jti_replay.sqlite3"
