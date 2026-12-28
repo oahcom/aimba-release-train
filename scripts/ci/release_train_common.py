@@ -898,6 +898,7 @@ def _extract_verdict_context_block(text: str) -> str:
 
 
 def parse_strict_final_verdict(reply_text: str) -> Tuple[bool, str]:
+    _is_verdict_relax_hyphen_tech_terms_enabled()
     if not reply_text or not reply_text.strip():
         return False, "empty review reply"
     stripped = _strip_markdown_code(reply_text)

@@ -1187,5 +1187,102 @@ class TestMainSyncLogic(unittest.TestCase):
         self.assertEqual((retry_err.retry_calls, retry_err.raw_calls), (1, 0))
 
 
+class TestMainSyncMergeStateAndConcurrentChecks(unittest.TestCase):
+    def test_default_find_open_sync_pr_requests_merge_state_status(self) -> None:
+        seen_cmds: list[list[str]] = []
+
+        def _fake_gh(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "[]", "")
+
+        res = msync._default_find_open_sync_pr(
+            "oahcom/AiMemoryBrainArchitecture",
+            "sync/main-to-release-2026-12-27",
+            "release/2026-12-27",
+            trusted_logins=frozenset({"oahcom"}),
+            gh_run_fn=_fake_gh,
+        )
+        self.assertIsNone(res)
+        self.assertEqual(len(seen_cmds), 1)
+        json_arg = seen_cmds[0][seen_cmds[0].index("--json") + 1]
+        self.assertIn("mergeStateStatus", json_arg.split(","))
+
+    def test_evaluate_sync_pr_checks_requires_merge_state_clean(self) -> None:
+        green_checks = [
+            {"name": c, "status": "COMPLETED", "conclusion": "SUCCESS", "completedAt": "2026-12-27T07:05:00Z"}
+            for c in REQUIRED_CHECKS
+        ]
+        clean_pr = {"mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "statusCheckRollup": green_checks}
+        self.assertEqual(msync._evaluate_sync_pr_checks(clean_pr, required_checks=REQUIRED_CHECKS), "ready_to_merge")
+
+        for non_clean in ("BLOCKED", "BEHIND", "UNKNOWN", "UNSTABLE", "HAS_HOOKS", ""):
+            with self.subTest(mergeStateStatus=non_clean):
+                pr = {"mergeable": "MERGEABLE", "mergeStateStatus": non_clean, "statusCheckRollup": green_checks}
+                self.assertEqual(msync._evaluate_sync_pr_checks(pr, required_checks=REQUIRED_CHECKS), "pending")
+
+        dirty_pr = {"mergeable": "MERGEABLE", "mergeStateStatus": "DIRTY", "statusCheckRollup": green_checks}
+        self.assertEqual(msync._evaluate_sync_pr_checks(dirty_pr, required_checks=REQUIRED_CHECKS), "failed")
+
+    def test_evaluate_sync_pr_checks_concurrent_old_success_and_new_in_flight(self) -> None:
+        base_green = [
+            {"name": REQUIRED_CHECKS[1], "status": "COMPLETED", "conclusion": "SUCCESS", "completedAt": "2026-12-27T07:05:00Z"},
+            {"name": REQUIRED_CHECKS[2], "status": "COMPLETED", "conclusion": "SUCCESS", "completedAt": "2026-12-27T07:05:00Z"},
+        ]
+        for in_flight_entry in (
+            {"name": REQUIRED_CHECKS[0], "status": "IN_PROGRESS", "conclusion": "", "startedAt": "2026-12-27T07:04:00Z", "completedAt": None},
+            {"name": REQUIRED_CHECKS[0], "status": "QUEUED", "conclusion": "", "startedAt": None, "completedAt": None},
+            {"name": REQUIRED_CHECKS[0], "status": "PENDING", "conclusion": "", "startedAt": None, "completedAt": None},
+            {"context": REQUIRED_CHECKS[0], "state": "PENDING", "startedAt": None, "completedAt": None},
+        ):
+            with self.subTest(in_flight=in_flight_entry):
+                pr = {
+                    "mergeable": "MERGEABLE",
+                    "mergeStateStatus": "CLEAN",
+                    "statusCheckRollup": [
+                        {"name": REQUIRED_CHECKS[0], "status": "COMPLETED", "conclusion": "SUCCESS", "completedAt": "2026-12-27T07:05:00Z"},
+                        in_flight_entry,
+                        *base_green,
+                    ],
+                }
+                self.assertEqual(msync._evaluate_sync_pr_checks(pr, required_checks=REQUIRED_CHECKS), "pending")
+
+        # Old FAILURE + new IN_PROGRESS rerun must also stay pending (not premature failed).
+        pr_rerun = {
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": [
+                {"name": REQUIRED_CHECKS[0], "status": "COMPLETED", "conclusion": "FAILURE", "completedAt": "2026-12-27T07:05:00Z"},
+                {"name": REQUIRED_CHECKS[0], "status": "IN_PROGRESS", "conclusion": "", "startedAt": "2026-12-27T07:04:00Z", "completedAt": None},
+                *base_green,
+            ],
+        }
+        self.assertEqual(msync._evaluate_sync_pr_checks(pr_rerun, required_checks=REQUIRED_CHECKS), "pending")
+
+    def test_handle_existing_open_sync_pr_does_not_merge_when_blocked(self) -> None:
+        merge_calls: list[int] = []
+        pr = {
+            "number": 4892,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "BLOCKED",
+            "statusCheckRollup": [
+                {"name": c, "status": "COMPLETED", "conclusion": "SUCCESS", "completedAt": "2026-12-27T07:05:00Z"}
+                for c in REQUIRED_CHECKS
+            ],
+        }
+        res = msync._handle_existing_open_sync_pr(
+            pr,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            active_release_branch="release/2026-12-27",
+            sync_branch="sync/main-to-release-2026-12-27",
+            main_sha="a" * 40,
+            release_sha="b" * 40,
+            req_checks=REQUIRED_CHECKS,
+            merge_sync_pr_fn=lambda _r, n, **_kw: merge_calls.append(n),
+            gh_run_fn=None,
+        )
+        self.assertEqual(res.action, "pr_pending")
+        self.assertEqual(merge_calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()

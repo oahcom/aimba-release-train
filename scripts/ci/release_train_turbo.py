@@ -251,8 +251,8 @@ class TurboSupervisor:
         self._stop_requested: bool = False
         self._stop_signum: int = int(signal.SIGTERM)
         self._stop_requested_at: Optional[float] = None
-        self._active_release_branch: Optional[str] = None
-        self._pre_cycle_rollover_branch: Optional[str] = None
+        self._active_release_branch = self._pre_cycle_rollover_branch = None
+        self._rollover_retarget_done: Optional[tuple[str, str]] = None
         self._wakeup_rfd, self._wakeup_wfd = create_nonblocking_pipe()
         self._bg_wakeup_rfd, self._bg_wakeup_wfd = create_nonblocking_pipe()
         self._active_proc: Optional[subprocess.Popen[str]] = None
@@ -563,12 +563,15 @@ class TurboSupervisor:
         )
         return act, delay
 
+    def is_rollover_retarget_done_for_date(self, cst_date: str) -> bool:
+        return self._rollover_retarget_done is not None and self._rollover_retarget_done[0] == cst_date
+
     def run_once(self) -> tuple[str, float]:
         """Execute one supervisor decision step. Returns (action, sleep_seconds)."""
         cst_date = current_cst_date(self._now_utc_fn())
         has_tx = has_pending_tx_checkpoint(self.lock_file)
         resolved_hook_branch: Optional[str] = None
-        pre_cycle_rollover_branch: Optional[str] = None
+        pre_cycle_rollover_branch = self._rollover_retarget_done[1] if self.is_rollover_retarget_done_for_date(cst_date) else None
         if not has_tx and self._pre_cycle_hooks_fn is not None:
             try:
                 hook_res = self._pre_cycle_hooks_fn(cst_date)
@@ -586,6 +589,7 @@ class TurboSupervisor:
                 resolved_hook_branch = str(hook_res["active_release_branch"]).strip() or None
             if _rollover_retarget_succeeded(hook_res):
                 pre_cycle_rollover_branch = resolved_hook_branch or f"release/{cst_date}"
+                self._rollover_retarget_done = (cst_date, pre_cycle_rollover_branch)
             if self._stop_requested:
                 _turbo_helpers.log_turbo_event("cycle_end", cst_date=cst_date, action="stop_requested", retry_class="none", blocker_kind="none", sleep_seconds=0.0, exit_code="none")
                 return "stop_requested", 0.0
