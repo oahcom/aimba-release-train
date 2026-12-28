@@ -369,6 +369,24 @@ def _brief_unlock_for_merge(gh: Any, branch: str) -> Any:
     return gh.brief_unlock(branch, allow_force_push=False)
 
 
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+
+def _run_phase2_git(
+    args: Sequence[str], *, cwd: str, timeout: float, check: bool = False, allow_during_cleanup: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    from release_train_git_utils import _SAFE_GIT_CONFIG_FLAGS
+    from release_train_signal_guard import get_active_signal_guard, run_cancellable_subprocess
+    full_argv = ["git", *_SAFE_GIT_CONFIG_FLAGS, *args]
+    guard = get_active_signal_guard()
+    if guard is not None and subprocess.run is _ORIG_SUBPROCESS_RUN:
+        proc = run_cancellable_subprocess(full_argv, cwd=cwd, timeout=timeout, guard=guard, allow_during_cleanup=allow_during_cleanup)
+        if check and proc.returncode != 0:
+            raise subprocess.CalledProcessError(proc.returncode, full_argv, proc.stdout, proc.stderr)
+        return proc
+    return subprocess.run(full_argv, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=check)
+
+
 def _merge_main_into_today_branch(
     gh: Any,
     cwd: str,
@@ -379,22 +397,13 @@ def _merge_main_into_today_branch(
     lock_path: Optional[Path] = None,
 ) -> bool:
     """Converge a diverged release branch by merging main (target_sha) into today_branch."""
-    prev_head = subprocess.run(
-        ["git", "symbolic-ref", "-q", "--short", "HEAD"],
-        cwd=cwd, capture_output=True, text=True, timeout=60,
-    )
+    prev_head = _run_phase2_git(["symbolic-ref", "-q", "--short", "HEAD"], cwd=cwd, timeout=60)
     restore_ref = prev_head.stdout.strip() if prev_head.returncode == 0 else None
     if not restore_ref:
-        rev = subprocess.run(
-            ["git", "rev-parse", "--verify", "HEAD"],
-            cwd=cwd, capture_output=True, text=True, timeout=60,
-        )
+        rev = _run_phase2_git(["rev-parse", "--verify", "HEAD"], cwd=cwd, timeout=60)
         restore_ref = rev.stdout.strip() if rev.returncode == 0 else None
     try:
-        co = subprocess.run(
-            ["git", "checkout", "--detach", live_today_sha],
-            cwd=cwd, capture_output=True, text=True, timeout=120,
-        )
+        co = _run_phase2_git(["checkout", "--detach", live_today_sha], cwd=cwd, timeout=120)
         if co.returncode != 0:
             print(
                 f"WARNING: could not checkout {today_branch} ({live_today_sha[:12]}) "
@@ -402,19 +411,18 @@ def _merge_main_into_today_branch(
                 file=sys.stderr,
             )
             return False
-        merge = subprocess.run(
+        merge = _run_phase2_git(
             [
-                "git",
                 "-c", "user.name=aimba-release-train",
                 "-c", "user.email=release-train@aimba.local",
                 "merge", "--no-ff", "--no-edit",
                 "-m", f"chore(release-train): merge main ({target_sha[:12]}) into {today_branch}",
                 target_sha,
             ],
-            cwd=cwd, capture_output=True, text=True, timeout=120,
+            cwd=cwd, timeout=120,
         )
         if merge.returncode != 0:
-            subprocess.run(["git", "merge", "--abort"], cwd=cwd, capture_output=True, text=True, timeout=60)
+            _run_phase2_git(["merge", "--abort"], cwd=cwd, timeout=60, allow_during_cleanup=True)
             print(
                 f"WARNING: merge main ({target_sha[:12]}) into {today_branch} ({live_today_sha[:12]}) "
                 f"had conflicts; aborted merge and preserved {today_branch}: "
@@ -422,10 +430,7 @@ def _merge_main_into_today_branch(
                 file=sys.stderr,
             )
             return False
-        merged_sha = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=cwd, capture_output=True, text=True, check=True, timeout=60,
-        ).stdout.strip()
+        merged_sha = _run_phase2_git(["rev-parse", "HEAD"], cwd=cwd, check=True, timeout=60).stdout.strip()
         with _ref_update_lock_ctx(lock_path):
             with _brief_unlock_for_merge(gh, today_branch):
                 gh._git_remote(["push", "origin", f"{merged_sha}:refs/heads/{today_branch}"], cwd=cwd)
@@ -436,10 +441,7 @@ def _merge_main_into_today_branch(
         return True
     finally:
         if restore_ref:
-            subprocess.run(
-                ["git", "checkout", "-q", restore_ref],
-                cwd=cwd, capture_output=True, text=True, timeout=60,
-            )
+            _run_phase2_git(["checkout", "-q", restore_ref], cwd=cwd, timeout=60, allow_during_cleanup=True)
 
 
 def converge_diverged_today_branch(

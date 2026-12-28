@@ -604,8 +604,10 @@ def resolve_active_release_branch_for_cst_date(
 ) -> str:
     """Resolve active release branch for cst_date using carryover selection."""
     from scripts.ci.release_train_github import GitHubCLI
+    from scripts.ci.release_train_locking import resolve_optional_repo_profile
     from scripts.ci.release_train_phase2 import resolve_target_release_branch
 
+    def_br = getattr(resolve_optional_repo_profile(repo), "default_branch", "main")
     target_dt = dt.datetime.combine(
         dt.date.fromisoformat(cst_date), dt.time(12, 0), tzinfo=ZoneInfo("Asia/Shanghai"),
     )
@@ -613,6 +615,7 @@ def resolve_active_release_branch_for_cst_date(
         (gh_cli_factory or GitHubCLI)(repo, dry_run=True),
         release_date=None,
         now=target_dt,
+        default_branch=def_br,
     )
     return sel.today_branch
 

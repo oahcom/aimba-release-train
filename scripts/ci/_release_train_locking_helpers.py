@@ -333,20 +333,29 @@ def _write_rotation_last_repo(state_file: Path, last_repo: str) -> None:
         print(f"[release-train] WARNING: failed to persist rotation cursor {state_file}: {exc}", file=sys.stderr)
 
 
+def _resolve_effective_profiles_dir(profiles_dir: str | Path | None) -> Path:
+    if profiles_dir is not None:
+        return Path(profiles_dir)
+    raw = (os.environ.get("AIMBA_REPO_PROFILES_DIR") or "").strip()
+    if raw:
+        return Path(raw)
+    from repo_profile import DEFAULT_REPO_PROFILES_DIR
+    return DEFAULT_REPO_PROFILES_DIR
+
+
 def ensure_locks_all(
     *,
     profiles_dir: str | Path | None = None,
     ensure_locks_fn: Callable[..., Dict[str, Any]],
 ) -> Dict[str, Any]:
     """Run watchdog branch-lock reconciliation across all watchdog_enabled repos with fault isolation."""
-    from repo_profile import DEFAULT_REPO_PROFILES_DIR, FORBIDDEN_AUTO_MERGE_REPOS, load_all_repo_profiles
-    eff_dir = DEFAULT_REPO_PROFILES_DIR if profiles_dir is None else profiles_dir
+    from repo_profile import FORBIDDEN_AUTO_MERGE_REPOS, load_all_repo_profiles
+    eff_dir = _resolve_effective_profiles_dir(profiles_dir)
     results: List[Dict[str, Any]] = []
     skipped: List[Dict[str, str]] = []
     failed_count = 0
     old_pdir = os.environ.get("AIMBA_REPO_PROFILES_DIR")
-    if profiles_dir is not None:
-        os.environ["AIMBA_REPO_PROFILES_DIR"] = str(eff_dir)
+    os.environ["AIMBA_REPO_PROFILES_DIR"] = str(eff_dir)
     try:
         for prof in load_all_repo_profiles(eff_dir):
             if prof.repo.strip().lower() in FORBIDDEN_AUTO_MERGE_REPOS:
@@ -362,11 +371,10 @@ def ensure_locks_all(
                 failed_count += 1
                 results.append({"repo": prof.repo, "status": "error", "error": f"{type(exc).__name__}: {exc}"[:300]})
     finally:
-        if profiles_dir is not None:
-            if old_pdir is None:
-                os.environ.pop("AIMBA_REPO_PROFILES_DIR", None)
-            else:
-                os.environ["AIMBA_REPO_PROFILES_DIR"] = old_pdir
+        if old_pdir is None:
+            os.environ.pop("AIMBA_REPO_PROFILES_DIR", None)
+        else:
+            os.environ["AIMBA_REPO_PROFILES_DIR"] = old_pdir
     return {
         "mode": "ensure_locks_all",
         "status": "ok" if failed_count == 0 else "partial_failure",
@@ -442,7 +450,7 @@ def run_all_single_pr(
         per_repo_timeout_seconds if per_repo_timeout_seconds is not None else eff_env.get(SINGLE_PR_PER_REPO_TIMEOUT_ENV),
         name=SINGLE_PR_PER_REPO_TIMEOUT_ENV, default=480, lo=60, hi=1200,
     )
-    eff_pdir = DEFAULT_REPO_PROFILES_DIR if profiles_dir is None else profiles_dir
+    eff_pdir = _resolve_effective_profiles_dir(profiles_dir)
     eligible, skipped = _partition_single_pr_profiles(load_all_repo_profiles(eff_pdir))
     rot_path = Path(rotation_state_file)
     ordered = _rotate_profiles(eligible, _read_rotation_last_repo(rot_path))
@@ -460,7 +468,7 @@ def run_all_single_pr(
         repo_to = min(float(per_repo_to), rem)
         try:
             call_kw: Dict[str, Any] = {"dry_run": dry_run, "session_db": session_db, "timeout_seconds": repo_to}
-            if run_repo_fn is None and profiles_dir is not None:
+            if run_repo_fn is None and (profiles_dir is not None or (os.environ.get("AIMBA_REPO_PROFILES_DIR") or "").strip()):
                 call_kw["profiles_dir"] = eff_pdir
             res = runner(prof.repo, prof.state_isolation.lock_file, **call_kw)
             results.append({"repo": prof.repo, "status": "ok", "result": res})
@@ -493,11 +501,10 @@ def maybe_run_multi_repo_cli(argv: Optional[Sequence[str]], *, ensure_locks_fn: 
     if "--ensure-locks-all" not in raw and "--run-all-single-pr" not in raw:
         return None
     import argparse
-    from repo_profile import DEFAULT_REPO_PROFILES_DIR
     parser = argparse.ArgumentParser(description="Multi-repo AIMBA release train CLI")
     parser.add_argument("--ensure-locks-all", action="store_true")
     parser.add_argument("--run-all-single-pr", action="store_true")
-    parser.add_argument("--profiles-dir", default=str(DEFAULT_REPO_PROFILES_DIR))
+    parser.add_argument("--profiles-dir", default=None)
     parser.add_argument("--rotation-state-file", default=DEFAULT_SINGLE_PR_ROTATION_FILE)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--session-db", default=None)
