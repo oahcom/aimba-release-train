@@ -374,7 +374,7 @@ class TestParseOrderedStatusCheckRollupSentinel(unittest.TestCase):
             for req_name in ("PR Gate", "pr gate"):
                 self.assertEqual(
                     rms._evaluate_sync_pr_checks(
-                        {"mergeable": "MERGEABLE", "statusCheckRollup": payload},
+                        {"mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "statusCheckRollup": payload},
                         required_checks=[req_name],
                     ),
                     "ready_to_merge",
@@ -408,7 +408,7 @@ class TestParseOrderedStatusCheckRollupSentinel(unittest.TestCase):
                     self.assertEqual(rtc.parse_ordered_status_check_rollup(payload)["PR Gate"], active_state.lower())
                     self.assertEqual(
                         rms._evaluate_sync_pr_checks(
-                            {"mergeable": "MERGEABLE", "statusCheckRollup": payload},
+                            {"mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "statusCheckRollup": payload},
                             required_checks=["PR Gate"],
                         ),
                         "pending",
