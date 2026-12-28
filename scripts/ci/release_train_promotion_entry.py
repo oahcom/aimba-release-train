@@ -30,6 +30,7 @@ try:
     )
     from scripts.ci.gh_transient_retry import RateLimitExceededError
     from scripts.ci.release_train_signal_guard import RunCancelledError, get_active_signal_guard
+    from scripts.ci._release_train_promotion_isolation_helpers import validate_bisect_stagger_seconds
     from scripts.ci._release_train_integrated_conflict_guard import (
         _eject_integrated_pr,
         _resolve_integrated_conflict_escalation_threshold,
@@ -44,6 +45,7 @@ except ImportError:  # pragma: no cover
     )
     from gh_transient_retry import RateLimitExceededError  # type: ignore[no-redef]
     from release_train_signal_guard import RunCancelledError, get_active_signal_guard  # type: ignore[no-redef]
+    from _release_train_promotion_isolation_helpers import validate_bisect_stagger_seconds  # type: ignore[no-redef]
     from _release_train_integrated_conflict_guard import (  # type: ignore[no-redef]
         _eject_integrated_pr,
         _resolve_integrated_conflict_escalation_threshold,
@@ -331,6 +333,29 @@ def _is_lease_rejection(exc: Exception) -> bool:
     return any(tok in msg for tok in ("stale info", "[rejected]", "cannot lock ref", "non-fast-forward", "fetch first"))
 
 
+def _sleep_stagger_cancellable(
+    stagger_val: float,
+    eff_cancel: Optional[threading.Event],
+    guard: Any,
+    clean_sha: str,
+) -> None:
+    if stagger_val <= 0.0:
+        return
+    deadline = time.monotonic() + stagger_val
+    while True:
+        if (eff_cancel is not None and eff_cancel.is_set()) or (guard is not None and guard.is_cancelled()):
+            raise RunCancelledError(f"cancelled during stagger before pushing {clean_sha[:12]}")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return
+        step = min(0.05, remaining)
+        if eff_cancel is not None:
+            if eff_cancel.wait(timeout=step):
+                raise RunCancelledError(f"cancelled during stagger before pushing {clean_sha[:12]}")
+        else:
+            time.sleep(step)
+
+
 class _StagingRefManager:
     """Thread-safe tracker for concurrent per-lane split-CI staging branches with lease cleanup."""
 
@@ -357,8 +382,17 @@ class _StagingRefManager:
         self.last_remote_sha = ""
         self.tracked_remote_branches: Dict[str, Set[str]] = {}
         self.in_flight_branches: Set[str] = set()
+        self._closed = False
         self._probe_count = 0
         self._last_rate_check_mono = 0.0
+
+    def _raise_if_cancelled_or_closed(
+        self, clean_sha: str, eff_cancel: Optional[threading.Event], guard: Any, stage: str,
+    ) -> None:
+        with self._lock:
+            is_closed = self._closed
+        if is_closed or (eff_cancel is not None and eff_cancel.is_set()) or (guard is not None and guard.is_cancelled()):
+            raise RunCancelledError(f"cancelled/closed {stage} {clean_sha[:12]}")
 
     def _allocate_fresh_remote_branch(self) -> str:
         with self._lock:
@@ -453,28 +487,54 @@ class _StagingRefManager:
                     wait_seconds=min(wait_s, 3600.0),
                 )
 
-    def _push_lane_branch(self, clean_sha: str, *, set_as_active: bool) -> str:
+    def _abort_closed_push(self, new_branch: str, clean_sha: str) -> None:
+        deleted = False
+        try:
+            deleted = self._delete_remote_staging_branch(new_branch, {clean_sha}, push_timeout=10)
+        finally:
+            with self._lock:
+                self.in_flight_branches.discard(new_branch)
+                if deleted:
+                    self.tracked_remote_branches.pop(new_branch, None)
+        raise RunCancelledError(f"closed during push for {clean_sha[:12]}")
+
+    def _push_lane_branch(
+        self, clean_sha: str, *, set_as_active: bool, eff_cancel: Optional[threading.Event] = None,
+    ) -> str:
+        guard = get_active_signal_guard()
+        self._raise_if_cancelled_or_closed(clean_sha, eff_cancel, guard, "before allocating branch for")
         new_branch = self._allocate_fresh_remote_branch()
         with self._lock:
+            if self._closed or (eff_cancel is not None and eff_cancel.is_set()) or (guard is not None and guard.is_cancelled()):
+                self.in_flight_branches.discard(new_branch)
+                raise RunCancelledError(f"cancelled/closed before pushing {clean_sha[:12]}")
             self.tracked_remote_branches.setdefault(new_branch, set()).add(clean_sha)
-        if self.wal is not None:
-            try:
-                self.wal.record_remote_branch(new_branch, clean_sha)
-            except ValueError:
-                pass
+            # Record WAL under mgr._lock (fixed lock order mgr._lock -> wal._lock) so
+            # cleanup() + finalize_if_empty() cannot interleave and allow WAL resurrection.
+            if self.wal is not None:
+                try:
+                    self.wal.record_remote_branch(new_branch, clean_sha)
+                except ValueError:
+                    pass
         try:
             self.gh._git_remote(
                 ["push", f"--force-with-lease=refs/heads/{new_branch}:", "origin", f"{clean_sha}:refs/heads/{new_branch}"],
                 cwd=self.repo_dir,
             )
-        except Exception as push_exc:
+        except BaseException as push_exc:
             with self._lock:
                 self.in_flight_branches.discard(new_branch)
-                if _is_lease_rejection(push_exc):
-                    self.tracked_remote_branches[new_branch].discard(clean_sha)
-                    if not self.tracked_remote_branches[new_branch]:
+                if isinstance(push_exc, Exception) and _is_lease_rejection(push_exc):
+                    tracked = self.tracked_remote_branches.get(new_branch)
+                    if tracked is not None:
+                        tracked.discard(clean_sha)
+                    if tracked is not None and not tracked:
                         self.tracked_remote_branches.pop(new_branch, None)
             raise
+        with self._lock:
+            closed_after_push = self._closed
+        if closed_after_push:
+            self._abort_closed_push(new_branch, clean_sha)
         if set_as_active:
             with self._lock:
                 prev_branch = self.active_remote_branch
@@ -488,9 +548,11 @@ class _StagingRefManager:
                         self.tracked_remote_branches.pop(prev_branch, None)
         return new_branch
 
-    def push_to_fresh_remote_staging(self, target_sha: str) -> str:
+    def push_to_fresh_remote_staging(
+        self, target_sha: str, *, eff_cancel: Optional[threading.Event] = None,
+    ) -> str:
         clean_sha = str(target_sha).strip().lower()
-        br = self._push_lane_branch(clean_sha, set_as_active=True)
+        br = self._push_lane_branch(clean_sha, set_as_active=True, eff_cancel=eff_cancel)
         with self._lock:
             self.in_flight_branches.discard(br)
         return br
@@ -540,7 +602,7 @@ class _StagingRefManager:
         if (eff_cancel is not None and eff_cancel.is_set()) or (guard is not None and guard.is_cancelled()):
             raise RunCancelledError(f"cancelled before pushing {clean_sha[:12]}")
         self._check_probe_budget_and_rate(check_rate_limit=False)
-        self.push_to_fresh_remote_staging(clean_sha)
+        self.push_to_fresh_remote_staging(clean_sha, eff_cancel=eff_cancel)
         if clean_sha in self.preverified_set:
             return True, []
         return self._invoke_wait_for_checks(clean_sha, cancel_event=eff_cancel)
@@ -556,20 +618,20 @@ class _StagingRefManager:
         is_final_combined: bool = False,
     ) -> Tuple[bool, List[str]]:
         clean_sha = str(candidate_sha).strip().lower()
+        stagger_val = validate_bisect_stagger_seconds(stagger_seconds)
         guard = get_active_signal_guard()
         eff_cancel = cancel_event if cancel_event is not None else (guard.cancel_event if guard is not None else None)
         if (eff_cancel is not None and eff_cancel.is_set()) or (guard is not None and guard.is_cancelled()):
             raise RunCancelledError(f"cancelled before pushing {clean_sha[:12]}")
+        _sleep_stagger_cancellable(stagger_val, eff_cancel, guard, clean_sha)
         self._check_probe_budget_and_rate()
-        if not lane_id and not is_final_combined and cancel_event is None and stagger_seconds <= 0:
-            self.push_to_fresh_remote_staging(clean_sha)
+        self._raise_if_cancelled_or_closed(clean_sha, eff_cancel, guard, "after rate check for")
+        if not lane_id and not is_final_combined and cancel_event is None and stagger_val <= 0.0:
+            self.push_to_fresh_remote_staging(clean_sha, eff_cancel=eff_cancel)
             if clean_sha in self.preverified_set:
                 return True, []
             return self._invoke_wait_for_checks(clean_sha, cancel_event=eff_cancel)
-        if stagger_seconds > 0 and eff_cancel is not None:
-            if eff_cancel.wait(timeout=stagger_seconds):
-                raise RunCancelledError(f"cancelled during stagger before pushing {clean_sha[:12]}")
-        branch = self._push_lane_branch(clean_sha, set_as_active=is_final_combined)
+        branch = self._push_lane_branch(clean_sha, set_as_active=is_final_combined, eff_cancel=eff_cancel)
         try:
             if clean_sha in self.preverified_set:
                 return True, []
@@ -581,7 +643,7 @@ class _StagingRefManager:
         finally:
             with self._lock:
                 self.in_flight_branches.discard(branch)
-                allowed = set(self.tracked_remote_branches.get(branch, set()))
+                allowed = set(self.tracked_remote_branches.get(branch, set())) | {clean_sha}
             if not is_final_combined:
                 if self._delete_remote_staging_branch(branch, allowed, push_timeout=15):
                     with self._lock:
@@ -589,6 +651,7 @@ class _StagingRefManager:
 
     def cleanup(self, *, budget_seconds: float = 12.0) -> None:
         with self._lock:
+            self._closed = True
             items = [(br, set(shas)) for br, shas in self.tracked_remote_branches.items()]
         if not items:
             return

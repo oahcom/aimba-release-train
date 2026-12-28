@@ -7,6 +7,7 @@ degrade cyclomatic complexity, and share `SubsetProbeCache` / `run_bisect_probe`
 from __future__ import annotations
 
 import sys
+import threading
 sys.modules.setdefault("release_train_promotion_isolation", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_promotion_isolation", sys.modules[__name__])
 from pathlib import Path
@@ -31,9 +32,21 @@ from release_train_git_utils import (
 )
 from release_train_selection import bisect_batch
 try:
-    from scripts.ci._release_train_promotion_isolation_helpers import invoke_verify_candidate_ci, resolve_active_cancel_event
+    from scripts.ci._release_train_promotion_isolation_helpers import (
+        BISECT_PARALLEL_CI_ENV, BISECT_PARALLEL_LANES_ENV, BISECT_STAGGER_SECONDS_ENV,
+        append_cascade_skipped_failures, check_ff_convergence_conflicts, classify_owner_non_approval,
+        invoke_verify_candidate_ci, record_replay_conflicts, resolve_active_cancel_event,
+        resolve_bisect_cancel_drain_seconds, resolve_bisect_parallel_ci, resolve_bisect_parallel_lanes, resolve_bisect_stagger_seconds,
+        run_pair_ci_probes,
+    )
 except ImportError:  # pragma: no cover
-    from _release_train_promotion_isolation_helpers import invoke_verify_candidate_ci, resolve_active_cancel_event  # type: ignore[no-redef]
+    from _release_train_promotion_isolation_helpers import (  # type: ignore[no-redef]
+        BISECT_PARALLEL_CI_ENV, BISECT_PARALLEL_LANES_ENV, BISECT_STAGGER_SECONDS_ENV,
+        append_cascade_skipped_failures, check_ff_convergence_conflicts, classify_owner_non_approval,
+        invoke_verify_candidate_ci, record_replay_conflicts, resolve_active_cancel_event,
+        resolve_bisect_cancel_drain_seconds, resolve_bisect_parallel_ci, resolve_bisect_parallel_lanes, resolve_bisect_stagger_seconds,
+        run_pair_ci_probes,
+    )
 
 
 class CIQueueTimeoutError(RuntimeError):
@@ -93,6 +106,15 @@ def _can_fast_forward_prefix(
     return tip_sha if actual == normalized else None
 
 
+def _is_active_guard_cancelled() -> bool:
+    try:
+        from scripts.ci.release_train_signal_guard import get_active_signal_guard
+    except ImportError:  # pragma: no cover
+        from release_train_signal_guard import get_active_signal_guard  # type: ignore[no-redef]
+    guard = get_active_signal_guard()
+    return guard is not None and guard.is_cancelled()
+
+
 def _checkout_reset_staging(
     repo_dir: str,
     staging_branch: str,
@@ -100,16 +122,22 @@ def _checkout_reset_staging(
     *,
     allow_during_cleanup: bool = False,
 ) -> None:
-    co = (
-        _run_git_cleanup(repo_dir, ["checkout", "-B", staging_branch, target_sha])
+    git_fn = _run_git_cleanup if allow_during_cleanup else _run_git
+    if allow_during_cleanup:
+        # Abort any interrupted cherry-pick before forced checkout so dirty/unmerged
+        # indices left by SIGTERM cannot fail cleanup and mask RunCancelledError.
+        git_fn(repo_dir, ["cherry-pick", "--abort"])
+    checkout_args = (
+        ["checkout", "-f", "-B", staging_branch, target_sha]
         if allow_during_cleanup
-        else _run_git(repo_dir, ["checkout", "-B", staging_branch, target_sha])
+        else ["checkout", "-B", staging_branch, target_sha]
     )
+    co = git_fn(repo_dir, checkout_args)
     if co.returncode != 0:
         raise RuntimeError(
             f"Fail-Closed: cannot checkout {staging_branch} at {target_sha[:12]}: {co.stderr.strip()}"
         )
-    rst = _run_git(repo_dir, ["reset", "--hard", target_sha])
+    rst = git_fn(repo_dir, ["reset", "--hard", target_sha])
     if rst.returncode != 0:
         raise RuntimeError(
             f"Fail-Closed: cannot reset {staging_branch} to {target_sha[:12]}: {rst.stderr.strip()}"
@@ -117,22 +145,27 @@ def _checkout_reset_staging(
 
 
 class SubsetProbeCache:
-    """Tracks verified subset -> commit SHA mappings across bisection probes."""
+    """Tracks verified subset -> commit SHA mappings across bisection probes (thread-safe)."""
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._verified: Dict[Tuple[Any, ...], str] = {}
 
     def record(self, key: Tuple[Any, ...], sha: str) -> None:
-        self._verified[key] = sha
+        with self._lock:
+            self._verified[key] = sha
 
     def get(self, key: Tuple[Any, ...]) -> Optional[str]:
-        return self._verified.get(key)
+        with self._lock:
+            return self._verified.get(key)
 
     def __getitem__(self, key: Tuple[Any, ...]) -> str:
-        return self._verified[key]
+        with self._lock:
+            return self._verified[key]
 
     def __contains__(self, key: Tuple[Any, ...]) -> bool:
-        return key in self._verified
+        with self._lock:
+            return key in self._verified
 
 
 def run_bisect_probe(
@@ -142,8 +175,14 @@ def run_bisect_probe(
     subset_key: Callable[[Sequence[Any]], Tuple[Any, ...]],
     bisect_fn: Callable[..., Tuple[List[Any], List[Tuple[Any, List[str]]]]] = bisect_batch,
     cache: Optional[SubsetProbeCache] = None,
+    probe_pair: Optional[
+        Callable[
+            [Sequence[Any], Sequence[Any]],
+            Tuple[Tuple[bool, List[str], Optional[str]], Tuple[bool, List[str], Optional[str]]],
+        ]
+    ] = None,
 ) -> Tuple[List[Any], List[Tuple[Any, List[str]]], SubsetProbeCache]:
-    """Run bisect_fn over items with unified subset-result caching."""
+    """Run bisect_fn over items with unified thread-safe subset-result caching."""
     probe_cache = cache if cache is not None else SubsetProbeCache()
 
     def _test_subset(subset: Sequence[Any]) -> Tuple[bool, List[str]]:
@@ -152,7 +191,21 @@ def run_bisect_probe(
             probe_cache.record(subset_key(subset), verified_sha)
         return bool(ok), list(reasons or [])
 
-    ok_items, bad_items = bisect_fn(items, _test_subset)
+    if probe_pair is None:
+        ok_items, bad_items = bisect_fn(items, _test_subset)
+        return ok_items, bad_items, probe_cache
+
+    def _test_pair(
+        left: Sequence[Any], right: Sequence[Any],
+    ) -> Tuple[Tuple[bool, List[str]], Tuple[bool, List[str]]]:
+        (l_ok, l_reasons, l_sha), (r_ok, r_reasons, r_sha) = probe_pair(left, right)
+        if l_ok and l_sha:
+            probe_cache.record(subset_key(left), l_sha)
+        if r_ok and r_sha:
+            probe_cache.record(subset_key(right), r_sha)
+        return (bool(l_ok), list(l_reasons or [])), (bool(r_ok), list(r_reasons or []))
+
+    ok_items, bad_items = bisect_fn(items, _test_subset, test_pair=_test_pair)
     return ok_items, bad_items, probe_cache
 
 
@@ -235,22 +288,6 @@ def _resolve_playable_atomic_units(
     return atomic_units, candidate_commits, ejected
 
 
-try:
-    from scripts.ci._release_train_promotion_isolation_helpers import (
-        append_cascade_skipped_failures,
-        check_ff_convergence_conflicts,
-        classify_owner_non_approval,
-        record_replay_conflicts,
-    )
-except ImportError:
-    from _release_train_promotion_isolation_helpers import (  # type: ignore[no-redef]
-        append_cascade_skipped_failures,
-        check_ff_convergence_conflicts,
-        classify_owner_non_approval,
-        record_replay_conflicts,
-    )
-
-
 def _replay_subset_locally(
     subset: Sequence[Any],
     *,
@@ -318,6 +355,7 @@ def _probe_promotion_subset(
     cancel_event: Optional[Any] = None,
     baseline_cache: Optional[Dict[Tuple[str, str], Tuple[bool, frozenset[str]]]] = None,
     baseline_cache_max_entries: Optional[int] = None,
+    stagger_seconds: float = 0.0,
 ) -> Tuple[bool, List[str], Optional[str]]:
     """Replay or fast-forward a candidate subset on staging_branch and run CI verification."""
     replay_ok, replay_reasons, cand_sha = _replay_subset_locally(
@@ -336,7 +374,8 @@ def _probe_promotion_subset(
         return False, replay_reasons, None
 
     ok, ci_reasons = invoke_verify_candidate_ci(
-        verify_candidate_ci, cand_sha, subset, lane_id=lane_id, cancel_event=cancel_event,
+        verify_candidate_ci, cand_sha, subset,
+        lane_id=lane_id, cancel_event=cancel_event, stagger_seconds=stagger_seconds,
     )
     if not ok and _is_ci_queue_timeout(ci_reasons or ()):
         raise CIQueueTimeoutError(
@@ -344,6 +383,23 @@ def _probe_promotion_subset(
             + "; ".join(str(r) for r in (ci_reasons or ()))
         )
     return bool(ok), list(ci_reasons or []), (cand_sha if ok else None)
+
+
+def _run_pair_ci_probes(
+    left_spec: Tuple[str, Sequence[Any], Tuple[bool, List[str], Optional[str]]],
+    right_spec: Tuple[str, Sequence[Any], Tuple[bool, List[str], Optional[str]]],
+    *,
+    verify_candidate_ci: Callable[..., Tuple[bool, List[str]]],
+    lane_sem: threading.Semaphore,
+    stagger_seconds: float,
+    outer_cancel: Optional[threading.Event] = None,
+) -> Tuple[Tuple[bool, List[str], Optional[str]], Tuple[bool, List[str], Optional[str]]]:
+    return run_pair_ci_probes(
+        left_spec, right_spec,
+        verify_candidate_ci=verify_candidate_ci, lane_sem=lane_sem,
+        stagger_seconds=stagger_seconds, queue_timeout_check_fn=_is_ci_queue_timeout,
+        queue_timeout_exc_cls=CIQueueTimeoutError, outer_cancel=outer_cancel,
+    )
 
 
 def _prescreen_chunk_replay_conflicts(
@@ -502,10 +558,43 @@ def _run_chunk_bisect_and_verify(
         _checkout_reset_staging(repo_dir, staging_branch, chunk_base)
         return chunk_base, [], pre_ejected
 
+    parallel_ci = resolve_bisect_parallel_ci()
+    probe_pair_fn = None
+    if parallel_ci and (parallel_lanes := resolve_bisect_parallel_lanes()) >= 2:
+        stagger_seconds = resolve_bisect_stagger_seconds()
+        lane_sem = threading.Semaphore(parallel_lanes)
+
+        def _probe_unit_pair(
+            left_units: Sequence[Tuple[Any, ...]], right_units: Sequence[Tuple[Any, ...]],
+        ) -> Tuple[Tuple[bool, List[str], Optional[str]], Tuple[bool, List[str], Optional[str]]]:
+            lf, rf = _flatten_units(left_units), _flatten_units(right_units)
+            rkw = dict(repo_dir=repo_dir, staging_branch=staging_branch, base_sha=chunk_base, candidate_commits=candidate_commits, conflict_shas=conflict_shas, conflict_prs=conflict_prs, convergence_ref=convergence_ref, baseline_cache=baseline_cache, baseline_cache_max_entries=baseline_cache_max_entries)
+            active_exc = False
+            try:
+                lr, rr = _replay_subset_locally(lf, **rkw), _replay_subset_locally(rf, **rkw)
+            except BaseException:
+                active_exc = True
+                raise
+            finally:
+                try:
+                    _checkout_reset_staging(repo_dir, staging_branch, chunk_base, allow_during_cleanup=True)
+                except BaseException as reset_exc:
+                    if active_exc or _is_active_guard_cancelled():
+                        print(
+                            f"[release-train] WARNING: staging reset failed during cleanup: {type(reset_exc).__name__}: {reset_exc}",
+                            file=sys.stderr,
+                        )
+                    else:
+                        raise
+            return _run_pair_ci_probes(("bisect-L", lf, lr), ("bisect-R", rf, rr), verify_candidate_ci=verify_candidate_ci, lane_sem=lane_sem, stagger_seconds=stagger_seconds)
+
+        probe_pair_fn = _probe_unit_pair
+
     ok_units, bad_units, probe_cache = run_bisect_probe(
         prescreened_units,
         probe_subset=_probe_units,
         subset_key=lambda unit_subset: tuple(c.sha.lower() for c in _flatten_units(unit_subset)),
+        probe_pair=probe_pair_fn,
     )
     ok_items = _flatten_units(ok_units)
     ejected: List[Any] = list(pre_ejected)
