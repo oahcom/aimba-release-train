@@ -1,0 +1,101 @@
+{
+  "schema_version": 2,
+  "repo": "oahcom/ai-memory-adapter",
+  "enabled": false,
+  "default_branch": "main",
+  "pre_review_only": false,
+  "github_auth_mode": "default",
+  "oidc_trigger": {
+    "enabled": false,
+    "caller_workflow_path": ".github/workflows/owner-gate-oidc-trigger.yml",
+    "reusable_workflow_ref_prefix": "oahcom/aimba-release-train/.github/workflows/reusable-owner-gate-oidc.yml@"
+  },
+  "governance_flags": {
+    "require_eleven_questions": false,
+    "auto_squash_merge": true
+  },
+  "protected_governance_paths": [
+    ".github/workflows/**",
+    "scripts/ci/config/release-owners.json",
+    "scripts/ci/config/main-required-contexts.json",
+    ".ai/owners/**"
+  ],
+  "merge_strategy": {
+    "mode": "single_pr_squash",
+    "target_branch_pattern": "^main$",
+    "max_diff_bytes": 28672,
+    "max_commits_per_batch": 1,
+    "require_linked_issue": false
+  },
+  "review_gate": {
+    "provider": "owner_gate_and_review_evidence",
+    "owners_config_path": ".ai/owners/release-owners.json",
+    "owners_config_source": "target_origin_main",
+    "eval_provider": "gemini_with_chatgpt_fallback",
+    "require_review_evidence": true,
+    "clean_review_rounds": 0,
+    "reviews_per_round": 0,
+    "gemini_hmac_key_path": null,
+    "baseline_mode": "repo_baseline",
+    "baseline_digest_path": "/var/lib/so-mcp/repo-baselines/oahcom/ai-memory-adapter/baseline_digest.json",
+    "baseline_max_age_seconds": 3600,
+    "non_blocking_baseline_noise": [],
+    "trusted_logins": [
+      "oahcom",
+      "oahcom0831-design"
+    ]
+  },
+  "required_ci": {
+    "source": "inline_checks",
+    "file_path": null,
+    "checks": [
+      {
+        "context": "MA Scheduler Tick",
+        "app_id": 15368
+      },
+      {
+        "context": "capture",
+        "app_id": 15368
+      },
+      {
+        "context": "so-ma-e2e",
+        "app_id": 15368
+      },
+      {
+        "context": "test",
+        "app_id": 15368
+      }
+    ]
+  },
+  "branch_protection": {
+    "lock_main": false,
+    "watchdog_enabled": false,
+    "strict_status_checks": true,
+    "enforce_admins": true,
+    "allow_force_pushes": false,
+    "allow_deletions": false,
+    "required_linear_history": true,
+    "required_conversation_resolution": false,
+    "reconcile_daily_release_branches": false
+  },
+  "post_merge_deploy": {
+    "deploy_service": null,
+    "circuit_breaker_path": "/var/lib/aimba-release-train/repos/oahcom__ai-memory-adapter/circuit-open.json",
+    "deploy_unit_globs": [],
+    "lockfile_globs": []
+  },
+  "state_isolation": {
+    "lock_file": "/var/lib/aimba-release-train/repos/oahcom__ai-memory-adapter/release-train.lock",
+    "status_file": "/var/lib/aimba-release-train/repos/oahcom__ai-memory-adapter/status.json",
+    "attempt_state_file": "/var/lib/aimba-release-train/repos/oahcom__ai-memory-adapter/attempts.json",
+    "integrated_conflict_state_file": "/var/lib/aimba-release-train/repos/oahcom__ai-memory-adapter/integrated-conflicts.json",
+    "git_mirror_path": "/var/lib/aimba-release-train/repos/oahcom__ai-memory-adapter/mirror.git",
+    "sync_repo_dir": "/var/lib/aimba-release-train/repos/oahcom__ai-memory-adapter/sync-repo",
+    "pending_cleanup_dir": "/var/lib/aimba-release-train/repos/oahcom__ai-memory-adapter/pending-cleanup"
+  },
+  "hotfix_priority": {
+    "enabled": false,
+    "label": "priority:p0-hotfix",
+    "trusted_only": true
+  }
+}
