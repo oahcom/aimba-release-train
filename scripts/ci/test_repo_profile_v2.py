@@ -410,3 +410,48 @@ def test_existing_checked_in_v1_profiles_still_load_cleanly() -> None:
         assert loaded.branch_protection.lock_main is False
         assert loaded.branch_protection.watchdog_enabled is False
         assert loaded.v2_ext.oidc_trigger.enabled is False
+
+
+def test_v3_owner_roster_rejects_traversal_duplicates_and_crosscutting_paths() -> None:
+    import pytest
+    from owner_scope_roster import _validate_release_owners_config
+
+    def _base() -> dict:
+        return {
+            "schema_version": 3,
+            "repo": "oahcom/sample-repo",
+            "chief_owner": "A",
+            "owners": {
+                "A": {"role": "Chief", "prompt_path": ".ai/owners/a.md", "is_chief_owner": True},
+                "B": {"role": "Core", "prompt_path": ".ai/owners/b.md", "is_chief_owner": False, "path_prefixes": ["src/"]},
+                "K": {"role": "Cross", "prompt_path": ".ai/owners/k.md", "is_chief_owner": False, "cross_cutting": True},
+            },
+        }
+
+    _validate_release_owners_config(_base(), "test")
+
+    for bad_path in ("../etc/", "/abs/path", "a\\b", "src/\x00bad", "./src/"):
+        cfg = _base()
+        cfg["owners"]["B"]["path_prefixes"] = [bad_path]
+        with pytest.raises(ValueError):
+            _validate_release_owners_config(cfg, "test")
+
+    cfg_dup_path = _base()
+    cfg_dup_path["owners"]["B"]["path_prefixes"] = ["src/", "src/"]
+    with pytest.raises(ValueError):
+        _validate_release_owners_config(cfg_dup_path, "test")
+
+    cfg_dup_prompt = _base()
+    cfg_dup_prompt["owners"]["B"]["prompt_path"] = ".ai/owners/a.md"
+    with pytest.raises(ValueError):
+        _validate_release_owners_config(cfg_dup_prompt, "test")
+
+    cfg_dot_prompt = _base()
+    cfg_dot_prompt["owners"]["B"]["prompt_path"] = "./.ai/owners/b.md"
+    with pytest.raises(ValueError):
+        _validate_release_owners_config(cfg_dot_prompt, "test")
+
+    cfg_cross = _base()
+    cfg_cross["owners"]["K"]["path_prefixes"] = ["tests/"]
+    with pytest.raises(ValueError):
+        _validate_release_owners_config(cfg_cross, "test")

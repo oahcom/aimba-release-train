@@ -53,11 +53,7 @@
     "file_path": null,
     "checks": [
       {
-        "context": "MA Scheduler Tick",
-        "app_id": 15368
-      },
-      {
-        "context": "capture",
+        "context": "carrier-registry",
         "app_id": 15368
       },
       {

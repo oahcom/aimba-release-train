@@ -21,7 +21,6 @@
     "scripts/check-known-fails.mjs",
     "tests/__baseline__/known-fails.txt",
     "package.json",
-    "package-lock.json",
     "vitest.config.mjs",
     "eslint.config.mjs"
   ],

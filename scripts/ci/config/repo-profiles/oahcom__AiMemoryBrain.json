@@ -57,6 +57,14 @@
         "app_id": 15368
       },
       {
+        "context": "Governance structural checks",
+        "app_id": 15368
+      },
+      {
+        "context": "Rust build and test",
+        "app_id": 15368
+      },
+      {
         "context": "brain-bench",
         "app_id": 15368
       },

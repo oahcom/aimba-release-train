@@ -23,7 +23,9 @@
     "check-drift.sh",
     "sudoers.d/**",
     "opt/provenance-verifier/**",
-    "tests/test_multi_repo_units.py",
+    "tests/test_owner_gate_turbo_consolidation.py",
+    "tests/test_release_train_v6.py",
+    "tests/test_run_from_main.sh",
     "tests/test_provenance_verifier*.py"
   ],
   "merge_strategy": {
