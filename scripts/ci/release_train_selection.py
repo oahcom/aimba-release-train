@@ -274,11 +274,18 @@ def format_release_notes(
 def bisect_batch(
     batch: Sequence[Any],
     test_subset: Callable[[Sequence[Any]], Tuple[bool, List[str]]],
+    *,
+    test_pair: Optional[
+        Callable[[Sequence[Any], Sequence[Any]], Tuple[Tuple[bool, List[str]], Tuple[bool, List[str]]]]
+    ] = None,
 ) -> Tuple[List[Any], List[Tuple[Any, List[str]]]]:
-    """Speculative batch verifier with automatic bisect on failure.
-
-    Returns (accepted_items, ejected_items_with_reasons).
-    """
+    """Speculative batch verifier with automatic bisect on failure."""
+    if test_pair is not None:
+        try:
+            from scripts.ci._release_train_promotion_isolation_helpers import bisect_batch_with_pair
+        except ImportError:  # pragma: no cover
+            from _release_train_promotion_isolation_helpers import bisect_batch_with_pair  # type: ignore[no-redef]
+        return bisect_batch_with_pair(batch, test_subset, test_pair)
     items = list(batch)
     if not items:
         return [], []
@@ -290,21 +297,15 @@ def bisect_batch(
     mid = len(items) // 2
     left_ok, left_bad = bisect_batch(items[:mid], test_subset)
     right_ok, right_bad = bisect_batch(items[mid:], test_subset)
-    # Re-verify combined surviving items if both halves had survivors
     if left_ok and right_ok:
         combined = left_ok + right_ok
         ok_comb, comb_details = test_subset(combined)
         if ok_comb:
             return combined, left_bad + right_bad
-        # Interaction failure between left_ok and right_ok: keep left_ok (older) and bisect right_ok against left_ok
-        final_ok = list(left_ok)
-        extra_bad: List[Tuple[Any, List[str]]] = []
+        final_ok, extra_bad = list(left_ok), []
         for cand in right_ok:
             ok_one, d_one = test_subset(final_ok + [cand])
-            if ok_one:
-                final_ok.append(cand)
-            else:
-                extra_bad.append((cand, d_one or comb_details))
+            final_ok.append(cand) if ok_one else extra_bad.append((cand, d_one or comb_details))
         return final_ok, left_bad + right_bad + extra_bad
     return left_ok + right_ok, left_bad + right_bad
 
