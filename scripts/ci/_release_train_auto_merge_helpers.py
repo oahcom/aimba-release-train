@@ -6,6 +6,7 @@ import datetime as dt
 import inspect
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -509,6 +510,72 @@ def _is_pr_gate_rollup_entry(entry: Mapping[str, Any]) -> bool:
     return any(tok in name or tok in wf for tok in ("pr-gate", "pr gate", "pr_gate"))
 
 
+_ACTIONS_RUN_ID_RE = re.compile(r"/actions/runs/(\d+)(?:/job/(\d+))?")
+_ACTIVE_CHECK_STATUSES = frozenset({"QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED", "EXPECTED"})
+
+
+def _parse_rollup_iso_ts(raw: Any) -> float | None:
+    text = str(raw or "").strip()
+    if not text or text.startswith("0001-01-01"):
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.timestamp()
+
+
+def _rollup_actions_ids(entry: Mapping[str, Any]) -> tuple[int | None, int | None]:
+    match = _ACTIONS_RUN_ID_RE.search(str(entry.get("detailsUrl") or ""))
+    if not match:
+        return None, None
+    return int(match.group(1)), (int(match.group(2)) if match.group(2) else None)
+
+
+def _rollup_sort_key(
+    pair: tuple[int, Mapping[str, Any]], use_run_id: bool, use_job_id: bool,
+) -> tuple[Any, ...]:
+    idx, c = pair
+    started_ts = _parse_rollup_iso_ts(c.get("startedAt"))
+    created_ts = _parse_rollup_iso_ts(c.get("createdAt"))
+    completed_ts = _parse_rollup_iso_ts(c.get("completedAt"))
+    status = str(c.get("status") or "").strip().upper()
+    conclusion = str(c.get("conclusion") or c.get("state") or "").strip().upper()
+    is_active = 1 if (
+        status in _ACTIVE_CHECK_STATUSES
+        or conclusion in _ACTIVE_CHECK_STATUSES
+        or (not conclusion and completed_ts is None)
+    ) else 0
+    primary_ts = started_ts if started_ts is not None else (created_ts if created_ts is not None else completed_ts)
+    unstarted_active = 1 if (is_active and primary_ts is None) else 0
+    if use_run_id:
+        run_id, job_id = _rollup_actions_ids(c)
+        return (run_id or 0, (job_id or 0) if use_job_id else 0, unstarted_active, primary_ts or 0.0, is_active, completed_ts or 0.0, idx)
+    return (unstarted_active, primary_ts or 0.0, is_active, completed_ts or 0.0, idx)
+
+
+def order_status_check_rollup_entries(
+    raw_checks: Sequence[Mapping[str, Any]],
+) -> list[tuple[int, Mapping[str, Any]]]:
+    """Order statusCheckRollup entries oldest->newest per check name (handles 0001-01-01, QUEUED, re-runs, slow cancel)."""
+    by_name: dict[str, list[tuple[int, Mapping[str, Any]]]] = {}
+    for idx, entry in enumerate(raw_checks):
+        name = str(entry.get("name") or entry.get("context") or "").strip().lower()
+        by_name.setdefault(name, []).append((idx, entry))
+
+    ordered: list[tuple[int, Mapping[str, Any]]] = []
+    for group in by_name.values():
+        ids = [_rollup_actions_ids(c) for _, c in group]
+        use_run_id = all(rid is not None for rid, _ in ids)
+        use_job_id = use_run_id and all(jid is not None for _, jid in ids)
+        ordered.extend(sorted(group, key=lambda pair: _rollup_sort_key(pair, use_run_id, use_job_id)))
+    return ordered
+
+
 def has_non_failing_pr_gate_rollup(pr: Mapping[str, Any]) -> bool:
     """Return True only when statusCheckRollup has >=1 PR Gate check and ALL are non-failing (Fail-Safe)."""
     raw = pr.get("statusCheckRollup")
@@ -519,11 +586,7 @@ def has_non_failing_pr_gate_rollup(pr: Mapping[str, Any]) -> bool:
     entries = [c for c in raw if isinstance(c, Mapping) and _is_pr_gate_rollup_entry(c)]
     if not entries:
         return False
-    def _rollup_ts(entry: Mapping[str, Any]) -> str:
-        completed = str(entry.get("completedAt") or "").strip()
-        return completed if (completed and not completed.startswith("0001-01-01")) else str(entry.get("startedAt") or "").strip()
-
-    ordered = sorted(enumerate(entries), key=lambda pair: (_rollup_ts(pair[1]), pair[0]))
+    ordered = order_status_check_rollup_entries(entries)
     latest_by_name: dict[str, str] = {}
     for idx, c in ordered:
         key = str(c.get("name") or c.get("context") or f"pr-gate-{idx}").strip().lower()

@@ -391,20 +391,39 @@ def enrich_prs_parallel(
     return results
 
 
+def rollup_entry_timestamp(entry: Mapping[str, Any]) -> str:
+    """Return raw non-sentinel ISO timestamp string (completedAt/startedAt/createdAt); not TZ-normalized."""
+    completed = str(entry.get("completedAt") or "").strip()
+    if completed and not completed.startswith("0001-01-01"):
+        return completed
+    started = str(entry.get("startedAt") or "").strip()
+    if started and not started.startswith("0001-01-01"):
+        return started
+    created = str(entry.get("createdAt") or "").strip()
+    return "" if created.startswith("0001-01-01") else created
+
+
 def parse_ordered_status_check_rollup(raw_checks: Sequence[Dict[str, Any]]) -> Dict[str, str]:
-    """Build check name -> conclusion map ordered by completion/start timestamp (newest wins)."""
-    ordered = sorted(
-        enumerate(raw_checks),
-        key=lambda pair: (
-            str(pair[1].get("completedAt") or pair[1].get("startedAt") or ""),
-            pair[0],
-        ),
-    )
+    """Build exact-case check name -> latest conclusion map ordered oldest->newest per normalized name.
+
+    Case-variant spellings stay as separate keys synced to the newest verdict because callers
+    (``release_train_main_sync``, ``release_train_selection`` via ``release_train_github``) do
+    exact-case ``dict.get(req)`` lookups; do not treat ``len(result)`` as unique logical check count.
+    """
+    try:
+        from scripts.ci._release_train_auto_merge_helpers import order_status_check_rollup_entries
+    except ImportError:  # pragma: no cover
+        from _release_train_auto_merge_helpers import order_status_check_rollup_entries  # type: ignore[no-redef]
     checks: Dict[str, str] = {}
-    for _idx, c in ordered:
+    for _idx, c in order_status_check_rollup_entries(raw_checks):
         name = c.get("name") or c.get("context") or ""
         if name:
-            checks[name] = (c.get("conclusion") or c.get("state") or "").lower()
+            val = (c.get("conclusion") or c.get("state") or "").lower()
+            norm = name.strip().lower()
+            for prev in list(checks):
+                if prev != name and prev.strip().lower() == norm:
+                    checks[prev] = val
+            checks[name] = val
     return checks
 
 
