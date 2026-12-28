@@ -36,6 +36,10 @@ from release_train_integration import (
     extract_pr_numbers_from_commits, make_rest_commit_trust_verifier, merge_structural_skips_into_batch_state,
 )
 from _release_train_issue_bundle import _resolve_tail_pr_num, build_tail_pr_resolver
+try:
+    from scripts.ci._release_train_attestation_helpers import CycleAuditMemo as _MemoCls
+except ImportError:  # pragma: no cover
+    from _release_train_attestation_helpers import CycleAuditMemo as _MemoCls  # type: ignore[no-redef]
 from release_train_selection_replay import (
     _ReleaseBaseResolver,
     _build_replayed_candidate_prs,
@@ -495,20 +499,16 @@ def audit_and_replay_integration_branch(
         )
         issue_verifier = make_github_issue_verifier(gh)
         verify_integrated_pr = lambda meta: lookup_cache.verify_pr_evidence(meta, lambda m: _verify_integrated_pr_evidence(
-            m, gh=gh, repo=repo, tmpdir=tmpdir,
-            verify_review_evidence_fn=verify_review_evidence_fn,
-            integration_sess_verifier=integration_sess_verifier,
-            issue_verifier=issue_verifier,
+            m, gh=gh, repo=repo, tmpdir=tmpdir, verify_review_evidence_fn=verify_review_evidence_fn,
+            integration_sess_verifier=integration_sess_verifier, issue_verifier=issue_verifier,
         ))
+        cycle_memo = _MemoCls.from_env()
         audit_kwargs = {
-            "repo_dir": tmpdir,
-            "fetch_commit": lambda sha: gh._git_remote(["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir),
-            "resolve_pr_number": resolve_pr_num,
-            "integration_branch": today_branch,
+            "repo_dir": tmpdir, "fetch_commit": lambda sha: gh._git_remote(["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir),
+            "resolve_pr_number": resolve_pr_num, "integration_branch": today_branch, "main_sha": main_sha,
             "verify_ancestor_release_base": base_resolver.verify_ancestor_release_base,
-            "main_sha": main_sha, "already_replayed_shas": already_replayed_shas,
-            "list_earlier_release_bases": base_resolver.list_earlier_release_bases,
-            "repo": repo, "verify_commit_trusted_fn": make_rest_commit_trust_verifier(gh, repo),
+            "already_replayed_shas": already_replayed_shas, "list_earlier_release_bases": base_resolver.list_earlier_release_bases,
+            "repo": repo, "verify_commit_trusted_fn": make_rest_commit_trust_verifier(gh, repo, cycle_memo=cycle_memo), "cycle_memo": cycle_memo,
         }
         effective_max = resolve_max_commits(max_commits)
         tail_blocked_attestor_ledger: List[Dict[str, Any]] = []
@@ -532,6 +532,7 @@ def audit_and_replay_integration_branch(
             resolve_pr_num=resolve_pr_num, is_bridge=is_bridge, batch_state=batch_state,
             run_audit_fn=run_audit, integration_ref=integration_ref,
         )
+        print(f"[release-train] cycle_audit_memo={json.dumps(cycle_memo.stats(), sort_keys=True)}", file=sys.stderr)
         if tail_blocked_attestor_ledger and batch_state is not None:
             batch_state["tail_blocked_attestor_ledger"] = list(tail_blocked_attestor_ledger)
         # Split non-actionable ledger rows out before coalescing: blocked-attestor and structural-skip
