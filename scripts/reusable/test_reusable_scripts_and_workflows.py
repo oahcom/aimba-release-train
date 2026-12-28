@@ -66,9 +66,13 @@ _HEX40_PIN_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 class _FakeHttpResp(io.BytesIO):
-    def __init__(self, body: bytes, status: int = 200) -> None:
+    def __init__(self, body: bytes, status: int = 200, url: str | None = None) -> None:
         super().__init__(body)
         self.status = status
+        self._url = url
+
+    def geturl(self) -> str:
+        return self._url or ""
 
     def __enter__(self) -> "_FakeHttpResp":
         return self
@@ -127,8 +131,17 @@ class TestReusableStaticBudgetsAndWorkflowSecurity(unittest.TestCase):
             self.assertEqual(doc.get("permissions"), {}, f"{name} must declare empty top-level permissions")
             on_cfg = doc.get(True) if True in doc else doc.get("on")
             wc = on_cfg["workflow_call"]
-            inputs = set((wc.get("inputs") or {}).keys())
-            self.assertEqual(inputs & FORBIDDEN_IDENTITY_INPUTS, set(), f"{name} exposes forbidden identity inputs")
+            inputs = wc.get("inputs") or {}
+            secrets = wc.get("secrets") or {}
+            self.assertEqual(set(inputs.keys()) & FORBIDDEN_IDENTITY_INPUTS, set(), f"{name} exposes forbidden identity inputs")
+            if name in ("reusable-pr-release-gate.yml", "reusable-owner-gate-oidc.yml"):
+                self.assertNotIn("signing_pubkey", inputs, f"{name} must not accept signing_pubkey via plaintext inputs")
+                self.assertIs((secrets.get("signing_pubkey") or {}).get("required"), True, f"{name} must require signing_pubkey secret")
+                self.assertEqual((inputs.get("require_signature") or {}).get("default"), "1")
+            if name == "reusable-baseline-digest.yml":
+                req_ctx = inputs.get("required_contexts_file") or {}
+                self.assertIs(req_ctx.get("required"), True)
+                self.assertNotIn("default", req_ctx)
             jobs = doc["jobs"]
             self.assertTrue(jobs)
             for job_name, job in jobs.items():
@@ -145,6 +158,15 @@ class TestReusableStaticBudgetsAndWorkflowSecurity(unittest.TestCase):
                                 f"{name}:{job_name} checkout ref must be immutable SHA or verified cp_ref output, got {ref_val!r}",
                             )
                             self.assertNotEqual(f"{name}:{job_name}", "reusable-baseline-digest.yml:publish-baseline-digest")
+                    if step.get("id") == "cp_ref":
+                        run_txt = step["run"]
+                        for needle in ('k.get("use", "sig") == "sig"', 'k.get("alg", "RS256") == "RS256"', "pub.key_size < 2048", "262144", "len(matches) != 1", "resp.geturl() != JWKS_URL", '"dq", "qi", "oth"'):
+                            self.assertIn(needle, run_txt, f"{name}:{job_name} cp_ref missing JWKS guard {needle!r}")
+                    if f"{name}:{job_name}:{step.get('name')}" == "reusable-pr-release-gate.yml:pr-release-gate:Run Owner Gate Verification":
+                        self.assertNotIn("enable_owner_gate", str(step.get("if") or ""))
+                        self.assertIn('INPUT_ENABLE_OWNER_GATE" != "1"', step["run"])
+                        self.assertIn('INPUT_REQUIRE_SIGNATURE" != "1"', step["run"])
+                        self.assertIn('AIMBA_OWNER_GATE_REQUIRE_SIG: "1"', raw.decode("utf-8"))
                     if "run" in step:
                         self.assertIsNone(
                             _INLINE_EXPR_RE.search(step["run"]),
@@ -262,34 +284,83 @@ class TestReusableScriptsBehavior(unittest.TestCase):
         self.assertEqual(owner_gate.evaluate_receipts(event, parsed)[0], 0)
 
         captured: list[tuple[str, dict | None]] = []
+        canonical_url = "https://so-mcp.oachom0831.xyz/v1/owner-gate/trigger"
 
         def fake_opener(req, timeout=8):  # noqa: ARG001
             body = json.loads(req.data.decode("utf-8")) if req.data else None
             captured.append((req.full_url, body))
             if "oidc.example" in req.full_url:
-                return _FakeHttpResp(json.dumps({"value": "jwt.tok.sig"}).encode("utf-8"))
-            return _FakeHttpResp(b'{"ok":true}', status=202)
+                return _FakeHttpResp(json.dumps({"value": "jwt.tok.sig"}).encode("utf-8"), url=req.full_url)
+            return _FakeHttpResp(b'{"ok":true}', status=202, url=req.full_url)
 
-        with mock.patch.dict(os.environ, {
-            owner_gate.TRIGGER_URL_ENV: "https://trigger.example/v1/trigger",
-            owner_gate.TRIGGER_AUDIENCE_ENV: "https://trigger.example/aud",
+        base_env = {
+            owner_gate.TRIGGER_URL_ENV: canonical_url,
+            owner_gate.TRIGGER_AUDIENCE_ENV: canonical_url,
             "ACTIONS_ID_TOKEN_REQUEST_URL": "https://oidc.example/token",
             "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "req-tok",
             "GITHUB_SHA": github_sha,
-        }, clear=False):
+        }
+        with mock.patch.dict(os.environ, base_env, clear=False):
             ok, detail = owner_gate.trigger_owner_gate_if_configured(event, opener=fake_opener)
         self.assertEqual((ok, detail), (True, "http_202"))
         self.assertEqual(captured[-1][1], {
             "repo": "oahcom/sample-repo", "pr_number": 42, "head_sha": head_sha, "github_sha": github_sha,
         })
 
-        with mock.patch.dict(os.environ, {
-            owner_gate.TRIGGER_URL_ENV: "https://trigger.example/v1/trigger",
-            owner_gate.TRIGGER_AUDIENCE_ENV: "https://trigger.example/aud",
-            "ACTIONS_ID_TOKEN_REQUEST_URL": "https://oidc.example/token",
-            "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "req-tok",
-            "GITHUB_SHA": "not-a-sha",
-        }, clear=False):
+        # Verify _NoRedirect refuses redirects and allowlist blocks exfil vectors.
+        self.assertIsNone(owner_gate._NoRedirect().redirect_request(None, None, 302, "Found", {}, "https://evil.example"))
+        bad_urls = [
+            ("https://evil.example/v1/owner-gate/trigger", "trigger_url_host_forbidden"),
+            ("https://so-mcp.oachom0831.xyz/other", "trigger_url_path_forbidden"),
+            ("https://user@so-mcp.oachom0831.xyz/v1/owner-gate/trigger", "trigger_url_userinfo_forbidden"),
+            ("https://so-mcp.oachom0831.xyz/v1/owner-gate/trigger?x=1", "trigger_url_query_or_fragment_forbidden"),
+            ("https://so-mcp.oachom0831.xyz/v1/owner-gate/trigger#frag", "trigger_url_query_or_fragment_forbidden"),
+            ("https://so-mcp.oachom0831.xyz:8443/v1/owner-gate/trigger", "trigger_url_port_forbidden"),
+            ("https://127.0.0.1/v1/owner-gate/trigger", "trigger_url_host_forbidden"),
+            ("http://so-mcp.oachom0831.xyz/v1/owner-gate/trigger", "trigger_url_not_https"),
+        ]
+        for bad_url, expected in bad_urls:
+            with mock.patch.dict(os.environ, {**base_env, owner_gate.TRIGGER_URL_ENV: bad_url}, clear=False):
+                self.assertEqual(owner_gate.trigger_owner_gate_if_configured(event, opener=fake_opener), (False, expected), bad_url)
+
+        with mock.patch.dict(os.environ, {**base_env, owner_gate.TRIGGER_AUDIENCE_ENV: "https://evil.example/aud"}, clear=False):
+            self.assertEqual(owner_gate.trigger_owner_gate_if_configured(event, opener=fake_opener), (False, "oidc_audience_host_forbidden"))
+
+        for bad_allow in ("*", "", "127.0.0.1"):
+            with mock.patch.dict(os.environ, {**base_env, owner_gate.ALLOWED_TRIGGER_HOSTS_ENV: bad_allow}, clear=False):
+                self.assertEqual(owner_gate.trigger_owner_gate_if_configured(event, opener=fake_opener), (False, "trigger_allowlist_invalid"))
+
+        def redir_opener(req, timeout=8):  # noqa: ARG001
+            if "oidc.example" in req.full_url:
+                return _FakeHttpResp(json.dumps({"value": "jwt.tok.sig"}).encode("utf-8"), url=req.full_url)
+            raise owner_gate.urllib.error.HTTPError(req.full_url, 302, "Found", {}, io.BytesIO(b""))
+
+        with mock.patch.dict(os.environ, base_env, clear=False):
+            self.assertEqual(owner_gate.trigger_owner_gate_if_configured(event, opener=redir_opener), (False, "http_302"))
+
+        def err403_opener(req, timeout=8):  # noqa: ARG001
+            if "oidc.example" in req.full_url:
+                return _FakeHttpResp(json.dumps({"value": "jwt.tok.sig"}).encode("utf-8"), url=req.full_url)
+            raise owner_gate.urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(b""))
+
+        with mock.patch.dict(os.environ, base_env, clear=False):
+            self.assertEqual(owner_gate.trigger_owner_gate_if_configured(event, opener=err403_opener), (False, "http_403"))
+
+        def moved_resp_opener(req, timeout=8):  # noqa: ARG001
+            if "oidc.example" in req.full_url:
+                return _FakeHttpResp(json.dumps({"value": "jwt.tok.sig"}).encode("utf-8"), url=req.full_url)
+            return _FakeHttpResp(b'{"ok":true}', status=200, url="https://evil.example/stolen")
+
+        with mock.patch.dict(os.environ, base_env, clear=False):
+            self.assertEqual(owner_gate.trigger_owner_gate_if_configured(event, opener=moved_resp_opener), (False, "trigger_redirect_refused"))
+
+        def huge_oidc_opener(req, timeout=8):  # noqa: ARG001
+            return _FakeHttpResp(b"x" * (owner_gate.MAX_OIDC_RESPONSE_BYTES + 1), url=req.full_url)
+
+        with mock.patch.dict(os.environ, base_env, clear=False):
+            self.assertEqual(owner_gate.trigger_owner_gate_if_configured(event, opener=huge_oidc_opener), (False, "oidc_response_too_large"))
+
+        with mock.patch.dict(os.environ, {**base_env, "GITHUB_SHA": "not-a-sha"}, clear=False):
             self.assertEqual(owner_gate.trigger_owner_gate_if_configured(event, opener=fake_opener), (False, "github_sha_invalid"))
 
         b64_pem = base64.b64encode(pub_pem).decode("ascii")

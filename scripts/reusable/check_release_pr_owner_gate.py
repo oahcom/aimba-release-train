@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import os
 import re
@@ -46,6 +47,11 @@ SIGNING_PUBKEY_ENV = "AIMBA_OWNER_GATE_SIGNING_PUBKEY"
 REQUIRE_SIG_ENV = "AIMBA_OWNER_GATE_REQUIRE_SIG"
 TRIGGER_URL_ENV = "AIMBA_OWNER_GATE_TRIGGER_URL"
 TRIGGER_AUDIENCE_ENV = "AIMBA_OWNER_GATE_OIDC_AUDIENCE"
+ALLOWED_TRIGGER_HOSTS_ENV = "AIMBA_OWNER_GATE_ALLOWED_TRIGGER_HOSTS"
+ALLOWED_TRIGGER_PATHS_ENV = "AIMBA_OWNER_GATE_ALLOWED_TRIGGER_PATHS"
+DEFAULT_ALLOWED_TRIGGER_HOSTS = frozenset({"so-mcp.oachom0831.xyz"})
+DEFAULT_ALLOWED_TRIGGER_PATHS = frozenset({"/v1/owner-gate/trigger"})
+MAX_OIDC_RESPONSE_BYTES = 65536
 TARGET_BRANCH_PATTERN_ENV = "AIMBA_TARGET_BRANCH_PATTERN"
 DEFAULT_TARGET_BRANCH_PATTERN = r"^release/"
 DEFAULT_TRUSTED_LOGINS = frozenset({"oahcom", "aimba-release-train", "github-actions[bot]"})
@@ -404,47 +410,156 @@ def _build_trigger_payload(event: dict[str, Any], github_sha: str | None) -> tup
     }, None
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
+def _open_no_redirect(req: urllib.request.Request, timeout: int = 8) -> Any:
+    return urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout)
+
+
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+
+def _parse_allowlist_env(env_name: str, defaults: frozenset[str], *, is_path: bool = False) -> frozenset[str] | None:
+    if env_name not in os.environ:
+        return defaults
+    raw = os.environ[env_name]
+    items = [item.strip() for item in raw.split(",")]
+    if not items or any(not item or "*" in item or any(c.isspace() for c in item) for item in items):
+        return None
+    if is_path:
+        if any(not item.startswith("/") or "?" in item or "#" in item or ".." in item.split("/") for item in items):
+            return None
+        return frozenset(items)
+    normed = {item.lower() for item in items}
+    if any("/" in item or ":" in item or _is_ip_literal(item) for item in normed):
+        return None
+    return frozenset(normed)
+
+
+def _validate_trigger_url(raw_url: str, allowed_hosts: frozenset[str], allowed_paths: frozenset[str]) -> str | None:
+    parsed = urllib.parse.urlsplit(raw_url)
+    if parsed.scheme != "https":
+        return "trigger_url_not_https"
+    if parsed.username is not None or parsed.password is not None:
+        return "trigger_url_userinfo_forbidden"
+    if parsed.query or parsed.fragment:
+        return "trigger_url_query_or_fragment_forbidden"
+    try:
+        port = parsed.port
+    except ValueError:
+        return "trigger_url_invalid_port"
+    if port not in (None, 443):
+        return "trigger_url_port_forbidden"
+    host = (parsed.hostname or "").lower()
+    if not host or _is_ip_literal(host) or host not in allowed_hosts:
+        return "trigger_url_host_forbidden"
+    if parsed.path not in allowed_paths:
+        return "trigger_url_path_forbidden"
+    return None
+
+
+def _validate_oidc_url(raw_url: str) -> str | None:
+    parsed = urllib.parse.urlsplit(raw_url)
+    if parsed.scheme != "https":
+        return "oidc_url_not_https"
+    if parsed.username is not None or parsed.password is not None or parsed.fragment or not parsed.hostname:
+        return "oidc_url_invalid"
+    return None
+
+
+def _validate_audience(audience: str, allowed_hosts: frozenset[str]) -> str | None:
+    if not audience:
+        return "oidc_audience_unset"
+    parsed = urllib.parse.urlsplit(audience)
+    if parsed.scheme != "https" or parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+        return "oidc_audience_invalid"
+    try:
+        if parsed.port not in (None, 443):
+            return "oidc_audience_invalid"
+    except ValueError:
+        return "oidc_audience_invalid"
+    host = (parsed.hostname or "").lower()
+    if not host or _is_ip_literal(host) or host not in allowed_hosts:
+        return "oidc_audience_host_forbidden"
+    return None
+
+
+def _fetch_oidc_jwt(token_url: str, oidc_req_token: str, active_opener: Callable[..., Any]) -> tuple[str | None, str | None]:
+    token_req = urllib.request.Request(
+        token_url,
+        headers={"Authorization": f"Bearer {oidc_req_token}", "Accept": "application/json"},
+        method="GET",
+    )
+    with active_opener(token_req, timeout=8) as resp:
+        geturl = getattr(resp, "geturl", None)
+        if callable(geturl) and geturl() != token_url:
+            return None, "oidc_redirect_refused"
+        raw = resp.read(MAX_OIDC_RESPONSE_BYTES + 1)
+    if len(raw) > MAX_OIDC_RESPONSE_BYTES:
+        return None, "oidc_response_too_large"
+    jwt_token = str(json.loads(raw.decode("utf-8")).get("value") or "").strip()
+    return (jwt_token, None) if jwt_token else (None, "oidc_token_empty")
+
+
 def trigger_owner_gate_if_configured(
-    event: dict[str, Any], *, opener: Callable[..., Any] = urllib.request.urlopen, github_sha: str | None = None,
+    event: dict[str, Any], *, opener: Callable[..., Any] | None = None, github_sha: str | None = None,
 ) -> tuple[bool, str]:
     """Send GitHub Actions OIDC POST carrying distinct `head_sha` and `github_sha`."""
     trigger_url = (os.environ.get(TRIGGER_URL_ENV) or "").strip()
     if not trigger_url:
         return False, "trigger_url_unset"
+    allowed_hosts = _parse_allowlist_env(ALLOWED_TRIGGER_HOSTS_ENV, DEFAULT_ALLOWED_TRIGGER_HOSTS)
+    allowed_paths = _parse_allowlist_env(ALLOWED_TRIGGER_PATHS_ENV, DEFAULT_ALLOWED_TRIGGER_PATHS, is_path=True)
+    if allowed_hosts is None or allowed_paths is None:
+        return False, "trigger_allowlist_invalid"
+    url_err = _validate_trigger_url(trigger_url, allowed_hosts, allowed_paths)
+    if url_err is not None:
+        return False, url_err
     oidc_url = (os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL") or "").strip()
     oidc_req_token = (os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN") or "").strip()
     audience = (os.environ.get(TRIGGER_AUDIENCE_ENV) or "").strip()
-    if not trigger_url.startswith("https://"):
-        return False, "trigger_url_not_https"
     if not oidc_url or not oidc_req_token:
         return False, "oidc_env_unavailable"
-    if not oidc_url.startswith("https://"):
-        return False, "oidc_url_not_https"
-    if not audience:
-        return False, "oidc_audience_unset"
+    oidc_err = _validate_oidc_url(oidc_url)
+    if oidc_err is not None:
+        return False, oidc_err
+    aud_err = _validate_audience(audience, allowed_hosts)
+    if aud_err is not None:
+        return False, aud_err
     payload_obj, payload_err = _build_trigger_payload(event, github_sha)
     if payload_err is not None or payload_obj is None:
         return False, payload_err or "payload_invalid"
+    active_opener = _open_no_redirect if opener is None else opener
     sep = "&" if "?" in oidc_url else "?"
-    token_req = urllib.request.Request(
-        f"{oidc_url}{sep}audience={urllib.parse.quote(audience, safe='')}",
-        headers={"Authorization": f"Bearer {oidc_req_token}", "Accept": "application/json"},
-        method="GET",
-    )
+    token_url = f"{oidc_url}{sep}audience={urllib.parse.quote(audience, safe='')}"
     try:
-        with opener(token_req, timeout=8) as resp:
-            jwt_token = str(json.loads(resp.read().decode("utf-8")).get("value") or "").strip()
-        if not jwt_token:
-            return False, "oidc_token_empty"
+        jwt_token, jwt_err = _fetch_oidc_jwt(token_url, oidc_req_token, active_opener)
+        if jwt_err is not None or jwt_token is None:
+            return False, jwt_err or "oidc_token_empty"
         trig_req = urllib.request.Request(
             trigger_url,
             data=json.dumps(payload_obj, separators=(",", ":")).encode("utf-8"),
             headers={"Authorization": f"Bearer {jwt_token}", "Content-Type": "application/json", "User-Agent": "aimba-release-owner-gate"},
             method="POST",
         )
-        with opener(trig_req, timeout=8) as resp:
+        with active_opener(trig_req, timeout=8) as resp:
+            geturl = getattr(resp, "geturl", None)
+            if callable(geturl) and geturl() != trigger_url:
+                return False, "trigger_redirect_refused"
             status = int(getattr(resp, "status", 0))
             return (200 <= status < 300), f"http_{status}"
+    except urllib.error.HTTPError as exc:
+        code = int(exc.code)
+        exc.close()
+        return False, f"http_{code}"
     except Exception as exc:
         return False, f"trigger_error:{type(exc).__name__}"
 

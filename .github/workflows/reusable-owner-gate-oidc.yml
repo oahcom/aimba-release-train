@@ -14,28 +14,29 @@ on:
         required: false
         default: ""
       trigger_url:
-        description: "HTTPS OIDC trigger endpoint URL."
-        type: string
-        required: true
-      oidc_audience:
-        description: "OIDC audience verified by the trigger gateway."
-        type: string
-        required: true
-      trusted_logins:
-        description: "Comma-separated extra trusted GitHub logins for receipt comments."
+        description: "Canonical HTTPS OIDC trigger endpoint URL (must match control-plane allowlist)."
         type: string
         required: false
-        default: ""
-      signing_pubkey:
-        description: "Optional Ed25519 receipt signing public key (PEM or base64 PEM)."
+        default: "https://so-mcp.oachom0831.xyz/v1/owner-gate/trigger"
+      oidc_audience:
+        description: "Canonical OIDC audience verified by the trigger gateway (must match control-plane allowlist)."
+        type: string
+        required: false
+        default: "https://so-mcp.oachom0831.xyz/v1/owner-gate/trigger"
+      trusted_logins:
+        description: "Optional comma-separated subset of control-plane trusted logins."
         type: string
         required: false
         default: ""
       require_signature:
-        description: "Set to '1' to require Ed25519 signatures on Owner Gate receipts."
+        description: "Must be '1'; disabling Ed25519 receipt signature verification is rejected."
         type: string
         required: false
         default: "1"
+    secrets:
+      signing_pubkey:
+        description: "Ed25519 receipt signing public key (PEM or base64 PEM) passed via secret, not plaintext input."
+        required: true
 
 permissions: {}
 
@@ -83,19 +84,44 @@ jobs:
           if not oidc_url.startswith("https://") or not oidc_tok:
               sys.exit("::error::OIDC token environment unavailable; refusing mutable ref fallback.")
           p = urllib.parse.urlsplit(oidc_url)
+          if p.scheme != "https" or p.username is not None or p.password is not None or p.fragment or not p.hostname:
+              sys.exit("::error::Invalid ACTIONS_ID_TOKEN_REQUEST_URL.")
           q = [(k, v) for k, v in urllib.parse.parse_qsl(p.query, keep_blank_values=True) if k != "audience"] + [("audience", AUD)]
-          req = urllib.request.Request(urllib.parse.urlunsplit(p._replace(query=urllib.parse.urlencode(q))), headers={"Authorization": f"Bearer {oidc_tok}", "Accept": "application/json"})
+          req_url = urllib.parse.urlunsplit(p._replace(query=urllib.parse.urlencode(q)))
+          req = urllib.request.Request(req_url, headers={"Authorization": f"Bearer {oidc_tok}", "Accept": "application/json"})
           with opener.open(req, timeout=10) as resp:
-              tok = json.loads(resp.read().decode("utf-8")).get("value", "")
+              if resp.geturl() != req_url:
+                  sys.exit("::error::OIDC token endpoint redirect refused.")
+              tok_raw = resp.read(65537)
+          if len(tok_raw) > 65536:
+              sys.exit("::error::OIDC token response too large.")
+          tok = json.loads(tok_raw.decode("utf-8")).get("value", "")
           hdr = jwt.get_unverified_header(tok)
-          if hdr.get("alg") != "RS256" or not isinstance(hdr.get("kid"), str):
+          if (hdr.get("alg") != "RS256" or not isinstance(hdr.get("kid"), str)
+                  or not hdr["kid"] or len(hdr["kid"]) > 256
+                  or set(hdr) - {"alg", "kid", "typ", "x5t"}
+                  or hdr.get("typ", "JWT") != "JWT"):
               sys.exit("::error::Invalid OIDC JWT header.")
           with opener.open(JWKS_URL, timeout=10) as resp:
-              keys = json.loads(resp.read().decode("utf-8")).get("keys", [])
-          jwk_item = next((k for k in keys if k.get("kid") == hdr["kid"] and k.get("kty") == "RSA"), None)
-          if jwk_item is None:
-              sys.exit("::error::OIDC JWKS key not found.")
-          pub = RSAAlgorithm.from_jwk(json.dumps(jwk_item))
+              if resp.geturl() != JWKS_URL:
+                  sys.exit("::error::OIDC JWKS redirect refused.")
+              jwks_raw = resp.read(262145)
+          if len(jwks_raw) > 262144:
+              sys.exit("::error::OIDC JWKS response too large.")
+          keys = json.loads(jwks_raw.decode("utf-8")).get("keys")
+          if not isinstance(keys, list) or not (1 <= len(keys) <= 100):
+              sys.exit("::error::Invalid OIDC JWKS payload.")
+          matches = [
+              k for k in keys
+              if isinstance(k, dict) and k.get("kid") == hdr["kid"] and k.get("kty") == "RSA"
+              and k.get("use", "sig") == "sig" and k.get("alg", "RS256") == "RS256"
+              and not (set(k) & {"d", "p", "q", "dp", "dq", "qi", "oth"})
+          ]
+          if len(matches) != 1:
+              sys.exit("::error::OIDC JWKS signing key missing or ambiguous.")
+          pub = RSAAlgorithm.from_jwk(json.dumps(matches[0]))
+          if pub.key_size < 2048:
+              sys.exit("::error::OIDC JWKS RSA key too weak.")
           claims = jwt.decode(tok, key=pub, algorithms=["RS256"], audience=AUD, issuer=ISSUER, leeway=30, options={"require": ["iss", "aud", "exp", "nbf", "iat", "job_workflow_ref"]})
           m = REF_RE.fullmatch(str(claims.get("job_workflow_ref") or ""))
           if not m:
@@ -145,20 +171,47 @@ jobs:
           AIMBA_RELEASE_MODE: ${{ inputs.release_mode }}
           AIMBA_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           INPUT_TARGET_PATTERN: ${{ inputs.target_branch_pattern }}
+          INPUT_REQUIRE_SIGNATURE: ${{ inputs.require_signature }}
           AIMBA_OWNER_GATE_TRUSTED_LOGINS: ${{ inputs.trusted_logins }}
-          AIMBA_OWNER_GATE_SIGNING_PUBKEY: ${{ inputs.signing_pubkey }}
-          AIMBA_OWNER_GATE_REQUIRE_SIG: ${{ inputs.require_signature }}
+          AIMBA_OWNER_GATE_SIGNING_PUBKEY: ${{ secrets.signing_pubkey }}
+          AIMBA_OWNER_GATE_REQUIRE_SIG: "1"
           AIMBA_OWNER_GATE_TRIGGER_URL: ${{ inputs.trigger_url }}
           AIMBA_OWNER_GATE_OIDC_AUDIENCE: ${{ inputs.oidc_audience }}
         shell: bash
         run: |
           set -euo pipefail
-          if [ -n "$INPUT_TARGET_PATTERN" ]; then
-            export AIMBA_TARGET_BRANCH_PATTERN="$INPUT_TARGET_PATTERN"
-          elif [ "$AIMBA_RELEASE_MODE" = "single_pr_squash" ]; then
-            escaped_branch="$(python3 -c 'import os, re; print("^" + re.escape(os.environ["AIMBA_DEFAULT_BRANCH"]) + "$")')"
-            export AIMBA_TARGET_BRANCH_PATTERN="$escaped_branch"
-          else
-            export AIMBA_TARGET_BRANCH_PATTERN="^release/"
+          if [ "$INPUT_REQUIRE_SIGNATURE" != "1" ]; then
+            echo "::error::Caller cannot disable require_signature." >&2
+            exit 1
           fi
+          CANONICAL_TRIGGER="https://so-mcp.oachom0831.xyz/v1/owner-gate/trigger"
+          if [ "$AIMBA_OWNER_GATE_TRIGGER_URL" != "$CANONICAL_TRIGGER" ] || [ "$AIMBA_OWNER_GATE_OIDC_AUDIENCE" != "$CANONICAL_TRIGGER" ]; then
+            echo "::error::Caller trigger_url/oidc_audience does not match control-plane allowlist." >&2
+            exit 1
+          fi
+          derived_pattern="$(python3 - <<'PY'
+          import os, re, sys
+          mode = os.environ["AIMBA_RELEASE_MODE"].strip()
+          if mode == "single_pr_squash":
+              print("^" + re.escape(os.environ["AIMBA_DEFAULT_BRANCH"]) + "$")
+          elif mode == "daily_batch_ff":
+              print("^release/")
+          else:
+              sys.exit(f"::error::Unsupported release_mode: {mode!r}")
+          PY
+          )"
+          if [ -n "$INPUT_TARGET_PATTERN" ] && [ "$INPUT_TARGET_PATTERN" != "$derived_pattern" ]; then
+            echo "::error::Caller target_branch_pattern does not match authoritative release_mode pattern." >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import os, sys
+          allowed = {"oahcom", "aimba-release-train", "github-actions[bot]"}
+          raw = os.environ.get("AIMBA_OWNER_GATE_TRUSTED_LOGINS", "")
+          extra = [s.strip().lower() for s in raw.split(",") if s.strip()]
+          bad = [s for s in extra if s not in allowed]
+          if bad:
+              sys.exit(f"::error::Untrusted caller trusted_logins override rejected: {bad!r}")
+          PY
+          export AIMBA_TARGET_BRANCH_PATTERN="$derived_pattern"
           env -u PYTHONPATH python3 _control_plane/scripts/reusable/check_release_pr_owner_gate.py --trigger-only "$GITHUB_EVENT_PATH"

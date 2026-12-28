@@ -11,8 +11,7 @@ on:
       required_contexts_file:
         description: "Repo-relative path to required CI contexts JSON file."
         type: string
-        required: false
-        default: "scripts/ci/config/main-required-contexts.json"
+        required: true
       red_lines_file:
         description: "Repo-relative path to architecture red lines JSON or text file."
         type: string
@@ -73,19 +72,44 @@ jobs:
           if not oidc_url.startswith("https://") or not oidc_tok:
               sys.exit("::error::OIDC token environment unavailable; refusing mutable ref fallback.")
           p = urllib.parse.urlsplit(oidc_url)
+          if p.scheme != "https" or p.username is not None or p.password is not None or p.fragment or not p.hostname:
+              sys.exit("::error::Invalid ACTIONS_ID_TOKEN_REQUEST_URL.")
           q = [(k, v) for k, v in urllib.parse.parse_qsl(p.query, keep_blank_values=True) if k != "audience"] + [("audience", AUD)]
-          req = urllib.request.Request(urllib.parse.urlunsplit(p._replace(query=urllib.parse.urlencode(q))), headers={"Authorization": f"Bearer {oidc_tok}", "Accept": "application/json"})
+          req_url = urllib.parse.urlunsplit(p._replace(query=urllib.parse.urlencode(q)))
+          req = urllib.request.Request(req_url, headers={"Authorization": f"Bearer {oidc_tok}", "Accept": "application/json"})
           with opener.open(req, timeout=10) as resp:
-              tok = json.loads(resp.read().decode("utf-8")).get("value", "")
+              if resp.geturl() != req_url:
+                  sys.exit("::error::OIDC token endpoint redirect refused.")
+              tok_raw = resp.read(65537)
+          if len(tok_raw) > 65536:
+              sys.exit("::error::OIDC token response too large.")
+          tok = json.loads(tok_raw.decode("utf-8")).get("value", "")
           hdr = jwt.get_unverified_header(tok)
-          if hdr.get("alg") != "RS256" or not isinstance(hdr.get("kid"), str):
+          if (hdr.get("alg") != "RS256" or not isinstance(hdr.get("kid"), str)
+                  or not hdr["kid"] or len(hdr["kid"]) > 256
+                  or set(hdr) - {"alg", "kid", "typ", "x5t"}
+                  or hdr.get("typ", "JWT") != "JWT"):
               sys.exit("::error::Invalid OIDC JWT header.")
           with opener.open(JWKS_URL, timeout=10) as resp:
-              keys = json.loads(resp.read().decode("utf-8")).get("keys", [])
-          jwk_item = next((k for k in keys if k.get("kid") == hdr["kid"] and k.get("kty") == "RSA"), None)
-          if jwk_item is None:
-              sys.exit("::error::OIDC JWKS key not found.")
-          pub = RSAAlgorithm.from_jwk(json.dumps(jwk_item))
+              if resp.geturl() != JWKS_URL:
+                  sys.exit("::error::OIDC JWKS redirect refused.")
+              jwks_raw = resp.read(262145)
+          if len(jwks_raw) > 262144:
+              sys.exit("::error::OIDC JWKS response too large.")
+          keys = json.loads(jwks_raw.decode("utf-8")).get("keys")
+          if not isinstance(keys, list) or not (1 <= len(keys) <= 100):
+              sys.exit("::error::Invalid OIDC JWKS payload.")
+          matches = [
+              k for k in keys
+              if isinstance(k, dict) and k.get("kid") == hdr["kid"] and k.get("kty") == "RSA"
+              and k.get("use", "sig") == "sig" and k.get("alg", "RS256") == "RS256"
+              and not (set(k) & {"d", "p", "q", "dp", "dq", "qi", "oth"})
+          ]
+          if len(matches) != 1:
+              sys.exit("::error::OIDC JWKS signing key missing or ambiguous.")
+          pub = RSAAlgorithm.from_jwk(json.dumps(matches[0]))
+          if pub.key_size < 2048:
+              sys.exit("::error::OIDC JWKS RSA key too weak.")
           claims = jwt.decode(tok, key=pub, algorithms=["RS256"], audience=AUD, issuer=ISSUER, leeway=30, options={"require": ["iss", "aud", "exp", "nbf", "iat", "job_workflow_ref"]})
           m = REF_RE.fullmatch(str(claims.get("job_workflow_ref") or ""))
           if not m:
@@ -124,6 +148,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [ -z "$REQUIRED_CONTEXTS_FILE" ]; then
+            echo "::error::required_contexts_file must be specified explicitly." >&2
+            exit 1
+          fi
           mkdir -p dist
           args=(
             --repo "$GITHUB_REPOSITORY"
