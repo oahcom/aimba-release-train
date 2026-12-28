@@ -793,13 +793,13 @@ class TestMultiRepoCliAndP3Fixes(unittest.TestCase):
             cb_obj = json.loads(cb.read_text(encoding="utf-8"))
             self.assertIn("insufficient_deploy_budget", str(cb_obj.get("deploy_deferred_reason") or ""))
 
-        # P2-1: _run_git_bytes preserves surrogateescape bytes under active ShutdownSignalGuard
+        # P2-1: _run_git_bytes uses raw binary mode (text=False) preserving CRLF and non-UTF-8 bytes under active ShutdownSignalGuard
         with ShutdownSignalGuard(install_handlers=False):
             with mock.patch("scripts.ci.release_train_signal_guard.run_cancellable_subprocess") as mock_rcs:
-                mock_rcs.return_value = mock.Mock(returncode=0, stdout="bad\udcffname", stderr="")
+                mock_rcs.return_value = mock.Mock(returncode=0, stdout=b"bad\r\n\xffname", stderr=b"")
                 raw = gpg._run_git_bytes(["status"], cwd=Path(tempfile.gettempdir()), timeout=5.0)
-                self.assertEqual(mock_rcs.call_args.kwargs.get("errors"), "surrogateescape")
-                self.assertEqual(raw, b"bad\xffname")
+                self.assertIs(mock_rcs.call_args.kwargs.get("text"), False)
+                self.assertEqual(raw, b"bad\r\n\xffname")
 
         with ShutdownSignalGuard(install_handlers=False) as guard:
             guard.request_cancel()

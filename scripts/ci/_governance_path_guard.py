@@ -102,10 +102,10 @@ def _run_git_bytes(argv: Sequence[str], *, cwd: Path, timeout: float) -> bytes:
     full_argv = ["git", *_SAFE_GIT_CONFIG_FLAGS, *argv]
     guard = get_active_signal_guard()
     if guard is not None:
-        proc = run_cancellable_subprocess(full_argv, cwd=str(cwd), env=_git_env(), timeout=timeout, guard=guard, errors="surrogateescape", newline="")
+        proc = run_cancellable_subprocess(full_argv, cwd=str(cwd), env=_git_env(), timeout=timeout, guard=guard, text=False)
         if proc.returncode != 0:
             raise subprocess.CalledProcessError(proc.returncode, full_argv, proc.stdout, proc.stderr)
-        return (proc.stdout or "").encode("utf-8", errors="surrogateescape")
+        return proc.stdout if isinstance(proc.stdout, bytes) else (proc.stdout or "").encode("utf-8", errors="surrogateescape")
     done = subprocess.run(full_argv, cwd=str(cwd), env=_git_env(), capture_output=True, timeout=timeout, check=True)
     return done.stdout
 

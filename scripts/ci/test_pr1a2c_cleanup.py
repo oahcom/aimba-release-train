@@ -102,13 +102,20 @@ class TestPr1a2cCleanup(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(seen, [f"oahcom/dev-repo:{pdir}"])
 
-    def test_governance_run_git_bytes_passes_newline_empty_preserving_crlf(self) -> None:
-        with ShutdownSignalGuard(install_handlers=False):
+    def test_governance_run_git_bytes_uses_binary_mode_preserving_crlf_and_non_utf8(self) -> None:
+        from release_train_signal_guard import run_cancellable_subprocess
+        with ShutdownSignalGuard(install_handlers=False) as guard:
+            # Real subprocess verification: zero mock!
+            proc = run_cancellable_subprocess(
+                [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'a\\r\\nb\\xff')"],
+                timeout=5.0, guard=guard, text=False,
+            )
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(proc.stdout, b"a\r\nb\xff")
             with mock.patch("scripts.ci.release_train_signal_guard.run_cancellable_subprocess") as mock_rcs:
-                mock_rcs.return_value = mock.Mock(returncode=0, stdout="a\r\nb\udcff", stderr="")
+                mock_rcs.return_value = mock.Mock(returncode=0, stdout=b"a\r\nb\xff", stderr=b"")
                 raw = gpg._run_git_bytes(["status"], cwd=Path(tempfile.gettempdir()), timeout=5.0)
-                self.assertEqual(mock_rcs.call_args.kwargs.get("newline"), "")
-                self.assertEqual(mock_rcs.call_args.kwargs.get("errors"), "surrogateescape")
+                self.assertIs(mock_rcs.call_args.kwargs.get("text"), False)
                 self.assertEqual(raw, b"a\r\nb\xff")
 
     def test_turbo_helpers_and_lifecycle_honor_non_main_default_branch(self) -> None:
