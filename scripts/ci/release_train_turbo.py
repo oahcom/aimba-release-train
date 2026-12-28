@@ -390,6 +390,8 @@ class TurboSupervisor:
             gh_pr_list_limit=self.gh_pr_list_limit,
             run_gh_fn=lambda *a, **kw: self._run_interruptible_gh(*a, **kw),
             build_gh_cli_fn=self._build_interruptible_gh_cli,
+            gh_query_timeout_seconds=self.gh_query_timeout_seconds,
+            stop_requested_fn=lambda: self._stop_requested,
         )
         self._active_release_branch = identity.today_branch
         return identity
