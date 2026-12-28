@@ -621,8 +621,8 @@ def _invoke_run_merge_fn(run_merge_fn: Callable[..., Any], cmd: tuple[str, ...],
     return run_merge_fn(cmd, input_text=merge_body) if accepts_input else run_merge_fn(cmd)
 
 
-def _gov_fail_result(pr_number: int, head_sha: str, reason: str) -> AutoMergeResult:
-    return AutoMergeResult(pr_number, head_sha, "transient_error", False, reason) if reason.startswith("governance_path_unknown:") else _refuse(pr_number, head_sha, reason)
+def _gov_fail_result(pr_number: int, head_sha: str, reason: str, command: tuple[str, ...] = ()) -> AutoMergeResult:
+    return AutoMergeResult(pr_number, head_sha, "transient_error", False, reason, command) if reason.startswith("governance_path_unknown:") else AutoMergeResult(pr_number, head_sha, "refused", False, reason, command)
 
 def _locked_recheck_comments_and_governance(
     repo: str, pr_number: int, locked_base_sha: str, head_sha: str, *,
@@ -630,16 +630,17 @@ def _locked_recheck_comments_and_governance(
     get_pr_files_fn: Callable[..., Sequence[Mapping[str, Any]]] | None,
     session_verifier: Callable[[dict[str, str], str], tuple[bool, str]],
     commit_ts: str, locked_timeout: float, command: tuple[str, ...], repo_root: Path | None,
+    clock_fn: Callable[[], float] = time.monotonic,
 ) -> AutoMergeResult | None:
     from scripts.ci._single_pr_owner_gate import check_auto_merge_governance_paths
-    dl = time.monotonic() + float(locked_timeout)
+    dl = clock_fn() + float(locked_timeout)
     _, err = _fetch_and_verify_live_comments(repo, pr_number, head_sha, trusted_logins=trusted_logins, get_comments_fn=get_comments_fn, session_verifier=session_verifier, commit_ts=commit_ts, verify_evidence=True, locked_timeout=locked_timeout, command=command, repo_root=repo_root, base_sha=locked_base_sha)
     if err is not None:
         return err
-    if (rem := dl - time.monotonic()) <= 0.0:
+    if (rem := dl - clock_fn()) <= 0.0:
         return AutoMergeResult(pr_number, head_sha, "transient_error", False, "governance_path_unknown:locked_timeout_exhausted", command)
     ok_gov, gov_reason = check_auto_merge_governance_paths(repo, pr_number, locked_base_sha, head_sha, repo_root=repo_root, get_pr_files_fn=get_pr_files_fn, timeout=rem)
-    return None if ok_gov else _gov_fail_result(pr_number, head_sha, gov_reason)
+    return None if ok_gov else _gov_fail_result(pr_number, head_sha, gov_reason, command)
 
 def maybe_auto_squash_merge(
     repo: str,
@@ -822,7 +823,7 @@ def maybe_auto_squash_merge(
         subject=subject, repo_root=repo_root, get_pr_files_fn=get_pr_files_fn,
         body_builder_fn=body_builder_fn, cycle_deadline=cycle_deadline, clock_fn=clock_fn,
         prepare_body_fn=_prepare_and_validate_merge_body,
-        result_cls=AutoMergeResult, refuse_fn=_refuse, gov_fail_fn=_gov_fail_result,
+        result_cls=AutoMergeResult, gov_fail_fn=_gov_fail_result,
     )
     if early_res is not None:
         return early_res
@@ -879,7 +880,7 @@ def maybe_auto_squash_merge(
                 repo, pr_number, locked_base_sha, head_sha, trusted_logins=trusted_logins,
                 get_comments_fn=get_comments_fn, get_pr_files_fn=get_pr_files_fn,
                 session_verifier=session_verifier, commit_ts=commit_ts,
-                locked_timeout=comments_probe_timeout, command=cmd, repo_root=repo_root,
+                locked_timeout=comments_probe_timeout, command=cmd, repo_root=repo_root, clock_fn=clock_fn,
             )
             if locked_recheck_err is not None:
                 return locked_recheck_err

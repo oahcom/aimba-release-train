@@ -149,6 +149,7 @@ def _make_single_pr_gh(
     files: list[dict[str, object]],
     comments: list[dict[str, object]],
     tree_truncated: bool = False,
+    merge_base_sha: str | None = BASE_SHA,
     base_tree: list[dict[str, object]] | None = None,
     head_tree: list[dict[str, object]] | None = None,
     pr_created_at: str = CREATED_AT,
@@ -187,12 +188,19 @@ def _make_single_pr_gh(
             if "/issues/55/comments" in joined:
                 return json.dumps([comments])
             if "/compare/" in joined:
-                return json.dumps({"files": files})
+                pl: dict[str, object] = {"files": files}
+                if merge_base_sha is not None:
+                    pl["merge_base_commit"] = {"sha": merge_base_sha}
+                return json.dumps(pl)
             if f"/git/trees/{HEAD_SHA}" in joined:
                 entries = head_tree if head_tree is not None else [{"path": str(f["filename"]), "mode": str(f.get("mode", "100644"))} for f in files if "filename" in f]
                 return json.dumps({"truncated": tree_truncated, "tree": entries})
-            if f"/git/trees/{BASE_SHA}" in joined:
-                return json.dumps({"truncated": False, "tree": base_tree or []})
+            if "/git/trees/" in joined:
+                t_sha = joined.split("/git/trees/")[1].split("?")[0].lower()
+                if merge_base_sha is not None and t_sha == merge_base_sha.lower():
+                    entries = base_tree if base_tree is not None else [{"path": str(f["filename"]), "mode": str(f.get("mode", "100644"))} for f in files if "filename" in f]
+                    return json.dumps({"truncated": False, "tree": entries})
+                raise AssertionError(f"unexpected tree sha {t_sha} (expected merge_base={merge_base_sha})")
             if "v3.diff" in joined:
                 return "+1\n"
             raise AssertionError(joined)
@@ -249,6 +257,35 @@ class TestSinglePROwnerGateAndGuards(unittest.TestCase):
         ok, reason, _ = spog.fetch_and_check_sha_bound_api_governance(gh_cap(REPO)._run_with_transient_retry, REPO, BASE_SHA, HEAD_SHA, protected_patterns=pats)
         self.assertFalse(ok)
         self.assertIn("compare_files_truncated", reason)
+
+        # Missing merge_base_commit fails closed.
+        gh_nomb, _ = _make_single_pr_gh(files=[{"filename": "src/a.py", "status": "modified"}], merge_base_sha=None, comments=[])
+        ok, reason, _ = spog.fetch_and_check_sha_bound_api_governance(gh_nomb(REPO)._run_with_transient_retry, REPO, BASE_SHA, HEAD_SHA, protected_patterns=pats)
+        self.assertFalse(ok)
+        self.assertIn("compare_missing_merge_base_commit", reason)
+
+        # Drifted base_sha queries merge_base_commit tree (not base_sha), and status='modified' replacing 120000->100644 is blocked.
+        mb_sha = "d" * 40
+        gh_mod_sym, _ = _make_single_pr_gh(
+            files=[{"filename": "safe/link", "status": "modified"}],
+            merge_base_sha=mb_sha,
+            base_tree=[{"path": "safe/link", "mode": "120000"}],
+            head_tree=[{"path": "safe/link", "mode": "100644"}],
+            comments=[],
+        )
+        ok, reason, _ = spog.fetch_and_check_sha_bound_api_governance(gh_mod_sym(REPO)._run_with_transient_retry, REPO, BASE_SHA, HEAD_SHA, protected_patterns=pats)
+        self.assertFalse(ok)
+        self.assertIn("<symlink-escape>", reason)
+
+        # Missing path in head_modes fails closed (no silent fallback to 100644).
+        gh_miss, _ = _make_single_pr_gh(
+            files=[{"filename": "src/ghost.py", "status": "added"}],
+            head_tree=[{"path": "src/other.py", "mode": "100644"}],
+            comments=[],
+        )
+        ok, reason, _ = spog.fetch_and_check_sha_bound_api_governance(gh_miss(REPO)._run_with_transient_retry, REPO, BASE_SHA, HEAD_SHA, protected_patterns=pats)
+        self.assertFalse(ok)
+        self.assertIn("git_tree_missing_path:head:src/ghost.py", reason)
 
     def test_single_pr_v2_owner_gate_pending_deploy_recovery_and_health_contract(self) -> None:
         with tempfile.TemporaryDirectory() as td_raw:

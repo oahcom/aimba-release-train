@@ -22,6 +22,7 @@ from _governance_path_guard import (
     GovernanceDiffEntry,
     GovernancePathHit,
     collect_pr_governance_diff_entries,
+    compile_governance_glob,
     match_protected_governance_paths,
 )
 from _release_train_diff_fingerprint import MAX_OWNER_GATE_RUNS, ensure_commits_fetched, parse_trusted_receipts
@@ -157,6 +158,44 @@ def _norm_api_path(raw_path: str) -> str:
     return "/".join(seg for seg in raw_path.replace("\\", "/").split("/") if seg not in ("", "."))
 
 
+def _lookup_tree_mode(
+    mode_map: Optional[Mapping[str, str]],
+    raw_path: str,
+    fallback_mode: str,
+    label: str,
+) -> str:
+    if mode_map is None:
+        return fallback_mode
+    norm = _norm_api_path(raw_path)
+    if norm not in mode_map:
+        raise ValueError(f"git_tree_missing_path:{label}:{norm}")
+    return str(mode_map[norm])
+
+
+def _maybe_append_old_mode_entry(
+    entries: list[GovernanceDiffEntry],
+    item: Mapping[str, Any],
+    *,
+    raw_fn: str,
+    raw_status: str,
+    ctype: str,
+    fallback: str,
+    base_modes: Optional[Mapping[str, str]],
+) -> None:
+    if ctype == "A" or base_modes is None:
+        return
+    old_lookup = (item.get("previous_filename") or raw_fn) if raw_status == "renamed" else raw_fn
+    if not isinstance(old_lookup, str) or not old_lookup.strip():
+        return
+    old_norm = _norm_api_path(old_lookup)
+    if raw_status == "removed" or old_norm in base_modes:
+        old_mode = _lookup_tree_mode(base_modes, old_lookup, fallback, "base")
+        if raw_status not in ("renamed", "removed") and old_mode in ("120000", "160000"):
+            entries.append(GovernanceDiffEntry(path=raw_fn, change_type=ctype, new_mode=old_mode, symlink_target=None))
+    elif raw_status not in ("renamed", "copied"):
+        raise ValueError(f"git_tree_missing_path:base:{_norm_api_path(raw_fn)}")
+
+
 def _api_files_to_diff_entries(
     file_entries: Sequence[Mapping[str, Any]],
     *,
@@ -175,15 +214,16 @@ def _api_files_to_diff_entries(
             raise ValueError(f"pr_files_missing_filename:{idx}")
         raw_status = str(item.get("status") or "modified").strip().lower()
         ctype = _API_STATUS_TO_CHANGE_TYPE.get(raw_status, raw_status[:1].upper() or "M")
-        mode_map = base_modes if ctype == "D" else head_modes
-        new_mode = str((mode_map or {}).get(_norm_api_path(raw_fn)) or item.get("mode") or "100644")
+        fallback = str(item.get("mode") or "100644")
+        _maybe_append_old_mode_entry(entries, item, raw_fn=raw_fn, raw_status=raw_status, ctype=ctype, fallback=fallback, base_modes=base_modes)
+        new_mode = _lookup_tree_mode(base_modes if ctype == "D" else head_modes, raw_fn, fallback, "base" if ctype == "D" else "head")
         # Symlink target is not fetched in API mode; empty target triggers Fail-Closed <symlink-escape>.
         entries.append(GovernanceDiffEntry(path=raw_fn, change_type=ctype, new_mode=new_mode, symlink_target=None))
         prev_fn = item.get("previous_filename")
         if raw_status == "renamed" and (not isinstance(prev_fn, str) or not prev_fn.strip()):
             raise ValueError(f"pr_files_missing_previous_filename:{idx}")
         if isinstance(prev_fn, str) and prev_fn.strip():
-            prev_mode = str((base_modes or {}).get(_norm_api_path(prev_fn)) or "100644")
+            prev_mode = _lookup_tree_mode(base_modes, prev_fn, "100644", "base")
             entries.append(GovernanceDiffEntry(path=prev_fn, change_type=ctype, new_mode=prev_mode, symlink_target=None))
     return tuple(entries)
 
@@ -320,11 +360,15 @@ def fetch_and_check_sha_bound_api_governance(
             return False, "governance_path_check_failed:compare_invalid_file_entry", []
         if len(file_entries) >= GITHUB_COMPARE_FILES_API_CAP:
             return False, f"governance_path_check_failed:compare_files_truncated:{len(file_entries)}", []
+        mb_obj = cmp_obj.get("merge_base_commit")
+        merge_base_sha = str((mb_obj.get("sha") if isinstance(mb_obj, Mapping) else "") or "").strip().lower()
+        if not _HEX40_RE.fullmatch(merge_base_sha):
+            return False, "governance_path_check_failed:compare_missing_merge_base_commit", []
         head_modes = _tree_modes_from_api(run_gh_fn, repo, h)
         needs_base_tree = any(
-            str(e.get("status") or "").strip().lower() in ("removed", "renamed") for e in file_entries
+            str(e.get("status") or "").strip().lower() != "added" for e in file_entries
         )
-        base_modes = _tree_modes_from_api(run_gh_fn, repo, b) if needs_base_tree else {}
+        base_modes = _tree_modes_from_api(run_gh_fn, repo, merge_base_sha) if needs_base_tree else None
         ok, reason = check_pr_governance_paths_blocked(
             protected_patterns=protected_patterns,
             file_entries=file_entries,
@@ -690,15 +734,11 @@ def verify_repo_baseline_digest_json(
     return 0, "ok"
 
 
-def _match_simple_glob(paths: Sequence[str], globs: Sequence[str]) -> Optional[str]:
-    gtok = {"**/": "(?:.*/)?", "/**": "(?:/.*)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
-    rxs = [
-        re.compile("^" + re.sub(r"\*\*/|/\*\*|\*\*|\*|\?|.", lambda m: gtok.get(m.group(0), re.escape(m.group(0))), g.strip().lstrip("/").removeprefix("./")) + "$")
-        for g in globs if g and g.strip()
-    ]
-    for path in paths if rxs else ():
-        norm = str(path or "").strip().lstrip("/").removeprefix("./")
-        if any(rx.fullmatch(norm) for rx in rxs):
+def _match_compiled_glob(paths: Sequence[str], globs: Sequence[str]) -> Optional[str]:
+    compiled = [compile_governance_glob(g) for g in globs if g and g.strip()]
+    for path in paths if compiled else ():
+        norm = _norm_api_path(str(path or ""))
+        if any(rx.fullmatch(norm) for _pat, rx in compiled):
             return norm
     return None
 
@@ -723,10 +763,10 @@ def check_single_pr_files_gates(gh: Any, repo: str, pr: Any, prof: Any) -> tuple
     dp = prof.post_merge_deploy
     if dp.deploy_unit_globs or dp.lockfile_globs:
         changed = [str(e[k]).strip() for e in file_entries for k in ("filename", "previous_filename") if isinstance(e.get(k), str) and e[k].strip()]
-        hit = _match_simple_glob(changed, dp.deploy_unit_globs)
+        hit = _match_compiled_glob(changed, dp.deploy_unit_globs)
         if hit is not None:
             return False, f"blocked_deploy_unit_glob:{hit}"
-        hit = _match_simple_glob(changed, dp.lockfile_globs)
+        hit = _match_compiled_glob(changed, dp.lockfile_globs)
         if hit is not None:
             return False, f"blocked_lockfile_glob:{hit}"
     return True, "ok"
@@ -763,7 +803,7 @@ def auto_merge_gov_and_body_gate(
     body_builder_fn: Optional[Callable[[Mapping[str, Any], str], str]],
     cycle_deadline: Optional[float], clock_fn: Callable[[], float],
     prepare_body_fn: Callable[..., tuple[Optional[str], Optional[str]]],
-    result_cls: Any, refuse_fn: Callable[[int, str, str], Any], gov_fail_fn: Callable[[int, str, str], Any],
+    result_cls: Any, gov_fail_fn: Callable[[int, str, str], Any],
 ) -> tuple[Optional[str], Any]:
     if cycle_deadline is not None and (rem := cycle_deadline - clock_fn()) <= 0.0:
         return None, result_cls(pr_number, head_sha, "skipped", False, "cycle_deadline exhausted before governance path check")

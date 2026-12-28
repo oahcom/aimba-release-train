@@ -66,10 +66,14 @@ def _gh(prs, *, files=None, diffs=None, checks=None, msha="f" * 40, fail_m=False
             if "/compare/" in j:
                 h_sha = j.split("...")[-1].split()[0].lower()
                 pnum = next((int(p["number"]) for p in prs if str((p.get("head") or {}).get("sha") or "").lower() == h_sha), 0)
-                return json.dumps({"files": files.get(pnum, [{"filename": "src/a.py", "status": "modified"}])})
+                return json.dumps({"merge_base_commit": {"sha": "0" * 40}, "files": files.get(pnum, [{"filename": "src/a.py", "status": "modified"}])})
             if "/git/trees/" in j:
-                h_sha = j.split("/git/trees/")[1].split("?")[0].lower()
-                pnum = next((int(p["number"]) for p in prs if str((p.get("head") or {}).get("sha") or "").lower() == h_sha), 0)
+                t_sha = j.split("/git/trees/")[1].split("?")[0].lower()
+                if t_sha == "0" * 40:
+                    all_paths = {e["filename"]: e.get("mode", "100644") for fl in files.values() for e in fl if "filename" in e}
+                    all_paths.setdefault("src/a.py", "100644")
+                    return json.dumps({"truncated": False, "tree": [{"path": k, "mode": v} for k, v in all_paths.items()]})
+                pnum = next((int(p["number"]) for p in prs if str((p.get("head") or {}).get("sha") or "").lower() == t_sha), 0)
                 f_list = files.get(pnum, [{"filename": "src/a.py", "status": "modified"}])
                 return json.dumps({"truncated": False, "tree": [{"path": e["filename"], "mode": e.get("mode", "100644")} for e in f_list if "filename" in e]})
             if "/files?" in j: return json.dumps([files.get(int(j.split("/pulls/")[1].split("/")[0]), [{"filename": "src/a.py"}])])
@@ -866,7 +870,7 @@ def test_p1_shutdown_signal_guard_propagates_cancelled_and_relocks_with_cleanup(
                 if "pulls?state=open" in j:
                     return json.dumps([prs])
                 if "/compare/" in j:
-                    return json.dumps({"files": [{"filename": "src/a.py", "status": "modified"}]})
+                    return json.dumps({"merge_base_commit": {"sha": "0" * 40}, "files": [{"filename": "src/a.py", "status": "modified"}]})
                 if "/git/trees/" in j:
                     return json.dumps({"truncated": False, "tree": [{"path": "src/a.py", "mode": "100644"}]})
                 if "/files?" in j:

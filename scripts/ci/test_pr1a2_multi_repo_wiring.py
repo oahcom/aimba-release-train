@@ -38,7 +38,7 @@ def _v2_profile_dict(tmp_path: Path, repo: str = "oahcom/single-og", **overrides
             "target_branch_pattern": "^main$",
             "max_diff_bytes": 28672,
             "max_commits_per_batch": 1,
-            "require_linked_issue": True,
+            "require_linked_issue": False,  # single_pr_squash does not yet enforce linked-issue checks (Fail-Closed).
         },
         "review_gate": {
             "provider": "owner_gate_and_review_evidence",
@@ -111,7 +111,7 @@ def test_repo_profile_v2_wired_and_cross_repo_collision_rejected(tmp_path: Path)
     assert p1.schema_version == 2 and p1.v2_ext is not None
     assert p1.merge_strategy.mode == "single_pr_squash"
     assert p1.review_gate.provider == "owner_gate_and_review_evidence"
-    assert p1.merge_strategy.require_linked_issue is True
+    assert p1.merge_strategy.require_linked_issue is False
 
     # vm43-ops v2 readonly_comment_only passes end-to-end
     ro = _v2_profile_dict(tmp_path, repo="oahcom/vm43-ops")

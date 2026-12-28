@@ -80,13 +80,6 @@ _MERGEABLE_POLL_INTERVAL_SECONDS = 2.0
 _MERGEABLE_POLL_BUDGET_SECONDS = 20.0
 _BEHIND_UPDATE_TTL_SECONDS = 600.0
 _BEHIND_UPDATE_SENT: Dict[tuple[str, str, int, str], float] = {}
-_GTOK = {
-    "**/": "(?:.*/)?",
-    "/**": "(?:/.*)?",
-    "**": ".*",
-    "*": "[^/]*",
-    "?": "[^/]",
-}
 
 
 @dataclass(frozen=True)
@@ -112,27 +105,6 @@ def _flatten(raw: Any) -> list[dict[str, Any]]:
         for item in (entry if isinstance(entry, list) else [entry])
         if isinstance(item, dict)
     ]
-
-
-def _match_glob(paths: Any, globs: Any) -> Optional[str]:
-    rxs = [
-        re.compile(
-            "^"
-            + re.sub(
-                r"\*\*/|/\*\*|\*\*|\*|\?|.",
-                lambda m: _GTOK.get(m.group(0), re.escape(m.group(0))),
-                g.strip().lstrip("/").removeprefix("./"),
-            )
-            + "$"
-        )
-        for g in globs
-        if g and g.strip()
-    ]
-    for path in paths if rxs else ():
-        norm = str(path or "").strip().lstrip("/").removeprefix("./")
-        if any(rx.fullmatch(norm) for rx in rxs):
-            return norm
-    return None
 
 
 def _norm(raw: Mapping[str, Any]) -> Optional[_Cand]:
