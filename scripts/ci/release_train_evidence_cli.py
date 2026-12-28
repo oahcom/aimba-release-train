@@ -4,11 +4,14 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import math
 import os
 import re
 import sqlite3
 import sys
+import urllib.error as _ue
 import urllib.parse as _up
+import urllib.request as _ur
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
@@ -23,14 +26,16 @@ for _alias in ("release_train_evidence_cli", "scripts.ci.release_train_evidence_
 _HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 EXPECTED_SESSION_DB = "/var/lib/so-mcp/work-items.sqlite3"
 DEFAULT_EVIDENCE_CLI_RECEIPT_CMD = "/usr/local/sbin/svc-gemini-receipts"
-DEFAULT_EVIDENCE_CLI_SOMCP_RO_CMD = "/usr/local/sbin/svc-somcp-provenance-ro"
+DEFAULT_EVIDENCE_CLI_SOMCP_PROVENANCE_URL = "http://127.0.0.1:8791/internal/provenance/worker-exists"
 EVIDENCE_CLI_SUBPROCESS_TIMEOUT_S_ENV = "AIMBA_EVIDENCE_CLI_SUBPROCESS_TIMEOUT_S"
 EVIDENCE_CLI_GH_MAX_RETRIES_ENV = "AIMBA_EVIDENCE_CLI_GH_MAX_RETRIES"
 EVIDENCE_CLI_RECEIPT_CMD_ENV = "AIMBA_EVIDENCE_CLI_RECEIPT_CMD"
-EVIDENCE_CLI_SOMCP_RO_CMD_ENV = "AIMBA_EVIDENCE_CLI_SOMCP_RO_CMD"
+EVIDENCE_CLI_SOMCP_PROVENANCE_URL_ENV = "AIMBA_SOMCP_PROVENANCE_URL"
+EVIDENCE_CLI_SOMCP_PROVENANCE_TIMEOUT_ENV = "AIMBA_SOMCP_PROVENANCE_TIMEOUT_S"
 EVIDENCE_CLI_USE_SUDO_ENV = "AIMBA_EVIDENCE_CLI_USE_SUDO"
 EVIDENCE_CLI_ENABLE_TARGET_PREFLIGHT_ENV = "AIMBA_EVIDENCE_CLI_ENABLE_TARGET_PREFLIGHT"
 EVIDENCE_CLI_MAX_COMMENT_BYTES_ENV = "AIMBA_EVIDENCE_CLI_MAX_COMMENT_BYTES"
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 _PR_BODY_BRACE_PATH_RE = re.compile(r"(?:[A-Za-z0-9_.-]+/)*\{[A-Za-z0-9_.-]+(?:,[A-Za-z0-9_.-]+)+\}(?:/[A-Za-z0-9_./-]+)?")
 _ATTESTS_TRAILER_RE = re.compile(r"(?im)^Aimba-Attests-Commit:\s*([0-9a-fA-F,\s]+?)\s*$")
@@ -49,60 +54,50 @@ class EvidenceCliError(RuntimeError):
         self.error_kind = error_kind
 
 
+def _validate_loopback_http_url(url: str) -> str:
+    clean = (url or "").strip()
+    p = _up.urlsplit(clean)
+    if p.scheme != "http" or p.hostname not in _LOOPBACK_HOSTS:
+        raise EvidenceCliError(f"invalid {EVIDENCE_CLI_SOMCP_PROVENANCE_URL_ENV}={clean!r}: must be loopback http URL")
+    return clean
+
+
+def _parse_bounded_float(raw: str | None, *, default: float, lo: float, hi: float, name: str) -> float:
+    text = (raw or "").strip()
+    if not text:
+        return default
+    try:
+        val = float(text)
+    except ValueError as exc:
+        raise EvidenceCliError(f"invalid {name}={text!r}: expected float in [{lo}, {hi}]") from exc
+    if not (math.isfinite(val) and lo <= val <= hi):
+        raise EvidenceCliError(f"invalid {name}={val}: must be within [{lo}, {hi}]")
+    return val
+
+
 def load_evidence_cli_config(env: Mapping[str, str] | None = None) -> dict[str, Any]:
     """Parse bounded env vars for publish_review_evidence prompt-check / submit (fail-closed)."""
-    rt_mod = _load_ci("_release_train_turbo_runtime")
-    common_mod = _load_ci("release_train_common")
-    parse_int = rt_mod.parse_bounded_int_env
-    em = os.environ if env is None else env
+    rt_mod, common_mod = _load_ci("_release_train_turbo_runtime"), _load_ci("release_train_common")
+    parse_int, parse_bool, em = rt_mod.parse_bounded_int_env, common_mod.parse_bool_env, (os.environ if env is None else env)
+    bf, bs = frozenset({"0", "false"}), frozenset({"1", "true"})
     try:
         timeout_s = parse_int(EVIDENCE_CLI_SUBPROCESS_TIMEOUT_S_ENV, 60, min_value=5, max_value=300, env=em)
         gh_retries = parse_int(EVIDENCE_CLI_GH_MAX_RETRIES_ENV, 3, min_value=0, max_value=5, env=em)
-        use_sudo = common_mod.parse_bool_env(
-            EVIDENCE_CLI_USE_SUDO_ENV,
-            default=True,
-            env=em,
-            allowed_true=frozenset({"1", "true"}),
-            allowed_false=frozenset({"0", "false"}),
-            on_invalid="raise",
-        )
-        enable_target = common_mod.parse_bool_env(
-            EVIDENCE_CLI_ENABLE_TARGET_PREFLIGHT_ENV,
-            default=True,
-            env=em,
-            allowed_true=frozenset({"1", "true"}),
-            allowed_false=frozenset({"0", "false"}),
-            on_invalid="raise",
-        )
+        use_sudo = parse_bool(EVIDENCE_CLI_USE_SUDO_ENV, default=True, env=em, allowed_true=bs, allowed_false=bf, on_invalid="raise")
+        enable_target = parse_bool(EVIDENCE_CLI_ENABLE_TARGET_PREFLIGHT_ENV, default=True, env=em, allowed_true=bs, allowed_false=bf, on_invalid="raise")
         max_bytes = parse_int(EVIDENCE_CLI_MAX_COMMENT_BYTES_ENV, 65536, min_value=4096, max_value=262144, env=em)
-        common_mod.parse_bool_env(
-            common_mod.VERDICT_RELAX_HYPHEN_TECH_TERMS_ENV,
-            default=True,
-            env=em,
-            allowed_true=frozenset({"1"}),
-            allowed_false=frozenset({"0"}),
-            on_invalid="raise",
-        )
+        parse_bool(common_mod.VERDICT_RELAX_HYPHEN_TECH_TERMS_ENV, default=True, env=em, allowed_true=frozenset({"1"}), allowed_false=frozenset({"0"}), on_invalid="raise")
     except ValueError as exc:
         raise EvidenceCliError(f"invalid evidence CLI env config: {exc}") from exc
     receipt_cmd = (em.get(EVIDENCE_CLI_RECEIPT_CMD_ENV) or DEFAULT_EVIDENCE_CLI_RECEIPT_CMD).strip()
     if not receipt_cmd or not Path(receipt_cmd).is_absolute():
-        raise EvidenceCliError(
-            f"invalid {EVIDENCE_CLI_RECEIPT_CMD_ENV}={receipt_cmd!r}: must be a non-empty absolute path"
-        )
-    somcp_ro_cmd = (em.get(EVIDENCE_CLI_SOMCP_RO_CMD_ENV) or DEFAULT_EVIDENCE_CLI_SOMCP_RO_CMD).strip()
-    if not somcp_ro_cmd or not Path(somcp_ro_cmd).is_absolute():
-        raise EvidenceCliError(
-            f"invalid {EVIDENCE_CLI_SOMCP_RO_CMD_ENV}={somcp_ro_cmd!r}: must be a non-empty absolute path"
-        )
+        raise EvidenceCliError(f"invalid {EVIDENCE_CLI_RECEIPT_CMD_ENV}={receipt_cmd!r}: must be a non-empty absolute path")
+    prov_url = _validate_loopback_http_url(em.get(EVIDENCE_CLI_SOMCP_PROVENANCE_URL_ENV) or DEFAULT_EVIDENCE_CLI_SOMCP_PROVENANCE_URL)
+    prov_timeout_s = _parse_bounded_float(em.get(EVIDENCE_CLI_SOMCP_PROVENANCE_TIMEOUT_ENV), default=5.0, lo=0.5, hi=30.0, name=EVIDENCE_CLI_SOMCP_PROVENANCE_TIMEOUT_ENV)
     return {
-        "subprocess_timeout_s": timeout_s,
-        "gh_max_retries": gh_retries,
-        "receipt_cmd": receipt_cmd,
-        "somcp_ro_cmd": somcp_ro_cmd,
-        "use_sudo": bool(use_sudo),
-        "enable_target_preflight": bool(enable_target),
-        "max_comment_bytes": max_bytes,
+        "subprocess_timeout_s": timeout_s, "gh_max_retries": gh_retries, "receipt_cmd": receipt_cmd,
+        "somcp_provenance_url": prov_url, "somcp_provenance_timeout_s": prov_timeout_s,
+        "use_sudo": bool(use_sudo), "enable_target_preflight": bool(enable_target), "max_comment_bytes": max_bytes,
     }
 
 
@@ -372,29 +367,38 @@ def check_gemini_receipt_head_sha_protocol(
             )
 
 
-def _check_worker_via_somcp_ro(worker_session: str, *, cfg: Mapping[str, Any]) -> bool:
+class _NoRedirectHandler(_ur.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        raise EvidenceCliError(f"so-mcp provenance HTTP redirect rejected (status={code})")
+
+
+def _check_worker_via_somcp_http(worker_session: str, *, cfg: Mapping[str, Any]) -> bool:
     ev_mod = _load_ci("release_train_evidence")
     sid = worker_session.strip()
     if not ev_mod.UUID_SESSION_RE.fullmatch(sid):
         raise EvidenceCliError(f"worker_session {sid!r} is not a valid ChatGPT UUID")
-    ro_cmd = str(cfg.get("somcp_ro_cmd") or DEFAULT_EVIDENCE_CLI_SOMCP_RO_CMD)
-    use_sudo = bool(cfg.get("use_sudo", True))
-    if not use_sudo and not os.path.isfile(ro_cmd):
-        return False
-    cmd = ["sudo", "-n", ro_cmd, "check-worker"] if use_sudo else [ro_cmd, "check-worker"]
-    proc = run_evidence_subprocess(
-        cmd,
-        input_text=json.dumps({"conversation_id": sid}, ensure_ascii=False),
-        timeout=float(cfg.get("subprocess_timeout_s", 60)),
-    )
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
-        raise EvidenceCliError(f"svc-somcp-provenance-ro check-worker failed (rc={proc.returncode}): {detail}")
+    url = _validate_loopback_http_url(str(cfg.get("somcp_provenance_url") or DEFAULT_EVIDENCE_CLI_SOMCP_PROVENANCE_URL))
+    timeout_s = _parse_bounded_float(str(cfg.get("somcp_provenance_timeout_s", 5.0)), default=5.0, lo=0.5, hi=30.0, name=EVIDENCE_CLI_SOMCP_PROVENANCE_TIMEOUT_ENV)
+    req = _ur.Request(f"{url}{'&' if '?' in url else '?'}{_up.urlencode({'conversation_id': sid})}", method="GET")
+    opener = _ur.build_opener(_NoRedirectHandler())
     try:
-        parsed = json.loads((proc.stdout or "{}").strip() or "{}")
-    except ValueError as exc:
-        raise EvidenceCliError(f"svc-somcp-provenance-ro returned non-JSON: {(proc.stdout or '')[:200]}") from exc
-    if not isinstance(parsed, dict) or parsed.get("exists") is not True:
+        with opener.open(req, timeout=timeout_s) as resp:
+            status, raw = int(getattr(resp, "status", resp.getcode())), resp.read()
+    except EvidenceCliError:
+        raise
+    except _ue.HTTPError as exc:
+        raise EvidenceCliError(f"so-mcp provenance HTTP error (status={exc.code}) for {url}") from exc
+    except (_ue.URLError, TimeoutError, OSError) as exc:
+        raise EvidenceCliError(f"so-mcp provenance HTTP request failed for {url}: {exc}") from exc
+    if status != 200:
+        raise EvidenceCliError(f"so-mcp provenance HTTP returned unexpected status={status} for {url}")
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise EvidenceCliError(f"so-mcp provenance HTTP returned non-JSON: {raw[:200]!r}") from exc
+    if not isinstance(parsed, dict) or parsed.get("ok") is not True or not isinstance(parsed.get("exists"), bool):
+        raise EvidenceCliError(f"so-mcp provenance HTTP returned invalid payload: {parsed!r}")
+    if parsed["exists"] is False:
         raise EvidenceCliError(f"worker_session {sid} has no succeeded execution record in so-mcp")
     return True
 
@@ -405,16 +409,16 @@ def ensure_sqlite_db_readable(
     if not (os.path.isfile(db_path) and os.access(db_path, os.R_OK)):
         if requires_chatgpt_reviewer:
             raise EvidenceCliError(
-                f"session provenance DB is not readable at {db_path} (svc-somcp-provenance-ro only exposes metadata "
-                "for worker_session checks and does not expose request_json/result_json; ChatGPT reviewer slots require "
+                f"session provenance DB is not readable at {db_path} (so-mcp read-only HTTP endpoint only exposes "
+                "worker_session existence and does not expose request_json/result_json; ChatGPT reviewer slots require "
                 "direct read access to work-items.sqlite3 or dual gemini review_provider)"
             )
-        if worker_session and cfg is not None and _check_worker_via_somcp_ro(worker_session, cfg=cfg):
+        if worker_session and cfg is not None and _check_worker_via_somcp_http(worker_session, cfg=cfg):
             return False
         raise EvidenceCliError(
             f"session provenance DB is not readable at {db_path} (required for ChatGPT slot/worker verification; "
-            "so-mcp work-items.sqlite3 uses WAL mode so svc-db-ro immutable=1 is unsafe — deploy parameterized "
-            "svc-somcp-provenance-ro or run with direct read access / gemini review_provider)"
+            "so-mcp work-items.sqlite3 uses WAL mode so svc-db-ro immutable=1 is unsafe — configure loopback "
+            f"{EVIDENCE_CLI_SOMCP_PROVENANCE_URL_ENV} or run with direct read access / gemini review_provider)"
         )
     if worker_session:
         con: sqlite3.Connection | None = None
@@ -434,17 +438,17 @@ def ensure_sqlite_db_readable(
     return True
 
 
-def _make_helper_session_verifier(
+def _make_http_session_verifier(
     ev_mod: Any, *, cfg: Mapping[str, Any], repo: str, worker_is_uuid: bool,
 ) -> Callable[[Dict[str, str], str], Tuple[bool, str]]:
-    """Verify worker via svc-somcp-provenance-ro and dual Gemini receipts via svc-gemini-receipts without touching work-items.sqlite3."""
+    """Verify worker via so-mcp loopback HTTP endpoint and dual Gemini receipts via svc-gemini-receipts."""
     def _verify(evidence: Dict[str, str], head_sha: str) -> Tuple[bool, str]:
         try:
             if worker_is_uuid:
-                _check_worker_via_somcp_ro(str(evidence.get("worker_session") or ""), cfg=cfg)
+                _check_worker_via_somcp_http(str(evidence.get("worker_session") or ""), cfg=cfg)
             norm_p, p1, p2, p_err = ev_mod.resolve_reviewer_providers(evidence.get("review_provider"), evidence.get("reviewer_1_provider"), evidence.get("reviewer_2_provider"))
             if norm_p is None or not (ev_mod.is_gemini_review_provider(p1) and ev_mod.is_gemini_review_provider(p2)):
-                return False, p_err or "helper provenance verifier only supports dual Gemini reviewer slots"
+                return False, p_err or "http provenance verifier only supports dual Gemini reviewer slots"
             pr_raw = str(evidence.get("pr_number") or "").strip()
             pr_num, target_repo, clean_head = (int(pr_raw) if pr_raw.isdigit() else 0), (str(evidence.get("repo") or "").strip() or repo), str(head_sha or "").strip().lower()
             for role in ("reviewer_1", "reviewer_2"):
@@ -827,7 +831,7 @@ def run_evidence_submit(
     ) if needs_sqlite else True
     receipt_state = handle_gemini_receipts(slots=slots, repo=clean_repo, pr_number=pr_number, head_sha=clean_sha, apply=apply, skip_record=skip_record_receipt, cfg=cfg, is_gemini_fn=ev_mod.is_gemini_review_provider, sha256_fn=ev_mod.sha256_text)
     sv = (
-        (ev_mod.make_sqlite_session_verifier(db_path, repo=clean_repo) if db_direct_readable else _make_helper_session_verifier(ev_mod, cfg=cfg, repo=clean_repo, worker_is_uuid=worker_is_uuid))
+        (ev_mod.make_sqlite_session_verifier(db_path, repo=clean_repo) if db_direct_readable else _make_http_session_verifier(ev_mod, cfg=cfg, repo=clean_repo, worker_is_uuid=worker_is_uuid))
         if (needs_sqlite and (apply or skip_record_receipt or not (g1 or g2))) else None
     )
     if sv is not None:
