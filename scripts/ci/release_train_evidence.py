@@ -11,10 +11,12 @@ sys.modules.setdefault("scripts.ci.release_train_evidence", sys.modules[__name__
 
 if __package__:
     from ._release_train_diff_fingerprint import check_pr_evidence_inheritance
+    from .gh_transient_retry import run_with_transient_retry
     from . import release_train_common as _common
     from . import release_train_receipt_ledger as _ledger
 else:
     from _release_train_diff_fingerprint import check_pr_evidence_inheritance
+    from gh_transient_retry import run_with_transient_retry
     import release_train_common as _common
     import release_train_receipt_ledger as _ledger
 
@@ -309,7 +311,15 @@ def _ensure_commit(sha: str, repo_dir: str, fetch_commit: Callable[[str], Any] |
         except Exception:
             return None
         return _git_hex40(repo_dir, "rev-parse", "--verify", f"{sha}^{{commit}}")
-    return _git_hex40(repo_dir, "rev-parse", "--verify", f"{sha}^{{commit}}") if _git(repo_dir, "fetch", "--no-tags", "origin", "--", sha).returncode == 0 else None
+    def _fetch() -> None:
+        res = _git(repo_dir, "fetch", "--no-tags", "origin", "--", sha)
+        if res.returncode != 0:
+            raise RuntimeError((res.stderr or res.stdout or f"git fetch failed (rc={res.returncode})").strip())
+    try:
+        run_with_transient_retry(_fetch, attempts=5, backoff_seconds=1.0, sleep_fn=time.sleep)
+    except Exception:
+        return None
+    return _git_hex40(repo_dir, "rev-parse", "--verify", f"{sha}^{{commit}}")
 def _single_parent(sha: str, repo_dir: str) -> str | None:
     res = _git(repo_dir, "rev-list", "--parents", "-n", "1", sha)
     fields = res.stdout.split() if res.returncode == 0 else []

@@ -23,6 +23,7 @@ for _p in (str(REPO_ROOT), str(CI_DIR)):
         sys.path.insert(0, _p)
 
 from scripts.ci import _release_train_turbo_lifecycle as lifecycle
+from scripts.ci import release_train_evidence as evidence
 from scripts.ci.gh_transient_retry import fail_closed_on_transient_errors
 from scripts.ci.release_train_github import GitHubCLI
 from scripts.ci.release_train_integration import TransientAuditError
@@ -288,6 +289,129 @@ class TestWorkIdentityTransientRetry(unittest.TestCase):
             )
         self.assertEqual(calls, 1)
         self.assertEqual(sleeps, [])
+
+    def test_fetch_work_identity_port_54044_not_misclassified_as_http_404(self) -> None:
+        rel_calls = 0
+
+        def fake_run_gh(argv: list[str]) -> subprocess.CompletedProcess[str]:
+            nonlocal rel_calls
+            if "git/ref/heads/main" in argv[2]:
+                return subprocess.CompletedProcess(argv, 0, f"{SHA_MAIN}\n", "")
+            if "git/ref/heads/release/2026-12-28" in argv[2]:
+                rel_calls += 1
+                if rel_calls == 1:
+                    return subprocess.CompletedProcess(
+                        argv, 1, "",
+                        'Get "https://api.github.com/.../release/2026-12-28": read tcp 127.0.0.1:54044->127.0.0.1:7897: read: connection reset by peer',
+                    )
+                return subprocess.CompletedProcess(argv, 0, f"{SHA_REL}\n", "")
+            return subprocess.CompletedProcess(argv, 0, "[]", "")
+
+        sleeps: list[float] = []
+        with mock.patch.object(lifecycle, "resolve_target_release_branch", return_value=self._fake_selection()):
+            wid = lifecycle.fetch_work_identity(
+                REPO,
+                "2026-12-28",
+                gh_pr_list_limit=100,
+                run_gh_fn=fake_run_gh,
+                build_gh_cli_fn=lambda: GitHubCLI(REPO, dry_run=True),
+                gh_query_timeout_seconds=30.0,
+                sleep_fn=sleeps.append,
+            )
+        self.assertEqual(wid.today_branch_sha, SHA_REL)
+        self.assertEqual(rel_calls, 2)
+        self.assertEqual(len(sleeps), 1)
+
+
+class TestGitFetchAndEvidenceTransientRetry(unittest.TestCase):
+    def test_git_remote_fetch_survives_proxy_reset_gnutls_and_tls_handshake_errors(self) -> None:
+        gh = GitHubCLI(REPO)
+        responses = [
+            RuntimeError("fatal: unable to access 'https://github.com/o/r.git/': Recv failure: Connection reset by peer"),
+            RuntimeError("fatal: unable to access 'https://github.com/o/r.git/': GnuTLS recv error (-110): The TLS connection was non-properly terminated."),
+            RuntimeError("fatal: unable to access 'https://github.com/o/r.git/': TLS handshake failed"),
+            RuntimeError("fatal: unable to access 'https://github.com/o/r.git/': Recv failure"),
+            "",
+        ]
+        sleeps: list[float] = []
+        with mock.patch.object(gh, "_run", side_effect=responses) as run_mock, \
+             mock.patch("scripts.ci.release_train_github.time.sleep", side_effect=sleeps.append):
+            out = gh._git_remote(["fetch", "--no-tags", "origin", SHA_MAIN])
+        self.assertEqual(out, "")
+        self.assertEqual(run_mock.call_count, 5)
+        self.assertEqual(len(sleeps), 4)
+        self.assertGreaterEqual(sum(sleeps), 15.0)
+
+    def test_git_remote_fetch_exhausted_fail_closed_and_cert_error_zero_retries(self) -> None:
+        gh = GitHubCLI(REPO)
+        sleeps: list[float] = []
+        with mock.patch.object(
+            gh, "_run", side_effect=RuntimeError("fatal: Recv failure: Connection reset by peer"),
+        ) as run_mock, mock.patch("scripts.ci.release_train_github.time.sleep", side_effect=sleeps.append):
+            with self.assertRaisesRegex(RuntimeError, "Connection reset by peer"):
+                gh._git_remote(["fetch", "--no-tags", "origin", SHA_MAIN])
+        self.assertEqual(run_mock.call_count, 5)
+        self.assertEqual(len(sleeps), 4)
+
+        sleeps.clear()
+        with mock.patch.object(
+            gh, "_run", side_effect=RuntimeError("TLS handshake failed: x509: certificate verify failed"),
+        ) as run_mock, mock.patch("scripts.ci.release_train_github.time.sleep", side_effect=sleeps.append):
+            with self.assertRaisesRegex(RuntimeError, "certificate verify failed"):
+                gh._git_remote(["fetch", "--no-tags", "origin", SHA_MAIN])
+        self.assertEqual(run_mock.call_count, 1)
+        self.assertEqual(sleeps, [])
+
+    def test_git_remote_clone_passes_hardened_retry_budget(self) -> None:
+        gh = GitHubCLI(REPO)
+        with mock.patch("scripts.ci.release_train_github.run_git_clone_with_retry", return_value="") as clone_mock:
+            gh._git_remote(["clone", "https://github.com/o/r.git", "/tmp/dest"])
+        self.assertEqual(clone_mock.call_count, 1)
+        self.assertEqual(clone_mock.call_args.kwargs.get("attempts"), 5)
+        self.assertEqual(clone_mock.call_args.kwargs.get("backoff_seconds"), 1.0)
+
+    def test_evidence_ensure_commit_fallback_retries_transient_fetch_and_fails_closed_on_exhaustion(self) -> None:
+        fetch_calls = 0
+
+        def fake_git(repo_dir: str, *args: str) -> subprocess.CompletedProcess[str]:
+            nonlocal fetch_calls
+            if args[:2] == ("rev-parse", "--verify"):
+                if fetch_calls >= 3:
+                    return subprocess.CompletedProcess(["git", *args], 0, f"{SHA_MAIN}\n", "")
+                return subprocess.CompletedProcess(["git", *args], 128, "", "fatal: Needed a single revision")
+            if args[0] == "fetch":
+                fetch_calls += 1
+                if fetch_calls == 1:
+                    return subprocess.CompletedProcess(["git", *args], 128, "", "fatal: Recv failure: Connection reset by peer")
+                if fetch_calls == 2:
+                    return subprocess.CompletedProcess(["git", *args], 128, "", "fatal: GnuTLS recv error (-110)")
+                return subprocess.CompletedProcess(["git", *args], 0, "", "")
+            raise AssertionError(f"unexpected git args: {args}")
+
+        sleeps: list[float] = []
+        with mock.patch.object(evidence, "_git", side_effect=fake_git), \
+             mock.patch("scripts.ci.release_train_evidence.time.sleep", side_effect=sleeps.append):
+            got = evidence._ensure_commit(SHA_MAIN, "/tmp/repo", None)
+        self.assertEqual(got, SHA_MAIN)
+        self.assertEqual(fetch_calls, 3)
+        self.assertEqual(len(sleeps), 2)
+        self.assertGreaterEqual(sleeps[0], 1.0)
+
+        exhaust_calls = 0
+
+        def always_reset(repo_dir: str, *args: str) -> subprocess.CompletedProcess[str]:
+            nonlocal exhaust_calls
+            if args[:2] == ("rev-parse", "--verify"):
+                return subprocess.CompletedProcess(["git", *args], 128, "", "fatal: Needed a single revision")
+            exhaust_calls += 1
+            return subprocess.CompletedProcess(["git", *args], 128, "", "fatal: TLS handshake failed")
+
+        sleeps.clear()
+        with mock.patch.object(evidence, "_git", side_effect=always_reset), \
+             mock.patch("scripts.ci.release_train_evidence.time.sleep", side_effect=sleeps.append):
+            self.assertIsNone(evidence._ensure_commit(SHA_MAIN, "/tmp/repo", None))
+        self.assertEqual(exhaust_calls, 5)
+        self.assertEqual(len(sleeps), 4)
 
 
 if __name__ == "__main__":

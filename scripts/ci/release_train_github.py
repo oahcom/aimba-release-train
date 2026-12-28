@@ -1,15 +1,7 @@
 """GitHub CLI wrapper and required-checks polling for the daily release train."""
 from __future__ import annotations
 
-import base64
-import contextlib
-import json
-import os
-import re
-import subprocess
-import sys
-import time
-import urllib.parse
+import base64, contextlib, json, os, re, subprocess, sys, time, urllib.parse
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
@@ -20,12 +12,8 @@ if _CI_DIR not in sys.path:
 import gh_transient_retry as _gh_transient_retry_mod
 
 from gh_transient_retry import (
-    enrich_pr_via_rest,
-    enrich_pr_with_rest_fallback,
-    is_not_found_error,
-    is_transient_error,
-    run_git_clone_with_retry,
-    run_with_transient_retry,
+    enrich_pr_via_rest, enrich_pr_with_rest_fallback, is_not_found_error,
+    is_transient_error, run_git_clone_with_retry, run_with_transient_retry,
 )
 _DEFAULT_RUN_WITH_TRANSIENT_RETRY = run_with_transient_retry
 from release_train_check_runs import fetch_check_runs, wait_for_required_checks_loop
@@ -95,60 +83,32 @@ class GitHubCLI:
         self.dry_run = dry_run
 
     def _run(
-        self,
-        args: Sequence[str],
-        *,
-        input_text: Optional[str] = None,
-        cwd: Optional[str] = None,
-        env: Optional[Dict[str, str]] = None,
-        timeout: Optional[int] = 120,
-        allow_during_cleanup: bool = False,
+        self, args: Sequence[str], *, input_text: Optional[str] = None, cwd: Optional[str] = None,
+        env: Optional[Dict[str, str]] = None, timeout: Optional[int] = 120, allow_during_cleanup: bool = False,
     ) -> str:
         guard = get_active_signal_guard()
         if guard is not None and subprocess.run is _ORIG_SUBPROCESS_RUN:
             proc = run_cancellable_subprocess(
-                list(args),
-                cwd=cwd,
-                env=env,
-                input_text=input_text,
-                timeout=timeout,
-                guard=guard,
-                allow_during_cleanup=allow_during_cleanup,
+                list(args), cwd=cwd, env=env, input_text=input_text, timeout=timeout,
+                guard=guard, allow_during_cleanup=allow_during_cleanup,
             )
         else:
-            run_kwargs: Dict[str, Any] = {"text": True, "capture_output": True}
-            if input_text is not None:
-                run_kwargs["input"] = input_text
-            if cwd is not None:
-                run_kwargs["cwd"] = cwd
-            if env is not None:
-                run_kwargs["env"] = env
-            if timeout is not None:
-                run_kwargs["timeout"] = timeout
+            run_kwargs: Dict[str, Any] = {
+                "text": True, "capture_output": True,
+                **{k: v for k, v in (("input", input_text), ("cwd", cwd), ("env", env), ("timeout", timeout)) if v is not None},
+            }
             proc = subprocess.run(list(args), **run_kwargs)
         if proc.returncode != 0:
             raise RuntimeError(f"Command failed ({proc.returncode}): {' '.join(args)}\n{proc.stderr.strip()}")
         return proc.stdout
 
     def _run_with_transient_retry(
-        self,
-        args: Sequence[str],
-        *,
-        attempts: int = 3,
-        backoff_seconds: float = 0.5,
-        jitter_ratio: float = 0.25,
-        cwd: Optional[str] = None,
-        env: Optional[Dict[str, str]] = None,
-        timeout: Optional[int] = None,
-        input_text: Optional[str] = None,
-        allow_during_cleanup: bool = False,
+        self, args: Sequence[str], *, attempts: int = 3, backoff_seconds: Optional[float] = None,
+        jitter_ratio: float = 0.25, cwd: Optional[str] = None, env: Optional[Dict[str, str]] = None,
+        timeout: Optional[int] = None, input_text: Optional[str] = None, allow_during_cleanup: bool = False,
     ) -> str:
         """Retry bounded GitHub/git transient failures with exponential backoff + jitter."""
-        run_kwargs: Dict[str, Any] = {
-            k: v
-            for k, v in (("cwd", cwd), ("env", env), ("timeout", timeout), ("input_text", input_text))
-            if v is not None
-        }
+        run_kwargs: Dict[str, Any] = {k: v for k, v in (("cwd", cwd), ("env", env), ("timeout", timeout), ("input_text", input_text)) if v is not None}
         if allow_during_cleanup:
             run_kwargs["allow_during_cleanup"] = True
         _rt_mod = sys.modules.get("scripts.ci.release_train") or sys.modules.get("release_train")
@@ -159,6 +119,7 @@ class GitHubCLI:
             retry_fn = run_with_transient_retry
         else:
             retry_fn = _gh_transient_retry_mod.run_with_transient_retry
+        eff_backoff = (_CRITICAL_GH_RETRY_BACKOFF_SECONDS if attempts >= _CRITICAL_GH_RETRY_ATTEMPTS else 0.5) if backoff_seconds is None else backoff_seconds
 
         def _cleanup_bounded_sleep(seconds: float) -> None:
             guard = get_active_signal_guard()
@@ -170,15 +131,11 @@ class GitHubCLI:
             time.sleep(seconds)
 
         return retry_fn(
-            lambda: self._run(args, **run_kwargs),
-            attempts=attempts,
-            backoff_seconds=backoff_seconds,
-            jitter_ratio=jitter_ratio,
-            sleep_fn=_cleanup_bounded_sleep if allow_during_cleanup else time.sleep,
+            lambda: self._run(args, **run_kwargs), attempts=attempts, backoff_seconds=eff_backoff,
+            jitter_ratio=jitter_ratio, sleep_fn=_cleanup_bounded_sleep if allow_during_cleanup else time.sleep,
             rate_limit_query_fn=(
                 (lambda: json.loads(self._run(["gh", "api", "rate_limit"], allow_during_cleanup=True)))
-                if allow_during_cleanup
-                else (lambda: json.loads(self._run(["gh", "api", "rate_limit"])))
+                if allow_during_cleanup else (lambda: json.loads(self._run(["gh", "api", "rate_limit"])))
             ),
         )
 
@@ -193,23 +150,21 @@ class GitHubCLI:
             raise
 
     def _git_remote(
-        self,
-        subargs: Sequence[str],
-        *,
-        cwd: Optional[str] = None,
-        timeout: Optional[int] = 180,
-        allow_during_cleanup: bool = False,
+        self, subargs: Sequence[str], *, cwd: Optional[str] = None,
+        timeout: Optional[int] = 180, allow_during_cleanup: bool = False,
     ) -> str:
         """Run a remote git command with GH_TOKEN injected strictly via env (zero argv /proc/cmdline or disk exposure)."""
         env = build_github_git_env()
         extra_kw: Dict[str, Any] = {"allow_during_cleanup": True} if allow_during_cleanup else {}
         if subargs and subargs[0] in ("fetch", "ls-remote", "push"):
-            return self._run_with_transient_retry(["git", *subargs], cwd=cwd, env=env, timeout=timeout, **extra_kw)
+            return self._run_with_transient_retry(
+                ["git", *subargs], attempts=_CRITICAL_GH_RETRY_ATTEMPTS, cwd=cwd, env=env, timeout=timeout, **extra_kw,
+            )
         if subargs and subargs[0] == "clone":
             return run_git_clone_with_retry(
                 subargs,
                 lambda args=subargs: self._run(["git", *args], cwd=cwd, env=env, timeout=timeout, **extra_kw),
-                sleep_fn=time.sleep,
+                attempts=_CRITICAL_GH_RETRY_ATTEMPTS, backoff_seconds=_CRITICAL_GH_RETRY_BACKOFF_SECONDS, sleep_fn=time.sleep,
             )
         return self._run(["git", *subargs], cwd=cwd, env=env, timeout=timeout, **extra_kw)
 
@@ -234,10 +189,7 @@ class GitHubCLI:
         extra_kw: Dict[str, Any] = {"allow_during_cleanup": True} if allow_during_cleanup else {}
         self._run_with_transient_retry(
             ["gh", "api", "-X", "PUT", f"repos/{self.repo}/branches/main/protection", "--input", "-"],
-            input_text=json.dumps(payload),
-            attempts=_CRITICAL_GH_RETRY_ATTEMPTS,
-            backoff_seconds=_CRITICAL_GH_RETRY_BACKOFF_SECONDS,
-            **extra_kw,
+            input_text=json.dumps(payload), attempts=_CRITICAL_GH_RETRY_ATTEMPTS, **extra_kw,
         )
 
     def reconcile_integration_release_protection(
@@ -257,10 +209,7 @@ class GitHubCLI:
             ["gh", "api", "-X", "PUT",
              f"repos/{self.repo}/branches/{urllib.parse.quote(branch, safe='')}/protection",
              "--input", "-"],
-            input_text=json.dumps(payload),
-            attempts=_CRITICAL_GH_RETRY_ATTEMPTS,
-            backoff_seconds=_CRITICAL_GH_RETRY_BACKOFF_SECONDS,
-            **extra_kw,
+            input_text=json.dumps(payload), attempts=_CRITICAL_GH_RETRY_ATTEMPTS, **extra_kw,
         )
 
     def branch_exists(self, branch: str) -> bool:
@@ -341,7 +290,7 @@ class GitHubCLI:
         out = self._run_with_transient_retry([
             "gh", "pr", "view", str(pr_number), "-R", self.repo,
             "--json", "number,title,body,headRefOid,createdAt,isDraft,labels,statusCheckRollup,comments,baseRefName,state,mergedAt,mergeCommit,closingIssuesReferences,files",
-        ], attempts=_CRITICAL_GH_RETRY_ATTEMPTS, backoff_seconds=_CRITICAL_GH_RETRY_BACKOFF_SECONDS)
+        ], attempts=_CRITICAL_GH_RETRY_ATTEMPTS)
         return json.loads(out)
 
     def get_pr_metadata_for_integration_audit(self, pr_number: int) -> Optional[Dict[str, Any]]:
@@ -434,9 +383,7 @@ class GitHubCLI:
         }
         self._run_with_transient_retry(
             ["gh", "api", "-X", "PUT", f"repos/{self.repo}/branches/{urllib.parse.quote(branch, safe='')}/protection", "--input", "-"],
-            input_text=json.dumps(payload),
-            attempts=_CRITICAL_GH_RETRY_ATTEMPTS,
-            backoff_seconds=_CRITICAL_GH_RETRY_BACKOFF_SECONDS,
+            input_text=json.dumps(payload), attempts=_CRITICAL_GH_RETRY_ATTEMPTS,
         )
 
     def set_branch_lock(self, branch: str, locked: bool) -> None:
@@ -493,11 +440,8 @@ class GitHubCLI:
 
     def get_check_runs(self, sha: str) -> List[Dict[str, Any]]:
         return fetch_check_runs(
-            lambda args: self._run_with_transient_retry(
-                args, attempts=_CRITICAL_GH_RETRY_ATTEMPTS, backoff_seconds=_CRITICAL_GH_RETRY_BACKOFF_SECONDS,
-            ),
-            self.repo,
-            sha,
+            lambda args: self._run_with_transient_retry(args, attempts=_CRITICAL_GH_RETRY_ATTEMPTS),
+            self.repo, sha,
         )
 
     def add_pr_label(self, pr_number: int, label: str) -> None:
@@ -594,24 +538,12 @@ class GitHubCLI:
 
 
 def wait_for_required_checks(
-    fetch_runs: Callable[[str], List[Dict[str, Any]]],
-    sha: str,
-    *,
-    required: Sequence[str] = REQUIRED_CHECKS,
-    timeout_seconds: int = 2700,
-    poll_interval_seconds: int = 20,
-    max_transient_timeouts: int = 5,
-    sleep_fn: Callable[[float], None] = time.sleep,
-    clock_fn: Callable[[], float] = time.monotonic,
+    fetch_runs: Callable[[str], List[Dict[str, Any]]], sha: str, *, required: Sequence[str] = REQUIRED_CHECKS,
+    timeout_seconds: int = 2700, poll_interval_seconds: int = 20, max_transient_timeouts: int = 5,
+    sleep_fn: Callable[[float], None] = time.sleep, clock_fn: Callable[[], float] = time.monotonic,
 ) -> Tuple[bool, List[str]]:
     return wait_for_required_checks_loop(
-        fetch_runs,
-        sha,
-        required=required,
-        evaluate_checks_fn=evaluate_checks,
-        timeout_seconds=timeout_seconds,
-        poll_interval_seconds=poll_interval_seconds,
-        max_transient_timeouts=max_transient_timeouts,
-        sleep_fn=sleep_fn,
-        clock_fn=clock_fn,
+        fetch_runs, sha, required=required, evaluate_checks_fn=evaluate_checks,
+        timeout_seconds=timeout_seconds, poll_interval_seconds=poll_interval_seconds,
+        max_transient_timeouts=max_transient_timeouts, sleep_fn=sleep_fn, clock_fn=clock_fn,
     )

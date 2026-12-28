@@ -471,28 +471,16 @@ def build_interruptible_gh_cli(
 
 
 def _run_work_identity_gh_with_retry(
-    run_gh_fn: Callable[..., subprocess.CompletedProcess[str]],
-    argv: Sequence[str],
-    *,
-    label: str,
-    allow_not_found: bool = False,
-    attempts: int = _WORK_IDENTITY_RETRY_ATTEMPTS,
+    run_gh_fn: Callable[..., subprocess.CompletedProcess[str]], argv: Sequence[str], *, label: str,
+    allow_not_found: bool = False, attempts: int = _WORK_IDENTITY_RETRY_ATTEMPTS,
     backoff_seconds: float = _WORK_IDENTITY_RETRY_BACKOFF_SECONDS,
-    gh_query_timeout_seconds: Optional[float] = None,
-    stop_requested_fn: Optional[Callable[[], bool]] = None,
+    gh_query_timeout_seconds: Optional[float] = None, stop_requested_fn: Optional[Callable[[], bool]] = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> subprocess.CompletedProcess[str]:
-    eff_backoff = backoff_seconds
-    deadline: Optional[float] = None
-    if (
-        gh_query_timeout_seconds is not None
-        and not isinstance(gh_query_timeout_seconds, bool)
-        and math.isfinite(gh_query_timeout_seconds)
-        and gh_query_timeout_seconds > 0
-    ):
-        eff_backoff = min(backoff_seconds, gh_query_timeout_seconds)
-        deadline = time.monotonic() + max(0.8, gh_query_timeout_seconds * 2.5)
-
+    valid_to = (gh_query_timeout_seconds is not None and not isinstance(gh_query_timeout_seconds, bool)
+                and math.isfinite(gh_query_timeout_seconds) and gh_query_timeout_seconds > 0)
+    eff_backoff = min(backoff_seconds, gh_query_timeout_seconds) if valid_to else backoff_seconds
+    deadline = (time.monotonic() + max(0.8, gh_query_timeout_seconds * 2.5)) if valid_to else None
     last_exc: list[BaseException] = []
 
     def _bounded_sleep(delay: float) -> None:
@@ -501,9 +489,7 @@ def _run_work_identity_gh_with_retry(
         if deadline is not None:
             rem = deadline - time.monotonic()
             if rem <= 0.0:
-                if last_exc:
-                    raise last_exc[-1]
-                raise TimeoutError(f"{label} timed out (retry budget exhausted)")
+                raise (last_exc[-1] if last_exc else TimeoutError(f"{label} timed out (retry budget exhausted)"))
             delay = min(delay, rem)
         sleep_fn(delay)
         if stop_requested_fn is not None and stop_requested_fn():
@@ -521,52 +507,35 @@ def _run_work_identity_gh_with_retry(
             raise
         if p.returncode != 0:
             stderr = (p.stderr or "").strip()
-            if allow_not_found and (is_not_found_error(stderr) or "404" in stderr or "Not Found" in stderr):
+            if allow_not_found and is_not_found_error(stderr):
                 return p
             err = RuntimeError(f"{label} failed (rc={p.returncode}): {stderr}")
             last_exc[:] = [err]
             raise err
         return p
 
-    return run_with_transient_retry(
-        _call,
-        attempts=attempts,
-        backoff_seconds=eff_backoff,
-        sleep_fn=_bounded_sleep,
-    )
+    return run_with_transient_retry(_call, attempts=attempts, backoff_seconds=eff_backoff, sleep_fn=_bounded_sleep)
 
 
 def fetch_work_identity(
-    repo: str,
-    cst_date: str,
-    *,
-    gh_pr_list_limit: int,
-    run_gh_fn: Callable[..., subprocess.CompletedProcess[str]],
-    build_gh_cli_fn: Callable[[], GitHubCLI],
-    gh_query_timeout_seconds: Optional[float] = None,
-    stop_requested_fn: Optional[Callable[[], bool]] = None,
+    repo: str, cst_date: str, *, gh_pr_list_limit: int,
+    run_gh_fn: Callable[..., subprocess.CompletedProcess[str]], build_gh_cli_fn: Callable[[], GitHubCLI],
+    gh_query_timeout_seconds: Optional[float] = None, stop_requested_fn: Optional[Callable[[], bool]] = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> WorkIdentity:
-    branch = f"release/{cst_date}"
-    main_sha = ""
-    branch_sha = ""
+    branch, main_sha, branch_sha = f"release/{cst_date}", "", ""
     eligible: list[int] = []
-    retry_kw: dict[str, Any] = {
-        "gh_query_timeout_seconds": gh_query_timeout_seconds,
-        "stop_requested_fn": stop_requested_fn,
-        "sleep_fn": sleep_fn,
-    }
-    try:
-        p = _run_work_identity_gh_with_retry(
-            run_gh_fn,
-            ["gh", "api", f"repos/{repo}/git/ref/heads/main", "--jq", ".object.sha"],
-            label="gh api main ref",
-            **retry_kw,
-        )
-    except (InterruptedError, _turbo_helpers.UnreapedChildProcessError):
-        raise
-    except Exception as exc:
-        raise WorkIdentityFetchError(f"failed to query main ref: {exc}") from exc
+    rkw: dict[str, Any] = {"gh_query_timeout_seconds": gh_query_timeout_seconds, "stop_requested_fn": stop_requested_fn, "sleep_fn": sleep_fn}
+
+    def _gh_query(argv: Sequence[str], label: str, err_prefix: str, *, allow_not_found: bool = False) -> subprocess.CompletedProcess[str]:
+        try:
+            return _run_work_identity_gh_with_retry(run_gh_fn, argv, label=label, allow_not_found=allow_not_found, **rkw)
+        except (InterruptedError, _turbo_helpers.UnreapedChildProcessError):
+            raise
+        except Exception as exc:
+            raise WorkIdentityFetchError(f"{err_prefix}: {exc}") from exc
+
+    p = _gh_query(["gh", "api", f"repos/{repo}/git/ref/heads/main", "--jq", ".object.sha"], "gh api main ref", "failed to query main ref")
     main_sha = p.stdout.strip().lower()
     if not _HEX_SHA_RE.fullmatch(main_sha):
         raise WorkIdentityFetchError(f"invalid main_sha returned: {main_sha!r}")
@@ -579,36 +548,15 @@ def fetch_work_identity(
         raise WorkIdentityFetchError(f"failed to resolve target release branch: {exc}") from exc
     branch = sel.today_branch
     if sel.today_branch_exists:
-        try:
-            p = _run_work_identity_gh_with_retry(
-                run_gh_fn,
-                ["gh", "api", f"repos/{repo}/git/ref/heads/{branch}", "--jq", ".object.sha"],
-                label=f"gh api {branch} ref",
-                allow_not_found=True,
-                **retry_kw,
-            )
-        except (InterruptedError, _turbo_helpers.UnreapedChildProcessError):
-            raise
-        except Exception as exc:
-            raise WorkIdentityFetchError(f"failed to query {branch} ref: {exc}") from exc
+        p = _gh_query(["gh", "api", f"repos/{repo}/git/ref/heads/{branch}", "--jq", ".object.sha"], f"gh api {branch} ref", f"failed to query {branch} ref", allow_not_found=True)
         if p.returncode == 0:
             branch_sha = p.stdout.strip().lower()
             if not _HEX_SHA_RE.fullmatch(branch_sha):
                 raise WorkIdentityFetchError(f"invalid {branch} branch_sha returned: {branch_sha!r}")
-        try:
-            p = _run_work_identity_gh_with_retry(
-                run_gh_fn,
-                [
-                    "gh", "pr", "list", "--repo", repo, "--base", branch,
-                    "--state", "open", "--limit", str(gh_pr_list_limit), "--json", "number",
-                ],
-                label="gh pr list",
-                **retry_kw,
-            )
-        except (InterruptedError, _turbo_helpers.UnreapedChildProcessError):
-            raise
-        except Exception as exc:
-            raise WorkIdentityFetchError(f"failed to list open PRs for {branch}: {exc}") from exc
+        p = _gh_query(
+            ["gh", "pr", "list", "--repo", repo, "--base", branch, "--state", "open", "--limit", str(gh_pr_list_limit), "--json", "number"],
+            "gh pr list", f"failed to list open PRs for {branch}",
+        )
         try:
             items = json.loads(p.stdout or "[]")
         except json.JSONDecodeError as exc:
@@ -616,13 +564,7 @@ def fetch_work_identity(
         if not isinstance(items, list):
             raise WorkIdentityFetchError("gh pr list returned non-list JSON")
         eligible = [int(i["number"]) for i in items if isinstance(i, dict) and "number" in i]
-    return compute_work_identity(
-        cst_date=cst_date,
-        main_sha=main_sha,
-        today_branch=branch,
-        today_branch_sha=branch_sha,
-        eligible_prs=eligible,
-    )
+    return compute_work_identity(cst_date=cst_date, main_sha=main_sha, today_branch=branch, today_branch_sha=branch_sha, eligible_prs=eligible)
 
 
 def build_release_train_cmd(args: argparse.Namespace, *, script_dir: Path) -> list[str]:

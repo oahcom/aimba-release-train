@@ -37,7 +37,7 @@ _TRANSIENT_PATTERNS = tuple(re.compile(p, re.IGNORECASE) for p in (
     r"\b(?:connection\s+(?:reset(?:\s+by\s+peer)?|refused|gone)|broken\s+pipe)\b",
     r"\b(?:i/o\s+timeout|request\s+timeout|client\.timeout\s+exceeded|context\s+deadline\s+exceeded|timed\s+out)\b",
     r"\b(?:stream\s+error|http2:\s*client\s+connection\s+lost|(?:server\s+sent\s+)?goaway)\b",
-    r"\b(?:gnutls|tls\s+handshake\s+timeout|tls\s+connection\b|remote\s+error:\s*tls:|bad\s+record\s+mac|could\s+not\s+resolve\s+host)\b",
+    r"\b(?:gnutls|tls\s+handshake|tls\s+connection\b|remote\s+error:\s*tls:|bad\s+record\s+mac|recv\s+failure|could\s+not\s+resolve\s+host)\b",
     r"\b(?:no\s+such\s+host|temporary\s+failure\s+in\s+name\s+resolution|proxyconnect\s+tcp|network\s+is\s+unreachable|no\s+route\s+to\s+host)\b",
     r"\b(?:remotedisconnected|connectionabortederror|connectionrefusederror|connectionreseterror|connectionerror|proxyerror|timeouterror|timeoutexpired|brokenpipeerror)\b",
     r"\bunexpected\s+end\s+of\s+(?:json\s+input|stream)\b",
