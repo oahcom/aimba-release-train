@@ -397,6 +397,13 @@ def _default_run_gh_api(argv: list[str], *, timeout: float = 30.0) -> str:
     return proc.stdout
 
 
+def _remaining_or_timeout(deadline: float, label: str) -> float:
+    rem = deadline - time.monotonic()
+    if rem <= 0.0:
+        raise GovernanceTransientError(label)
+    return rem
+
+
 def check_auto_merge_governance_paths(
     repo: str,
     pr_number: int,
@@ -409,7 +416,7 @@ def check_auto_merge_governance_paths(
     timeout: float = 30.0,
 ) -> tuple[bool, str]:
     """Fail-Closed governance path & profile flag guard invoked before auto-squash-merge."""
-    deadline = time.monotonic() + max(0.1, float(timeout))
+    deadline = time.monotonic() + max(0.0, float(timeout))
     try:
         pdir = Path(profiles_dir) if profiles_dir is not None else DEFAULT_REPO_PROFILES_DIR
         prof = None
@@ -425,23 +432,25 @@ def check_auto_merge_governance_paths(
                 return False, prof_reason
         patterns = resolve_effective_protected_paths(profile=prof)
         if get_pr_files_fn is not None:
+            rem = _remaining_or_timeout(deadline, "timeout_before_pr_files_check")
             files = list(get_pr_files_fn(repo, pr_number))
             return check_pr_governance_paths_blocked(
                 protected_patterns=patterns,
                 file_entries=files,
-                timeout=max(0.1, deadline - time.monotonic()),
+                timeout=rem,
             )
         if repo_root is not None and (Path(repo_root) / ".git").exists():
+            rem = _remaining_or_timeout(deadline, "timeout_before_git_governance_check")
             return check_pr_governance_paths_blocked(
                 protected_patterns=patterns,
                 repo_root=Path(repo_root),
                 base_sha=base_sha,
                 head_sha=head_sha,
                 pr_number=pr_number,
-                timeout=max(0.1, deadline - time.monotonic()),
+                timeout=rem,
             )
         ok, reason, _ = fetch_and_check_sha_bound_api_governance(
-            lambda argv: _default_run_gh_api(argv, timeout=max(0.1, deadline - time.monotonic())),
+            lambda argv: _default_run_gh_api(argv, timeout=_remaining_or_timeout(deadline, "timeout_before_gh_api")),
             repo,
             base_sha,
             head_sha,
@@ -604,15 +613,24 @@ def write_pending_deploy_marker(
     return write_json_atomic(path, payload, indent=2)
 
 
-def read_pending_deploy_marker(path: Path, *, expected_repo: str) -> dict[str, Any]:
+def read_pending_deploy_marker(
+    path: Path,
+    *,
+    expected_repo: str,
+    expected_service: Optional[str],
+) -> dict[str, Any]:
     obj = read_json_object_nofollow(path)
     if obj is None:
         raise StateIOError(f"Pending deploy marker disappeared during read: {path}")
     msha = str(obj.get("merge_sha") or "").strip().lower()
     svc = str(obj.get("service") or "").strip()
     m_repo = str(obj.get("repo") or "").strip().lower()
-    if not _HEX40_RE.fullmatch(msha) or not svc or m_repo != expected_repo.strip().lower():
-        raise StateIOError(f"Corrupt pending deploy marker {path}: repo={m_repo!r} merge_sha={msha!r} service={svc!r}")
+    exp_svc = str(expected_service or "").strip()
+    if not exp_svc or not _HEX40_RE.fullmatch(msha) or not svc or svc != exp_svc or m_repo != expected_repo.strip().lower():
+        raise StateIOError(
+            f"Corrupt or mismatched pending deploy marker {path}: repo={m_repo!r} merge_sha={msha!r} "
+            f"service={svc!r} expected_service={exp_svc!r}"
+        )
     return obj
 
 
@@ -777,11 +795,15 @@ def try_recover_pending_deploy(
     cycle_deadline: Optional[float], clock_fn: Callable[[], float],
     min_deploy_budget: Optional[float], deploy_runner_fn: Optional[Callable[..., Any]],
     cand_cls: Any, run_deploy_fn: Callable[..., None], emit_cycle_ok_fn: Callable[[], Any],
+    is_cancelled_fn: Optional[Callable[[], bool]] = None,
+    cancelled_exc_cls: type[BaseException] = RuntimeError,
 ) -> Optional[dict[str, Any]]:
     pd_path = pending_deploy_path_for(cb)
     if pd_path is None or not os.path.lexists(pd_path):
         return None
-    rec = read_pending_deploy_marker(pd_path, expected_repo=repo)
+    rec = read_pending_deploy_marker(
+        pd_path, expected_repo=repo, expected_service=prof.post_merge_deploy.deploy_service,
+    )
     p_msha, p_svc = str(rec["merge_sha"]), str(rec["service"])
     if dry_run:
         return {"mode": "single_pr_squash", "repo": repo, "status": "pending_deploy_detected", "promoted": False, "deployed": False, "merge_sha": p_msha, "pending_deploy_path": str(pd_path), "retry_class": "blocked_transient", "retry_after_seconds": 60, "blocker_kind": "pending_deploy"}
@@ -790,6 +812,8 @@ def try_recover_pending_deploy(
     if not ok_pb:
         emit_deploy_deferred_health(repo, p_msha, pb_reason)
         return {"mode": "single_pr_squash", "repo": repo, "status": "deferred_pending_deploy", "promoted": False, "deployed": False, "merge_sha": p_msha, "pending_deploy_path": str(pd_path), "detail": pb_reason, "retry_class": "blocked_transient", "retry_after_seconds": 60, "blocker_kind": "deploy_budget"}
+    if is_cancelled_fn is not None and is_cancelled_fn():
+        raise cancelled_exc_cls("Run cancelled before pending deploy recovery")
     p_cand = cand_cls(int(rec.get("pr_number") or 0), str(rec.get("head_sha") or p_msha), "", prof.default_branch, False, frozenset(), True, "clean")
     run_deploy_fn(repo, p_cand, p_msha, p_svc, cb, deploy_runner_fn)
     pd_path.unlink(missing_ok=True)

@@ -350,8 +350,27 @@ class TestSinglePROwnerGateAndGuards(unittest.TestCase):
             self.assertEqual(dep_calls, [])
             self.assertEqual(len(st_mid["merges"]), 1)
 
-            # Next cycle with sufficient budget recovers pending deploy BEFORE scanning any PRs, then clears marker.
+            # Tampered service in pending-deploy marker is rejected Fail-Closed (never passed to svc-deploy).
             gh_empty, _ = _make_single_pr_gh(files=[], comments=[])
+            from _release_train_state_io import StateIOError
+            bad_rec = json.loads(pd_path.read_text(encoding="utf-8"))
+            bad_rec["service"] = "evil-service"
+            pd_path.write_text(json.dumps(bad_rec), encoding="utf-8")
+            with self.assertRaises(StateIOError):
+                sp.run_single_pr_squash(REPO, dry_run=False, profiles_dir=pdir, session_db=str(session_db), github_cli_cls=gh_empty, deploy_runner_fn=lambda cmd: dep_calls.append(cmd), cycle_deadline=500.0, clock_fn=lambda: 0.0)
+            self.assertEqual(dep_calls, [])
+
+            # Restore valid service, verify cancelled signal_guard blocks recovery, then recover cleanly.
+            bad_rec["service"] = "so-mcp"
+            pd_path.write_text(json.dumps(bad_rec), encoding="utf-8")
+            from release_train_signal_guard import RunCancelledError
+            with mock.patch("release_train_single_pr.ShutdownSignalGuard") as mg:
+                mg.return_value.__enter__.return_value.is_cancelled.return_value = True
+                with self.assertRaises(RunCancelledError):
+                    sp.run_single_pr_squash(REPO, dry_run=False, profiles_dir=pdir, session_db=str(session_db), github_cli_cls=gh_empty, deploy_runner_fn=lambda cmd: dep_calls.append(cmd), cycle_deadline=500.0, clock_fn=lambda: 0.0)
+            self.assertEqual(dep_calls, [])
+
+            # Next cycle with sufficient budget recovers pending deploy BEFORE scanning any PRs, then clears marker.
             res_rec = sp.run_single_pr_squash(
                 REPO, dry_run=False, profiles_dir=pdir, session_db=str(session_db), github_cli_cls=gh_empty,
                 deploy_runner_fn=lambda cmd: (dep_calls.append(cmd), subprocess.CompletedProcess(cmd, 0))[1],
@@ -504,6 +523,41 @@ class TestSinglePROwnerGateAndGuards(unittest.TestCase):
             self.assertIsNone(err)
             self.assertEqual(len(seen_to), 1)
             self.assertLess(seen_to[0], 0.35)
+
+            # Locked recheck respects abort_event and cycle_deadline BEFORE falling back to transient_error.
+            import threading as _th
+            ev = _th.Event(); ev.set()
+            with mock.patch.object(auto_merge, "_fetch_and_verify_live_comments", return_value=([], None)):
+                res_ab = auto_merge._locked_recheck_comments_and_governance(
+                    REPO, 1, BASE_SHA, HEAD_SHA, trusted_logins=frozenset({"oahcom"}),
+                    get_comments_fn=lambda *_a: [], get_pr_files_fn=lambda *_a: [],
+                    session_verifier=lambda _m, _s: (True, "ok"), commit_ts=CREATED_AT,
+                    locked_timeout=5.0, command=("gh",), repo_root=None, abort_event=ev,
+                )
+            self.assertIsNotNone(res_ab)
+            self.assertEqual(res_ab.status, "aborted")
+            clk = {"t": 10.0}
+            with mock.patch.object(auto_merge, "_fetch_and_verify_live_comments", side_effect=lambda *_a, **_kw: (clk.__setitem__("t", 20.0), ([], None))[1]):
+                res_dl = auto_merge._locked_recheck_comments_and_governance(
+                    REPO, 1, BASE_SHA, HEAD_SHA, trusted_logins=frozenset({"oahcom"}),
+                    get_comments_fn=lambda *_a: [], get_pr_files_fn=lambda *_a: [],
+                    session_verifier=lambda _m, _s: (True, "ok"), commit_ts=CREATED_AT,
+                    locked_timeout=10.0, command=("gh",), repo_root=None, cycle_deadline=20.0, clock_fn=lambda: clk["t"],
+                )
+            self.assertIsNotNone(res_dl)
+            self.assertEqual(res_dl.status, "skipped")
+
+            # Expired timeout in check_auto_merge_governance_paths fails immediately without spawning gh api.
+            gh_spawns = 0
+            def _fake_gh_api(*_a: object, **_kw: object) -> str:
+                nonlocal gh_spawns
+                gh_spawns += 1
+                return "{}"
+            with mock.patch.object(spog, "_default_run_gh_api", side_effect=_fake_gh_api):
+                ok_to, r_to = spog.check_auto_merge_governance_paths(REPO, 5, BASE_SHA, HEAD_SHA, timeout=0.0)
+            self.assertFalse(ok_to)
+            self.assertTrue(r_to.startswith("governance_path_unknown:GovernanceTransientError:timeout_before_gh_api"), r_to)
+            self.assertEqual(gh_spawns, 0)
 
     def test_auto_merge_blocks_protected_governance_path(self) -> None:
         pr = {

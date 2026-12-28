@@ -882,10 +882,13 @@ def run_single_pr_squash(
             else ShutdownSignalGuard()
         )
         with guard_cm as signal_guard:
+            if signal_guard.is_cancelled():
+                raise RunCancelledError("Run cancelled before pending deploy recovery")
             pd_res = try_recover_pending_deploy(
                 repo, prof, cb, dry_run=dry_run, cycle_deadline=cycle_deadline, clock_fn=clock_fn,
                 min_deploy_budget=min_deploy_budget, deploy_runner_fn=deploy_runner_fn,
                 cand_cls=_Cand, run_deploy_fn=_run_deploy, emit_cycle_ok_fn=_emit_health_v1_cycle_ok,
+                is_cancelled_fn=signal_guard.is_cancelled, cancelled_exc_cls=RunCancelledError,
             )
             if pd_res is not None:
                 return pd_res

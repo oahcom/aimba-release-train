@@ -630,13 +630,17 @@ def _locked_recheck_comments_and_governance(
     get_pr_files_fn: Callable[..., Sequence[Mapping[str, Any]]] | None,
     session_verifier: Callable[[dict[str, str], str], tuple[bool, str]],
     commit_ts: str, locked_timeout: float, command: tuple[str, ...], repo_root: Path | None,
-    clock_fn: Callable[[], float] = time.monotonic,
+    stop_requested_fn: Callable[[], bool] | None = None, abort_event: threading.Event | None = None,
+    cycle_deadline: float | None = None, clock_fn: Callable[[], float] = time.monotonic,
 ) -> AutoMergeResult | None:
     from scripts.ci._single_pr_owner_gate import check_auto_merge_governance_paths
     dl = clock_fn() + float(locked_timeout)
     _, err = _fetch_and_verify_live_comments(repo, pr_number, head_sha, trusted_logins=trusted_logins, get_comments_fn=get_comments_fn, session_verifier=session_verifier, commit_ts=commit_ts, verify_evidence=True, locked_timeout=locked_timeout, command=command, repo_root=repo_root, base_sha=locked_base_sha)
     if err is not None:
         return err
+    stop_res = _check_stop_or_deadline(pr_number, head_sha, "after pre-merge locked comments refresh", stop_requested_fn=stop_requested_fn, abort_event=abort_event, cycle_deadline=cycle_deadline, clock_fn=clock_fn, command=command)
+    if stop_res is not None:
+        return stop_res
     if (rem := dl - clock_fn()) <= 0.0:
         return AutoMergeResult(pr_number, head_sha, "transient_error", False, "governance_path_unknown:locked_timeout_exhausted", command)
     ok_gov, gov_reason = check_auto_merge_governance_paths(repo, pr_number, locked_base_sha, head_sha, repo_root=repo_root, get_pr_files_fn=get_pr_files_fn, timeout=rem)
@@ -880,7 +884,9 @@ def maybe_auto_squash_merge(
                 repo, pr_number, locked_base_sha, head_sha, trusted_logins=trusted_logins,
                 get_comments_fn=get_comments_fn, get_pr_files_fn=get_pr_files_fn,
                 session_verifier=session_verifier, commit_ts=commit_ts,
-                locked_timeout=comments_probe_timeout, command=cmd, repo_root=repo_root, clock_fn=clock_fn,
+                locked_timeout=comments_probe_timeout, command=cmd, repo_root=repo_root,
+                stop_requested_fn=stop_requested_fn, abort_event=abort_event,
+                cycle_deadline=cycle_deadline, clock_fn=clock_fn,
             )
             if locked_recheck_err is not None:
                 return locked_recheck_err
