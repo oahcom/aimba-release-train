@@ -518,6 +518,7 @@ def _init_convergence_baseline(
     baseline_cache: Optional[Dict[Tuple[str, str], Tuple[bool, frozenset[str]]]] = None,
     baseline_cache_max_entries: Optional[int] = None,
 ) -> Tuple[bool, bool, set[str], str]:
+    """Compute or reuse convergence baseline conflicts; baseline_cache is single-threaded local replay only."""
     if not convergence_ref:
         return False, False, set(), ""
     cache_key: Optional[Tuple[str, str]] = None
@@ -769,7 +770,7 @@ def replay_verified_commits(
     baseline_cache: Optional[Dict[Tuple[str, str], Tuple[bool, frozenset[str]]]] = None,
     baseline_cache_max_entries: Optional[int] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Cherry-pick audited commits in order; isolate conflicts and keep later commits eligible."""
+    """Cherry-pick audited commits in order; isolate conflicts (baseline_cache is single-threaded local replay only)."""
     replayed: List[Dict[str, Any]] = []
     ejected: List[Dict[str, Any]] = []
     order_map = (

@@ -312,11 +312,19 @@ def resolve_cycle_memo_max_entries(env: Optional[Mapping[str, str]] = None) -> i
     )
 
 
+def _audit_file_entry_key(entry: Any) -> Tuple[str, str, str]:
+    if isinstance(entry, Mapping):
+        return ("rule", str(entry.get("allowed_path_prefix") or ""), str(entry.get("path_template") or ""))
+    if hasattr(entry, "path_template") or hasattr(entry, "allowed_path_prefix"):
+        return ("rule", str(getattr(entry, "allowed_path_prefix", "") or ""), str(getattr(entry, "path_template", "") or ""))
+    return ("raw", "", str(entry))
+
+
 def _compliance_fingerprint(compliance: Any) -> str:
     if not (compliance is not None and getattr(compliance, "enabled", False)):
         return "0"
     files = getattr(compliance, "zero_diff_audit_files", ()) or ()
-    return "1:" + json.dumps(sorted(str(getattr(f, "path", f)) for f in files), ensure_ascii=True)
+    return "1:" + json.dumps(sorted(_audit_file_entry_key(f) for f in files), ensure_ascii=True)
 
 
 def build_single_audit_memo_key(
