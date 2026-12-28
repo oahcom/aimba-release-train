@@ -390,14 +390,22 @@ class TurboHardeningTests(unittest.TestCase):
             self.assertNotIn(secret, err_prod.getvalue())
 
     def test_10_supervisor_run_once_propagates_resolved_hook_branch_to_owner_gate_bg(self) -> None:
+        import threading
         for mode in ("explicit", "kwargs"):
             received: list[tuple[str, str | None]] = []
+            bg_ran = threading.Event()
             if mode == "explicit":
                 def _bg(cst_date: str, active_branch: str | None = None) -> None:
                     received.append((cst_date, active_branch))
+                    bg_ran.set()
             else:
                 def _bg(cst_date: str, **kwargs: Any) -> None:
                     received.append((cst_date, kwargs.get("active_branch")))
+                    bg_ran.set()
+
+            def _run_cycle(_cmd: Any, _d: str) -> tuple[int, str, str]:
+                bg_ran.wait(timeout=5.0)
+                return 0, json.dumps({"status": "idle", "retry_class": "idle"}), ""
 
             sup = turbo.TurboSupervisor(
                 repo="oahcom/AiMemoryBrainArchitecture",
@@ -409,7 +417,7 @@ class TurboHardeningTests(unittest.TestCase):
                     cst_date=d, main_sha="a" * 40, today_branch="release/2026-12-13",
                     today_branch_sha="b" * 40, eligible_prs=(),
                 ),
-                run_cycle_fn=lambda _cmd, _d: (0, json.dumps({"status": "idle", "retry_class": "idle"}), ""),
+                run_cycle_fn=_run_cycle,
                 pre_cycle_hooks_fn=lambda _d: {
                     "active_release_branch": "release/2026-12-13",
                     "main_sync": {"action": "in_sync"},
