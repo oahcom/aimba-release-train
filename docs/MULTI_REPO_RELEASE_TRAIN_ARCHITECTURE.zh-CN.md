@@ -4,10 +4,10 @@
 >
 > - **总需求 Issue**：`oahcom/aimba-release-train#496`
 > - **宿主机运行面联动 Issue**：`oahcom/vm43-ops#205`
-> - **设计状态**：【架构设计 v1.8（已 rebase 至含 PR `#503` 的 `f35b819d`；完成本地 Gemini 对抗审稿、五轮独立冷启动子代理审计、R1 双冷启动六维审查与 R2 真跨厂商三方六维审查——R1 Gemini Pro Neon `APPROVE` / R2 ChatGPT `gpt-6` `REJECT`，一次性更新 `#503` 合入后的 `81/81` 文件、`44740/44740` SLOC（0 行余量）、全部偏移行号、`repo_profile.py 545/1000`、R1 两处 P3 符号名修正 `_attestation_write_lock` / `load_all_repo_profiles()`、R2 `F-03` 只读凭据服务端最小权限与启动探针强约束、以及 `§10.1` 统一阶段状态矩阵；诚实保留 ChatGPT Web `F-00` 源码取证边界与 `F-04` 未实机验收项）/ 未合入 `main`，线上运行态零变更】
-> - **基线锚点（2026-12-27）**：
->   - `oahcom/aimba-release-train` `origin/main`：`f35b819d3cfabe722872ea9a50a90e3f9d07e6d3`（已合入 `#503` 及 `#497`、`#499`、`#501`、`#502`）
->   - `oahcom/vm43-ops` `origin/main`：`de249497a930b47aac5f774ea1fb92e9a7d8afc9`
+> - **设计状态**：【架构设计 v1.9（承接 v1.8；已同步 2026-12-28 全栈实施 PR `#504`–`#532`、`vm43-ops#208/#213/#215/#218`、`chatgpt-session-ops#722` 及 6 卫星仓现状至 `§10.1`/`§11.9`；注明 `vm43-ops` `main` 已因 `#216` revert `#206` 前进至 `af732510`、`aimba-release-train` `main` `protected: true` 但当前 Token `admin: false` 无法核验规则细项、以及 3 个卫星仓诚实红灯；**全部代码 PR 均【PR 未合入】，线上运行态零变更**）】
+> - **基线锚点（2026-12-28）**：
+>   - `oahcom/aimba-release-train` `origin/main`：`f35b819d3cfabe722872ea9a50a90e3f9d07e6d3`（已合入 `#503`；`#519`/`#520` 曾于 `2026-12-28T00:54–00:59Z` 合入后于 `03:32:17Z` 被 `oahcom` force-push 回退至 `f35b819d`；`branches/main` 现报 `protected: true`，但当前 Token `admin: false` 致保护细项 API `404`，`force_push`/删除防护细项 `UNVERIFIED`）
+>   - `oahcom/vm43-ops` `origin/main`：`af73251006537345bbfe7fe8d0a4a0e997beaecc`（`#216` revert `#206` `3543d4fd`；v1.8 原锚点 `de249497a930b47aac5f774ea1fb92e9a7d8afc9`）
 
 ---
 
@@ -364,16 +364,18 @@ flowchart TD
   - 批次 2（补 CI + 上线）：`auto-swicth-ip`、`9router`、`mc-decision-knowledge`、`opencode-supervisor`；
   - 统一更新 `docs/RELEASE_TRAIN_MANUAL.{zh-CN,en}.md` 与 `vm43-ops/docs/OPS_GUIDE.md`。
 
-### 10.1 阶段交付与证据状态矩阵（严禁将设计完成误读为需求已落地）
+### 10.1 阶段交付与证据状态矩阵（严禁将设计或 PR 全绿误读为线上已落地）
 
 | 阶段 / 载体 | `PROPOSED` | `IMPLEMENTED` | `VERIFIED` | `REVIEWED` | `ACCEPTED` | `MERGED` | 线上运行态影响 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| Phase 0 架构设计（PR `#500` v1.8，本文件） | 是 | 否（纯文档） | 仅文档 CI `pytest`（随 HEAD 刷新） | R1/R2 两轮审查已执行（R2 ChatGPT `REJECT`，见 `§11.8`） | 否 | 否（`OPEN`） | 零变更 |
-| PR 1A-1 底座（PR `#504`，未合入） | 是 | 是（部分底座） | 否（待修 CI 失败项并全绿） | 否 | 否 | 否（`OPEN`） | 零变更 |
-| PR 1A-2 至 PR 1E（控制面改造） | 是 | 否 | `NOT RUN` | 否 | 否 | 否 | 零变更 |
-| Phase 2（`vm43-ops#205` + 4 样板仓 + OIDC 抓包 + SQLite/SIGKILL/cgroup 实测） | 是 | 否 | `NOT RUN` | 否 | 否 | 否 | 零变更 |
-| Phase 3（剩余 6 仓 + 10 仓压测 + 周期日志） | 是 | 否 | `NOT RUN` | 否 | 否 | 否 | 零变更 |
-| 总需求 Issue `#496` 整体交付 | 是 | 否 | `NOT RUN` | 否 | 否 | 否（`OPEN`） | 零变更 |
+| Phase 0 架构设计（PR `#500` v1.9，本文件） | 是 | 否（纯文档） | 仅文档 CI `pytest`（随 HEAD 刷新） | R1 Gemini `APPROVE` / R2 ChatGPT `REJECT`（历史未重闭环，见 `§11.8`–`§11.9`） | 否 | 否（`OPEN`） | 零变更 |
+| 控制面栈 `#504`/`#506`/`#507`/`#510`/`#512`/`#522`/`#526`/`#528`/`#532`（1A-1→1E + 7 禁用 Profile，`84` 文件 / `48402` SLOC） | 是 | 是（【PR 未合入】） | 全部远端 CI `pytest SUCCESS` | 经两轮冷启动子代理审计并修复已发现代码缺陷；最终 SHA 待新鲜双引擎复审 | 否 | 否（0/9 合入） | 零变更（PID `3372709` 仍跑旧单租户快照） |
+| `oahcom/vm43-ops` `#208`/`#213`/`#215`/`#218`（`#213/#215/#218` 已 rebase 至 `af732510` 后继栈） | 是 | 是（【PR 未合入】） | WSL 复测中 / 远端 CI 随新 SHA 刷新 | 经冷启动审计并修复发现项；最终 SHA 待复审 | 否 | 否（人工审批 + `root` 部署） | 零变更 |
+| `oahcom/chatgpt-session-ops#722`（`baseline-digest.sha256` sidecar 校验） | 是 | 是（【PR 未合入】） | 远端 CI `19/19 SUCCESS` | 待最终 SHA 复审 | 否 | 否（`BLOCKED`） | 零变更 |
+| 绿灯卫星仓（`mc-dk#3`、`ocs#7`、`ama#189`） | 是 | 是（【PR 未合入】） | 全部远端 CI `SUCCESS` | Schema v3 + `.ai/owners/*.md` 跨 7 仓 36 份已校验 | 否 | 否（`OPEN`） | 零变更 |
+| 红灯卫星仓（`9router#9`、`auto-swicth-ip#10`、`AiMemoryBrain#62`） | 是 | 是（【PR 未合入】） | **诚实红灯 `UNSTABLE`**（`vitest-baseline` / `pytest-groups` / 4 项 Rust 门禁；控制面保持 `enabled: false`） | 关联分诊 `#10`/`#11`/`#57`/`#58`，禁弱化基线 | 否 | 否（`OPEN`） | 零变更 |
+| 生产部署验收（OIDC 抓包、多 UID SQLite、`SIGKILL`、忙态重启 cgroup 清零、真实周期日志） | 是 | 否 | **`NOT RUN`** | 否 | 否 | 否 | 零变更（0% 上线） |
+| 总需求 Issue `#496` 整体交付 | 是 | 部分（代码 PR 已开未合入） | `NOT RUN`（缺合入与实机闭环） | 否 | 否 | 否（`OPEN`） | 零变更 |
 
 ---
 
@@ -439,3 +441,11 @@ flowchart TD
   3. **R2 `F-03`（P1，属实并补强）**：在 `§3`/`§4.1`/`§6.1`/`§7`/`§8.1` 明确字节不等不足以证明只读权限，强制要求独立 GitHub App 最小权限发行主体 + 部署/启动期权限探针断言（拒绝含 `push`/`admin`/`contents:write`/`administration:write`/`actions:write` 凭据）+ 负向单测。
   4. **R2 `F-05`/`F-04`（P2，已显式建模）**：新增 `§10.1` 统一阶段状态矩阵（区分 `PROPOSED/IMPLEMENTED/VERIFIED/REVIEWED/ACCEPTED/MERGED` 与线上零变更），将 OIDC 实机抓包、多 UID SQLite、`SIGKILL`、systemd cgroup 与周期日志维持为 `NOT RUN` 硬验收项。
   5. **R2 `F-00`（BLOCKER，如实保留）**：ChatGPT Web 环境未能直接取证 Python 源码与私有 `vm43-ops`（保持 `UNVERIFIED`），后续实施 PR 须在具备完整源码/宿主机权限的独立审查席位上补齐核验。
+
+### 11.9 v1.9 实施对齐与强制部署顺序（2026-12-28）
+
+- **核心实现决策与接口收敛（已落在未合入 PR 栈中，不代表已上线）**：
+  1. **环境变量统一**：控制面统一规范名 `AIMBA_REPO_PROFILES_DIR`（`#522` 保留弃用别名 `AIMBA_OWNER_GATE_PROFILES_DIR` 仅在 stderr 告警，冲突时 Fail-Closed 抛 `ValueError`，CLI `--profiles-dir` 优先级最高）。
+  2. **Reusable Workflow 安全加固（`#528`）**：`signing_pubkey` 由明文 `inputs` 迁移至必填 `secrets`；`check_release_pr_owner_gate.py` 强制 HTTPS 主机/路径白名单 `so-mcp.oachom0831.xyz` + `/v1/owner-gate/trigger`、禁用重定向、有界 API 读取（10 MiB）与禁止 caller 覆盖 `enable_owner_gate`/`require_signature`/`trigger_url`/`oidc_audience`/`target_branch_pattern`/`trusted_logins`。
+  3. **跨仓强制部署顺序（打破顺序将致生产故障）**：① 核验 `oahcom/aimba-release-train` `main` 保护规则已阻止 `force_push` 与分支删除（当前 Token `admin: false` 不可读细节，需仓库管理员确认）；② 按序合入控制面栈 `#500` → `#504` → `#506` → `#507` → `#510` → `#512` → `#522` → `#526` → `#528` → `#532` 并确认宿主机快照包含 `--ensure-locks-all` 与 `repo` 载荷；③ 合入绿灯卫星仓 PR（`cso#722`、`mc-dk#3`、`ocs#7`、`ama#189`）；④ 人工审阅并 `root` 部署 `vm43-ops`（`#208` → `#213` → `#215` → `#218`），**严禁在 `#522` 上线前部署 `#218`（`--ensure-locks-all`）或开启 `#208` `allowed_repositories`**。
+  4. **诚实保留的已知安全与复杂度边界**：`cso#722` `.sha256` sidecar 仅防 CDN 漂移、不防拥有 `baseline-digest` 分支写权限者的篡改（后续需接入 `actions/attest-build-provenance` 消费端校验）；`scripts/reusable/` 暂未纳入 `complexity-budget.json` 棘轮；`reusable-baseline-digest.yml:253` 仍会吞掉瞬态 `ls-remote` 异常；`reusable-*.yml` 存在约 65 行 OIDC SHA 解析重复；`oidc.py` 尚有 `lstat → sqlite3.connect` 路径级 TOCTOU 残余；历史 ChatGPT R2 `REJECT` 尚未获得真跨厂商完整回复重闭环（`#500` v1.9 如实标注，不冒充已批准）。
