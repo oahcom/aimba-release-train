@@ -38,6 +38,7 @@ except ModuleNotFoundError:
 DEFAULT_API_URL = "https://api.github.com"
 TIMEOUT_SECONDS = 20
 MAX_COMMENT_PAGES = 50
+MAX_GITHUB_API_BYTES = 10 * 1024 * 1024
 MAX_OWNER_RUNS = 2
 TRUSTED_LOGINS_ENV = "AIMBA_OWNER_GATE_TRUSTED_LOGINS"
 DIFF_FP_ENV = "AIMBA_OWNER_GATE_DIFF_FP"
@@ -275,9 +276,26 @@ def _github_headers(token: str) -> dict[str, str]:
     }
 
 
+def _read_github_json(
+    req: urllib.request.Request, opener: Callable[..., Any] | None, max_bytes: int = MAX_GITHUB_API_BYTES,
+) -> tuple[Any, str]:
+    active_opener = _open_no_redirect if opener is None else opener
+    with active_opener(req, timeout=TIMEOUT_SECONDS) as resp:
+        geturl = getattr(resp, "geturl", None)
+        if callable(geturl):
+            final_url = geturl()
+            if final_url and final_url != req.full_url:
+                raise GateError("GitHub API redirect refused")
+        raw = resp.read(max_bytes + 1)
+        link_header = (getattr(resp, "headers", None) or {}).get("Link", "")
+    if len(raw) > max_bytes:
+        raise GateError(f"GitHub API response exceeded {max_bytes} bytes")
+    return json.loads(raw.decode("utf-8")), link_header
+
+
 def fetch_pr_comments(
     repo: str, pr_number: int, token: str, api_url: str = DEFAULT_API_URL,
-    opener: Callable[..., Any] = urllib.request.urlopen,
+    opener: Callable[..., Any] | None = None,
 ) -> list[dict[str, Any]]:
     if not token or not token.strip():
         raise GateError("GITHUB_TOKEN is required to read PR comments")
@@ -286,8 +304,9 @@ def fetch_pr_comments(
     for page in range(1, MAX_COMMENT_PAGES + 1):
         req = urllib.request.Request(f"{base}/repos/{repo}/issues/{pr_number}/comments?per_page=100&page={page}", headers=_github_headers(token), method="GET")
         try:
-            with opener(req, timeout=TIMEOUT_SECONDS) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            data, _ = _read_github_json(req, opener)
+        except GateError:
+            raise
         except (urllib.error.URLError, TimeoutError, OSError, UnicodeError, json.JSONDecodeError) as exc:
             raise GateError(f"Failed to fetch PR comments (page {page}): {exc}") from exc
         if not isinstance(data, list):
@@ -300,15 +319,15 @@ def fetch_pr_comments(
 
 def fetch_pr_commits(
     repo: str, pr_number: int, token: str, api_url: str = DEFAULT_API_URL,
-    opener: Callable[..., Any] = urllib.request.urlopen,
+    opener: Callable[..., Any] | None = None,
 ) -> list[dict[str, Any]] | None:
     if not token or not token.strip():
         raise GateError("GITHUB_TOKEN is required to verify sync PR commits")
     req = urllib.request.Request(f"{api_url.rstrip('/')}/repos/{repo}/pulls/{pr_number}/commits?per_page=100", headers=_github_headers(token), method="GET")
     try:
-        with opener(req, timeout=TIMEOUT_SECONDS) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            link_header = (getattr(resp, "headers", None) or {}).get("Link", "")
+        data, link_header = _read_github_json(req, opener)
+    except GateError:
+        raise
     except (urllib.error.URLError, TimeoutError, OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise GateError(f"Failed to fetch PR commits: {exc}") from exc
     if not isinstance(data, list):

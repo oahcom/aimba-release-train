@@ -550,6 +550,61 @@ class TestReusableScriptsBehavior(unittest.TestCase):
                  }, clear=False):
                 self.assertEqual(owner_gate.main(["--trigger-only", str(ev_file)]), 1)
 
+    def test_github_api_fetchers_refuse_redirect_and_oversized_response(self) -> None:
+        def redir(req, timeout=20):  # noqa: ARG001
+            return _FakeHttpResp(b"[]", status=200, url="https://evil.example/redirect")
+
+        def huge(req, timeout=20):  # noqa: ARG001
+            return _FakeHttpResp(b"[" + b" " * (owner_gate.MAX_GITHUB_API_BYTES + 1) + b"]", status=200, url=req.full_url)
+
+        with self.assertRaisesRegex(owner_gate.GateError, "redirect refused"):
+            owner_gate.fetch_pr_comments("oahcom/demo", 1, "tok", opener=redir)
+        with self.assertRaisesRegex(owner_gate.GateError, "exceeded"):
+            owner_gate.fetch_pr_comments("oahcom/demo", 1, "tok", opener=huge)
+        with self.assertRaisesRegex(owner_gate.GateError, "redirect refused"):
+            owner_gate.fetch_pr_commits("oahcom/demo", 1, "tok", opener=redir)
+        with self.assertRaisesRegex(owner_gate.GateError, "exceeded"):
+            owner_gate.fetch_pr_commits("oahcom/demo", 1, "tok", opener=huge)
+
+    def test_reusable_vs_control_plane_ci_parity(self) -> None:
+        from scripts.ci import _release_train_diff_fingerprint as ci_fp
+        from scripts.ci import owner_gate_receipt_sig as ci_sig
+
+        # 1. Diff fingerprint parity on a real git repo
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _git(repo, "init", "-b", "main")
+            (repo / "x.txt").write_text("base\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "base")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "checkout", "-b", "pr")
+            (repo / "x.txt").write_text("changed\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "change")
+            head_sha = _git(repo, "rev-parse", "HEAD")
+            self.assertEqual(
+                diff_fp.compute_pr_diff_fingerprint(repo, base_sha, head_sha),
+                ci_fp.compute_pr_diff_fingerprint(repo, base_sha, head_sha),
+            )
+            self.assertEqual(
+                diff_fp.normalize_diff_fingerprint("ABCDEF0123456789"),
+                ci_fp.normalize_diff_fingerprint("ABCDEF0123456789"),
+            )
+            self.assertEqual(
+                diff_fp.pr_diff_fingerprint_matches("abcdef0123456789", "ABCDEF0123456789"),
+                ci_fp.pr_diff_fingerprint_matches("abcdef0123456789", "ABCDEF0123456789"),
+            )
+
+        # 2. Ed25519 public key normalization parity
+        priv = Ed25519PrivateKey.generate()
+        pub_pem = priv.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        b64_pem = base64.b64encode(pub_pem).decode("ascii")
+        self.assertEqual(owner_gate.normalize_public_key_pem(b64_pem), ci_sig.normalize_public_key_pem(b64_pem))
+        self.assertEqual(owner_gate.normalize_public_key_pem(pub_pem.decode("utf-8")), ci_sig.normalize_public_key_pem(pub_pem.decode("utf-8")))
+
 
 if __name__ == "__main__":
     unittest.main()
