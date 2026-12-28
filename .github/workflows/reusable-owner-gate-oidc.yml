@@ -1,0 +1,122 @@
+name: Reusable Owner Gate OIDC Trigger
+
+on:
+  workflow_call:
+    inputs:
+      release_mode:
+        description: "Release strategy: daily_batch_ff or single_pr_squash (authoritative policy is enforced server-side)."
+        type: string
+        required: false
+        default: "daily_batch_ff"
+      target_branch_pattern:
+        description: "Optional regex matching governed target branches."
+        type: string
+        required: false
+        default: ""
+      trigger_url:
+        description: "HTTPS OIDC trigger endpoint URL."
+        type: string
+        required: true
+      oidc_audience:
+        description: "OIDC audience verified by the trigger gateway."
+        type: string
+        required: true
+      trusted_logins:
+        description: "Comma-separated extra trusted GitHub logins for receipt comments."
+        type: string
+        required: false
+        default: ""
+      signing_pubkey:
+        description: "Optional Ed25519 receipt signing public key (PEM or base64 PEM)."
+        type: string
+        required: false
+        default: ""
+      require_signature:
+        description: "Set to '1' to require Ed25519 signatures on Owner Gate receipts."
+        type: string
+        required: false
+        default: "1"
+
+permissions: {}
+
+concurrency:
+  group: reusable-owner-gate-oidc-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  owner-gate-oidc-trigger:
+    name: Owner Gate OIDC Trigger
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+    steps:
+      - name: Checkout trusted control-plane reusable scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: oahcom/aimba-release-train
+          ref: main
+          path: _control_plane
+          sparse-checkout: scripts/reusable
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install receipt verification dependency
+        run: python3 -m pip install --no-cache-dir "cryptography>=44,<48"
+
+      - name: Fetch PR base and head commits safely
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf _owner_gate_repo
+          git init -q _owner_gate_repo
+          git -C _owner_gate_repo -c core.hooksPath=/dev/null remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          auth_hdr="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+          git -C _owner_gate_repo -c core.hooksPath=/dev/null -c "http.${GITHUB_SERVER_URL}/.extraheader=${auth_hdr}" \
+            fetch --no-tags --filter=blob:none origin "$PR_BASE_SHA" "$PR_HEAD_SHA" \
+            || git -C _owner_gate_repo -c core.hooksPath=/dev/null -c "http.${GITHUB_SERVER_URL}/.extraheader=${auth_hdr}" \
+            fetch --no-tags --filter=blob:none origin "$PR_BASE_REF" "refs/pull/${PR_NUMBER}/head"
+
+      - name: Trigger Owner Gate via OIDC (github.* authoritative identity)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_EVENT_PATH: ${{ github.event_path }}
+          GITHUB_SHA: ${{ github.sha }}
+          AIMBA_GIT_REPO_ROOT: ${{ github.workspace }}/_owner_gate_repo
+          AIMBA_BASE_REF: ${{ github.event.pull_request.base.sha }}
+          AIMBA_RELEASE_MODE: ${{ inputs.release_mode }}
+          AIMBA_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          INPUT_TARGET_PATTERN: ${{ inputs.target_branch_pattern }}
+          AIMBA_OWNER_GATE_TRUSTED_LOGINS: ${{ inputs.trusted_logins }}
+          AIMBA_OWNER_GATE_SIGNING_PUBKEY: ${{ inputs.signing_pubkey }}
+          AIMBA_OWNER_GATE_REQUIRE_SIG: ${{ inputs.require_signature }}
+          AIMBA_OWNER_GATE_TRIGGER_URL: ${{ inputs.trigger_url }}
+          AIMBA_OWNER_GATE_OIDC_AUDIENCE: ${{ inputs.oidc_audience }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_TARGET_PATTERN" ]; then
+            export AIMBA_TARGET_BRANCH_PATTERN="$INPUT_TARGET_PATTERN"
+          elif [ "$AIMBA_RELEASE_MODE" = "single_pr_squash" ]; then
+            escaped_branch="$(python3 -c 'import os, re; print("^" + re.escape(os.environ["AIMBA_DEFAULT_BRANCH"]) + "$")')"
+            export AIMBA_TARGET_BRANCH_PATTERN="$escaped_branch"
+          else
+            export AIMBA_TARGET_BRANCH_PATTERN="^release/"
+          fi
+          env -u PYTHONPATH python3 _control_plane/scripts/reusable/check_release_pr_owner_gate.py --trigger-only "$GITHUB_EVENT_PATH"

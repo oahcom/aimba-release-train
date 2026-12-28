@@ -1,0 +1,212 @@
+name: Reusable Baseline Digest
+
+on:
+  workflow_call:
+    inputs:
+      release_mode:
+        description: "Release strategy recorded in baseline_digest.json (daily_batch_ff or single_pr_squash)."
+        type: string
+        required: false
+        default: "single_pr_squash"
+      required_contexts_file:
+        description: "Repo-relative path to required CI contexts JSON file."
+        type: string
+        required: false
+        default: "scripts/ci/config/main-required-contexts.json"
+      red_lines_file:
+        description: "Repo-relative path to architecture red lines JSON or text file."
+        type: string
+        required: true
+      allowlist_file:
+        description: "Optional repo-relative path to YAML allowlist file."
+        type: string
+        required: false
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: reusable-baseline-digest-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  generate-and-attest:
+    name: Generate and attest baseline digest
+    if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      source_main_sha: ${{ github.sha }}
+      digest_sha256: ${{ steps.digest.outputs.digest_sha256 }}
+      format_version: "2"
+    steps:
+      - name: Checkout trusted control-plane reusable scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: oahcom/aimba-release-train
+          ref: main
+          path: _control_plane
+          sparse-checkout: scripts/reusable
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout triggering default branch commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: _target_repo
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install PyYAML
+        run: python3 -m pip install --no-cache-dir "PyYAML>=6.0,<7"
+
+      - name: Generate baseline_digest.json
+        id: digest
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RELEASE_MODE: ${{ inputs.release_mode }}
+          REQUIRED_CONTEXTS_FILE: ${{ inputs.required_contexts_file }}
+          RED_LINES_FILE: ${{ inputs.red_lines_file }}
+          ALLOWLIST_FILE: ${{ inputs.allowlist_file }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          args=(
+            --repo "$GITHUB_REPOSITORY"
+            --repo-root _target_repo
+            --default-branch "$DEFAULT_BRANCH"
+            --release-mode "$RELEASE_MODE"
+            --required-contexts-file "$REQUIRED_CONTEXTS_FILE"
+            --red-lines-file "$RED_LINES_FILE"
+            --output dist/baseline-digest.json
+            --sha256-out dist/baseline-digest.sha256
+          )
+          if [ -n "$ALLOWLIST_FILE" ]; then
+            args+=(--allowlist-file "$ALLOWLIST_FILE")
+          fi
+          env -u PYTHONPATH python3 _control_plane/scripts/reusable/generate_baseline_digest.py "${args[@]}"
+          digest_bytes="$(wc -c < dist/baseline-digest.json)"
+          if [ "$digest_bytes" -gt 4096 ]; then
+            echo "Baseline digest exceeds 4096 bytes: $digest_bytes" >&2
+            exit 1
+          fi
+          actual_sha="$(sha256sum dist/baseline-digest.json | awk '{print $1}')"
+          recorded_sha="$(tr -d '\n' < dist/baseline-digest.sha256)"
+          if [ "$actual_sha" != "$recorded_sha" ]; then
+            echo "Generated SHA-256 sidecar mismatch." >&2
+            exit 1
+          fi
+          echo "digest_sha256=$actual_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Attest baseline digest provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: dist/baseline-digest.json
+
+      - name: Upload baseline digest artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: baseline-digest
+          path: |
+            dist/baseline-digest.json
+            dist/baseline-digest.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+  publish-baseline-digest:
+    name: Publish baseline digest branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs:
+      - generate-and-attest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository without persisted credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Download attested digest artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: baseline-digest
+          path: dist
+
+      - name: Validate digest integrity and identity binding
+        env:
+          EXPECTED_SHA: ${{ needs.generate-and-attest.outputs.digest_sha256 }}
+          EXPECTED_SOURCE_SHA: ${{ needs.generate-and-attest.outputs.source_main_sha }}
+          EXPECTED_FORMAT_VERSION: ${{ needs.generate-and-attest.outputs.format_version }}
+          EXPECTED_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, sys
+          data = pathlib.Path("dist/baseline-digest.json").read_bytes()
+          sidecar = pathlib.Path("dist/baseline-digest.sha256").read_text(encoding="ascii").strip()
+          if len(data) > 4096 or b"\r" in data or not data.endswith(b"\n"):
+              sys.exit("Digest format/size invalid.")
+          sha = hashlib.sha256(data).hexdigest()
+          if sha != os.environ["EXPECTED_SHA"] or sidecar != sha:
+              sys.exit("Digest SHA-256 mismatch.")
+          if os.environ["EXPECTED_FORMAT_VERSION"] != "2":
+              sys.exit("Unsupported digest format version.")
+          doc = json.loads(data.decode("utf-8"))
+          if doc.get("repo") != os.environ["EXPECTED_REPO"].strip().lower():
+              sys.exit("Digest repo mismatch.")
+          if doc.get("head_sha") != os.environ["EXPECTED_SOURCE_SHA"].strip().lower():
+              sys.exit("Digest head_sha mismatch.")
+          if not doc.get("required_contexts") or not doc.get("architecture_red_lines"):
+              sys.exit("Digest missing required_contexts or architecture_red_lines.")
+          PY
+
+      - name: Publish to baseline-digest branch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+          SOURCE_MAIN_SHA: ${{ needs.generate-and-attest.outputs.source_main_sha }}
+          WORKFLOW_RUN_ID: ${{ github.run_id }}
+          DIGEST_SHA256: ${{ needs.generate-and-attest.outputs.digest_sha256 }}
+          FORMAT_VERSION: ${{ needs.generate-and-attest.outputs.format_version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          auth_hdr="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git -c "http.${GITHUB_SERVER_URL}/.extraheader=${auth_hdr}" ls-remote --exit-code --heads origin baseline-digest >/dev/null 2>&1; then
+            git -c "http.${GITHUB_SERVER_URL}/.extraheader=${auth_hdr}" fetch --no-tags origin baseline-digest
+            git checkout -B baseline-digest origin/baseline-digest
+          else
+            git checkout --orphan baseline-digest
+          fi
+          git rm -rf . >/dev/null 2>&1 || true
+          cp dist/baseline-digest.json ./baseline-digest.json
+          cp dist/baseline-digest.sha256 ./baseline-digest.sha256
+          git add -- baseline-digest.json baseline-digest.sha256
+          if git diff --cached --quiet; then
+            echo "Baseline digest publication is unchanged."
+            exit 0
+          fi
+          git commit \
+            -m "Publish baseline digest" \
+            -m "source_main_sha: ${SOURCE_MAIN_SHA}" \
+            -m "workflow_run_id: ${WORKFLOW_RUN_ID}" \
+            -m "digest_sha256: ${DIGEST_SHA256}" \
+            -m "format_version: ${FORMAT_VERSION}"
+          git -c "http.${GITHUB_SERVER_URL}/.extraheader=${auth_hdr}" push origin HEAD:baseline-digest
