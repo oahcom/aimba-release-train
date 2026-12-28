@@ -195,6 +195,27 @@ def _acquire_flock_with_retry(
             sleep_fn(min(poll_interval_seconds, remaining))
 
 
+def _load_checks_with_repo_root(
+    fn: Callable[..., Any], repo_root: Path, rp: Optional[RepoProfile], def_br: str,
+) -> Sequence[str]:
+    if rp is None and def_br == "main":
+        return fn(repo_root)
+    import inspect
+    try: params = inspect.signature(fn).parameters
+    except (TypeError, ValueError): params = {}
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kw: Dict[str, Any] = {}
+    if rp is not None:
+        if "profile" in params or has_varkw: kw["profile"] = rp
+        elif rp.required_ci.source == "inline_checks": raise RuntimeError(f"load_required_checks_fn does not support profile for {rp.repo!r}")
+    if def_br != "main":
+        if "default_branch" in params or has_varkw: kw["default_branch"] = def_br
+        else: raise RuntimeError(f"load_required_checks_fn does not support non-main default_branch {def_br!r}")
+    elif "default_branch" in params or has_varkw:
+        kw["default_branch"] = def_br
+    return fn(repo_root, **kw) if kw else fn(repo_root)
+
+
 def recover_phase2_checkpoint(
     gh: Any, repo: str, pending_tx: Dict[str, Any], lock_path: Path, train_status: Any,
     *, load_required_checks_fn: Callable[..., Any], run_phase2_promotion_fn: Optional[Callable[..., Any]] = None,
@@ -202,6 +223,7 @@ def recover_phase2_checkpoint(
     write_tx_checkpoint_fn: Callable[..., Any] = _write_tx_checkpoint,
     clear_tx_checkpoint_fn: Callable[..., Any] = _clear_tx_checkpoint,
     default_branch: str = "main",
+    profile: Optional[RepoProfile] = None,
 ) -> Dict[str, Any]:
     """Resume an unfinished Phase 2 promotion checkpoint after cross-process crash recovery."""
     if run_phase2_promotion_fn is None:
@@ -217,7 +239,7 @@ def recover_phase2_checkpoint(
         gh._git_remote(["fetch", "origin", pending_tx["target_sha"]], cwd=rdir)
         p2_kw: Dict[str, Any] = {"default_branch": branch} if branch != "main" else {}
         rec_tag = run_phase2_promotion_fn(
-            gh, rdir, pending_tx, lock_path, load_required_checks_fn(),
+            gh, rdir, pending_tx, lock_path, _load_checks_with_repo_root(load_required_checks_fn, Path(rdir), profile, branch),
             write_tx_checkpoint_fn, clear_tx_checkpoint_fn, retarget_open_prs_fn, **p2_kw,
         )
         train_status.mark_finished(
@@ -515,6 +537,7 @@ def _emergency_revert_tag_impl(
     load_required_checks_fn: Callable[..., Any],
     wait_for_required_checks_fn: Callable[..., Any],
     default_branch: str = "main",
+    profile: Optional[RepoProfile] = None,
 ) -> Dict[str, Any]:
     """Forward-revert a released tag without rewriting default branch history."""
     from repo_profile import FORBIDDEN_AUTO_MERGE_REPOS
@@ -533,11 +556,7 @@ def _emergency_revert_tag_impl(
             gh._git_remote(["clone", "--branch", branch, repo_url, tmpdir])
             gh._run(["git", "config", "user.name", "aimba-release-train"], cwd=tmpdir)
             gh._run(["git", "config", "user.email", "release-train@aimba.local"], cwd=tmpdir)
-            active_required = (
-                load_required_checks_fn(Path(tmpdir))
-                if branch == "main"
-                else load_required_checks_fn(Path(tmpdir), default_branch=branch)
-            )
+            active_required = _load_checks_with_repo_root(load_required_checks_fn, Path(tmpdir), profile, branch)
             gh._git_remote(["fetch", "origin", "tag", tag], cwd=tmpdir)
             main_before = gh._run(["git", "rev-parse", "HEAD"], cwd=tmpdir).strip()
             target_sha = gh._run(["git", "rev-parse", f"{tag}^{{commit}}"], cwd=tmpdir).strip()

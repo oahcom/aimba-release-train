@@ -773,5 +773,120 @@ class TestMultiRepoCliAndP3Fixes(unittest.TestCase):
                 gpg._run_git_bytes(["status"], cwd=Path(tempfile.gettempdir()), timeout=5.0)
 
 
+class TestPr1dAuditFixRegressions(unittest.TestCase):
+    def test_p0_3_single_pr_eligibility_state_isolation_enabled_gate_and_single_repo_jti(self) -> None:
+        import http.client
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdir = root / "profiles"
+            pdir.mkdir()
+            p_disabled = load_repo_profile(_write_v2_profile(pdir, root / "d", repo="oahcom/dis-svc", enabled=False, pre_review_only=False, watchdog_enabled=False))
+            p_en = load_repo_profile(_write_v2_profile(pdir, root / "e", repo="oahcom/en-svc", enabled=True, pre_review_only=False, watchdog_enabled=False))
+            p_ro = load_repo_profile(_write_v2_profile(pdir, root / "r", repo=REPO_RO, enabled=False, pre_review_only=True, watchdog_enabled=False))
+            base_pr = {
+                "number": 9, "title": "t", "state": "OPEN", "isDraft": False, "baseRefName": "main",
+                "baseRefOid": "b" * 40, "headRefName": "feat/x", "headRefOid": HEAD_SHA,
+                "isCrossRepository": False, "author": {"login": "oahcom"}, "labels": [],
+            }
+            # 1) single_pr_squash rejects blocking labels and untrusted author (does not short-circuit True)
+            trusted = frozenset({"oahcom"})
+            self.assertTrue(trig._is_dispatch_pr_eligible(base_pr, clean_repo=p_en.repo, profile=p_en, trusted=trusted, active_release_branch=None, current_cst_date_fn=lambda: "2026-12-28"))
+            for bad_lbl in ("do-not-merge", "owner-reject", "needs-owner-triage"):
+                self.assertFalse(trig._is_dispatch_pr_eligible({**base_pr, "labels": [{"name": bad_lbl}]}, clean_repo=p_en.repo, profile=p_en, trusted=trusted, active_release_branch=None, current_cst_date_fn=lambda: "2026-12-28"))
+            self.assertFalse(trig._is_dispatch_pr_eligible({**base_pr, "author": {"login": "stranger"}}, clean_repo=p_en.repo, profile=p_en, trusted=trusted, active_release_branch=None, current_cst_date_fn=lambda: "2026-12-28"))
+
+            # 2) dispatch_single_pr_owner_gate uses eff_prof.state_isolation.attempt_state_file when profile kwarg is omitted
+            seen_inflight: list[Path] = []
+            def _spy_inflight(r: str, n: int, s: str, *, attempt_state_path: Path) -> bool:
+                seen_inflight.append(attempt_state_path)
+                return True
+            with mock.patch.object(trig, "resolve_optional_repo_profile", return_value=p_en), \
+                 mock.patch.object(trig, "is_owner_gate_inflight", side_effect=_spy_inflight):
+                out = trig.dispatch_single_pr_owner_gate(repo=p_en.repo, pr_number=9, head_sha=HEAD_SHA, repo_root=root, eval_cmd="/bin/true")
+            self.assertEqual(out["status"], "in_progress")
+            self.assertEqual(seen_inflight, [Path(p_en.state_isolation.attempt_state_file)])
+
+            # 3) disabled non-pre_review_only repo rejected; pre_review_only allowed
+            priv, jwk = _make_rsa()
+            with _JWKSServer(jwk) as jwks_srv:
+                cfg = trig.OwnerGateHttpTriggerConfig(jwks_url=jwks_srv.url, multi_repo_mode=True, profiles_dir=pdir, jti_replay_db_path=root / "jti.sqlite3")
+                jwks = trig.JWKSCache(jwks_srv.url)
+                tok_dis = _mint_v2_oidc(priv, repo="oahcom/dis-svc", pr_num=9, jti="j-dis")
+                with self.assertRaises(trig.OIDCError) as ctx_d:
+                    trig.verify_oidc_token(tok_dis, cfg, jwks, profile=p_disabled, payload_github_sha=GH_SHA)
+                self.assertEqual(ctx_d.exception.code, "OIDC_REPO_NOT_ENABLED")
+                tok_ro = _mint_v2_oidc(priv, repo=REPO_RO, pr_num=9, jti="j-ro")
+                _, pr_ro = trig.verify_oidc_token(tok_ro, cfg, jwks, profile=p_ro, payload_github_sha=GH_SHA)
+                self.assertEqual(pr_ro, 9)
+
+                # 4) single-repo server enables jti_store and rejects replayed jti
+                sr_cfg = trig.OwnerGateHttpTriggerConfig(host="127.0.0.1", port=0, jwks_url=jwks_srv.url, multi_repo_mode=False, jti_replay_db_path=root / "sr_jti.sqlite3")
+                sr_srv = trig.OwnerGateHttpTriggerServer(sr_cfg, dispatch_fn=lambda *a: {"status": "ok"}, attempt_state_path=root / "sr_att.json")
+                self.assertIsNotNone(sr_srv.jti_store)
+                sr_srv.start()
+                try:
+                    exp = int(time.time()) + 300
+                    sr_tok = jwt.encode(
+                        {
+                            "iss": trig.ISSUER, "aud": sr_cfg.audience, "iat": exp - 300, "nbf": exp - 305, "exp": exp,
+                            "jti": "sr-replay-1", "repository": sr_cfg.allowed_repository, "repository_owner": sr_cfg.allowed_owner,
+                            "job_workflow_ref": f"{sr_cfg.allowed_repository}/{sr_cfg.allowed_workflow_path}@refs/pull/4527/merge",
+                        },
+                        priv, algorithm="RS256", headers={"kid": jwk["kid"], "typ": "JWT"},
+                    )
+                    body = json.dumps({"repo": sr_cfg.allowed_repository, "pr_number": 4527, "head_sha": HEAD_SHA}).encode("utf-8")
+                    hdrs = {"Authorization": f"Bearer {sr_tok}", "Content-Type": "application/json", "Content-Length": str(len(body))}
+                    c1 = http.client.HTTPConnection(*sr_srv.server_address, timeout=5)
+                    c1.request("POST", "/v1/owner-gate/trigger", body=body, headers=hdrs); r1 = c1.getresponse(); r1.read(); c1.close()
+                    c2 = http.client.HTTPConnection(*sr_srv.server_address, timeout=5)
+                    c2.request("POST", "/v1/owner-gate/trigger", body=body, headers=hdrs); r2 = c2.getresponse(); d2 = json.loads(r2.read()); c2.close()
+                    self.assertEqual(r1.status, 202)
+                    self.assertEqual((r2.status, d2["error"]), (401, "OIDC_TOKEN_REPLAYED"))
+                finally:
+                    sr_srv.stop()
+
+    def test_p0_4_load_required_checks_forwards_profile_and_refuses_amba_fallback(self) -> None:
+        from scripts.ci import _release_train_turbo_helpers as rth, release_train_locking as rtl, release_train_main_sync as rtms, release_train_preflight as rtp, release_train_stages as rts
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdir = root / "profiles"
+            pdir.mkdir()
+            prof = load_repo_profile(_write_v2_profile(pdir, root / "s", repo="oahcom/custom-svc", enabled=True, pre_review_only=False, watchdog_enabled=False))
+            seen: list[tuple[Any, ...]] = []
+            def _fake_load(rr: Path | None = None, *, profile: Any = None, default_branch: str = "main") -> tuple[str, ...]:
+                seen.append((rr, profile, default_branch))
+                return ("custom-ci",)
+            self.assertEqual(rtl._load_checks_with_repo_root(_fake_load, root, prof, "custom-main"), ("custom-ci",))
+            self.assertEqual(seen[-1], (root, prof, "custom-main"))
+            with self.assertRaises(RuntimeError):
+                rtl._load_checks_with_repo_root(lambda rr: ("amba",), root, prof, "main")
+            fake_rt = mock.Mock()
+            fake_rt.load_required_checks.side_effect = _fake_load
+            self.assertEqual(rts._load_pre_clone_checks(fake_rt, prof, "main"), ("custom-ci",))
+            self.assertEqual(seen[-1][1], prof)
+            with mock.patch.object(rtl, "resolve_optional_repo_profile", return_value=prof), \
+                 mock.patch.object(rtms, "load_required_checks", side_effect=_fake_load):
+                self.assertEqual(rtms._resolve_sync_required_checks(root, None, "main", repo=prof.repo), ["custom-ci"])
+                self.assertEqual(seen[-1], (root, prof, "main"))
+            fake_gh = mock.Mock()
+            fake_gh.branch_exists.return_value = True
+            with mock.patch.object(rtl, "resolve_optional_repo_profile", return_value=prof), \
+                 mock.patch("scripts.ci.release_train_selection.load_required_checks", side_effect=_fake_load):
+                rth._reconcile_active_release_protection(prof.repo, "release/2026-12-28-p04", root, gh_cli_factory=lambda *a, **kw: fake_gh)
+                self.assertEqual(seen[-1], (root, prof, "main"))
+                fake_gh.reconcile_integration_release_protection.assert_called_once_with("release/2026-12-28-p04", ("custom-ci",), locked=False)
+            # preflight contract check passes AMBA profile explicitly (copy config tree if worktree .git uses Windows gitdir under WSL)
+            repo_root = Path(__file__).resolve().parents[2]
+            git_file = repo_root / ".git"
+            if git_file.is_file() and ":/" in git_file.read_text(encoding="utf-8", errors="ignore"):
+                import shutil
+                stage = root / "stage_repo"
+                shutil.copytree(repo_root / "scripts" / "ci" / "config", stage / "scripts" / "ci" / "config")
+                res = rtp.run_ci_contract_check(stage)
+            else:
+                res = rtp.run_ci_contract_check(repo_root)
+            self.assertTrue(res["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()

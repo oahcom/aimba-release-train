@@ -267,7 +267,7 @@ def test_dynamic_v3_owner_ids_reject_reserved_and_lowercase_prose(tmp_path: Path
         ) is not None
         assert ov._OWNER_SUBJECT_REJECT_RE.search(f"Owner {good_id} cannot approve this release") is not None
 
-    for bad_id in ("APPROVE", "REJECT", "UNKNOWN", "ALL", "NONE", "bad-dash", "1ABC", "TOO_LONG_OWNER_ID_123"):
+    for bad_id in ("APPROVE", "APPROVAL", "REJECT", "UNKNOWN", "ALL", "NONE", "NOTE", "MUST", "REVIEW", "SUMMARY", "STATUS", "GATE", "bad-dash", "1ABC", "TOO_LONG_OWNER_ID_123"):
         assert stage.is_valid_owner_id(bad_id) is False
         assert ov._OWNER_SUBJECT_REJECT_RE.search(f"Owner {bad_id} cannot approve") is None
 
@@ -275,6 +275,8 @@ def test_dynamic_v3_owner_ids_reject_reserved_and_lowercase_prose(tmp_path: Path
     assert ov._OWNER_SUBJECT_REJECT_RE.search("Owner approval cannot approve") is None
     assert ov._OWNER_SUBJECT_REJECT_RE.search("Owner gate cannot approve") is None
     assert ledger._PROMPT_EXPLICIT_OWNER_RE.search("Role: Owner gate\n") is None
+    # Known custom v3 owner ID matches case-insensitively in corrupt-row binding
+    assert ledger._corrupt_row_bound_to_owner(f"owner sec release_sha: {'4' * 40}", "SEC", "4" * 40) is True
     assert eq.DEFAULT_TARGET_REPO == os.environ.get("AIMBA_DEFAULT_TARGET_REPO", "")
 
 

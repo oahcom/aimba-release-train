@@ -52,7 +52,7 @@ from scripts.ci._eval_concurrency_pool import (
 from scripts.ci._release_train_turbo_helpers import emit_aimba_health_v1, parse_bounded_float_env
 from scripts.ci._release_train_turbo_lifecycle import current_cst_date as _default_current_cst_date
 from scripts.ci._repo_profile_v2 import assert_readonly_comment_token_permissions, resolve_repo_github_token
-from scripts.ci.owner_gate_state import OwnerReviewOutcome, PRGateAction, default_attempt_state_path, is_eligible_release_pr
+from scripts.ci.owner_gate_state import OwnerReviewOutcome, PRGateAction, _comment_author_login, default_attempt_state_path, is_eligible_release_pr
 from scripts.ci.pr_owner_gate import (
     _default_get_pr_comments,
     _default_post_pr_comment,
@@ -65,6 +65,7 @@ from scripts.ci.pr_owner_gate import (
 )
 from scripts.ci.release_train_github import build_github_git_env
 from scripts.ci.release_train_locking import resolve_optional_repo_profile, resolve_repo_trusted_logins
+from scripts.ci.release_train_selection import BLOCKING_LABELS
 from scripts.ci.release_train_signal_guard import ShutdownSignalGuard
 from scripts.ci.repo_profile import DEFAULT_REPO_PROFILES_DIR, RepoProfile, load_all_repo_profiles
 
@@ -271,6 +272,8 @@ def _verify_multi_repo_claims(
     v2 = getattr(profile, "v2_ext", None)
     if v2 is None or v2.oidc_trigger.enabled is not True:
         raise OIDCError("OIDC_REPO_NOT_ENABLED")
+    if not v2.pre_review_only and profile.enabled is not True:
+        raise OIDCError("OIDC_REPO_NOT_ENABLED")
     expected_repo = profile.repo
     expected_owner = expected_repo.split("/", 1)[0]
     if claims.get("repository") != expected_repo or claims.get("repository_owner") != expected_owner:
@@ -427,6 +430,17 @@ def _apply_pre_review_only_policy(
     return eff_fetch, eff_comments, eff_post, _suppressed_rerun, _suppressed_remove_label, eff_review
 
 
+_BLOCKING_LABELS_LOWER = frozenset(lb.strip().lower() for lb in BLOCKING_LABELS)
+
+
+def _pr_label_names_lower(pr: Mapping[str, Any]) -> frozenset[str]:
+    return frozenset(
+        str(lbl.get("name") if isinstance(lbl, Mapping) else lbl).strip().lower()
+        for lbl in (pr.get("labels") or ())
+        if (isinstance(lbl, Mapping) and lbl.get("name")) or (isinstance(lbl, str) and lbl.strip())
+    )
+
+
 def _is_dispatch_pr_eligible(
     pr: Mapping[str, Any], *, clean_repo: str, profile: RepoProfile | None,
     trusted: frozenset[str], active_release_branch: str | None, current_cst_date_fn: Callable[[], str],
@@ -438,7 +452,9 @@ def _is_dispatch_pr_eligible(
         if bool(pr.get("isDraft") or pr.get("draft")) or bool(pr.get("isCrossRepository")):
             return False
         if profile.merge_strategy.mode == "single_pr_squash":
-            return True
+            if _pr_label_names_lower(pr) & _BLOCKING_LABELS_LOWER:
+                return False
+            return _comment_author_login(pr) in trusted
     if not is_eligible_release_pr(pr, active_release_branch=active_release_branch, trusted_logins=trusted):
         return False
     return not (active_release_branch is None and _is_future_release_branch(base_ref, today_cst=current_cst_date_fn()))
@@ -468,7 +484,7 @@ def dispatch_single_pr_owner_gate(
         raise ValueError(f"Invalid trigger inputs: repo={repo!r} pr={pr_number!r} sha={head_sha!r}")
     eff_prof = profile if profile is not None else resolve_optional_repo_profile(clean_repo)
     eff_state_path = attempt_state_path if attempt_state_path is not None else (
-        Path(eff_prof.state_isolation.attempt_state_file) if (eff_prof is not None and profile is not None) else default_attempt_state_path()
+        Path(eff_prof.state_isolation.attempt_state_file) if eff_prof is not None else default_attempt_state_path()
     )
     if is_owner_gate_inflight(clean_repo, pr_number, clean_sha, attempt_state_path=eff_state_path):
         return {"repo": clean_repo, "pr_number": pr_number, "head_sha": clean_sha, "status": "in_progress", "deduped": True}
@@ -672,7 +688,7 @@ class OwnerGateHttpTriggerServer:
             self.profiles = {p.repo.lower(): p for p in loaded}
         else:
             self.profiles = {}
-        self.jti_store = jti_store if jti_store is not None else (OIDCJtiReplayStore(config.jti_replay_db_path) if config.multi_repo_mode else None)
+        self.jti_store = jti_store if jti_store is not None else OIDCJtiReplayStore(config.jti_replay_db_path)
         self.jwks = jwks or JWKSCache(config.jwks_url, timeout=config.jwks_timeout_seconds, ttl=config.jwks_ttl_seconds)
         self.stop_event = stop_event or threading.Event()
         self._queue: queue.Queue[tuple[str, int, str] | None] = queue.Queue(maxsize=config.max_queue_size)

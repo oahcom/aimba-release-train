@@ -261,19 +261,31 @@ def test_resolve_repo_github_token_isolated_and_no_secret_leak(tmp_path: Path) -
         rp2.assert_readonly_comment_token_permissions(
             "oahcom/vm43-ops",
             secret_ro,
-            fetch_repo_fn=lambda r, t: ({"full_name": "oahcom/renamed-repo", "permissions": {"push": False, "admin": False, "maintain": False}}, {}),
+            fetch_repo_fn=lambda r, t: ({"full_name": "oahcom/renamed-repo", "permissions": {"push": False, "admin": False, "maintain": False, "triage": False}}, {}),
         )
     with pytest.raises(RepoProfileError, match="forbidden OAuth scope"):
         rp2.assert_readonly_comment_token_permissions(
             "oahcom/vm43-ops",
             secret_ro,
-            fetch_repo_fn=lambda r, t: ({"full_name": r, "permissions": {"push": False, "admin": False, "maintain": False}}, {"X-OAuth-Scopes": "repo, read:org"}),
+            fetch_repo_fn=lambda r, t: ({"full_name": r, "permissions": {"push": False, "admin": False, "maintain": False, "triage": False}}, {"X-OAuth-Scopes": "repo, read:org"}),
         )
     with pytest.raises(RepoProfileError, match="permissions.push"):
         rp2.assert_readonly_comment_token_permissions(
             "oahcom/vm43-ops",
             secret_ro,
-            fetch_repo_fn=lambda r, t: ({"full_name": r, "permissions": {"push": True, "admin": False, "maintain": False}}, {}),
+            fetch_repo_fn=lambda r, t: ({"full_name": r, "permissions": {"push": True, "admin": False, "maintain": False, "triage": False}}, {}),
+        )
+    with pytest.raises(RepoProfileError, match="permissions.triage"):
+        rp2.assert_readonly_comment_token_permissions(
+            "oahcom/vm43-ops",
+            secret_ro,
+            fetch_repo_fn=lambda r, t: ({"full_name": r, "permissions": {"push": False, "admin": False, "maintain": False, "triage": True}}, {}),
+        )
+    with pytest.raises(RepoProfileError, match="permissions.triage"):
+        rp2.assert_readonly_comment_token_permissions(
+            "oahcom/vm43-ops",
+            secret_ro,
+            fetch_repo_fn=lambda r, t: ({"full_name": r, "permissions": {"push": False, "admin": False, "maintain": False}}, {}),
         )
     with pytest.raises(RepoProfileError, match="missing permissions dict"):
         rp2.assert_readonly_comment_token_permissions(
@@ -281,10 +293,34 @@ def test_resolve_repo_github_token_isolated_and_no_secret_leak(tmp_path: Path) -
             secret_ro,
             fetch_repo_fn=lambda r, t: ({"full_name": r}, {}),
         )
+    # Real HTTP 302 redirect must be refused by _NoRedirectHandler (not followed)
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+    import urllib.error
+    import urllib.request
+    hits: list[str] = []
+    class _RedirH(BaseHTTPRequestHandler):
+        def log_message(self, *a: Any) -> None: return
+        def do_GET(self) -> None:
+            hits.append(self.path)
+            self.send_response(302)
+            self.send_header("Location", "http://127.0.0.1:1/never")
+            self.end_headers()
+    srv = HTTPServer(("127.0.0.1", 0), _RedirH)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{srv.server_address[1]}/repos/oahcom/vm43-ops")
+        with pytest.raises(urllib.error.HTTPError) as exc_redir:
+            urllib.request.build_opener(rp2._NoRedirectHandler()).open(req, timeout=5)
+        assert exc_redir.value.code == 302
+        assert hits == ["/repos/oahcom/vm43-ops"]
+    finally:
+        srv.shutdown(); srv.server_close(); t.join(timeout=2)
     ok_probe = lambda r, t: rp2.assert_readonly_comment_token_permissions(
         r,
         t,
-        fetch_repo_fn=lambda repo, tok: ({"full_name": repo, "permissions": {"pull": True, "push": False, "admin": False, "maintain": False}}, {}),
+        fetch_repo_fn=lambda repo, tok: ({"full_name": repo, "permissions": {"pull": True, "push": False, "admin": False, "maintain": False, "triage": False}}, {}),
     )
     got = rp2.resolve_repo_github_token(
         "oahcom/vm43-ops",

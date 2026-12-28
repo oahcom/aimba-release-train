@@ -68,11 +68,13 @@ def branch_kwargs_of(unlock_guard: Any) -> Dict[str, str]:
 
 
 def _load_pre_clone_checks(rt: Any, prof: Any, def_br: str) -> Sequence[str]:
-    if prof is not None and prof.required_ci.source == "inline_checks":
+    if prof is not None and (
+        prof.required_ci.source == "inline_checks"
+        or def_br != "main"
+        or prof.repo.lower() != "oahcom/aimemorybrainarchitecture"
+    ):
         return rt.load_required_checks(profile=prof, default_branch=def_br)
-    if def_br == "main":
-        return rt.load_required_checks()
-    return rt.load_required_checks(profile=prof, default_branch=def_br)
+    return rt.load_required_checks() if def_br == "main" else rt.load_required_checks(default_branch=def_br)
 
 
 class BranchUnlockGuard:

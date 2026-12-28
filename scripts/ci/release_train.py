@@ -238,7 +238,7 @@ def run_release_train(
                 gh, repo, pending_tx, lock_path, _train_status,
                 load_required_checks_fn=load_required_checks,
                 run_phase2_promotion_fn=run_phase2_promotion, retarget_open_prs_fn=retarget_open_prs,
-                write_tx_checkpoint_fn=_write_tx_checkpoint, clear_tx_checkpoint_fn=_clear_tx_checkpoint, **branch_kwargs_of(unlock_guard),
+                write_tx_checkpoint_fn=_write_tx_checkpoint, clear_tx_checkpoint_fn=_clear_tx_checkpoint, profile=getattr(unlock_guard, "_profile", None), **branch_kwargs_of(unlock_guard),
             )
 
         # Enforce freeze on default branch before starting.
@@ -473,14 +473,11 @@ def emergency_revert_tag(
     timeout_seconds: int = 2700,
 ) -> Dict[str, Any]:
     """Forward-revert a released tag without rewriting main history."""
+    prof = resolve_optional_repo_profile(repo)
     return _emergency_revert_tag_impl(
-        repo,
-        tag,
-        lock_file=lock_file,
-        timeout_seconds=timeout_seconds,
-        github_cli_cls=GitHubCLI,
-        load_required_checks_fn=load_required_checks,
-        wait_for_required_checks_fn=wait_for_required_checks,
+        repo, tag, lock_file=lock_file, timeout_seconds=timeout_seconds,
+        github_cli_cls=GitHubCLI, load_required_checks_fn=load_required_checks, wait_for_required_checks_fn=wait_for_required_checks,
+        default_branch=(prof.default_branch if prof is not None else "main"), profile=prof,
     )
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
