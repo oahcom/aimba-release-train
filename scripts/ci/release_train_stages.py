@@ -209,6 +209,10 @@ def stage_preflight_and_branch(
     evf = (lambda r, n, p: gh._run_with_transient_retry(["gh", "api", f"repos/{r}/issues/{n}/events?per_page=100&page={p}"])) if hasattr(gh, "_run_with_transient_retry") else None
     for pr in (prs if en else ()):
         if lbl.strip().lower() in {str(x).strip().lower() for x in (getattr(pr, "labels", None) or ())} and (not to or verify_trusted_p0_hotfix_actor(cfg.repo, pr.number, label=lbl, trusted_logins=tl, fetch_events_fn=evf)[0]): thf.add(pr.number)
+    sel_kw: Dict[str, Any] = {}
+    if prof is not None and getattr(prof, "v2_ext", None) is not None and hasattr(gh, "_run_with_transient_retry"):
+        from _single_pr_owner_gate import check_batch_pr_governance_paths
+        sel_kw["governance_path_verifier"] = lambda pr: check_batch_pr_governance_paths(gh, cfg.repo, pr, prof)
     elig, skip = rt.select_eligible_prs(
         prs,
         require_review_evidence=cfg.require_review_evidence,
@@ -218,6 +222,7 @@ def stage_preflight_and_branch(
         repo_name=cfg.repo,
         trusted_hotfix_prs=frozenset(thf),
         allowed_base_branches=(tb,) if sel.today_branch_exists else (),
+        **sel_kw,
     )
     return PreflightContext(cfg, gh, sel, td, tnow, tb, nb, rt.daily_release_tag(tnow), sel.today_branch_exists, sv, isv, tuple(elig), tuple(skip), def_br), ug
 

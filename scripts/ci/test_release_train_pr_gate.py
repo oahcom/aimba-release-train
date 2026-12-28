@@ -214,10 +214,11 @@ class GateTests(unittest.TestCase):
         self.assertEqual(set(payload), {
             "head_ref_oid", "worker_session", "reviewer_1", "reviewer_2",
             "reviewer_1_prompt_sha256", "reviewer_2_prompt_sha256",
-            "reviewer_1_reply_sha256", "reviewer_2_reply_sha256", "pr_number",
+            "reviewer_1_reply_sha256", "reviewer_2_reply_sha256", "pr_number", "repo",
         })
         self.assertEqual(payload["head_ref_oid"], SHA)
         self.assertEqual(payload["pr_number"], 7)
+        self.assertEqual(payload["repo"], "o/r")
         self.assert_no_secrets(out + err)
 
     def test_evidence_fail_closed_matrix(self):

@@ -484,6 +484,8 @@ def emergency_revert_tag(
     )
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    from release_train_locking import _handle_ensure_locks_cli, maybe_run_multi_repo_cli
+    if (mc := maybe_run_multi_repo_cli(argv, ensure_locks_fn=ensure_branch_locks)) is not None: return mc
     parser = argparse.ArgumentParser(description="Run daily AIMBA release train (release/YYYY-MM-DD -> main)")
     parser.add_argument("--repo", default="oahcom/AiMemoryBrainArchitecture")
     parser.add_argument("--dry-run", action="store_true")
@@ -504,12 +506,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--session-db", default=DEFAULT_SESSION_DB, help="Read-only path to so-mcp work-items.sqlite3 (mandatory in strict mode)")
     args = parser.parse_args(argv)
     if args.repo.strip().lower() in FORBIDDEN_AUTO_MERGE_REPOS: print(json.dumps({"error": f"forbidden repo: {args.repo}"}), file=sys.stderr); return 1
-    if args.ensure_locks:
-        raw_argv = sys.argv[1:] if argv is None else list(argv)
-        prof = None if any(a == "--lock-file" or a.startswith("--lock-file=") for a in raw_argv) else resolve_optional_repo_profile(args.repo)
-        lf = prof.state_isolation.lock_file if prof else args.lock_file
-        print(json.dumps(ensure_branch_locks(args.repo, lock_file=lf), ensure_ascii=False, indent=2))
-        return 0
+    if args.ensure_locks: return _handle_ensure_locks_cli(args, argv, ensure_branch_locks, resolve_optional_repo_profile)
     effective_timeout = args.timeout_per_pr
     if effective_timeout is None:
         raw_to = (os.environ.get("AIMBA_CI_TIMEOUT_SECONDS") or "").strip()

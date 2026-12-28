@@ -592,6 +592,7 @@ def start_embedded_http_trigger(sup: Any, args: argparse.Namespace, *, stop_grac
                 eval_cmd=args.chatgpt_eval_cmd or "",
                 session_db=args.session_db,
                 attempt_state_path=trigger_cfg.attempt_state_path,
+                eval_slots_db_path=trigger_cfg.eval_slots_db_path,
                 active_release_branch=getattr(sup, "_active_release_branch", None),
                 stop_requested_fn=lambda: sup._stop_requested,
                 shutdown_deadline_fn=_shutdown_deadline_fn,
