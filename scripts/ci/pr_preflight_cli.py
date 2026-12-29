@@ -668,6 +668,16 @@ def _acquire_semaphore_interruptible(
             return True
 
 
+def _apply_extra_env(proc_env: dict[str, str], extra_env: Mapping[str, str | None] | None) -> None:
+    if not extra_env:
+        return
+    for ek, ev in extra_env.items():
+        if ev is None:
+            proc_env.pop(str(ek), None)
+        else:
+            proc_env[str(ek)] = str(ev)
+
+
 def dispatch_preflight_prompts(
     plan: Mapping[str, Any],
     *,
@@ -685,6 +695,7 @@ def dispatch_preflight_prompts(
     shutdown_deadline_fn: Callable[[], float | None] | None = None,
     grace_seconds: float | None = None,
     max_workers: int | None = None,
+    extra_env: Mapping[str, str | None] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Optional live dispatch of preflight prompts via an external eval command (strictly read-only; never writes receipts)."""
     argv = shlex.split(eval_cmd)
@@ -703,6 +714,7 @@ def dispatch_preflight_prompts(
     head_sha = str(plan.get("head_sha") or "").strip().lower()
     chief_owner = str(plan.get("chief_owner") or "A").strip().upper()
     proc_env = dict(os.environ)
+    _apply_extra_env(proc_env, extra_env)
     proc_env.pop("AIMBA_EXPECTED_MAIN_SHA", None)
     effective_main_sha = (expected_main_sha or "").strip().lower() or base_sha
     if _HEX40_RE.fullmatch(effective_main_sha):

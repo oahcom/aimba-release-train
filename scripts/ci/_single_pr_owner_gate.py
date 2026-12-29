@@ -861,3 +861,30 @@ def auto_merge_gov_and_body_gate(
     if abort_reason is not None or merge_body is None:
         return None, result_cls(pr_number, head_sha, "attestation_abort", False, abort_reason or "attestation pre-validation failed")
     return merge_body, None
+
+
+def resolve_target_repo_plan_overrides(
+    prof: Any, repo_root: Path, main_sha: str, *,
+    load_owners_fn: Callable[..., dict[str, Any]],
+    deadline_monotonic: Optional[float], clock_fn: Callable[[], float],
+) -> dict[str, Any]:
+    v2 = getattr(prof, "v2_ext", None) if prof is not None else None
+    cfg_path = (getattr(getattr(prof, "review_gate", None), "owners_config_path", None) or "").strip() if prof is not None else ""
+    if v2 is None or getattr(v2, "owners_config_source", None) != "target_origin_main" or not cfg_path:
+        return {}
+    cfg = load_owners_fn(repo_root, main_sha, rel_path=cfg_path, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn)
+    return {"config": cfg, "trusted_ref": main_sha}
+
+
+def build_profile_eval_env(prof: Any) -> tuple[Optional[dict[str, str]], Optional[str]]:
+    v2 = getattr(prof, "v2_ext", None) if prof is not None else None
+    if prof is None or v2 is None:
+        return None, None
+    extra = {
+        "AIMBA_EXPECTED_REPO": prof.repo,
+        "AIMBA_BASELINE_MODE": prof.review_gate.baseline_mode,
+        "AIMBA_BASELINE_DIGEST_PATH": v2.baseline_digest_path,
+        "AIMBA_BASELINE_MAX_AGE_SECONDS": str(v2.baseline_max_age_seconds),
+    }
+    provider = (getattr(prof.review_gate, "eval_provider", None) or "").strip() or None
+    return extra, provider

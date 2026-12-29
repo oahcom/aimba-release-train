@@ -503,9 +503,11 @@ def _default_run_owner_review(
         return min(float(default_timeout), rem)
 
     git_env = build_github_git_env()
+    from scripts.ci import _single_pr_owner_gate as _spog
     from scripts.ci.release_train_common import validate_git_branch_name
     from scripts.ci.release_train_locking import resolve_optional_repo_profile
-    def_br = validate_git_branch_name(getattr(resolve_optional_repo_profile(repo), "default_branch", "main"))
+    prof = resolve_optional_repo_profile(repo)
+    def_br = validate_git_branch_name(getattr(prof, "default_branch", "main"))
     def_refspec = f"+refs/heads/{def_br}:refs/remotes/origin/{def_br}"
     try:
         with managed_repo_lock(repo_root, timeout_seconds=_prep_timeout(60.0)):
@@ -531,22 +533,17 @@ def _default_run_owner_review(
             main_sha = (main_res.stdout or "").strip().lower()
             if main_res.returncode != 0 or not _HEX40_RE.fullmatch(main_sha):
                 raise RuntimeError(f"PR #{pr_number} unable to resolve origin/{def_br} SHA in {repo_root}")
+            plan_overrides = _spog.resolve_target_repo_plan_overrides(prof, repo_root, main_sha, load_owners_fn=_facade_attr("load_release_owners_from_git", _default_load_release_owners_from_git), deadline_monotonic=cycle_deadline, clock_fn=clock_fn)
             files = _facade_attr('_gh_api_paginate_list', _gh_api_paginate_list)(f"repos/{repo}/pulls/{pr_number}/files?per_page=100", timeout=_prep_timeout(45.0))
             changed_files = [str(f["filename"]) for f in files if f.get("filename")]
             _prep_timeout(1.0)
             last_prep_truncated = False
-            diff_summary = ""
-            if changed_files:
-                diff_summary = pr_preflight_cli._git_diff_stat(
-                    repo_root, base_sha, head_sha, resolved=True,
-                    deadline_monotonic=cycle_deadline, clock_fn=clock_fn,
-                )
+            diff_summary = pr_preflight_cli._git_diff_stat(repo_root, base_sha, head_sha, resolved=True, deadline_monotonic=cycle_deadline, clock_fn=clock_fn) if changed_files else ""
             plan_kw: dict[str, Any] = {
                 "repo": repo, "repo_root": repo_root, "pr_number": pr_number, "base_sha": base_sha, "head_sha": head_sha,
                 "changed_files": changed_files, "pr_title": str(pr.get("title") or ""),
                 "release_branch": str(pr.get("baseRefName") or "release/preflight"), "layer": "2",
-                "diff_summary": diff_summary,
-                "deadline_monotonic": cycle_deadline,
+                "diff_summary": diff_summary, "deadline_monotonic": cycle_deadline, **plan_overrides,
             }
             if clock_fn is not time.monotonic:
                 plan_kw["clock_fn"] = clock_fn
@@ -576,6 +573,7 @@ def _default_run_owner_review(
                 f"({max(0.0, float(min_dispatch_budget_seconds)):.1f}s)"
             )
         effective_timeout = min(float(effective_timeout), remaining_budget)
+    extra_env, prof_provider = _spog.build_profile_eval_env(prof)
     kw: dict[str, Any] = {"eval_cmd": eval_cmd, "expected_main_sha": main_sha, "timeout_seconds": effective_timeout}
     if stop_requested_fn is not None:
         kw["stop_requested_fn"] = stop_requested_fn
@@ -584,6 +582,7 @@ def _default_run_owner_review(
         "deadline_monotonic": cycle_deadline if needs_live else None,
         "min_dispatch_budget_seconds": min_dispatch_budget_seconds if needs_live else 0.0,
         "clock_fn": clock_fn, "shutdown_deadline_fn": shutdown_deadline_fn, "grace_seconds": abort_grace_seconds,
+        "extra_env": extra_env, "provider": prof_provider,
     }
     try:
         dispatch_params = inspect.signature(pr_preflight_cli.dispatch_preflight_prompts).parameters

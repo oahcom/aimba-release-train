@@ -344,3 +344,17 @@ def test_verify_pubkey_path_env_security_and_conflict_fail_closed(tmp_path: Path
             diff_fingerprint=FP_1, signature_hex=sig_hex,
             env={sig_mod.SIGNING_PUBKEY_PATH_ENV: str(sym)},
         )
+    real_dir = tmp_path / "real_keys"
+    real_dir.mkdir()
+    (real_dir / "signing.pub").write_text(pub_pem, encoding="utf-8")
+    link_dir = tmp_path / "link_keys"
+    try:
+        link_dir.symlink_to(real_dir, target_is_directory=True)
+    except OSError:
+        link_dir = None
+    if link_dir is not None:
+        assert not sig_mod.verify_owner_gate_receipt_signature(
+            repo=REPO, pr_number=5100, run=1, head_sha=SHA_1, status="passed",
+            diff_fingerprint=FP_1, signature_hex=sig_hex,
+            env={sig_mod.SIGNING_PUBKEY_PATH_ENV: str(link_dir / "signing.pub")},
+        )
