@@ -253,7 +253,7 @@ class Phase1LockDecoupleBareGitE2ETests(unittest.TestCase):
         # Strict Phase 2 ordering: locked=True MUST happen BEFORE `git fetch origin <today_branch>`,
         # followed by unlock after drift detection.
         lock_idx = self.gh.events.index(("protect", self.today, True))
-        phase2_fetch_idx = self.gh.events.index(("fetch", "origin", self.today))
+        phase2_fetch_idx = self.gh.events.index(("fetch", "origin", f"+refs/heads/{self.today}:refs/remotes/origin/{self.today}"))
         unlock_idx = self.gh.events.index(("protect", self.today, False))
         self.assertLess(lock_idx, phase2_fetch_idx)
         self.assertLess(phase2_fetch_idx, unlock_idx)
@@ -296,7 +296,7 @@ class Phase1LockDecoupleBareGitE2ETests(unittest.TestCase):
             )
 
         lock_idx = self.gh.events.index(("protect", self.historical, True))
-        phase2_fetch_idx = self.gh.events.index(("fetch", "origin", self.historical))
+        phase2_fetch_idx = self.gh.events.index(("fetch", "origin", f"+refs/heads/{self.historical}:refs/remotes/origin/{self.historical}"))
         self.assertLess(lock_idx, phase2_fetch_idx)
 
         # Historical branch MUST stay locked (never unlocked on drift).
@@ -344,7 +344,7 @@ class Phase1LockDecoupleBareGitE2ETests(unittest.TestCase):
 
         # Verify strict Phase 2 sequence: lock -> fetch today -> brief_unlock main -> push main -> unlock today.
         lock_idx = self.gh.events.index(("protect", self.today, True))
-        phase2_fetch_idx = self.gh.events.index(("fetch", "origin", self.today))
+        phase2_fetch_idx = self.gh.events.index(("fetch", "origin", f"+refs/heads/{self.today}:refs/remotes/origin/{self.today}"))
         main_unlock_idx = self.gh.events.index(("brief_unlock", "main", False))
         main_push_idx = self.gh.events.index(("push", "origin", f"{res.promoted_main}:refs/heads/main"))
         unlock_idx = self.gh.events.index(("protect", self.today, False))

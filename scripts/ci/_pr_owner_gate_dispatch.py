@@ -503,15 +503,19 @@ def _default_run_owner_review(
         return min(float(default_timeout), rem)
 
     git_env = build_github_git_env()
+    from scripts.ci.release_train_common import validate_git_branch_name
+    from scripts.ci.release_train_locking import resolve_optional_repo_profile
+    def_br = validate_git_branch_name(getattr(resolve_optional_repo_profile(repo), "default_branch", "main"))
+    def_refspec = f"+refs/heads/{def_br}:refs/remotes/origin/{def_br}"
     try:
         with managed_repo_lock(repo_root, timeout_seconds=_prep_timeout(60.0)):
             fetch = _facade_attr('subprocess', subprocess).run(
-                ["git", "fetch", "origin", "main", base_sha, f"refs/pull/{pr_number}/head"],
+                ["git", "fetch", "origin", def_refspec, base_sha, f"refs/pull/{pr_number}/head"],
                 cwd=str(repo_root), capture_output=True, text=True, timeout=_prep_timeout(60.0), check=False, env=git_env,
             )
             if fetch.returncode != 0:
                 fetch = _facade_attr('subprocess', subprocess).run(
-                    ["git", "fetch", "origin", "main", base_sha, head_sha],
+                    ["git", "fetch", "origin", def_refspec, base_sha, head_sha],
                     cwd=str(repo_root), capture_output=True, text=True, timeout=_prep_timeout(60.0), check=False, env=git_env,
                 )
             if fetch.returncode != 0:
@@ -521,12 +525,12 @@ def _default_run_owner_review(
                     raise TransientOwnerReviewError(msg)
                 raise RuntimeError(msg)
             main_res = _facade_attr('subprocess', subprocess).run(
-                ["git", "rev-parse", "--verify", "origin/main^{commit}"],
+                ["git", "rev-parse", "--verify", f"origin/{def_br}^{{commit}}"],
                 cwd=str(repo_root), capture_output=True, text=True, timeout=_prep_timeout(15.0), check=False, env=git_env,
             )
             main_sha = (main_res.stdout or "").strip().lower()
             if main_res.returncode != 0 or not _HEX40_RE.fullmatch(main_sha):
-                raise RuntimeError(f"PR #{pr_number} unable to resolve origin/main SHA in {repo_root}")
+                raise RuntimeError(f"PR #{pr_number} unable to resolve origin/{def_br} SHA in {repo_root}")
             files = _facade_attr('_gh_api_paginate_list', _gh_api_paginate_list)(f"repos/{repo}/pulls/{pr_number}/files?per_page=100", timeout=_prep_timeout(45.0))
             changed_files = [str(f["filename"]) for f in files if f.get("filename")]
             _prep_timeout(1.0)

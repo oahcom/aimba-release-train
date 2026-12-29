@@ -194,6 +194,7 @@ class RefUpdateMutexMultiprocessTests(unittest.TestCase):
                         session_verifier=lambda _m, _s: (True, "ok"),
                         get_pr_fn=lambda *_a, **_kw: pr_payload,
                         get_comments_fn=lambda *_a, **_kw: [receipt_comment],
+                        get_pr_files_fn=lambda *_a, **_kw: [{"filename": "src/app.py", "status": "modified"}],
                         get_check_runs_fn=lambda *_a, **_kw: [{
                             "id": 101,
                             "name": "ci-check",
