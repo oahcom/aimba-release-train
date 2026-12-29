@@ -593,8 +593,8 @@ def _matching_replayed_sources(
     out: List[str] = []
     for s_sha in replayed_pool:
         if not (
-            _is_strict_git_ancestor(repo_dir, u_sha, s_sha, cycle_memo=cycle_memo)
-            and u_sha in ref_extractor(_read_git_commit_message(repo_dir, s_sha, cycle_memo=cycle_memo))
+            u_sha in ref_extractor(_read_git_commit_message(repo_dir, s_sha, cycle_memo=cycle_memo))
+            and _is_strict_git_ancestor(repo_dir, u_sha, s_sha, cycle_memo=cycle_memo)
         ):
             continue
         if s_sha not in patch_cache:

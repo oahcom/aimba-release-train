@@ -17,6 +17,10 @@ if _CI_DIR not in sys.path:
 try:
     from scripts.ci import _release_train_batch_floor as _bf
     from scripts.ci import _release_train_integration_helpers as _int_helpers
+    from scripts.ci._release_train_attestation_helpers import (
+        resolve_cycle_memo_enabled,
+        resolve_cycle_memo_max_entries,
+    )
     from scripts.ci._release_train_integrated_conflict_guard import (
         _eject_integrated_pr,
         _resolve_integrated_conflict_escalation_threshold,
@@ -26,6 +30,10 @@ try:
 except ImportError:  # pragma: no cover
     import _release_train_batch_floor as _bf  # type: ignore[no-redef]
     import _release_train_integration_helpers as _int_helpers  # type: ignore[no-redef]
+    from _release_train_attestation_helpers import (  # type: ignore[no-redef]
+        resolve_cycle_memo_enabled,
+        resolve_cycle_memo_max_entries,
+    )
     from _release_train_integrated_conflict_guard import (  # type: ignore[no-redef]
         _eject_integrated_pr,
         _resolve_integrated_conflict_escalation_threshold,
@@ -66,6 +74,8 @@ def initialize_staging_branch(
     external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
     cap_deferred_out: Optional[List[str]] = None,
     commit_order: Optional[Mapping[str, int]] = None,
+    baseline_cache: Optional[Dict[Tuple[str, str], Tuple[bool, frozenset[str]]]] = None,
+    baseline_cache_max_entries: Optional[int] = None,
 ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Preserve an already-integrated clean release DAG; otherwise replay on main."""
     if integration_ref and not has_unverified:
@@ -102,6 +112,8 @@ def initialize_staging_branch(
         external_later_items_fn=external_later_items_fn,
         cap_deferred_out=cap_deferred_out,
         commit_order=commit_order,
+        baseline_cache=baseline_cache,
+        baseline_cache_max_entries=baseline_cache_max_entries,
     )
     head = run_git(["rev-parse", "HEAD"])
     if getattr(head, "returncode", 1) != 0:
@@ -153,6 +165,11 @@ def bind_staging_init_kwargs(
             init_kwargs["cap_deferred_out"] = replay_cap_deferred
         if "commit_order" in init_params:
             init_kwargs["commit_order"] = {sha.strip().lower(): i for i, sha in enumerate(raw_commit_shas) if sha}
+        memo_on = resolve_cycle_memo_enabled()
+        if "baseline_cache" in init_params:
+            init_kwargs["baseline_cache"] = {} if memo_on else None
+        if "baseline_cache_max_entries" in init_params:
+            init_kwargs["baseline_cache_max_entries"] = resolve_cycle_memo_max_entries() if memo_on else None
     except (TypeError, ValueError):
         pass
 
@@ -768,6 +785,8 @@ def _replay_stream_wave(
             next_window, ctx.run_git, convergence_ref=ctx.convergence_ref, max_replayed=wave_replay_max,
             landed_shas_out=wave_landed, external_later_items_fn=scoped_ext_later,
             cap_deferred_out=wave_cap_deferred, commit_order=ctx.init_kwargs.get("commit_order"),
+            baseline_cache=ctx.init_kwargs.get("baseline_cache"),
+            baseline_cache_max_entries=ctx.init_kwargs.get("baseline_cache_max_entries"),
         )
         if wave_replayed:
             st.replayed.extend(wave_replayed)
