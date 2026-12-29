@@ -1,6 +1,7 @@
 """Fail-closed tree-equivalent squash prefix skip for release-train integration replay."""
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -18,9 +19,11 @@ except ImportError:  # pragma: no cover
     from release_train_common import is_hex40, parse_bool_env  # type: ignore[no-redef]
     from release_train_signal_guard import run_cancellable_subprocess  # type: ignore[no-redef]
 
-_GIT_BATCH_SIZE = 200
+_GIT_BATCH_SIZE = 100
 PATCH_ID_LOOKBACK_ENV = "AIMBA_PATCH_ID_LOOKBACK"
 DEFAULT_PATCH_ID_LOOKBACK = 200
+PHASE0_PATCH_ID_LOOKBACK_ENV = "AIMBA_PHASE0_PATCH_ID_LOOKBACK"
+DEFAULT_PHASE0_PATCH_ID_LOOKBACK = 600
 MIN_PATCH_ID_LOOKBACK = 1
 MAX_PATCH_ID_LOOKBACK = 2000
 SKIP_PATCH_ID_PROMOTED_REPLAY_ENV = "AIMBA_SKIP_PATCH_ID_PROMOTED_REPLAY"
@@ -29,6 +32,9 @@ _REVERT_SUBJECT_RE = re.compile(r"(?i)^Revert\b")
 _TRAILER_CONT_RE = re.compile(
     r"^(?:[A-Za-z0-9][A-Za-z0-9-]*:[ \t]+\S|\(cherry picked from commit [0-9a-fA-F]{40}\)[ \t]*$)"
 )
+_COMBINE_SUBJECT_RE = re.compile(r"^feat\(combine\): combine net diff \([^)\r\n]+\)$")
+_COMBINE_WITH_COMMIT_LINE_RE = re.compile(r"(?i)^Aimba-Combine-With-Commit:\s*([0-9a-f]{40})$")
+_CHERRY_PICK_FOOTER_LINE_RE = re.compile(r"^\(cherry picked from commit ([0-9a-fA-F]{40})\)$")
 
 
 def _log_fallback(reason: str, main_ref: str, queue_len: int) -> None:
@@ -327,7 +333,7 @@ def _compute_verbatim_patch_id(gh: Any, tmpdir: str, sha: str, patch_ids: Dict[s
 
 
 def resolve_patch_id_lookback(explicit: Optional[int] = None) -> int:
-    """Resolve patch-id lookback window (env clamped to [1, 2000], explicit >= 1 honored verbatim)."""
+    """Resolve Phase 2 patch-id lookback window (env clamped to [1, 2000], explicit >= 1 honored verbatim)."""
     if explicit is not None:
         if isinstance(explicit, bool) or not isinstance(explicit, int) or explicit < MIN_PATCH_ID_LOOKBACK:
             raise ValueError("lookback must be >= 1")
@@ -339,6 +345,40 @@ def resolve_patch_id_lookback(explicit: Optional[int] = None) -> int:
             as_int=True, log_prefix="[release-train]",
         )
     )
+
+
+def _parse_clamped_lookback_env(name: str, default: int, env: Optional[Mapping[str, str]]) -> int:
+    if env is None:
+        return int(
+            parse_clamped_env(
+                name, default,
+                min_value=MIN_PATCH_ID_LOOKBACK, max_value=MAX_PATCH_ID_LOOKBACK,
+                as_int=True, log_prefix="[release-train]",
+            )
+        )
+    raw = (env.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError:
+        return default
+    return max(MIN_PATCH_ID_LOOKBACK, min(MAX_PATCH_ID_LOOKBACK, val))
+
+
+def resolve_phase0_patch_id_lookback(
+    explicit: Optional[int] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> int:
+    """Resolve Phase 0 pre-audit lookback (AIMBA_PHASE0_PATCH_ID_LOOKBACK > AIMBA_PATCH_ID_LOOKBACK > 600)."""
+    if explicit is not None:
+        return resolve_patch_id_lookback(explicit=explicit)
+    src = os.environ if env is None else env
+    if (src.get(PHASE0_PATCH_ID_LOOKBACK_ENV) or "").strip():
+        return _parse_clamped_lookback_env(PHASE0_PATCH_ID_LOOKBACK_ENV, DEFAULT_PHASE0_PATCH_ID_LOOKBACK, env)
+    if (src.get(PATCH_ID_LOOKBACK_ENV) or "").strip():
+        return _parse_clamped_lookback_env(PATCH_ID_LOOKBACK_ENV, DEFAULT_PHASE0_PATCH_ID_LOOKBACK, env)
+    return DEFAULT_PHASE0_PATCH_ID_LOOKBACK
 
 
 def resolve_skip_patch_id_promoted_replay(env: Optional[Mapping[str, str]] = None) -> bool:
@@ -430,9 +470,46 @@ def _extract_revert_trailer_targets(msg: str) -> List[str]:
     return list(dict.fromkeys(found))
 
 
-def _collect_window_log_and_reverts(
+def _extract_combine_source_shas(msg: str) -> List[str]:
+    """Fail-Closed parser for ART-generated feat(combine): combine net diff (...) commit messages.
+
+    Requires strict full-message grammar matching ``_release_train_combine_commit.py``:
+    - Subject matches ``^feat(combine): combine net diff ([^)\\r\\n]+)$``;
+    - Body non-empty lines consist strictly of one or more ``Aimba-Combine-With-Commit: <40-hex>``
+      lines followed by ``(cherry picked from commit <40-hex>)`` lines (zero free-text prose);
+    - ``declared.issubset(footers)`` and ``2 <= len(unique_footers) <= MAX_COMBINE_UNIT_COMMITS``.
+    """
+    lines = [ln.strip() for ln in (msg or "").splitlines() if ln.strip()]
+    if len(lines) < 4 or not _COMBINE_SUBJECT_RE.fullmatch(lines[0]):
+        return []
+    declared: Set[str] = set()
+    footers: List[str] = []
+    phase = "combine"
+    for line in lines[1:]:
+        comb_m = _COMBINE_WITH_COMMIT_LINE_RE.fullmatch(line)
+        cp_m = _CHERRY_PICK_FOOTER_LINE_RE.fullmatch(line)
+        if phase == "combine" and comb_m:
+            declared.add(comb_m.group(1).lower())
+        elif cp_m:
+            phase = "cp"
+            footers.append(cp_m.group(1).lower())
+        else:
+            return []
+    unique_footers = list(dict.fromkeys(footers))
+    try:
+        from scripts.ci._release_train_combine_commit import MAX_COMBINE_UNIT_COMMITS
+    except ImportError:  # pragma: no cover
+        from _release_train_combine_commit import MAX_COMBINE_UNIT_COMMITS  # type: ignore[no-redef]
+    if not declared or not (2 <= len(unique_footers) <= MAX_COMBINE_UNIT_COMMITS):
+        return []
+    if not declared.issubset(set(unique_footers)):
+        return []
+    return unique_footers
+
+
+def _collect_window_log_metadata(
     repo_dir: str, promoted_ref: str, lookback: int, *, timeout: Optional[float] = None,
-) -> Tuple[List[str], Dict[str, List[str]]]:
+) -> Tuple[List[str], Dict[str, List[str]], Dict[str, List[str]]]:
     proc = _run_git_cancellable_bytes(
         repo_dir, ["log", "--no-merges", "--reverse", "--format=%H%x00%B%x1e", "-n", str(lookback), promoted_ref],
         timeout=timeout,
@@ -442,6 +519,7 @@ def _collect_window_log_and_reverts(
         raise RuntimeError(f"Fail-Closed: cannot inspect {promoted_ref} history for patch-id idempotency: {err_txt}")
     ordered: List[str] = []
     reverts: Dict[str, List[str]] = {}
+    combine_sources: Dict[str, List[str]] = {}
     for rec in proc.stdout.decode("utf-8", errors="replace").split("\x1e"):
         rec = rec.strip("\r\n")
         if not rec or "\x00" not in rec:
@@ -454,6 +532,16 @@ def _collect_window_log_and_reverts(
         refs = _extract_revert_trailer_targets(msg)
         if refs:
             reverts[sha] = refs
+        comb_srcs = _extract_combine_source_shas(msg)
+        if comb_srcs:
+            combine_sources[sha] = comb_srcs
+    return ordered, reverts, combine_sources
+
+
+def _collect_window_log_and_reverts(
+    repo_dir: str, promoted_ref: str, lookback: int, *, timeout: Optional[float] = None,
+) -> Tuple[List[str], Dict[str, List[str]]]:
+    ordered, reverts, _ = _collect_window_log_metadata(repo_dir, promoted_ref, lookback, timeout=timeout)
     return ordered, reverts
 
 
@@ -492,11 +580,15 @@ def _collect_diff_tree_patch_ids(
 def _cancel_active_patch_sha(
     active_shas_by_pid: Dict[str, List[str]],
     pid: str,
+    *,
+    cancelled_shas: Optional[Set[str]] = None,
 ) -> bool:
     active = active_shas_by_pid.get(pid) if pid else None
     if not active:
         return False
-    active.pop()
+    removed = active.pop()
+    if cancelled_shas is not None:
+        cancelled_shas.add(removed)
     return True
 
 
@@ -564,6 +656,7 @@ def _evaluate_revert_trailers(
     changed_files_by_sha: Mapping[str, Set[bytes]],
     active_shas_by_pid: Dict[str, List[str]],
     effective_revert_shas: Set[str],
+    cancelled_shas: Optional[Set[str]] = None,
 ) -> Tuple[bool, bool, bool]:
     """Return (cancelled, has_matched_other, has_out_of_window) for validated trailer targets."""
     cancelled = False
@@ -583,10 +676,84 @@ def _evaluate_revert_trailers(
         active_tgt = active_shas_by_pid.get(rev_fwd) if rev_fwd else None
         if active_tgt and reverted_sha in active_tgt:
             active_tgt.remove(reverted_sha)
+            if cancelled_shas is not None:
+                cancelled_shas.add(reverted_sha)
             cancelled = True
         elif reverted_sha not in effective_revert_shas:
             has_matched_other = True
     return cancelled, has_matched_other, has_out_of_window
+
+
+def _collect_net_promoted_window_state(
+    repo_dir: str,
+    promoted_ref: str = "origin/main",
+    *,
+    lookback: Optional[int] = None,
+    timeout: Optional[float] = None,
+) -> Tuple[Set[str], Dict[str, int], Dict[str, int]]:
+    """Collect net active patch-ids, active combine source indices, and uncancelled reverse patch-ids.
+
+    Fail-Closed invariants:
+    - Empty-diff or self-inverse ``feat(combine):`` commits never enter ``active_shas_by_pid`` and
+      never skip source commits.
+    - Out-of-window ``feat(combine):`` commits (even if their Revert sits in-window) never skip.
+    - Double-reverted ``feat(combine):`` (combine -> R1 -> R2) stays Fail-Closed because R2's
+      subject is ``Revert ...``, not ``feat(combine):``.
+    - A subsequent uncancelled commit whose reverse patch-id matches an individual combine source
+      commit cancels skipping for that member via ``uncancelled_rev_pid_max_idx``. Known narrow
+      limit: a non-exact manual edit that neither carries ``This reverts commit <combine_sha>.``
+      nor matches the source's reverse patch-id cannot be detected (use trailer or kill-switch).
+    """
+    eff_lookback = resolve_patch_id_lookback(explicit=lookback)
+    ordered, reverts_by_sha, combine_sources_by_sha = _collect_window_log_metadata(
+        repo_dir, promoted_ref, eff_lookback, timeout=timeout,
+    )
+    if not ordered:
+        return set(), {}, {}
+    fwd_by_sha = _collect_diff_tree_patch_ids(repo_dir, ordered, reverse=False, timeout=timeout)
+    rev_by_sha = _collect_diff_tree_patch_ids(repo_dir, ordered, reverse=True, timeout=timeout)
+    known_in_window = set(ordered)
+    changed_files_by_sha = _collect_needed_changed_files(
+        repo_dir, ordered, reverts_by_sha, known_in_window, fwd_by_sha, rev_by_sha, timeout=timeout,
+    )
+    active_shas_by_pid: Dict[str, List[str]] = {}
+    effective_revert_shas: Set[str] = set()
+    cancelled_shas: Set[str] = set()
+    for sha in ordered:
+        fwd, rev = fwd_by_sha.get(sha, ""), rev_by_sha.get(sha, "")
+        reverted_targets = reverts_by_sha.get(sha, ())
+        cancelled, has_matched_other, has_out_of_window = _evaluate_revert_trailers(
+            sha, reverted_targets, rev,
+            known_in_window=known_in_window, fwd_by_sha=fwd_by_sha,
+            changed_files_by_sha=changed_files_by_sha,
+            active_shas_by_pid=active_shas_by_pid,
+            effective_revert_shas=effective_revert_shas,
+            cancelled_shas=cancelled_shas,
+        )
+        if not cancelled and not reverted_targets and fwd and fwd != rev:
+            cancelled = _cancel_active_patch_sha(active_shas_by_pid, rev, cancelled_shas=cancelled_shas)
+        if cancelled:
+            effective_revert_shas.add(sha)
+        elif fwd and fwd != rev and not has_matched_other and not has_out_of_window:
+            active_shas_by_pid.setdefault(fwd, []).append(sha)
+    idx_by_sha = {sha: i for i, sha in enumerate(ordered)}
+    active_main_shas = {sha for shas in active_shas_by_pid.values() for sha in shas}
+    combine_source_max_idx: Dict[str, int] = {}
+    for msha in active_main_shas:
+        m_idx = idx_by_sha[msha]
+        for src in combine_sources_by_sha.get(msha, ()):
+            if m_idx > combine_source_max_idx.get(src, -1):
+                combine_source_max_idx[src] = m_idx
+    uncancelled_rev_pid_max_idx: Dict[str, int] = {}
+    for msha in ordered:
+        if msha in cancelled_shas:
+            continue
+        rev = rev_by_sha.get(msha, "")
+        if rev and rev != fwd_by_sha.get(msha, ""):
+            m_idx = idx_by_sha[msha]
+            if m_idx > uncancelled_rev_pid_max_idx.get(rev, -1):
+                uncancelled_rev_pid_max_idx[rev] = m_idx
+    return {pid for pid, shas in active_shas_by_pid.items() if shas}, combine_source_max_idx, uncancelled_rev_pid_max_idx
 
 
 def collect_net_promoted_patch_ids(
@@ -604,35 +771,97 @@ def collect_net_promoted_patch_ids(
     where A0 -> R0 -> R1 -> R2 leaves A0 net-reverted (odd parity). Treating R2 as active
     without walking unbounded history could falsely skip a removal commit.
     """
-    eff_lookback = resolve_patch_id_lookback(explicit=lookback)
-    ordered, reverts_by_sha = _collect_window_log_and_reverts(repo_dir, promoted_ref, eff_lookback, timeout=timeout)
-    if not ordered:
-        return set()
-    fwd_by_sha = _collect_diff_tree_patch_ids(repo_dir, ordered, reverse=False, timeout=timeout)
-    rev_by_sha = _collect_diff_tree_patch_ids(repo_dir, ordered, reverse=True, timeout=timeout)
-    known_in_window = set(ordered)
-    changed_files_by_sha = _collect_needed_changed_files(
-        repo_dir, ordered, reverts_by_sha, known_in_window, fwd_by_sha, rev_by_sha, timeout=timeout,
-    )
-    active_shas_by_pid: Dict[str, List[str]] = {}
-    effective_revert_shas: Set[str] = set()
-    for sha in ordered:
-        fwd, rev = fwd_by_sha.get(sha, ""), rev_by_sha.get(sha, "")
-        reverted_targets = reverts_by_sha.get(sha, ())
-        cancelled, has_matched_other, has_out_of_window = _evaluate_revert_trailers(
-            sha, reverted_targets, rev,
-            known_in_window=known_in_window, fwd_by_sha=fwd_by_sha,
-            changed_files_by_sha=changed_files_by_sha,
-            active_shas_by_pid=active_shas_by_pid,
-            effective_revert_shas=effective_revert_shas,
+    return _collect_net_promoted_window_state(repo_dir, promoted_ref, lookback=lookback, timeout=timeout)[0]
+
+
+_DEFAULT_COLLECT_NET_PROMOTED_PATCH_IDS = collect_net_promoted_patch_ids
+
+
+def _read_queue_commit_messages(
+    tmpdir: str,
+    shas: Sequence[str],
+    *,
+    timeout: Optional[float] = None,
+) -> Optional[Dict[str, str]]:
+    """Batch-read commit messages for queue SHAs (returns None on any git failure, Fail-Closed)."""
+    msgs: Dict[str, str] = {}
+    unique_shas = list(dict.fromkeys(shas))
+    for start in range(0, len(unique_shas), _GIT_BATCH_SIZE):
+        chunk = unique_shas[start:start + _GIT_BATCH_SIZE]
+        proc = _run_git_cancellable_bytes(
+            tmpdir, ["show", "-s", "--format=%H%x00%B%x1e", *chunk], timeout=timeout,
         )
-        if not cancelled and not reverted_targets and fwd and fwd != rev:
-            cancelled = _cancel_active_patch_sha(active_shas_by_pid, rev)
-        if cancelled:
-            effective_revert_shas.add(sha)
-        elif fwd and fwd != rev and not has_matched_other and not has_out_of_window:
-            active_shas_by_pid.setdefault(fwd, []).append(sha)
-    return {pid for pid, shas in active_shas_by_pid.items() if shas}
+        if proc.returncode != 0:
+            return None
+        for rec in proc.stdout.decode("utf-8", errors="replace").split("\x1e"):
+            rec = rec.strip("\r\n")
+            if not rec or "\x00" not in rec:
+                continue
+            raw_sha, body = rec.split("\x00", 1)
+            sha = raw_sha.strip().lower()
+            if is_hex40(sha):
+                msgs[sha] = body
+    if len(msgs) != len(unique_shas):
+        return None
+    return msgs
+
+
+def _filter_queue_safe_combine_sources(
+    tmpdir: str,
+    raw_commit_shas: Sequence[str],
+    candidate_combine_norms: Set[str],
+    already_replayed_norms: Set[str],
+    pid_hit_norms: Set[str],
+    *,
+    timeout: Optional[float] = None,
+) -> Set[str]:
+    """Fail-Closed fixed-point filter protecting queue combine targets and retroactive attestors."""
+    if not candidate_combine_norms:
+        return set()
+    all_queue_norms = {norm for raw in raw_commit_shas if is_hex40(norm := str(raw).strip().lower())}
+    msgs = _read_queue_commit_messages(tmpdir, sorted(all_queue_norms), timeout=timeout)
+    if msgs is None:
+        return set()
+    try:
+        from scripts.ci._release_train_attestation_helpers import parse_retroactive_attestation_commits
+        from scripts.ci._release_train_combine_commit import parse_combine_with_commit_refs
+    except ImportError:  # pragma: no cover
+        from _release_train_attestation_helpers import parse_retroactive_attestation_commits  # type: ignore[no-redef]
+        from _release_train_combine_commit import parse_combine_with_commit_refs  # type: ignore[no-redef]
+    combine_refs_by_sha = {sha: parse_combine_with_commit_refs(body) for sha, body in msgs.items()}
+    retro_refs_by_sha = {sha: parse_retroactive_attestation_commits(body) for sha, body in msgs.items()}
+    kept = set(candidate_combine_norms)
+    while kept:
+        unskipped = all_queue_norms - already_replayed_norms - pid_hit_norms - kept
+        protected: Set[str] = set()
+        for u_sha in unskipped:
+            protected.update(combine_refs_by_sha.get(u_sha, frozenset()) & kept)
+        for c_sha in kept:
+            if retro_refs_by_sha.get(c_sha, frozenset()) & unskipped:
+                protected.add(c_sha)
+        if not protected:
+            break
+        kept -= protected
+    return kept
+
+
+def _select_combine_source_candidates(
+    tmpdir: str,
+    singles: Sequence[str],
+    pid_hit_norms: Set[str],
+    combine_source_max_idx: Mapping[str, int],
+    uncancelled_rev_pid_max_idx: Mapping[str, int],
+    cache: Mapping[Tuple[str, str], Optional[str]],
+) -> Set[str]:
+    out: Set[str] = set()
+    for norm in singles:
+        if norm in pid_hit_norms or norm not in combine_source_max_idx:
+            continue
+        pid = cache.get((tmpdir, norm))
+        if pid and uncancelled_rev_pid_max_idx.get(pid, -1) > combine_source_max_idx[norm]:
+            continue
+        out.add(norm)
+    return out
 
 
 def _filter_single_parent_shas(repo_dir: str, norms: Sequence[str], *, timeout: Optional[float] = None) -> List[str]:
@@ -660,6 +889,26 @@ def _batch_compute_queue_patch_ids(
         cache[(repo_dir, sha)] = parsed.get(sha)
 
 
+def _build_raw_queue_sha_map(
+    raw_commit_shas: Sequence[str],
+    already_replayed_shas: set[str],
+    candidate_shas: Optional[set[str]],
+) -> Tuple[Set[str], Dict[str, List[str]]]:
+    replayed_norms = {str(s).strip().lower() for s in already_replayed_shas if str(s or "").strip()}
+    cand_norms = (
+        {str(s).strip().lower() for s in candidate_shas if str(s or "").strip()}
+        if candidate_shas is not None
+        else None
+    )
+    raw_by_norm: Dict[str, List[str]] = {}
+    for raw in raw_commit_shas:
+        norm = str(raw).strip().lower()
+        if not is_hex40(norm) or norm in replayed_norms or (cand_norms is not None and norm not in cand_norms):
+            continue
+        raw_by_norm.setdefault(norm, []).append(raw)
+    return replayed_norms, raw_by_norm
+
+
 def _find_patch_id_promoted_queue_shas(
     tmpdir: str,
     main_sha: str,
@@ -671,27 +920,35 @@ def _find_patch_id_promoted_queue_shas(
     patch_id_cache: Optional[Dict[Tuple[str, str], Optional[str]]] = None,
     timeout: Optional[float] = None,
 ) -> set[str]:
-    """Return raw queue SHAs whose net-active verbatim patch-id already sits on main's recent window."""
+    """Return raw queue SHAs already promoted on main via verbatim patch-id or net-active feat(combine)."""
     if not resolve_skip_patch_id_promoted_replay():
         return set()
-    replayed_norms = {str(s).strip().lower() for s in already_replayed_shas if str(s or "").strip()}
-    cand_norms = {str(s).strip().lower() for s in candidate_shas if str(s or "").strip()} if candidate_shas is not None else None
-    raw_by_norm: Dict[str, List[str]] = {}
-    for raw in raw_commit_shas:
-        norm = str(raw).strip().lower()
-        if not is_hex40(norm) or norm in replayed_norms or (cand_norms is not None and norm not in cand_norms):
-            continue
-        raw_by_norm.setdefault(norm, []).append(raw)
+    replayed_norms, raw_by_norm = _build_raw_queue_sha_map(raw_commit_shas, already_replayed_shas, candidate_shas)
     if not raw_by_norm:
         return set()
-    eff_lookback = resolve_patch_id_lookback(explicit=lookback)
+    eff_lookback = resolve_phase0_patch_id_lookback(explicit=lookback)
     cache: Dict[Tuple[str, str], Optional[str]] = patch_id_cache if patch_id_cache is not None else {}
     try:
-        promoted = collect_net_promoted_patch_ids(tmpdir, main_sha, lookback=eff_lookback, timeout=timeout)
-        if not promoted:
+        if collect_net_promoted_patch_ids is _DEFAULT_COLLECT_NET_PROMOTED_PATCH_IDS:
+            promoted_pids, combine_source_max_idx, uncancelled_rev_pid_max_idx = _collect_net_promoted_window_state(
+                tmpdir, main_sha, lookback=eff_lookback, timeout=timeout,
+            )
+        else:
+            promoted_pids = collect_net_promoted_patch_ids(tmpdir, main_sha, lookback=eff_lookback, timeout=timeout)
+            combine_source_max_idx, uncancelled_rev_pid_max_idx = {}, {}
+        if not promoted_pids and not combine_source_max_idx:
             return set()
         singles = _filter_single_parent_shas(tmpdir, list(raw_by_norm.keys()), timeout=timeout)
+        if not singles:
+            return set()
         _batch_compute_queue_patch_ids(tmpdir, singles, cache, timeout=timeout)
+        pid_hit_norms = {norm for norm in singles if (pid := cache.get((tmpdir, norm))) and pid in promoted_pids}
+        raw_combine_norms = _select_combine_source_candidates(
+            tmpdir, singles, pid_hit_norms, combine_source_max_idx, uncancelled_rev_pid_max_idx, cache,
+        )
+        combine_hit_norms = _filter_queue_safe_combine_sources(
+            tmpdir, raw_commit_shas, raw_combine_norms, replayed_norms, pid_hit_norms, timeout=timeout,
+        )
     except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
         print(
             f"[release-train] event=replay_patch_id_promoted_scan_fallback reason={type(exc).__name__} "
@@ -699,10 +956,13 @@ def _find_patch_id_promoted_queue_shas(
             file=sys.stderr, flush=True,
         )
         return set()
-    hits = {raw for norm in singles if (pid := cache.get((tmpdir, norm))) and pid in promoted for raw in raw_by_norm[norm]}
+    pid_hits = {raw for norm in pid_hit_norms for raw in raw_by_norm[norm]}
+    combine_hits = {raw for norm in combine_hit_norms for raw in raw_by_norm[norm]}
+    hits = pid_hits | combine_hits
     if hits:
         print(
             f"[release-train] event=replay_skipped_patch_id_promoted skipped_count={len(hits)} "
+            f"patch_id_count={len(pid_hits)} combine_source_count={len(combine_hits)} "
             f"main_sha={str(main_sha)[:12]} lookback={eff_lookback}",
             file=sys.stderr, flush=True,
         )
