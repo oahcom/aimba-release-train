@@ -40,6 +40,7 @@ from _release_train_evidence_cli_helpers import (  # noqa: E402
     _norm_sha_list,
     _read_opt_utf8,
     _validate_cli_reviewer_ids,
+    _validate_prompt_check_identities,
     _validate_loopback_http_url,
     check_pr_body_static_hazards,
     evidence_payload_fingerprint,
@@ -600,23 +601,13 @@ def run_evidence_prompt_check(
     pr_comb, pr_att, errors = validate_pr_body_and_commit_trailers(pr_body, cm_text, pr_title=str((pr_snap or {}).get("title") or ""), repo_dir=repo_dir, cfg=cfg)
     prompt_items, warnings = [(f"prompt_{i + 1}", f"slot-{i + 1}", p) for i, p in enumerate(prompts)], []
     _check_prompts_bindings(ev_mod, prompt_items, clean_sha, pr_number, clean_repo, pr_comb, errors)
-    if worker_session is not None or reviewer_1 is not None or reviewer_2 is not None:
-        norm_p, p1, p2, p_err = ev_mod.resolve_reviewer_providers(review_provider, reviewer_1_provider, reviewer_2_provider)
-        if norm_p is None:
-            errors.append(p_err)
-        else:
-            if worker_session is not None:
-                ok_w, w_err = ev_mod.validate_canonical_worker_session(worker_session, allow_chatgpt_uuid=True)
-                if not ok_w:
-                    errors.append(w_err)
-                elif ev_mod.UUID_SESSION_RE.fullmatch(worker_session.strip()):
-                    warnings.append("pure UUID worker_session is only valid for a ChatGPT worker with a succeeded session.send record in so-mcp")
-            if worker_session is not None and reviewer_1 is not None and reviewer_2 is not None:
-                ok_ids, id_err, _ = ev_mod.validate_session_ids(worker_session, reviewer_1, reviewer_2, review_provider=norm_p, reviewer_1_provider=p1, reviewer_2_provider=p2)
-                if not ok_ids:
-                    errors.append(id_err)
-            if reviewer_1 is not None or reviewer_2 is not None:
-                errors.extend(_validate_cli_reviewer_ids(ev_mod, reviewer_1=reviewer_1, reviewer_2=reviewer_2, p1=p1, p2=p2))
+    id_errs, id_warns = _validate_prompt_check_identities(
+        ev_mod,
+        worker_session=worker_session, reviewer_1=reviewer_1, reviewer_2=reviewer_2,
+        review_provider=review_provider, reviewer_1_provider=reviewer_1_provider, reviewer_2_provider=reviewer_2_provider,
+    )
+    errors.extend(id_errs)
+    warnings.extend(id_warns)
     return {
         "ok": not errors, "repo": clean_repo, "pr_number": pr_number, "head_sha": clean_sha,
         "commit_message_source": cm_src, "combine_with_commits": list(pr_comb), "attests_commits": list(pr_att),

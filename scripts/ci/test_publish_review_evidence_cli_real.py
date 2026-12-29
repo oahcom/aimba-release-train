@@ -1965,6 +1965,63 @@ with tempfile.TemporaryDirectory() as td:
             self.assertEqual(res_ok_pc.returncode, 0, res_ok_pc.stdout + res_ok_pc.stderr)
             self.assertTrue(json.loads(res_ok_pc.stdout)["ok"])
 
+    def test_prompt_check_partial_identity_validation_fail_closed_and_valid(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art_r2_partial_id_") as td:
+            root = Path(td)
+            repo_dir = root / "repo"
+            repo_dir.mkdir()
+            _init_git_repo(repo_dir, "fix(ci): partial prompt-check identity guards (#4892)\n")
+            pr_body = root / "pr_body.md"
+            pr_body.write_text("Clean PR body.\n", encoding="utf-8")
+            base = [
+                "prompt-check", "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4892",
+                "--repo-dir", str(repo_dir), "--pr-body-file", str(pr_body), "--json",
+            ]
+            u1 = "11111111-2222-3333-4444-555555555555"
+            u2 = "22222222-3333-4444-5555-666666666666"
+
+            # 1. ChatGPT single-slot non-UUID reviewer without --worker-session must fail closed
+            r_bad_uuid = self._run_cli([*base, "--review-provider", "chatgpt", "--reviewer-1", "not-a-uuid"])
+            self.assertNotEqual(r_bad_uuid.returncode, 0, r_bad_uuid.stdout + r_bad_uuid.stderr)
+            out_bad_uuid = json.loads(r_bad_uuid.stdout)
+            self.assertFalse(out_bad_uuid["ok"])
+            self.assertTrue(any("not a valid UUID" in e for e in out_bad_uuid["errors"]), out_bad_uuid)
+
+            # 2. Duplicate --reviewer-1 == --reviewer-2 without --worker-session must fail closed
+            r_dup_rev = self._run_cli([*base, "--review-provider", "chatgpt", "--reviewer-1", u1, "--reviewer-2", u1])
+            self.assertNotEqual(r_dup_rev.returncode, 0, r_dup_rev.stdout + r_dup_rev.stderr)
+            out_dup_rev = json.loads(r_dup_rev.stdout)
+            self.assertFalse(out_dup_rev["ok"])
+            self.assertTrue(any("distinct" in e for e in out_dup_rev["errors"]), out_dup_rev)
+
+            # 3. Duplicate --worker-session == --reviewer-1 without --reviewer-2 must fail closed
+            r_dup_wr = self._run_cli([
+                *base, "--review-provider", "gemini",
+                "--worker-session", "gemini-same-4892", "--reviewer-1", "gemini-same-4892",
+            ])
+            self.assertNotEqual(r_dup_wr.returncode, 0, r_dup_wr.stdout + r_dup_wr.stderr)
+            out_dup_wr = json.loads(r_dup_wr.stdout)
+            self.assertFalse(out_dup_wr["ok"])
+            self.assertTrue(any("distinct" in e for e in out_dup_wr["errors"]), out_dup_wr)
+
+            # 4. Empty or whitespace-only --reviewer-1 must fail closed
+            for blank in ("", "   "):
+                r_blank = self._run_cli([*base, "--review-provider", "gemini", "--reviewer-1", blank])
+                self.assertNotEqual(r_blank.returncode, 0, r_blank.stdout + r_blank.stderr)
+                out_blank = json.loads(r_blank.stdout)
+                self.assertFalse(out_blank["ok"])
+                self.assertTrue(any("must not be empty" in e for e in out_blank["errors"]), out_blank)
+
+            # 5. Valid single-slot and dual-slot partial subsets continue to pass
+            for valid_extra in (
+                ["--review-provider", "chatgpt", "--reviewer-1", u1],
+                ["--review-provider", "chatgpt", "--reviewer-1", u1, "--reviewer-2", u2],
+                ["--review-provider", "gemini", "--worker-session", "gemini-w-4892", "--reviewer-1", "gemini-r1-4892"],
+            ):
+                r_ok = self._run_cli([*base, *valid_extra])
+                self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+                self.assertTrue(json.loads(r_ok.stdout)["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

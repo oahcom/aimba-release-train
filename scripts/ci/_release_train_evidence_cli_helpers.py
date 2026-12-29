@@ -182,23 +182,94 @@ def _validate_cli_reviewer_ids(
     nil_uuid = _load_ci("release_train_common").NIL_UUID_SESSION
     errs: list[str] = []
     for role, sid, prov in (("reviewer_1", reviewer_1, p1), ("reviewer_2", reviewer_2, p2)):
-        cleaned = str(sid or "").strip()
+        if sid is None:
+            continue
+        cleaned = str(sid).strip()
         if not cleaned:
+            errs.append(f"{role} must not be empty")
+            continue
+        if "`" in sid:
+            errs.append(f"{role} {sid!r} must not contain backticks")
             continue
         if cleaned.lower() == nil_uuid:
             errs.append(f"{role} {sid!r} must not be the nil UUID")
-        elif ev_mod.is_gemini_review_provider(prov):
-            if cleaned.lower().startswith("gemini:"):
-                errs.append(
-                    f"{role} {sid!r} uses colon prefix 'gemini:' rejected by svc-gemini-receipts "
-                    f"SAFE_ID_RE; use 'gemini-{cleaned[7:]}'"
-                )
-            elif not (
-                ev_mod.UUID_SESSION_RE.fullmatch(cleaned)
-                or (_CANONICAL_GEMINI_REVIEWER_RE.fullmatch(cleaned) and _SAFE_RECEIPT_ID_RE.fullmatch(cleaned))
-            ):
-                errs.append(f"{role} {sid!r} violates canonical Gemini reviewer / svc-gemini-receipts SAFE_ID_RE format")
+            continue
+        if not ev_mod.is_gemini_review_provider(prov):
+            if not ev_mod.UUID_SESSION_RE.fullmatch(cleaned):
+                errs.append(f"{role} {sid!r} is not a valid UUID")
+            continue
+        if cleaned.lower().startswith("gemini:"):
+            errs.append(
+                f"{role} {sid!r} uses colon prefix 'gemini:' rejected by svc-gemini-receipts "
+                f"SAFE_ID_RE; use 'gemini-{cleaned[7:]}'"
+            )
+            continue
+        if not (
+            ev_mod.UUID_SESSION_RE.fullmatch(cleaned)
+            or (_CANONICAL_GEMINI_REVIEWER_RE.fullmatch(cleaned) and _SAFE_RECEIPT_ID_RE.fullmatch(cleaned))
+        ):
+            errs.append(f"{role} {sid!r} violates canonical Gemini reviewer / svc-gemini-receipts SAFE_ID_RE format")
     return errs
+
+
+def _check_distinct_identity_subset(
+    worker_session: str | None, reviewer_1: str | None, reviewer_2: str | None,
+) -> list[str]:
+    canon_fn = _load_ci("release_train_common").canonicalize_session_id
+    errs: list[str] = []
+    seen: dict[str, str] = {}
+    for role, sid in (("worker_session", worker_session), ("reviewer_1", reviewer_1), ("reviewer_2", reviewer_2)):
+        if sid is None or not str(sid).strip():
+            continue
+        key = canon_fn(str(sid).strip())
+        if key in seen:
+            errs.append(f"{seen[key]} and {role} must be distinct (got duplicate {sid!r})")
+        else:
+            seen[key] = role
+    return errs
+
+
+def _validate_prompt_check_identities(
+    ev_mod: Any,
+    *,
+    worker_session: str | None,
+    reviewer_1: str | None,
+    reviewer_2: str | None,
+    review_provider: str | None,
+    reviewer_1_provider: str | None,
+    reviewer_2_provider: str | None,
+) -> Tuple[list[str], list[str]]:
+    """Fail-closed validation of full or partial identity flags in `prompt-check`."""
+    if worker_session is None and reviewer_1 is None and reviewer_2 is None:
+        return [], []
+    norm_p, p1, p2, p_err = ev_mod.resolve_reviewer_providers(
+        review_provider, reviewer_1_provider, reviewer_2_provider
+    )
+    if norm_p is None or p1 is None or p2 is None:
+        return [p_err], []
+    errors: list[str] = []
+    warnings: list[str] = []
+    if worker_session is not None:
+        ok_w, w_err = ev_mod.validate_canonical_worker_session(worker_session, allow_chatgpt_uuid=True)
+        if not ok_w:
+            errors.append(w_err)
+        elif ev_mod.UUID_SESSION_RE.fullmatch(worker_session.strip()):
+            warnings.append(
+                "pure UUID worker_session is only valid for a ChatGPT worker with a succeeded session.send record in so-mcp"
+            )
+    all_three = worker_session is not None and reviewer_1 is not None and reviewer_2 is not None
+    if all_three:
+        ok_ids, id_err, _ = ev_mod.validate_session_ids(
+            worker_session, reviewer_1, reviewer_2,
+            review_provider=norm_p, reviewer_1_provider=p1, reviewer_2_provider=p2,
+        )
+        if not ok_ids:
+            errors.append(id_err)
+    if reviewer_1 is not None or reviewer_2 is not None:
+        errors.extend(_validate_cli_reviewer_ids(ev_mod, reviewer_1=reviewer_1, reviewer_2=reviewer_2, p1=p1, p2=p2))
+    if not all_three:
+        errors.extend(_check_distinct_identity_subset(worker_session, reviewer_1, reviewer_2))
+    return errors, warnings
 
 
 def _make_local_provider_session_verifier(
