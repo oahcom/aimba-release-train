@@ -884,7 +884,7 @@ def build_profile_eval_env(prof: Any) -> tuple[Optional[dict[str, str]], Optiona
         "AIMBA_EXPECTED_REPO": prof.repo,
         "AIMBA_BASELINE_MODE": prof.review_gate.baseline_mode,
         "AIMBA_BASELINE_DIGEST_PATH": v2.baseline_digest_path,
-        "AIMBA_BASELINE_MAX_AGE_SECONDS": str(v2.baseline_max_age_seconds),
+        "AIMBA_BASELINE_MAX_AGE_SECONDS": None if v2.baseline_max_age_seconds is None else str(v2.baseline_max_age_seconds),
     }
     provider = (getattr(prof.review_gate, "eval_provider", None) or "").strip() or None
     return extra, provider
