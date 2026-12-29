@@ -532,6 +532,146 @@ class CycleAuditMemoRealGitTests(unittest.TestCase):
             self.assertNotEqual(r4[3], r1[3])
             self.assertEqual(spy.call_count, 2)
 
+    def test_matching_replayed_sources_short_circuits_before_git_ancestor_and_prefetches_pool(self) -> None:
+        # Build 5 unrelated commits in replayed_pool + 1 real matching attestor commit.
+        _git(self.repo, "checkout", "release/2026-12-27")
+        unrelated = [
+            _commit(self.repo, f"unrel_{i}.txt", f"u{i}\n", f"chore: unrelated {i} (#490{i})")
+            for i in range(5)
+        ]
+        # Matching commit on release with same patch as a commit on main that mentions bare_sha.
+        attest_json = json.dumps({"version": 1, "attested_commits": [self.bare_sha], "reason": "short-circuit test"})
+        match_msg = f"fix(s): attest bare (#4990)\n\n<!-- aimba-retroactive-attestation: {attest_json} -->\n"
+        rel_match = _commit(self.repo, "shared_fix.txt", "fix-payload\n", match_msg)
+        _git(self.repo, "checkout", "main")
+        main_match = _commit(self.repo, "shared_fix.txt", "fix-payload\n", match_msg)
+        _git(self.repo, "checkout", "release/2026-12-27")
+
+        memo = cm.CycleAuditMemo(enabled=True, max_entries=128)
+        replayed_pool = [*unrelated, rel_match]
+        # End-to-end through audit_integrated_commits with set(replayed_pool) locks in the
+        # release_train_integration.py prefetch entry (including set -> tuple conversion).
+        e2e_v, e2e_u = rti.audit_integrated_commits(
+            [{"sha": self.bare_sha, "subject": "bare work commit"}],
+            lambda pr: {"number": pr, "state": "MERGED", "mergedAt": "2026-12-20T00:00:00Z", "baseRefName": "release/2026-12-27", "headRefOid": "4" * 40, "mergeCommit": {"oid": rel_match}, "labels": [], "comments": []},
+            lambda _m: (True, "ok"),
+            repo_dir=str(self.repo),
+            fetch_prs_for_commit=lambda _s: [],
+            integration_branch="release/2026-12-27",
+            main_sha=main_match,
+            already_replayed_shas=set(replayed_pool),
+            repo="oahcom/AiMemoryBrainArchitecture",
+            cycle_memo=memo,
+        )
+        self.assertEqual((e2e_v, e2e_u), ([], []))
+        self.assertGreaterEqual(memo.stats()["entries"]["commit_message"], len(replayed_pool))
+
+        ancestor_calls: list[tuple[str, str]] = []
+        real_anc = ah._is_strict_git_ancestor
+
+        def _spy_anc(repo_dir: str, anc: str, desc: str, *, cycle_memo=None) -> bool:
+            ancestor_calls.append((anc, desc))
+            return real_anc(repo_dir, anc, desc, cycle_memo=cycle_memo)
+
+        with mock.patch("scripts.ci._release_train_attestation_helpers._is_strict_git_ancestor", side_effect=_spy_anc):
+            matched = ah._matching_replayed_sources(
+                self.bare_sha, main_match, str(self.repo), replayed_pool, {}, cycle_memo=memo,
+            )
+        self.assertEqual(matched, [rel_match])
+        # Only main_match (initial check) and rel_match (passed in-memory ref_extractor) should invoke git ancestor;
+        # the 5 unrelated replayed_pool commits MUST NOT invoke _is_strict_git_ancestor at all.
+        checked_descs = [desc for _anc, desc in ancestor_calls]
+        self.assertEqual(checked_descs, [main_match, rel_match])
+        for u in unrelated:
+            self.assertNotIn(u, checked_descs)
+
+    def test_phase0_staging_init_and_stream_wave_reuse_bounded_baseline_cache(self) -> None:
+        from scripts.ci import _release_train_integration_sync as rtis
+
+        # Create a real baseline conflict between main and release/2026-12-27 on shared.txt,
+        # plus two clean commits on release/2026-12-27 that can replay onto main.
+        _git(self.repo, "checkout", "main")
+        _commit(self.repo, "shared.txt", "main-side\n", "fix: main hotfix")
+        main_head = _git(self.repo, "rev-parse", "HEAD")
+        _git(self.repo, "checkout", "release/2026-12-27")
+        _commit(self.repo, "shared.txt", "release-side\n", "fix: release side")
+        c1 = _commit(self.repo, "w1.txt", "wave1\n", "feat: wave1 (#5101)")
+        c2 = _commit(self.repo, "w2.txt", "wave2\n", "feat: wave2 (#5102)")
+        rel_tip = _git(self.repo, "rev-parse", "HEAD")
+
+        def _run_git(args: list[str]) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(["git", *args], cwd=str(self.repo), capture_output=True, text=True, check=False)
+
+        init_kwargs: dict = {"integration_ref": None, "has_unverified": True}
+        rtis.bind_staging_init_kwargs(
+            rtis.initialize_staging_branch,
+            init_kwargs,
+            effective_convergence_ref=rel_tip,
+            landed_shas=set(),
+            effective_max=10,
+            tail_supersedes_provider=lambda _s: (),
+            replay_cap_deferred=[],
+            raw_commit_shas=[c1, c2],
+        )
+        self.assertIsInstance(init_kwargs.get("baseline_cache"), dict)
+        self.assertIsInstance(init_kwargs.get("baseline_cache_max_entries"), int)
+
+        v1 = [{"commit": {"sha": c1}, "pr_number": 5101}]
+        with mock.patch("scripts.ci.release_train_git_utils.merge_tree_conflicts", wraps=rtgu.merge_tree_conflicts) as spy:
+            # First initialize_staging_branch computes baseline (rel_tip, main_head) once,
+            # plus 1 post-batch check against the new HEAD.
+            b1, rep1, ej1 = rtis.initialize_staging_branch("staging-test", main_head, v1, _run_git, **init_kwargs)
+            self.assertEqual((len(rep1), ej1), (1, []))
+            calls_after_first = spy.call_count
+            self.assertGreaterEqual(calls_after_first, 1)
+            self.assertEqual(len(init_kwargs["baseline_cache"]), 1)
+
+            # Second initialize_staging_branch (e.g. rollback rebuild from same main_head) hits baseline_cache
+            # for (rel_tip, main_head) — does NOT recompute the baseline merge_tree_conflicts!
+            # Only the post-batch convergence check runs (delta = calls_after_first - 1).
+            b2, rep2, ej2 = rtis.initialize_staging_branch("staging-test", main_head, v1, _run_git, **init_kwargs)
+            self.assertEqual((b2, len(rep2), ej2), (b1, 1, []))
+            self.assertEqual(spy.call_count - calls_after_first, calls_after_first - 1)
+
+            # Wave 2 via _replay_stream_wave (else branch) on top of b2 (new HEAD != main_head)
+            # exercises the real _replay_stream_wave -> replay_verified_commits baseline_cache wiring
+            # and computes a fresh entry for (rel_tip, b2) rather than reading stale (rel_tip, main_head).
+            ctx = rtis._StreamWaveContext(
+                staging_branch="staging-test", main_sha=main_head, convergence_ref=rel_tip,
+                effective_max=10, hard_cap=10, already_replayed_shas=set(), isolate_unverified=True,
+                run_audit_fn=lambda shas, **_k: ([], []), init_fn=rtis.initialize_staging_branch,
+                run_git=_run_git, init_kwargs=init_kwargs, batch_state=None,
+                tmpdir=str(self.repo), repo_name="o/r", get_pr_meta=None, resolve_pr_num=None,
+            )
+            st = rtis._StreamWaveState(
+                carry_over=[], blocking_pool=[], attempt_verified=list(v1), replayed=list(rep2),
+                replay_ejections=[], ejected=[], replay_cap_deferred=[], landed_shas={c1}, expected_units={},
+            )
+            new_base, added = rtis._replay_stream_wave(
+                ctx, st, b2, [{"commit": {"sha": c2}, "pr_number": 5102}],
+            )
+            self.assertTrue(added)
+            self.assertEqual((len(st.replayed), st.replay_ejections), (2, []))
+            self.assertNotEqual(new_base, b2)
+            self.assertEqual(len(init_kwargs["baseline_cache"]), 2)
+            self.assertIn((rel_tip, b2), init_kwargs["baseline_cache"])
+
+        # Kill-switch AIMBA_AUDIT_CYCLE_MEMO=0 disables baseline_cache binding.
+        disabled_kw: dict = {"integration_ref": None, "has_unverified": True}
+        with mock.patch.dict(os.environ, {"AIMBA_AUDIT_CYCLE_MEMO": "0"}):
+            rtis.bind_staging_init_kwargs(
+                rtis.initialize_staging_branch,
+                disabled_kw,
+                effective_convergence_ref=rel_tip,
+                landed_shas=set(),
+                effective_max=10,
+                tail_supersedes_provider=lambda _s: (),
+                replay_cap_deferred=[],
+                raw_commit_shas=[c1, c2],
+            )
+        self.assertIsNone(disabled_kw.get("baseline_cache"))
+        self.assertIsNone(disabled_kw.get("baseline_cache_max_entries"))
+
 
 if __name__ == "__main__":
     unittest.main()

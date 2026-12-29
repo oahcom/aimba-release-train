@@ -851,6 +851,9 @@ def audit_integrated_commits(
         _audit_one(cand, pv, [], [])
         return pv
 
+    if (unverified or blocked_attestors) and already_replayed_shas and repo_dir and main_sha and _HEX40_RE.fullmatch(str(main_sha).strip()):
+        maybe_prefetch_tail_messages(cycle_memo, repo_dir, tuple(already_replayed_shas), read_local_commit_messages)
+
     unverified = _int_helpers.skip_bare_commits_superseded_on_main(
         unverified, repo_dir=repo_dir, main_sha=main_sha,
         already_replayed_shas=already_replayed_shas, audit_commit_fn=_audit_promoted_main_source,
