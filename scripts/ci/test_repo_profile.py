@@ -67,6 +67,7 @@ def test_load_checked_in_profiles_and_selectors() -> None:
         "oahcom/AiMemoryBrainArchitecture",
         "oahcom/chatgpt-session-ops",
         "oahcom/mc-decision-knowledge",
+        "oahcom/ai-memory-adapter",
     }
 
     vm43 = get_repo_profile("oahcom/vm43-ops")
