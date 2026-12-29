@@ -18,11 +18,8 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 from release_train_common import (
-    IntegrationLookupCache,
-    REQUIRED_CHECKS_REL_PATH,
-    extract_pr_comment_bodies,
-    parse_required_checks_json,
-    read_origin_main_required_checks_raw,
+    IntegrationLookupCache, REQUIRED_CHECKS_REL_PATH, extract_pr_comment_bodies,
+    parse_required_checks_json, read_origin_main_required_checks_raw,
 )
 from release_train_check_runs import check_run_recency_key
 from release_train_evidence import resolve_selection_commit_timestamp, verify_review_evidence
@@ -56,6 +53,7 @@ from release_train_selection_replay import (
 )
 from _release_train_attested_replay import _eject_isolated_unverified_prs
 from _release_train_integrated_conflict_guard import invoke_eject_replay_failures
+from _release_train_pr_meta_cache import prefetch_pr_metadata_for_audit
 
 REQUIRED_CHECKS: Tuple[str, ...] = ("BMCP conformance suite (hard gate)", "GOV-DOC-001 structural checks", "Test reachability")
 
@@ -498,6 +496,7 @@ def audit_and_replay_integration_branch(
             ) is not None,
         )
         issue_verifier = make_github_issue_verifier(gh)
+        prefetch_pr_metadata_for_audit(gh, repo, tmpdir, raw_commit_shas, already_replayed_shas, lookup_cache, lock_file=lock_file, issue_verifier=issue_verifier)
         verify_integrated_pr = lambda meta: lookup_cache.verify_pr_evidence(meta, lambda m: _verify_integrated_pr_evidence(
             m, gh=gh, repo=repo, tmpdir=tmpdir, verify_review_evidence_fn=verify_review_evidence_fn,
             integration_sess_verifier=integration_sess_verifier, issue_verifier=issue_verifier,

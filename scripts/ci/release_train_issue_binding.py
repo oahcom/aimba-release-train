@@ -7,7 +7,7 @@ import re
 import sys
 import urllib.parse
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
@@ -257,6 +257,18 @@ def make_github_issue_verifier(gh: Any) -> Optional[Callable[[int], Tuple[bool, 
         assert callable(retry_fn)
         return _verify_issue_via_github_api(retry_fn, repo_name, issue_number, cache)
 
+    def _seed_verified_issues(entries: Mapping[int, Tuple[bool, str]]) -> int:
+        seeded = 0
+        for num, verdict in entries.items():
+            if not _is_positive_int(num) or num in cache:
+                continue
+            if isinstance(verdict, tuple) and len(verdict) == 2 and isinstance(verdict[0], bool) and isinstance(verdict[1], str):
+                if verdict[0] is True or verdict[1] in _PERMANENT_NEGATIVE_ISSUE_REASONS:
+                    cache[num] = verdict
+                    seeded += 1
+        return seeded
+
+    _verify.seed_verified_issues = _seed_verified_issues  # type: ignore[attr-defined]
     return _verify
 
 
