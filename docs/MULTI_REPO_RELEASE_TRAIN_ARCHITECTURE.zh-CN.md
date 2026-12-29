@@ -4,10 +4,10 @@
 >
 > - **总需求 Issue**：`oahcom/aimba-release-train#496`
 > - **宿主机运行面联动 Issue**：`oahcom/vm43-ops#205`
-> - **设计状态**：【架构设计 v1.9（承接 v1.8；已同步 2026-12-28 全栈实施 PR `#504`–`#532`、`vm43-ops#208/#213/#215/#218`、`chatgpt-session-ops#722` 及 6 卫星仓现状至 `§10.1`/`§11.9`；注明 `vm43-ops` `main` 已因 `#216` revert `#206` 前进至 `af732510`、`aimba-release-train` `main` `protected: true` 但当前 Token `admin: false` 无法核验规则细项、以及 3 个卫星仓诚实红灯；**全部代码 PR 均【PR 未合入】，线上运行态零变更**）】
-> - **基线锚点（2026-12-28）**：
->   - `oahcom/aimba-release-train` `origin/main`：`f35b819d3cfabe722872ea9a50a90e3f9d07e6d3`（已合入 `#503`；`#519`/`#520` 曾于 `2026-12-28T00:54–00:59Z` 合入后于 `03:32:17Z` 被 `oahcom` force-push 回退至 `f35b819d`；`branches/main` 现报 `protected: true`，但当前 Token `admin: false` 致保护细项 API `404`，`force_push`/删除防护细项 `UNVERIFIED`）
->   - `oahcom/vm43-ops` `origin/main`：`af73251006537345bbfe7fe8d0a4a0e997beaecc`（`#216` revert `#206` `3543d4fd`；v1.8 原锚点 `de249497a930b47aac5f774ea1fb92e9a7d8afc9`）
+> - **设计状态**：【架构设计 v2.0（承接 v1.9；已同步 2026-12-29 控制面全栈 `#504`–`#532` 至 `main@2db16b38`、`vm43-ops#208/#215/#218` 至 `main@06fb75ac`、`chatgpt-session-ops#722` 至 `769f6db8`，记录 4 个零依赖绿灯治理/卫星仓 PR 已安全合并，并闭环本机 Pro Gemini 独立复核 `CONDITIONAL_GO` 提出的两项 `P2-1`/`P2-2`；**控制面全栈与宿主机运行面 PR 仍【PR 未合入】，`vm-43-ubuntu` 线上运行态 0% 变更**）】
+> - **基线锚点（2026-12-29）**：
+>   - `oahcom/aimba-release-train` `origin/main`：`2db16b38e9e097829b236cd293beceb24bfa265a`（已吸收 `#503`、`07475d37`、`3fde5bb1`、`#511`；`branches/main` 报 `protected: true`，当前 Token `admin: false` 致保护细项 API `404`，`force_push`/删除防护细项待 `oahcom` 管理员核验，记为 `BLOCKER-2`）
+>   - `oahcom/vm43-ops` `origin/main`：`06fb75ac9c64ab775dd7a29f3edba009e546a75c`（已合入纯 `.ai/owners/**` PR `#213`；前锚点 `af732510`；`vm-43-ubuntu` 宿主机仍运行旧快照 `f35b819d`，实机部署与验收记为 `BLOCKER-3` `NOT RUN`）
 
 ---
 
@@ -368,11 +368,11 @@ flowchart TD
 
 | 阶段 / 载体 | `PROPOSED` | `IMPLEMENTED` | `VERIFIED` | `REVIEWED` | `ACCEPTED` | `MERGED` | 线上运行态影响 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| Phase 0 架构设计（PR `#500` v2.0，本文件，已 rebase 至 `main@3fde5bb1`） | 是 | 否（纯文档） | 文档 CI `pytest`（随 HEAD 刷新） | R1 Gemini `APPROVE` / 历史 R2 ChatGPT `REJECT`（未真跨厂商重闭环，见 `§11.8`–`§11.10`） | 否 | 否（`OPEN`） | 零变更 |
-| 控制面栈 `#504`（`c5bd51b1`）→ `#506`（`dd83d8b1`）→ `#507`（`67468065`）→ `#510`（`99e2ae41`）→ `#512`（`8b4734c6`）→ `#522`（`e0520272`）→ `#526`（`57ba4c04`）→ `#528`（`5f9c1f63`）→ `#532`（`af1fecc0`）（全部基于 `main@3fde5bb1`，`84` 文件 / `50197` SLOC） | 是 | 是（【PR 未合入】） | 本地 WSL 单测 + 预算全绿；远端 CI 全量复验中 | 已闭环 `P0-1`/`P1-1`/`P2-1`/`P2-2`、`selectors` 融合与零 `os.environ` 污染；最终 SHA 交本机 Pro Gemini 独立复核 | 否 | 否（0/9 合入） | 零变更（`vm-43-ubuntu` PID `3372709` 仍跑旧单租户快照 `f35b819d`） |
-| `oahcom/vm43-ops` `#208`（`252cfd5e`）→ `#213`（`6e426c74`）→ `#215`（`7679051d`）→ `#218`（`93acdd7f`）（基于 `af732510`） | 是 | 是（【PR 未合入】） | 远端 CI 全部 `SUCCESS`（`test` / `shell-tests`） | 已闭环 `P0-1`（`ExecStartPre` 最终合并环境强校验）与 Security Owner `I` 路由 | 否 | 否（人工审批 + `root` 部署） | 零变更 |
-| `oahcom/chatgpt-session-ops#722`（`96c26009`，已 rebase 至 `769f6db8`） | 是 | 是（【PR 未合入】） | 本地 WSL `41 passed` + 远端 CI 复验 | 最终 SHA 交本机 Pro Gemini 复核 | 否 | 否（`OPEN`） | 零变更 |
-| 绿灯卫星仓（`mc-decision-knowledge#3` `d4eda444`、`opencode-supervisor#7` `54f0a5f8`、`ai-memory-adapter#189` `77c02d7c`） | 是 | 是（【PR 未合入】） | 全部远端 CI `SUCCESS` | Schema v3 + `.ai/owners/*.md` 跨 7 仓 36 份已校验 | 否 | 否（`OPEN`） | 零变更 |
+| Phase 0 架构设计（PR `#500` v2.0，本文件，已 rebase 至 `main@2db16b38`） | 是 | 否（纯文档） | 文档 CI `pytest`（随 HEAD 刷新） | 本机 Pro Gemini `39f5ee1421d9b788` `CONDITIONAL_GO`（已闭环 `P2-1`/`P2-2`）；历史 R2 ChatGPT `REJECT` 未真跨厂商重闭环 | 否 | 否（`OPEN`） | 零变更 |
+| 控制面栈 `#504`（`dcc0a642`）→ `#506`（`e1b16814`）→ `#507`（`da453289`）→ `#510`（`a9682ee4`）→ `#512`（`cfb82e9d`）→ `#522`（`b131ee10`）→ `#526`（`f489ad6f`）→ `#528`（`8e47d3a0`）→ `#532`（`d717058b`）（全部基于 `main@2db16b38`，`85` 文件 / `50404` SLOC） | 是 | 是（【PR 未合入】） | 本地 WSL 预算全绿；远端 CI 复验 | 本机 Pro Gemini `39f5ee1421d9b788` 独立复核 `0 BLOCKER / 0 P0 / 0 P1` | 否 | 否（0/9 合入） | 零变更（`vm-43-ubuntu` PID `3372709` 仍跑旧单租户快照 `f35b819d`） |
+| `oahcom/vm43-ops` `#213`（`06fb75ac`，纯 `.ai/owners/**` 已合并）；`#208`（`cfec6760`）→ `#215`（`f1f525b9`）→ `#218`（`15f89fdf`）（已 rebase 至 `06fb75ac`，闭环 `P2-2`） | 是 | 是（`#213` 已合并；`#208/#215/#218`【PR 未合入】） | WSL 全绿 + 远端 CI 复验（`test` / `shell-tests`） | 已闭环 `P0-1`（`ExecStartPre` 最终合并环境强校验）与 `P2-2` | 否 | 1/4 已合并（`#208/#215/#218` 人工审批 + `root` 部署） | 零变更 |
+| `oahcom/chatgpt-session-ops#722`（`96c26009`，已 rebase 至 `769f6db8`） | 是 | 是（【PR 未合入】） | 远端 CI `19/19 SUCCESS` | 本机 Pro Gemini 独立复核通过；受 Ruleset `#27825774` 阻塞待管理员合入 | 否 | 否（`OPEN`） | 零变更 |
+| 绿灯卫星仓（`mc-decision-knowledge#3` `3a36f76e`、`opencode-supervisor#7` `1db1927b`、`ai-memory-adapter#189` `dadff0a3`） | 是 | 是（**已合并**） | 全部远端 CI `SUCCESS` | Schema v3 + `.ai/owners/*.md` 已合入各仓 `main` | 是 | **是（3/3 `MERGED`）** | 零变更（控制面尚未上线） |
 | 红灯卫星仓（`9router#9` `763df8f4`、`auto-swicth-ip#10` `221e0461`、`AiMemoryBrain#62` `4d631016`） | 是 | 是（【PR 未合入】） | **诚实红灯 `UNSTABLE`**（`vitest-baseline` / `pytest-groups` / 4 项 Rust 门禁；控制面 `#532` 保持 `enabled: false`） | 关联分诊 `#10`/`#11`/`#57`/`#58`，禁弱化基线 | 否 | 否（`OPEN`） | 零变更 |
 | 生产部署验收（OIDC 抓包、多 UID SQLite、`SIGKILL`、忙态重启 cgroup 清零、真实多仓周期日志） | 是 | 否 | **`NOT RUN`（`BLOCKER-3`）** | 否 | 否 | 否 | 零变更（0% 上线） |
 | 总需求 Issue `#496` 整体交付 | 是 | 部分（代码 PR 已开未合入） | `NOT RUN`（缺合入、`BLOCKER-2` 管理员锁 `main` 与 `BLOCKER-3` 实机闭环） | 否 | 否 | 否（`OPEN`） | 零变更 |
@@ -450,9 +450,10 @@ flowchart TD
   3. **跨仓强制部署顺序（打破顺序将致生产故障）**：① 核验 `oahcom/aimba-release-train` `main` 保护规则已阻止 `force_push` 与分支删除（当前 Token `admin: false` 不可读细节，需仓库管理员确认）；② 按序合入控制面栈 `#500` → `#504` → `#506` → `#507` → `#510` → `#512` → `#522` → `#526` → `#528` → `#532` 并确认宿主机快照包含 `--ensure-locks-all` 与 `repo` 载荷；③ 合入绿灯卫星仓 PR（`cso#722`、`mc-dk#3`、`ocs#7`、`ama#189`）；④ 人工审阅并 `root` 部署 `vm43-ops`（`#208` → `#213` → `#215` → `#218`），**严禁在 `#522` 上线前部署 `#218`（`--ensure-locks-all`）或开启 `#208` `allowed_repositories`**。
   4. **诚实保留的已知安全与复杂度边界**：`cso#722` `.sha256` sidecar 仅防 CDN 漂移、不防拥有 `baseline-digest` 分支写权限者的篡改（后续需接入 `actions/attest-build-provenance` 消费端校验）；`reusable-baseline-digest.yml:253` 仍会吞掉瞬态 `ls-remote` 异常；`oidc.py` 尚有 `lstat → sqlite3.connect` 路径级 TOCTOU 残余；历史 ChatGPT R2 `REJECT` 尚未获得真跨厂商完整回复重闭环（`#500` v2.0 如实标注，不冒充已批准）。
 
-### 11.10 v2.0 全栈同步 `main@3fde5bb1` 与缺陷闭环记录（2026-12-29）
+### 11.10 v2.0 全栈同步 `main@2db16b38`、4 仓安全合入与 Gemini 复核闭环（2026-12-29）
 
-- **全栈 Rebase 对齐**：控制面全栈 `#500` 及 `#504`–`#532` 已全部 rebase 至 `oahcom/aimba-release-train` 最新 `main@3fde5bb17dda402aa26d1ba73f2900f0131b81dc`（吸收 `07475d37` 与 `3fde5bb1` 全部上游提交，刷新 `complexity-budget.json` 至 `84 / 50197`），`oahcom/chatgpt-session-ops#722` 已 rebase 至 `769f6db857fdeef66a5582f7394f095d23c6481f`（`96c26009`）。
+- **全栈 Rebase 对齐与安全合入**：4 个零依赖绿灯 PR（`mc-decision-knowledge#3` `3a36f76e`、`opencode-supervisor#7` `1db1927b`、`ai-memory-adapter#189` `dadff0a3`、`vm43-ops#213` `06fb75ac`）已安全 squash 合并；控制面全栈 `#500` 及 `#504`–`#532` 已全部 rebase 至 `oahcom/aimba-release-train` 最新 `main@2db16b38e9e097829b236cd293beceb24bfa265a`（吸收 `07475d37`、`3fde5bb1` 与 `#511`，刷新 `complexity-budget.json` 至 `85 / 50404`）；`oahcom/vm43-ops#208`（`cfec6760`）、`#215`（`f1f525b9`）、`#218`（`15f89fdf`）已 rebase 至 `06fb75ac`；`oahcom/chatgpt-session-ops#722` 已 rebase 至 `769f6db857fdeef66a5582f7394f095d23c6481f`（`96c26009`，`19/19 SUCCESS`）。
+- **本机 Pro Gemini 独立冷启动复核（`client=4`，`39f5ee1421d9b788`）**：给出 `CONDITIONAL_GO`（`0 BLOCKER / 0 P0 / 0 P1 / 2 P2`）；两项非阻断 P2（`P2-1` 本文件顶栏/状态表快照滞后、`P2-2` `vm43-ops#208/#215` 落后 `#213`）均已在本轮闭环（`0 BLOCKER / 0 P0 / 0 P1 / 0 P2`）。
 - **已闭环缺陷与工程加固**：
   1. **`P0-1`（`vm43-ops#215` `7679051d`、`#218` `93acdd7f`）**：因 `systemd.exec(5)` 中 `EnvironmentFile=` 始终覆盖 `Environment=`（与行序无关，已在 WSL `systemd 255` 实测），删除伪行序断言，改在 `aimba-release-train-turbo@.service`、`aimba-release-train-single-pr.service` 与 `aimba-owner-gate-trigger.service` 中加入 `ExecStartPre=/usr/bin/python3 -I -c` 对最终合并后的 `os.environ` 实施强校验，并补齐冲突覆盖拒绝单测。
   2. **`selectors` + `errors` 融合与 `P2-1`（`#522` `e0520272`）**：将 `errors: str = "strict"` 干净融合至 `main` 的非阻塞 `selectors` 版 `scripts/ci/release_train_signal_guard.py`；为 `EvalSlotLease` 新增 `lease_lost: threading.Event`，在 `owner_gate_http_trigger.py` 与 `pr_owner_gate.py` 中将 `eff_stop` 接入 `stop_requested_fn` 实现租约失联时在途主动中止，并补齐单测。
