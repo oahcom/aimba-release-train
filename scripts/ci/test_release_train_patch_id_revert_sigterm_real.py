@@ -22,12 +22,17 @@ if _REPO_ROOT not in sys.path:
 
 from scripts.ci._release_train_batch_floor import BatchFloorDecision, classify_run_with_batch_floor, promotion_meta_result_fields
 from scripts.ci._release_train_tree_prefix_skip import (
+    DEFAULT_PATCH_ID_LOOKBACK,
+    DEFAULT_PHASE0_PATCH_ID_LOOKBACK,
     PATCH_ID_LOOKBACK_ENV,
+    PHASE0_PATCH_ID_LOOKBACK_ENV,
     SKIP_PATCH_ID_PROMOTED_REPLAY_ENV,
     _collect_diff_tree_patch_ids,
+    _extract_combine_source_shas,
     _find_patch_id_promoted_queue_shas,
     collect_net_promoted_patch_ids,
     resolve_patch_id_lookback,
+    resolve_phase0_patch_id_lookback,
     resolve_skip_patch_id_promoted_replay,
 )
 from scripts.ci._release_train_turbo_helpers import classify_retry_outcome_impl
@@ -848,6 +853,290 @@ class TestPatchIdSubprocessSigtermReaping(unittest.TestCase):
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait(timeout=5)
+
+
+class TestPhase0CombineLookbackAndSafetyRealGit(unittest.TestCase):
+    def _init_repo(self) -> tuple[Path, str]:
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        repo = Path(td.name)
+        _git(repo, "init", "-b", "main")
+        (repo / "base.txt").write_text("base\n", encoding="utf-8")
+        _git(repo, "add", "base.txt")
+        _git(repo, "commit", "-m", "chore: base")
+        return repo, _git(repo, "rev-parse", "HEAD")
+
+    def _commit(self, repo: Path, filename: str, content: str, msg: str) -> str:
+        (repo / filename).write_text(content, encoding="utf-8")
+        _git(repo, "add", filename)
+        _git(repo, "commit", "-m", msg)
+        return _git(repo, "rev-parse", "HEAD")
+
+    def test_phase0_lookback_env_precedence_and_bounds(self) -> None:
+        self.assertEqual(DEFAULT_PATCH_ID_LOOKBACK, 200)
+        self.assertEqual(DEFAULT_PHASE0_PATCH_ID_LOOKBACK, 600)
+        self.assertEqual(resolve_patch_id_lookback(), 200)
+        self.assertEqual(resolve_phase0_patch_id_lookback(env={}), 600)
+        self.assertEqual(resolve_phase0_patch_id_lookback(env={PATCH_ID_LOOKBACK_ENV: "350"}), 350)
+        self.assertEqual(
+            resolve_phase0_patch_id_lookback(env={PATCH_ID_LOOKBACK_ENV: "350", PHASE0_PATCH_ID_LOOKBACK_ENV: "900"}),
+            900,
+        )
+        self.assertEqual(resolve_phase0_patch_id_lookback(env={PHASE0_PATCH_ID_LOOKBACK_ENV: "99999"}), 2000)
+        self.assertEqual(resolve_phase0_patch_id_lookback(env={PHASE0_PATCH_ID_LOOKBACK_ENV: "0"}), 1)
+        self.assertEqual(resolve_phase0_patch_id_lookback(env={PHASE0_PATCH_ID_LOOKBACK_ENV: "bad"}), 600)
+        self.assertEqual(resolve_phase0_patch_id_lookback(explicit=42), 42)
+        with self.assertRaises(ValueError):
+            resolve_phase0_patch_id_lookback(explicit=0)
+
+    def test_extract_combine_source_shas_strict_grammar_and_anti_spoof(self) -> None:
+        s1, s2, s3 = "a" * 40, "B" * 40, "c" * 40
+        valid_msg = (
+            "feat(combine): combine net diff (#10, #20)\n\n"
+            f"Aimba-Combine-With-Commit: {s1}\n"
+            f"(cherry picked from commit {s1})\n"
+            f"(cherry picked from commit {s2})\n"
+            f"(cherry picked from commit {s2})\n"
+        )
+        self.assertEqual(_extract_combine_source_shas(valid_msg), [s1, "b" * 40])
+        # Declared target not in footers -> reject (declared must be subset of footers).
+        partial_overlap = (
+            "feat(combine): combine net diff (#10, #20)\n\n"
+            f"Aimba-Combine-With-Commit: {s1}\n"
+            f"Aimba-Combine-With-Commit: {s3}\n"
+            f"(cherry picked from commit {s1})\n"
+            f"(cherry picked from commit {s2})\n"
+        )
+        self.assertEqual(_extract_combine_source_shas(partial_overlap), [])
+        # Free-text prose in body -> reject.
+        prose_msg = (
+            "feat(combine): combine net diff (#10, #20)\n\n"
+            "Some pasted log prose\n"
+            f"Aimba-Combine-With-Commit: {s1}\n"
+            f"(cherry picked from commit {s1})\n"
+            f"(cherry picked from commit {s2})\n"
+        )
+        self.assertEqual(_extract_combine_source_shas(prose_msg), [])
+        # Combine trailer after cherry-pick footer -> reject.
+        out_of_order = (
+            "feat(combine): combine net diff (#10, #20)\n\n"
+            f"(cherry picked from commit {s1})\n"
+            f"Aimba-Combine-With-Commit: {s1}\n"
+            f"(cherry picked from commit {s2})\n"
+        )
+        self.assertEqual(_extract_combine_source_shas(out_of_order), [])
+        # Single footer -> reject.
+        single_footer = (
+            "feat(combine): combine net diff (#10)\n\n"
+            f"Aimba-Combine-With-Commit: {s1}\n"
+            f"(cherry picked from commit {s1})\n"
+        )
+        self.assertEqual(_extract_combine_source_shas(single_footer), [])
+        # Too many footers (> MAX_COMBINE_UNIT_COMMITS=6) -> reject.
+        too_many = (
+            "feat(combine): combine net diff (#1..#7)\n\n"
+            f"Aimba-Combine-With-Commit: {s1}\n"
+            + "\n".join(f"(cherry picked from commit {str(i) * 40})" for i in range(1, 8))
+            + f"\n(cherry picked from commit {s1})\n"
+        )
+        self.assertEqual(_extract_combine_source_shas(too_many), [])
+        # Short / invalid SHA -> reject.
+        short_sha = (
+            "feat(combine): combine net diff (#10, #20)\n\n"
+            "Aimba-Combine-With-Commit: abcdef1\n"
+            "(cherry picked from commit abcdef1)\n"
+            f"(cherry picked from commit {s2})\n"
+        )
+        self.assertEqual(_extract_combine_source_shas(short_sha), [])
+
+    def test_combine_sources_skipped_after_two_parent_merge_back_and_reverted_unskips(self) -> None:
+        repo, base = self._init_repo()
+        _git(repo, "checkout", "-q", "-b", "release", base)
+        a_sha = self._commit(repo, "a.txt", "from-a\n", "feat: A (#1)")
+        b_sha = self._commit(repo, "b.txt", "from-b\n", "feat: B (#2)")
+        # Also create a 2-parent merge commit in release to verify non-single-parent commits are never skipped.
+        _git(repo, "checkout", "-q", "-b", "rel_side", base)
+        self._commit(repo, "side.txt", "side\n", "feat: side")
+        _git(repo, "checkout", "-q", "release")
+        _git(repo, "merge", "--no-ff", "--no-edit", "rel_side")
+        merge_in_rel = _git(repo, "rev-parse", "HEAD")
+
+        _git(repo, "checkout", "-q", "main")
+        # Diverge main tree from release prefix so tree-equivalent prefix skip cannot mask combine-source dedup.
+        self._commit(repo, "main_only.txt", "main-diverged\n", "chore: main-only divergence")
+        combine_msg = (
+            "feat(combine): combine net diff (#1, #2)\n\n"
+            f"Aimba-Combine-With-Commit: {a_sha}\n"
+            f"(cherry picked from commit {a_sha})\n"
+            f"(cherry picked from commit {b_sha})\n"
+            f"(cherry picked from commit {merge_in_rel})\n"
+        )
+        (repo / "a.txt").write_text("from-a\n", encoding="utf-8")
+        (repo / "b.txt").write_text("from-b\n", encoding="utf-8")
+        _git(repo, "add", "a.txt", "b.txt")
+        _git(repo, "commit", "-m", combine_msg)
+        comb1 = _git(repo, "rev-parse", "HEAD")
+
+        # Simulate PR #542 2-parent merge-back so merge-base(main, release) == main.
+        _git(repo, "checkout", "-q", "release")
+        rel_tree = _git(repo, "rev-parse", "HEAD^{tree}")
+        merged_rel = _git(repo, "commit-tree", rel_tree, "-p", merge_in_rel, "-p", comb1, "-m", "chore: merge main")
+        _git(repo, "reset", "--hard", merged_rel)
+        self.assertEqual(_git(repo, "merge-base", comb1, merged_rel), comb1)
+
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            replayed = _find_already_replayed_shas(
+                _SimpleGH(), str(repo), comb1, merged_rel,
+                candidate_shas={a_sha, b_sha, merge_in_rel},
+                raw_commit_shas=[a_sha, b_sha, merge_in_rel],
+            )
+        self.assertEqual(replayed, {a_sha, b_sha})
+        self.assertNotIn(merge_in_rel, replayed)
+        self.assertIn("skipped_count=2 patch_id_count=0 combine_source_count=2", stderr.getvalue())
+
+        # candidate_shas filter respected & kill-switch disables both patch-id and combine skipping.
+        self.assertEqual(
+            _find_patch_id_promoted_queue_shas(
+                str(repo), comb1, [a_sha, b_sha], set(), candidate_shas={a_sha},
+            ),
+            {a_sha},
+        )
+        with mock.patch.dict(os.environ, {SKIP_PATCH_ID_PROMOTED_REPLAY_ENV: "0"}):
+            self.assertEqual(
+                _find_patch_id_promoted_queue_shas(str(repo), comb1, [a_sha, b_sha], set()),
+                set(),
+            )
+
+        # 1. Exact git revert of combine -> neither A nor B is skipped.
+        _git(repo, "checkout", "-q", "main")
+        _git(repo, "revert", "--no-edit", comb1)
+        rev_exact = _git(repo, "rev-parse", "HEAD")
+        self.assertEqual(
+            _find_patch_id_promoted_queue_shas(str(repo), rev_exact, [a_sha, b_sha], set()),
+            set(),
+        )
+
+        # 2. Double revert (combine -> R1 -> R2): R2 subject is Revert "...", stays Fail-Closed.
+        _git(repo, "revert", "--no-edit", rev_exact)
+        rev_double = _git(repo, "rev-parse", "HEAD")
+        self.assertEqual(
+            _find_patch_id_promoted_queue_shas(str(repo), rev_double, [a_sha, b_sha], set()),
+            set(),
+        )
+
+        # 3. Re-combine after revert -> A and B skipped again.
+        (repo / "a.txt").write_text("from-a-v2\n", encoding="utf-8")
+        (repo / "b.txt").write_text("from-b-v2\n", encoding="utf-8")
+        _git(repo, "add", "a.txt", "b.txt")
+        _git(repo, "commit", "-m", combine_msg)
+        comb2 = _git(repo, "rev-parse", "HEAD")
+        self.assertEqual(
+            _find_patch_id_promoted_queue_shas(str(repo), comb2, [a_sha, b_sha], set()),
+            {a_sha, b_sha},
+        )
+
+        # 4. Conflict-edited partial-overlap trailer revert of comb2 -> unskips both A and B.
+        (repo / "a.txt").write_text("manual-partial-rollback\n", encoding="utf-8")
+        _git(repo, "add", "a.txt")
+        _git(repo, "commit", "-m", f'Revert "feat(combine): combine net diff (#1, #2)"\n\nThis reverts commit {comb2}.')
+        rev_partial = _git(repo, "rev-parse", "HEAD")
+        self.assertEqual(
+            _find_patch_id_promoted_queue_shas(str(repo), rev_partial, [a_sha, b_sha], set()),
+            set(),
+        )
+
+        # 5. Out-of-window combine with in-window revert -> Fail-Closed (empty).
+        self.assertEqual(
+            _find_patch_id_promoted_queue_shas(str(repo), rev_partial, [a_sha, b_sha], set(), lookback=1),
+            set(),
+        )
+
+    def test_manual_single_member_revert_of_combine_unskips_only_reverted_member(self) -> None:
+        repo, base = self._init_repo()
+        _git(repo, "checkout", "-q", "-b", "release", base)
+        a_sha = self._commit(repo, "a.txt", "from-a\n", "feat: A (#1)")
+        b_sha = self._commit(repo, "b.txt", "from-b\n", "feat: B (#2)")
+
+        _git(repo, "checkout", "-q", "main")
+        (repo / "a.txt").write_text("from-a\n", encoding="utf-8")
+        (repo / "b.txt").write_text("from-b\n", encoding="utf-8")
+        _git(repo, "add", "a.txt", "b.txt")
+        _git(
+            repo, "commit", "-m",
+            "feat(combine): combine net diff (#1, #2)\n\n"
+            f"Aimba-Combine-With-Commit: {a_sha}\n"
+            f"(cherry picked from commit {a_sha})\n"
+            f"(cherry picked from commit {b_sha})\n",
+        )
+        # Manual hotfix removes a.txt WITHOUT any This reverts commit trailer -> reverse patch-id == patch_id(A).
+        _git(repo, "rm", "a.txt")
+        _git(repo, "commit", "-m", "hotfix: drop a.txt manually")
+        hotfix_sha = _git(repo, "rev-parse", "HEAD")
+
+        self.assertEqual(
+            _find_patch_id_promoted_queue_shas(str(repo), hotfix_sha, [a_sha, b_sha], set()),
+            {b_sha},
+        )
+        # Reverting that manual hotfix restores A as skipped again.
+        _git(repo, "revert", "--no-edit", hotfix_sha)
+        restored_sha = _git(repo, "rev-parse", "HEAD")
+        self.assertEqual(
+            _find_patch_id_promoted_queue_shas(str(repo), restored_sha, [a_sha, b_sha], set()),
+            {a_sha, b_sha},
+        )
+
+    def test_combine_source_skip_protects_downstream_combine_targets_and_retro_attestors(self) -> None:
+        repo, base = self._init_repo()
+        _git(repo, "checkout", "-q", "-b", "release", base)
+        x_sha = self._commit(repo, "x.txt", "bare-x\n", "chore: bare X")
+        a_sha = self._commit(repo, "a.txt", "from-a\n", "feat: A (#1)")
+        b_sha = self._commit(
+            repo, "b.txt", "from-b\n",
+            "feat: B (#2)\n\n"
+            f'<!-- aimba-retroactive-attestation: {{"version":1,"attested_commits":["{x_sha}"]}} -->\n',
+        )
+        c_sha = self._commit(repo, "c.txt", "from-c\n", "feat: C (#3)")
+        d_sha = self._commit(
+            repo, "d.txt", "from-d\n",
+            f"feat: D (#4)\n\nAimba-Combine-With-Commit: {a_sha}\n",
+        )
+        e_sha = self._commit(
+            repo, "e.txt", "from-e\n",
+            f"feat: E (#5)\n\n<!-- aimba-combine-with-commit: {c_sha} -->\n",
+        )
+
+        _git(repo, "checkout", "-q", "main")
+        (repo / "a.txt").write_text("from-a\n", encoding="utf-8")
+        (repo / "b.txt").write_text("from-b\n", encoding="utf-8")
+        (repo / "c.txt").write_text("from-c\n", encoding="utf-8")
+        _git(repo, "add", "a.txt", "b.txt", "c.txt")
+        _git(
+            repo, "commit", "-m",
+            "feat(combine): combine net diff (#1, #2, #3)\n\n"
+            f"Aimba-Combine-With-Commit: {a_sha}\n"
+            f"(cherry picked from commit {a_sha})\n"
+            f"(cherry picked from commit {b_sha})\n"
+            f"(cherry picked from commit {c_sha})\n",
+        )
+        main_head = _git(repo, "rev-parse", "HEAD")
+
+        # A is protected by D (trailer), C is protected by E (HTML comment), B is protected by unskipped bare X.
+        queue = [x_sha, a_sha, b_sha, c_sha, d_sha, e_sha]
+        self.assertEqual(
+            _find_patch_id_promoted_queue_shas(str(repo), main_head, queue, set()),
+            set(),
+        )
+        # Once X is already_replayed, B no longer protects any unskipped commit -> B is safely skipped; A & C stay protected.
+        self.assertEqual(
+            _find_patch_id_promoted_queue_shas(str(repo), main_head, queue, {x_sha}),
+            {b_sha},
+        )
+        # Once D and E are also already_replayed, A, B, and C are all safely skipped.
+        self.assertEqual(
+            _find_patch_id_promoted_queue_shas(str(repo), main_head, queue, {x_sha, d_sha, e_sha}),
+            {a_sha, b_sha, c_sha},
+        )
 
 
 if __name__ == "__main__":
