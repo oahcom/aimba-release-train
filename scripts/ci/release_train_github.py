@@ -95,27 +95,10 @@ class GitHubCLI:
         self.repo = repo
         self.dry_run = dry_run
 
-    def _run(
-        self,
-        args: Sequence[str],
-        *,
-        input_text: Optional[str] = None,
-        cwd: Optional[str] = None,
-        env: Optional[Dict[str, str]] = None,
-        timeout: Optional[int] = 120,
-        allow_during_cleanup: bool = False,
-    ) -> str:
+    def _run(self, args: Sequence[str], *, input_text: Optional[str] = None, cwd: Optional[str] = None, env: Optional[Dict[str, str]] = None, timeout: Optional[int] = 120, allow_during_cleanup: bool = False) -> str:
         guard = get_active_signal_guard()
         if guard is not None and subprocess.run is _ORIG_SUBPROCESS_RUN:
-            proc = run_cancellable_subprocess(
-                list(args),
-                cwd=cwd,
-                env=env,
-                input_text=input_text,
-                timeout=timeout,
-                guard=guard,
-                allow_during_cleanup=allow_during_cleanup,
-            )
+            proc = run_cancellable_subprocess(list(args), cwd=cwd, env=env, input_text=input_text, timeout=timeout, guard=guard, allow_during_cleanup=allow_during_cleanup)
         else:
             run_kwargs: Dict[str, Any] = {"text": True, "capture_output": True}
             if input_text is not None:
@@ -292,13 +275,32 @@ class GitHubCLI:
             raise RuntimeError(f"Branch {branch} has no resolvable SHA")
         return sha
 
+    def _compare_branches_via_graphql(self, base: str, head: str) -> Optional[Dict[str, Any]]:
+        b, h = str(base or "").strip(), str(head or "").strip()
+        if "/" not in self.repo or not b or not h or re.fullmatch(r"[0-9a-fA-F]{40}", b):
+            return None
+        owner, name = self.repo.split("/", 1)
+        q = "query($o:String!,$n:String!,$b:String!,$h:String!){repository(owner:$o,name:$n){ref(qualifiedName:$b){compare(headRef:$h){status aheadBy behindBy}}}}"
+        try:
+            payload = json.loads(self._run_with_transient_retry(["gh", "api", "graphql", "-f", f"o={owner}", "-f", f"n={name}", "-f", f"b={b}", "-f", f"h={h}", "-f", f"query={q}"]))
+        except (KeyboardInterrupt, InterruptedError):
+            raise
+        except Exception:
+            return None
+        cmp_obj = (((payload.get("data") or {}).get("repository") or {}).get("ref") or {}).get("compare") if isinstance(payload, dict) and not payload.get("errors") else None
+        if not isinstance(cmp_obj, dict):
+            return None
+        st, ab, bb = str(cmp_obj.get("status") or "").strip().lower(), cmp_obj.get("aheadBy"), cmp_obj.get("behindBy")
+        if st not in ("ahead", "behind", "identical", "diverged") or type(ab) is not int or ab < 0 or type(bb) is not int or bb < 0:
+            return None
+        return {"status": st, "ahead_by": ab, "behind_by": bb}
+
     def compare_branches(self, base: str, head: str) -> Dict[str, Any]:
-        out = self._run_with_transient_retry([
-            "gh", "api",
-            f"repos/{self.repo}/compare/"
-            f"{urllib.parse.quote(base, safe='')}...{urllib.parse.quote(head, safe='')}",
-        ])
-        payload = json.loads(out)
+        gql = self._compare_branches_via_graphql(base, head)
+        if gql is not None:
+            return gql
+        qb, qh = urllib.parse.quote(base, safe=""), urllib.parse.quote(head, safe="")
+        payload = json.loads(self._run_with_transient_retry(["gh", "api", f"repos/{self.repo}/compare/{qb}...{qh}"]))
         if not isinstance(payload, dict):
             raise RuntimeError("GitHub compare API returned an invalid response")
         return payload
@@ -306,11 +308,7 @@ class GitHubCLI:
     def fast_forward_branch(self, branch: str, sha: str) -> None:
         if self.dry_run:
             return
-        self._run_with_transient_retry([
-            "gh", "api", "-X", "PATCH",
-            f"repos/{self.repo}/git/refs/heads/{urllib.parse.quote(branch, safe='/')}",
-            "--input", "-",
-        ], input_text=json.dumps({"sha": sha, "force": False}))
+        self._run_with_transient_retry(["gh", "api", "-X", "PATCH", f"repos/{self.repo}/git/refs/heads/{urllib.parse.quote(branch, safe='/')}", "--input", "-"], input_text=json.dumps({"sha": sha, "force": False}))
 
     def list_open_prs_by_base(self, base: str) -> List[Dict[str, Any]]:
         out = self._run_with_transient_retry(["gh", "pr", "list", "-R", self.repo, "--base", base, "--state", "open", "--limit", "1000", "--json", "number"])
