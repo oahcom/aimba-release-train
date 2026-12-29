@@ -1,12 +1,12 @@
 {
   "schema_version": 2,
   "repo": "oahcom/mc-decision-knowledge",
-  "enabled": false,
+  "enabled": true,
   "default_branch": "main",
   "pre_review_only": false,
   "github_auth_mode": "default",
   "oidc_trigger": {
-    "enabled": false,
+    "enabled": true,
     "caller_workflow_path": ".github/workflows/owner-gate-oidc-trigger.yml",
     "reusable_workflow_ref_prefix": "oahcom/aimba-release-train/.github/workflows/reusable-owner-gate-oidc.yml@"
   },

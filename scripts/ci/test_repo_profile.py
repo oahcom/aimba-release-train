@@ -66,6 +66,7 @@ def test_load_checked_in_profiles_and_selectors() -> None:
     assert {p.repo for p in enabled} == {
         "oahcom/AiMemoryBrainArchitecture",
         "oahcom/chatgpt-session-ops",
+        "oahcom/mc-decision-knowledge",
     }
 
     vm43 = get_repo_profile("oahcom/vm43-ops")

@@ -385,22 +385,33 @@ def test_existing_checked_in_v1_profiles_still_load_cleanly() -> None:
         "oahcom__chatgpt-session-ops.json",
         "oahcom__aimba-release-train.json",
     }
+    expected_v2_enabled = {
+        "oahcom__mc-decision-knowledge.json",
+    }
     expected_v2_disabled = {
         "oahcom__AiMemoryBrain.json",
         "oahcom__ai-memory-adapter.json",
         "oahcom__vm43-ops.json",
         "oahcom__auto-swicth-ip.json",
         "oahcom__9router.json",
-        "oahcom__mc-decision-knowledge.json",
         "oahcom__opencode-supervisor.json",
     }
     files = {p.name: p for p in sorted(prof_dir.glob("*.json"))}
-    assert set(files) == expected_v1 | expected_v2_disabled
+    assert set(files) == expected_v1 | expected_v2_enabled | expected_v2_disabled
 
     for name in sorted(expected_v1):
         loaded = load_repo_profile(files[name])
         assert loaded.schema_version == 1
         assert loaded.v2_ext is None
+
+    for name in sorted(expected_v2_enabled):
+        loaded = load_repo_profile(files[name])
+        assert loaded.schema_version == 2
+        assert loaded.v2_ext is not None
+        assert loaded.enabled is True
+        assert loaded.branch_protection.lock_main is False
+        assert loaded.branch_protection.watchdog_enabled is False
+        assert loaded.v2_ext.oidc_trigger.enabled is True
 
     for name in sorted(expected_v2_disabled):
         loaded = load_repo_profile(files[name])
