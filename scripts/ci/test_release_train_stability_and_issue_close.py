@@ -421,32 +421,54 @@ class TestPhase2IssueCloseAndConvergenceFixes(unittest.TestCase):
                 ok = _merge_main_into_today_branch(gh, str(work), today, today_sha, main_sha)
             self.assertTrue(ok)
             merged_head = _git_ok(work, "ls-remote", "origin", f"refs/heads/{today}").split()[0]
+            from scripts.ci._release_train_phase2_mergeback import (
+                DEFAULT_PHASE2_MERGE_GIT_EMAIL,
+                DEFAULT_PHASE2_MERGE_GIT_NAME,
+            )
+            expected_id = f"{DEFAULT_PHASE2_MERGE_GIT_NAME} <{DEFAULT_PHASE2_MERGE_GIT_EMAIL}>"
             author = _git_ok(work, "show", "-s", "--format=%an <%ae>", merged_head)
-            self.assertEqual(author, "aimba-release-train <release-train@aimba.local>")
+            committer = _git_ok(work, "show", "-s", "--format=%cn <%ce>", merged_head)
+            self.assertEqual(author, expected_id)
+            self.assertEqual(committer, expected_id)
 
     def test_merge_main_into_today_branch_aborts_merge_on_cancellation(self) -> None:
         from scripts.ci.release_train_signal_guard import RunCancelledError
-        from scripts.ci import release_train_phase2 as phase2
+        from scripts.ci import _release_train_phase2_mergeback as mergeback
 
-        calls: List[tuple[List[str], bool]] = []
+        with tempfile.TemporaryDirectory(prefix="p2-cancel-") as tmp:
+            root = Path(tmp)
+            work, _base_sha, today = self._setup_repo(root)
+            _git_ok(work, "checkout", today)
+            (work / "r.txt").write_text("r\n", encoding="utf-8")
+            _git_ok(work, "add", ".")
+            _git_ok(work, "commit", "-m", "release file")
+            today_sha = _git_ok(work, "rev-parse", "HEAD")
+            _git_ok(work, "push", "origin", today)
 
-        def fake_git(args: List[str], *, cwd: str, timeout: int = 120, check: bool = False, allow_during_cleanup: bool = False) -> Any:
-            calls.append((list(args), allow_during_cleanup))
-            if args[:3] == ["symbolic-ref", "-q", "--short"]:
-                return mock.Mock(returncode=0, stdout="main\n", stderr="")
-            if args[:2] == ["checkout", "--detach"]:
-                return mock.Mock(returncode=0, stdout="", stderr="")
-            if "merge" in args and "--abort" not in args:
-                raise RunCancelledError("SIGTERM during merge")
-            return mock.Mock(returncode=0, stdout="", stderr="")
+            _git_ok(work, "checkout", "main")
+            (work / "m.txt").write_text("m\n", encoding="utf-8")
+            _git_ok(work, "add", ".")
+            _git_ok(work, "commit", "-m", "main file")
+            main_sha = _git_ok(work, "rev-parse", "HEAD")
+            _git_ok(work, "push", "origin", "main")
 
-        with mock.patch.object(phase2, "_run_phase2_git", side_effect=fake_git):
-            with self.assertRaises(RunCancelledError):
-                _merge_main_into_today_branch(mock.Mock(), "/tmp/repo", "release/2026-12-28", "1" * 40, "2" * 40)
-        abort_calls = [(a, allow) for a, allow in calls if a == ["merge", "--abort"]]
-        restore_calls = [(a, allow) for a, allow in calls if a == ["checkout", "-q", "main"]]
-        self.assertEqual(abort_calls, [(["merge", "--abort"], True)])
-        self.assertEqual(restore_calls, [(["checkout", "-q", "main"], True)])
+            orig_run = mergeback.run_replay_git
+
+            def cancel_on_commit_tree(cwd: str, args: List[str], **kwargs: Any) -> Any:
+                if args and args[0] == "commit-tree":
+                    raise RunCancelledError("SIGTERM during commit-tree")
+                return orig_run(cwd, args, **kwargs)
+
+            gh = _Phase2FakeGH(work)
+            with mock.patch.object(mergeback, "run_replay_git", side_effect=cancel_on_commit_tree):
+                with self.assertRaises(RunCancelledError):
+                    _merge_main_into_today_branch(gh, str(work), today, today_sha, main_sha)
+
+            self.assertEqual(_git_ok(work, "symbolic-ref", "--short", "HEAD"), "main")
+            self.assertFalse((work / ".git" / "MERGE_HEAD").exists())
+            self.assertEqual(_git_ok(work, "status", "--porcelain"), "")
+            remote_today = _git_ok(work, "ls-remote", "origin", f"refs/heads/{today}").split()[0]
+            self.assertEqual(remote_today, today_sha)
 
 
 class TestSelectionReplayAndGitUtilsFixes(unittest.TestCase):

@@ -726,11 +726,80 @@ def _tree_entry_state(
     return cols[0], cols[1], cols[2].lower()
 
 
+def _matches_standard_merge_tree(
+    repo_dir: str,
+    p1: str,
+    p2: str,
+    cur_tree: str,
+    *,
+    timeout: float,
+) -> bool:
+    mt = _run_git_bytes(
+        repo_dir,
+        ["merge-tree", "--write-tree", "-z", "--name-only", p1, p2],
+        timeout=timeout,
+    )
+    parsed = _parse_merge_tree_output(mt.stdout, mt.returncode)
+    if parsed is None:
+        return False
+    merged_tree, conflict_paths = parsed
+    if mt.returncode == 0:
+        return merged_tree == cur_tree
+    if not _diff_tree_paths_within(
+        repo_dir, merged_tree, cur_tree, conflict_paths, timeout=timeout
+    ):
+        return False
+    for path in conflict_paths:
+        cur_state = _tree_entry_state(repo_dir, cur_tree, path, timeout=timeout)
+        p1_state = _tree_entry_state(repo_dir, p1, path, timeout=timeout)
+        p2_state = _tree_entry_state(repo_dir, p2, path, timeout=timeout)
+        if cur_state not in (p1_state, p2_state):
+            return False
+    return True
+
+
+def _is_verified_zero_diff_dag_bridge(
+    repo_dir: str,
+    *,
+    p1: str,
+    p2: str,
+    cur_tree: str,
+    verify_commit_trusted_fn: Any,
+    timeout: float,
+    cycle_memo: Any = None,
+) -> bool:
+    p1_tree_res = _run_git_bytes(
+        repo_dir,
+        ["rev-parse", "--verify", f"{p1}^{{tree}}"],
+        timeout=timeout,
+    )
+    if p1_tree_res.returncode != 0:
+        return False
+    p1_tree = p1_tree_res.stdout.strip().decode("ascii").lower()
+    if not _HEX40_ASCII_RE.fullmatch(p1_tree) or cur_tree != p1_tree:
+        return False
+    try:
+        from scripts.ci._release_train_phase2_mergeback import plan_safe_main_to_today_merge
+    except ImportError:  # pragma: no cover
+        from _release_train_phase2_mergeback import plan_safe_main_to_today_merge  # type: ignore[no-redef]
+    plan = plan_safe_main_to_today_merge(
+        repo_dir,
+        live_today_sha=p1,
+        target_sha=p2,
+        verify_commit_trusted_fn=verify_commit_trusted_fn,
+        allow_clean_hotfix_merge=False,
+        cycle_memo=cycle_memo,
+    )
+    return plan.mode == "zero_diff_dag_bridge" and plan.tree_sha.lower() == cur_tree
+
+
 def is_clean_main_convergence_merge(
     commit_sha: str,
     *,
     repo_dir: str | None,
     main_sha: str | None,
+    verify_commit_trusted_fn: Any = None,
+    cycle_memo: Any = None,
 ) -> bool:
     """Return True iff commit_sha is a fail-closed verified 2-parent merge from main into release."""
     if not (
@@ -741,6 +810,15 @@ def is_clean_main_convergence_merge(
         and _HEX40_ASCII_RE.fullmatch(main_sha)
     ):
         return False
+    has_verifier = verify_commit_trusted_fn is not None
+    if cycle_memo is not None and hasattr(cycle_memo, "get_clean_merge"):
+        hit, cached = cycle_memo.get_clean_merge(repo_dir, commit_sha, main_sha, has_verifier)
+        if hit:
+            return cached
+    try:
+        from scripts.ci.release_train_signal_guard import RunCancelledError
+    except ImportError:  # pragma: no cover
+        from release_train_signal_guard import RunCancelledError  # type: ignore[no-redef]
     try:
         timeout = resolve_merge_audit_timeout()
         parents = _run_git_bytes(
@@ -776,30 +854,59 @@ def is_clean_main_convergence_merge(
         cur_tree = tree_res.stdout.strip().decode("ascii").lower()
         if not _HEX40_ASCII_RE.fullmatch(cur_tree):
             return False
-        mt = _run_git_bytes(
+        res = _matches_standard_merge_tree(repo_dir, p1, p2, cur_tree, timeout=timeout) or _is_verified_zero_diff_dag_bridge(
             repo_dir,
-            ["merge-tree", "--write-tree", "-z", "--name-only", p1, p2],
+            p1=p1,
+            p2=p2,
+            cur_tree=cur_tree,
+            verify_commit_trusted_fn=verify_commit_trusted_fn,
             timeout=timeout,
+            cycle_memo=cycle_memo,
         )
-        parsed = _parse_merge_tree_output(mt.stdout, mt.returncode)
-        if parsed is None:
-            return False
-        merged_tree, conflict_paths = parsed
-        if mt.returncode == 0:
-            return merged_tree == cur_tree
-        if not _diff_tree_paths_within(
-            repo_dir, merged_tree, cur_tree, conflict_paths, timeout=timeout
-        ):
-            return False
-        for path in conflict_paths:
-            cur_state = _tree_entry_state(repo_dir, cur_tree, path, timeout=timeout)
-            p1_state = _tree_entry_state(repo_dir, p1, path, timeout=timeout)
-            p2_state = _tree_entry_state(repo_dir, p2, path, timeout=timeout)
-            if cur_state not in (p1_state, p2_state):
-                return False
-        return True
+        if cycle_memo is not None and hasattr(cycle_memo, "put_clean_merge"):
+            cycle_memo.put_clean_merge(repo_dir, commit_sha, main_sha, has_verifier, res)
+        return res
+    except (InterruptedError, RunCancelledError):
+        raise
     except (OSError, subprocess.SubprocessError, UnicodeDecodeError, ValueError):
         return False
+
+
+def find_clean_main_convergence_merges(
+    shas: Sequence[str],
+    *,
+    repo_dir: str | None,
+    main_sha: str | None,
+    already_replayed_shas: set[str],
+    verify_commit_trusted_fn: Any = None,
+    cycle_memo: Any = None,
+) -> set[str]:
+    """Batch-prefilter 2-parent commits in 200-SHA chunks before running full convergence audit."""
+    pending = [s for s in shas if s not in already_replayed_shas]
+    if not (pending and repo_dir and main_sha):
+        return set()
+    candidates: List[str] = []
+    try:
+        timeout = resolve_merge_audit_timeout()
+        for i in range(0, len(pending), 200):
+            chunk = pending[i : i + 200]
+            res = _run_git_bytes(repo_dir, ["show", "-s", "--format=%H %P", *chunk], timeout=timeout)
+            if res.returncode != 0:
+                candidates.extend(chunk)
+                continue
+            for ln in res.stdout.decode("ascii", "replace").splitlines():
+                parts = ln.split()
+                if len(parts) == 3:
+                    candidates.append(parts[0].lower())
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError, ValueError):
+        candidates = pending
+    return {
+        s for s in candidates
+        if is_clean_main_convergence_merge(
+            s, repo_dir=repo_dir, main_sha=main_sha,
+            verify_commit_trusted_fn=verify_commit_trusted_fn, cycle_memo=cycle_memo,
+        )
+    }
 
 
 def _should_run_rollover_retarget(

@@ -2,6 +2,7 @@
 """Unit tests for scripts/ci/release_train_main_sync.py and phase2 squash-trailer alignment."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -61,6 +62,10 @@ class _DummyPhase2GH:
 
     def _run(self, args: list[str], *, cwd: str) -> str:
         return _git(Path(cwd), *args[1:])
+
+    @contextlib.contextmanager
+    def brief_unlock(self, branch: str, *, allow_force_push: bool = False, allow_merge_commit: bool = False, restore_locked: bool = True):
+        yield
 
 
 class TestMainSyncLogic(unittest.TestCase):
@@ -135,16 +140,25 @@ class TestMainSyncLogic(unittest.TestCase):
         rel_sha_after = _git(self.work, "rev-parse", "origin/release/2026-12-13")
         self.assertFalse(git_utils.has_synced_main_trailer(str(self.work), rel_sha_after, main_sha))
 
-        # P1-1: phase2 passes REST verifier; when REST rejects -> does NOT skip merge; when REST verifies -> skips merge!
-        with mock.patch.object(msync, "_default_verify_commit_trusted", return_value=False),              mock.patch.object(phase2, "_merge_main_into_today_branch", return_value=True) as merge_mock_reject:
-            converged_reject = phase2.converge_diverged_today_branch(_DummyPhase2GH(), str(self.work), "release/2026-12-13", main_sha)
-        self.assertTrue(converged_reject)
-        merge_mock_reject.assert_called_once()
+        # Contract evolution: spoofed Synced-Main-SHA (REST rejects) MUST NOT use zero-diff bridge (hotfix would be lost);
+        # REST-verified trusted Synced-Main-SHA closes the 2-parent DAG with zero tree diff so merge-base advances to main_sha!
+        with mock.patch.object(msync, "_default_verify_commit_trusted", return_value=False):
+            converged_reject = phase2.converge_diverged_today_branch(
+                _DummyPhase2GH(), str(self.work), "release/2026-12-13", main_sha, zero_diff_only=True,
+            )
+        self.assertFalse(converged_reject)
 
-        with mock.patch.object(msync, "_default_verify_commit_trusted", return_value=True),              mock.patch.object(phase2, "_merge_main_into_today_branch") as merge_mock:
-            converged = phase2.converge_diverged_today_branch(_DummyPhase2GH(), str(self.work), "release/2026-12-13", main_sha)
-        self.assertFalse(converged)
-        merge_mock.assert_not_called()
+        with mock.patch.object(msync, "_default_verify_commit_trusted", return_value=True):
+            converged = phase2.converge_diverged_today_branch(
+                _DummyPhase2GH(), str(self.work), "release/2026-12-13", main_sha, zero_diff_only=True,
+            )
+        self.assertTrue(converged)
+        _git(self.work, "fetch", "origin", "release/2026-12-13")
+        bridged_rel = _git(self.work, "rev-parse", "origin/release/2026-12-13")
+        parents = _git(self.work, "rev-list", "--parents", "-n", "1", bridged_rel).split()
+        self.assertEqual(parents, [bridged_rel, rel_sha_after, main_sha])
+        self.assertEqual(_git(self.work, "merge-base", main_sha, bridged_rel), main_sha)
+        self.assertEqual(_git(self.work, "rev-parse", f"{bridged_rel}^{{tree}}"), _git(self.work, "rev-parse", f"{rel_sha_after}^{{tree}}"))
 
     def test_fork_shadowing_and_empty_commits_rejected_and_merge_body_trailer(self) -> None:
         main_sha = "a" * 40
@@ -462,6 +476,93 @@ class TestMainSyncLogic(unittest.TestCase):
         _git(self.work, "cherry-pick", "-x", h0)
         _git(self.work, "push", "--force", "origin", "main")
         self.assertEqual(_sync(create_or_update_pr_fn=lambda *_a, **_k: 890).action, "pr_created")
+
+    def test_mid_relay_two_footer_context_drift_and_combine_skip_and_fail_closed(self) -> None:
+        _git(self.work, "checkout", "main")
+        (self.work / "ctx.txt").write_text("1\n2\n3\n4\n5\n6\n7\n", encoding="utf-8")
+        _git(self.work, "add", "ctx.txt")
+        _git(self.work, "commit", "-m", "chore: seed ctx")
+        seed = _git(self.work, "rev-parse", "HEAD")
+        _git(self.work, "push", "origin", "main")
+
+        _git(self.work, "checkout", "release/2026-12-13")
+        _git(self.work, "merge", "--ff-only", "main")
+        (self.work / "ctx.txt").write_text("1\n2\n3_REL\n4\n5\n6\n7\n", encoding="utf-8")
+        _git(self.work, "commit", "-am", "feat: rel context")
+        (self.work / "ctx.txt").write_text("1\n2\n3_REL\n4\n5\n6_TGT\n7\n", encoding="utf-8")
+        _git(self.work, "commit", "-am", "feat: target")
+        r_tgt = _git(self.work, "rev-parse", "HEAD")
+        (self.work / "cb.txt").write_text("a\n", encoding="utf-8")
+        _git(self.work, "add", "cb.txt")
+        _git(self.work, "commit", "-m", "feat: cb1")
+        cb1 = _git(self.work, "rev-parse", "HEAD")
+        (self.work / "cb.txt").write_text("a\nb\n", encoding="utf-8")
+        _git(self.work, "commit", "-am", "feat: cb2")
+        cb2 = _git(self.work, "rev-parse", "HEAD")
+        (self.work / "cb.txt").write_text("a\nb\nc\n", encoding="utf-8")
+        _git(self.work, "commit", "-am", "feat: cb3")
+        _git(self.work, "push", "origin", "release/2026-12-13")
+
+        _sync = lambda: msync.sync_main_to_active_release(
+            "oahcom/AiMemoryBrainArchitecture", self.work, active_release_branch="release/2026-12-13",
+            required_checks=REQUIRED_CHECKS, find_open_sync_pr_fn=lambda *_a: None,
+            ai_conflict_resolver=lambda _c: {"ctx.txt": "resolved\n", "cb.txt": "resolved\n"},
+            push_sync_branch_fn=lambda *_a, **_k: None,
+            create_or_update_pr_fn=lambda *_a, **_k: 901,
+        )
+
+        # (a) 2-footer staged cherry-pick with context drift -> skip
+        _git(self.work, "checkout", "main")
+        (self.work / "ctx.txt").write_text("1\n2\n3\n4\n5\n6_TGT\n7\n", encoding="utf-8")
+        _git(self.work, "commit", "-am", f"feat: target\n\n(cherry picked from commit {'a' * 40})\n(cherry picked from commit {r_tgt})\n")
+        _git(self.work, "push", "origin", "main")
+        self.assertEqual(_sync().action, "skipped_mid_relay_cherry_pick")
+
+        # (b) valid feat(combine) on main -> allow_combine=False preserves main_sync Stage-0B6b contract (pr_created)
+        _git(self.work, "reset", "--hard", seed)
+        (self.work / "cb.txt").write_text("a\nb\n", encoding="utf-8")
+        _git(self.work, "add", "cb.txt")
+        _git(
+            self.work, "commit", "-m",
+            f"feat(combine): combine net diff\n\n(cherry picked from commit {'b' * 40})\n"
+            f"(cherry picked from commit {cb1})\n(cherry picked from commit {cb2})\n",
+        )
+        _git(self.work, "push", "--force", "origin", "main")
+        self.assertEqual(_sync().action, "pr_created")
+
+        # (c) Staging-only footer (rel_footers == []) -> Fail-Closed pr_created
+        _git(self.work, "reset", "--hard", seed)
+        (self.work / "only_staging.txt").write_text("s\n", encoding="utf-8")
+        _git(self.work, "add", "only_staging.txt")
+        _git(self.work, "commit", "-m", f"docs(attestation): staging only\n\n(cherry picked from commit {'c' * 40})\n")
+        _git(self.work, "push", "--force", "origin", "main")
+        self.assertEqual(_sync().action, "pr_created")
+
+        # (d) Tampered combine -> Fail-Closed pr_created
+        _git(self.work, "reset", "--hard", seed)
+        (self.work / "cb.txt").write_text("a\nb\nTAMPER\n", encoding="utf-8")
+        _git(self.work, "add", "cb.txt")
+        _git(
+            self.work, "commit", "-m",
+            f"feat(combine): tampered\n\n(cherry picked from commit {cb1})\n(cherry picked from commit {cb2})\n",
+        )
+        _git(self.work, "push", "--force", "origin", "main")
+        self.assertEqual(_sync().action, "pr_created")
+
+        # (e) 2-parent merge commit on main -> Fail-Closed pr_created
+        _git(self.work, "checkout", "-B", "side-ms", seed)
+        (self.work / "side_ms.txt").write_text("side\n", encoding="utf-8")
+        _git(self.work, "add", "side_ms.txt")
+        _git(self.work, "commit", "-m", "feat: side")
+        side_sha = _git(self.work, "rev-parse", "HEAD")
+        _git(self.work, "checkout", "main")
+        _git(self.work, "reset", "--hard", seed)
+        (self.work / "m_base.txt").write_text("mb\n", encoding="utf-8")
+        _git(self.work, "add", "m_base.txt")
+        _git(self.work, "commit", "-m", "chore: base")
+        _git(self.work, "merge", "--no-ff", side_sha, "-m", "merge side into main")
+        _git(self.work, "push", "--force", "origin", "main")
+        self.assertEqual(_sync().action, "pr_created")
 
     def _setup_diverged_large_file_with_squash_sync(self) -> tuple[str, str]:
         """Create base -> conflicting large-file hotfix on main + refactor on release -> squash sync on release."""
@@ -1282,6 +1383,7 @@ class TestMainSyncMergeStateAndConcurrentChecks(unittest.TestCase):
         )
         self.assertEqual(res.action, "pr_pending")
         self.assertEqual(merge_calls, [])
+
 
 
 if __name__ == "__main__":

@@ -27,7 +27,10 @@ sys.modules.setdefault("release_train_main_sync", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_main_sync", sys.modules[__name__])
 
 from scripts.ci._release_train_integration_helpers import _is_valid_release_branch_date
-from scripts.ci._release_train_git_probes import _is_ancestor_prefix_evolution_path, _ls_tree_entry_z
+from scripts.ci._release_train_git_probes import (
+    ORIGIN_PROVEN_RELEASE, _is_ancestor_prefix_evolution_path, _ls_tree_entry_z,
+    classify_main_commit_origin, find_latest_trusted_synced_main_marker,
+)
 from scripts.ci._release_train_turbo_runtime import parse_bounded_int_env
 from scripts.ci.release_train_common import parse_ordered_status_check_rollup, validate_git_branch_name
 from scripts.ci.release_train_git_utils import _HEX40_RE, _is_git_ancestor, has_synced_main_trailer, managed_repo_lock
@@ -96,19 +99,22 @@ def _resolve_main_sync_git_timeout() -> int:
 
 
 def _run_git(
-    args: Sequence[str], *, cwd: Path, check: bool = False,
-    timeout: int | None = None, auth: bool = False, allow_during_cleanup: bool = False,
-) -> subprocess.CompletedProcess[str]:
+    args: Sequence[str], *, cwd: Path, check: bool = False, timeout: int | None = None,
+    auth: bool = False, allow_during_cleanup: bool = False, text: bool = True, input_bytes: bytes | None = None,
+) -> subprocess.CompletedProcess[Any]:
     eff_timeout = _resolve_main_sync_git_timeout() if timeout is None else timeout
     env = dict(build_github_git_env()) if auth else os.environ.copy()
     env["LC_ALL"] = "C"
     argv = ["git", *args]
     if subprocess.run is _ORIG_SUBPROCESS_RUN:
-        proc = run_cancellable_subprocess(argv, cwd=str(cwd), env=env, timeout=eff_timeout, allow_during_cleanup=allow_during_cleanup)
+        extra = {k: v for k, v in (("text", text if not text else None), ("input_bytes", input_bytes)) if v is not None}
+        proc = run_cancellable_subprocess(argv, cwd=str(cwd), env=env, timeout=eff_timeout, allow_during_cleanup=allow_during_cleanup, **extra)
         if check and proc.returncode != 0:
             raise subprocess.CalledProcessError(proc.returncode, argv, output=proc.stdout, stderr=proc.stderr)
         return proc
-    return subprocess.run(argv, cwd=str(cwd), capture_output=True, text=True, timeout=eff_timeout, check=check, env=env)
+    kw: dict[str, Any] = {"cwd": str(cwd), "capture_output": True, "text": text, "timeout": eff_timeout, "check": check, "env": env}
+    if input_bytes is not None: kw["input"] = input_bytes
+    return subprocess.run(argv, **kw)
 
 
 def _gh_run(args: Sequence[str], *, timeout: int = 30) -> subprocess.CompletedProcess[str]:
@@ -198,47 +204,18 @@ def is_main_already_synced(
     return has_synced_main_trailer(str(repo_dir), release_sha, main_sha, verify_commit_trusted_fn=verifier)
 
 
-def _commit_verbatim_patch_id(repo_dir: Path, commit_sha: str) -> str:
-    """Compute verbatim (whitespace-sensitive) git patch-id; return '' on failure (Fail-Closed)."""
-    show = subprocess.run(["git", "show", "--format=", commit_sha], cwd=str(repo_dir), capture_output=True, timeout=60, check=False)
-    if show.returncode != 0 or not show.stdout:
-        return ""
-    pid = subprocess.run(["git", "patch-id", "--verbatim"], input=show.stdout, cwd=str(repo_dir), capture_output=True, timeout=60, check=False)
-    if pid.returncode != 0:
-        return ""
-    tokens = pid.stdout.decode("utf-8", "replace").strip().split()
-    return tokens[0].lower() if tokens and _HEX40_RE.fullmatch(tokens[0].lower()) else ""
-
-
 def _is_mid_relay_cherry_pick_only(repo_dir: Path, *, main_sha: str, release_sha: str) -> bool:
-    """Return True iff every commit in base..main is a verbatim cherry-pick from base..release (Fail-Closed)."""
-    mb = _run_git(["merge-base", main_sha, release_sha], cwd=repo_dir)
-    if mb.returncode != 0:
+    """Return True iff every commit in base..main is strictly proven release-originated (Fail-Closed)."""
+    mb = _run_git(["merge-base", "--all", main_sha, release_sha], cwd=repo_dir)
+    mbs = list(dict.fromkeys(s.strip().lower() for s in mb.stdout.splitlines() if s.strip())) if mb.returncode == 0 else []
+    if len(mbs) != 1 or not _HEX40_RE.fullmatch(mbs[0]):
         return False
-    base_sha = mb.stdout.strip().lower()
-    if not _HEX40_RE.fullmatch(base_sha):
-        return False
-    rev = _run_git(["rev-list", f"{base_sha}..{main_sha}"], cwd=repo_dir)
-    if rev.returncode != 0:
-        return False
-    ahead = [s.strip().lower() for s in rev.stdout.splitlines() if s.strip()]
+    rev = _run_git(["rev-list", "--first-parent", f"{mbs[0]}..{main_sha}"], cwd=repo_dir)
+    ahead = [s.strip().lower() for s in rev.stdout.splitlines() if s.strip()] if rev.returncode == 0 else []
     if not ahead:
         return False
-    for sha in ahead:
-        msg = _run_git(["show", "-s", "--format=%B", sha], cwd=repo_dir)
-        if msg.returncode != 0:
-            return False
-        footers = CHERRY_PICK_FOOTER_RE.findall(msg.stdout or "")
-        if not footers:
-            return False
-        orig_sha = footers[-1].lower()
-        if _is_git_ancestor(str(repo_dir), orig_sha, release_sha) is not True or _is_git_ancestor(str(repo_dir), orig_sha, base_sha) is not False:
-            return False
-        pid_main = _commit_verbatim_patch_id(repo_dir, sha)
-        pid_orig = _commit_verbatim_patch_id(repo_dir, orig_sha)
-        if not pid_main or pid_main != pid_orig:
-            return False
-    return True
+    run_t, run_b, pids = (lambda a: _run_git(a, cwd=repo_dir)), (lambda a, inp=None: _run_git(a, cwd=repo_dir, text=False, input_bytes=inp)), {}
+    return all(classify_main_commit_origin(str(repo_dir), sha, release_sha=release_sha, true_merge_base=mbs[0], run_git=run_t, run_git_bytes=run_b, pid_cache=pids, allow_combine=False) == ORIGIN_PROVEN_RELEASE for sha in ahead)
 
 
 def _is_check_entry_in_flight(entry: Mapping[str, Any]) -> bool:
@@ -450,22 +427,6 @@ def _resolve_sync_git_identity() -> tuple[str, str]:
     return git_name, git_email
 
 
-def _is_valid_incremental_base(
-    repo_dir: Path, *, prev_sha: str, norm_main: str, norm_rel: str, merge_base: str,
-) -> bool:
-    if prev_sha == norm_main:
-        return False
-    chk = _run_git(["rev-parse", "--verify", "--quiet", f"{prev_sha}^{{commit}}"], cwd=repo_dir)
-    if chk.returncode != 0 or chk.stdout.strip().lower() != prev_sha:
-        return False
-    if _is_git_ancestor(str(repo_dir), prev_sha, norm_main) is not True or _is_git_ancestor(str(repo_dir), prev_sha, norm_rel) is not False:
-        return False
-    fp_proc = _run_git(["rev-list", "--first-parent", f"{merge_base}..{norm_main}"], cwd=repo_dir)
-    if fp_proc.returncode != 0:
-        return False
-    return prev_sha in {ln.strip().lower() for ln in fp_proc.stdout.splitlines() if ln.strip()}
-
-
 def _find_latest_trusted_synced_main_sha(
     repo_dir: Path, *, release_sha: str, main_sha: str, verify_commit_trusted_fn: Callable[[str], bool] | None,
 ) -> str | None:
@@ -478,22 +439,11 @@ def _find_latest_trusted_synced_main_sha(
     merge_base = mb.stdout.strip().lower() if mb.returncode == 0 else ""
     if not _HEX40_RE.fullmatch(merge_base):
         return None
-    proc = _run_git(["log", "--first-parent", "--format=%x1e%H%x1f%(trailers:key=Synced-Main-SHA,valueonly)", f"{merge_base}..{norm_rel}"], cwd=repo_dir)
-    if proc.returncode != 0:
-        return None
-    for rec in proc.stdout.split("\x1e"):
-        parts = rec.split("\x1f", 1)
-        if len(parts) != 2:
-            continue
-        commit_sha = parts[0].strip().lower()
-        raw_vals = [ln.strip().lower() for ln in parts[1].splitlines() if ln.strip()]
-        if not raw_vals or not _HEX40_RE.fullmatch(commit_sha) or not verify_commit_trusted_fn(commit_sha):
-            continue
-        if any(not _HEX40_RE.fullmatch(val) for val in raw_vals) or len(set(raw_vals)) != 1:
-            return None
-        prev_sha = raw_vals[-1]
-        return prev_sha if _is_valid_incremental_base(repo_dir, prev_sha=prev_sha, norm_main=norm_main, norm_rel=norm_rel, merge_base=merge_base) else None
-    return None
+    return find_latest_trusted_synced_main_marker(
+        str(repo_dir), release_sha=norm_rel, main_sha=norm_main, true_merge_base=merge_base,
+        verify_commit_trusted_fn=verify_commit_trusted_fn, allow_equal_main=False,
+        run_git=lambda a: _run_git(a, cwd=repo_dir),
+    )
 
 
 def _abort_worktree_replay(wt_dir: Path, *, release_sha: str, mode: str) -> None:
