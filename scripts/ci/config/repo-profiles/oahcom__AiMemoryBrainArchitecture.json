@@ -46,7 +46,7 @@
   "state_isolation": {
     "lock_file": "/var/lib/aimba-release-train/release-train.lock",
     "status_file": "/var/lib/aimba-release-train/status-oahcom__AiMemoryBrainArchitecture.json",
-    "attempt_state_file": "/var/lib/aimba-release-train/attempts-oahcom__AiMemoryBrainArchitecture.json"
+    "attempt_state_file": "/var/lib/aimba-release-train/pr_owner_gate_attempts.json"
   },
   "hotfix_priority": {
     "enabled": true,

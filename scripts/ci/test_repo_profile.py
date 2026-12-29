@@ -85,6 +85,7 @@ def test_load_checked_in_profiles_and_selectors() -> None:
     assert amba.review_gate.provider == "owner_gate_and_review_evidence"
     assert amba.branch_protection.reconcile_daily_release_branches is True
     assert amba.post_merge_deploy.deploy_service is None
+    assert amba.state_isolation.attempt_state_file == "/var/lib/aimba-release-train/pr_owner_gate_attempts.json"
     assert amba.hotfix_priority.enabled and amba.hotfix_priority.label == "priority:p0-hotfix" and amba.hotfix_priority.trusted_only
 
     cso = get_repo_profile("oahcom/chatgpt-session-ops")
