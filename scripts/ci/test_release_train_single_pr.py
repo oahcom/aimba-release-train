@@ -34,12 +34,12 @@ def _runs(aid: int = 15368) -> list[dict]:
 
 
 def _pr(n: int, sha: str, ts: str, lbs=None) -> dict:
-    return {"number": n, "draft": False, "created_at": ts, "mergeable": True, "mergeable_state": "clean", "base": {"ref": "main"}, "head": {"sha": sha}, "labels": [{"name": x} for x in (lbs or [])]}
+    return {"number": n, "draft": False, "created_at": ts, "mergeable": True, "mergeable_state": "clean", "base": {"ref": "main", "sha": "0" * 40}, "head": {"sha": sha}, "labels": [{"name": x} for x in (lbs or [])]}
 
 
 def _list_pr(n: int, sha: str, ts: str, lbs=None) -> dict:
     """Realistic GitHub GET /pulls?state=open list item (no mergeable/mergeable_state)."""
-    return {"number": n, "draft": False, "created_at": ts, "base": {"ref": "main"}, "head": {"sha": sha}, "labels": [{"name": x} for x in (lbs or [])]}
+    return {"number": n, "draft": False, "created_at": ts, "base": {"ref": "main", "sha": "0" * 40}, "head": {"sha": sha}, "labels": [{"name": x} for x in (lbs or [])]}
 
 
 def _gh(prs, *, files=None, diffs=None, checks=None, msha="f" * 40, fail_m=False, fail_ul=False, fail_rl=False, get_pr=None, derr=None, merge_resp=None):
@@ -63,6 +63,19 @@ def _gh(prs, *, files=None, diffs=None, checks=None, msha="f" * 40, fail_m=False
         def _run_with_transient_retry(self, args, *, input_text=None, **kw):
             st["calls"].append(list(args)); j = " ".join(args)
             if "pulls?state=open" in j: return json.dumps([prs])
+            if "/compare/" in j:
+                h_sha = j.split("...")[-1].split()[0].lower()
+                pnum = next((int(p["number"]) for p in prs if str((p.get("head") or {}).get("sha") or "").lower() == h_sha), 0)
+                return json.dumps({"merge_base_commit": {"sha": "0" * 40}, "files": files.get(pnum, [{"filename": "src/a.py", "status": "modified"}])})
+            if "/git/trees/" in j:
+                t_sha = j.split("/git/trees/")[1].split("?")[0].lower()
+                if t_sha == "0" * 40:
+                    all_paths = {e["filename"]: e.get("mode", "100644") for fl in files.values() for e in fl if "filename" in e}
+                    all_paths.setdefault("src/a.py", "100644")
+                    return json.dumps({"truncated": False, "tree": [{"path": k, "mode": v} for k, v in all_paths.items()]})
+                pnum = next((int(p["number"]) for p in prs if str((p.get("head") or {}).get("sha") or "").lower() == t_sha), 0)
+                f_list = files.get(pnum, [{"filename": "src/a.py", "status": "modified"}])
+                return json.dumps({"truncated": False, "tree": [{"path": e["filename"], "mode": e.get("mode", "100644")} for e in f_list if "filename" in e]})
             if "/files?" in j: return json.dumps([files.get(int(j.split("/pulls/")[1].split("/")[0]), [{"filename": "src/a.py"}])])
             if "v3.diff" in j:
                 n = int(j.split("/pulls/")[1].split()[0]); st["diffs"].append(n)
@@ -856,6 +869,10 @@ def test_p1_shutdown_signal_guard_propagates_cancelled_and_relocks_with_cleanup(
                     return '{"resources":{"core":{"remaining":5000,"reset":0},"graphql":{"remaining":5000,"reset":0}}}'
                 if "pulls?state=open" in j:
                     return json.dumps([prs])
+                if "/compare/" in j:
+                    return json.dumps({"merge_base_commit": {"sha": "0" * 40}, "files": [{"filename": "src/a.py", "status": "modified"}]})
+                if "/git/trees/" in j:
+                    return json.dumps({"truncated": False, "tree": [{"path": "src/a.py", "mode": "100644"}]})
                 if "/files?" in j:
                     return json.dumps([[{"filename": "src/a.py"}]])
                 if "v3.diff" in j:

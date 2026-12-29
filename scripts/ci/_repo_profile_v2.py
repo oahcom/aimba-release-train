@@ -399,12 +399,20 @@ def _validate_token_string(raw: Any, var_name: str) -> str:
     return raw.strip()
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
 def _default_fetch_repo_metadata(repo: str, token: str) -> tuple[Mapping[str, Any], Mapping[str, str]]:
+    url = f"https://api.github.com/repos/{repo}"
     req = urllib.request.Request(
-        f"https://api.github.com/repos/{repo}",
+        url,
         headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "aimba-release-train"},
     )
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with urllib.request.build_opener(_NoRedirectHandler()).open(req, timeout=15) as resp:
+        if resp.geturl() != url:
+            raise RepoProfileError(f"readonly token permission probe redirect refused for {repo!r}")
         data = json.loads(resp.read().decode("utf-8"))
         headers = {k.lower(): v for k, v in resp.headers.items()}
     return data, headers
@@ -416,7 +424,7 @@ def assert_readonly_comment_token_permissions(
     *,
     fetch_repo_fn: Callable[[str, str], tuple[Mapping[str, Any], Mapping[str, str]]] | None = None,
 ) -> None:
-    """Verify server-side GitHub permissions refuse write/admin Classic PAT scopes, redirects, and push/admin/maintain grants."""
+    """Verify server-side GitHub permissions refuse write/admin Classic PAT scopes, redirects, and push/admin/maintain/triage grants."""
     norm_repo = _require_str(repo, "repo").strip().lower()
     if not REPO_PATTERN.fullmatch(norm_repo):
         raise RepoProfileError(f"invalid repo slug for permission probe: {repo!r}")
@@ -439,7 +447,7 @@ def assert_readonly_comment_token_permissions(
     perms = data.get("permissions")
     if not isinstance(perms, Mapping):
         raise RepoProfileError(f"readonly token permission probe missing permissions dict for {norm_repo!r}")
-    for key in ("push", "admin", "maintain"):
+    for key in ("push", "admin", "maintain", "triage"):
         if perms.get(key) is not False:
             raise RepoProfileError(f"readonly token rejected for {norm_repo!r}: permissions.{key}={perms.get(key)!r} (must be False)")
 

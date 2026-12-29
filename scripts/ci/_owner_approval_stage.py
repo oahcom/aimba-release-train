@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import functools
 import re
-from typing import Any, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 PR_CANDIDATE_APPROVAL_TAG = "AIMBA_RELEASE_APPROVAL"
 MAIN_PROMOTION_APPROVAL_TAG = "AIMBA_MAIN_PROMOTION_APPROVAL"
@@ -14,6 +14,110 @@ _OUTPUT_SECTION_ANCHORS = ("## 输出格式", "## Mandatory Output Contract")
 _MAIN_LINE_RE = re.compile(rf"^[ \t]*{MAIN_PROMOTION_APPROVAL_TAG}[ \t]*:", re.MULTILINE)
 _PR_LINE_RE = re.compile(rf"^[ \t]*{PR_CANDIDATE_APPROVAL_TAG}[ \t]*:", re.MULTILINE)
 _LAYER1_PR_REVIEW_HEADER_RE = re.compile(r"^[ \t]*#[ \t]+Layer 1 Independent PR Review\b", re.MULTILINE)
+
+OWNER_ID_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,15}$")
+RESERVED_OWNER_IDS = frozenset(
+    {
+        "APPROVE", "APPROVED", "APPROVAL", "REJECT", "REJECTED", "UNKNOWN",
+        "BLOCKED", "PENDING", "VERIFIED", "ALL", "NONE", "NULL", "TRUE", "FALSE",
+        "NOTE", "MUST", "REVIEW", "SUMMARY", "STATUS", "DECISION", "VERDICT",
+        "COMMENT", "SHOULD", "WILL", "CAN", "CANNOT", "NOT", "YES", "NO",
+        "OK", "PASS", "FAIL", "TODO", "INFO", "WARN", "ERROR", "SKIP", "HOLD",
+        "WAIT", "NEED", "NEEDS", "CHECK", "RESULT", "FINAL", "GATE",
+    }
+)
+_RESERVED_OWNER_ALT = "|".join(sorted(RESERVED_OWNER_IDS))
+OWNER_ID_INLINE_PATTERN = rf"(?!(?:{_RESERVED_OWNER_ALT})\b)(?:(?-i:[A-Z][A-Z0-9_]{{0,15}})|[a-k])"
+DEFAULT_MULTI_REPO_GLOBAL_CONTRACT_PATH = "14-ai-development/prompts/global/session-contract-multi-repo-v1.zh-CN.md"
+_STRICT_TARGET_REPO_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$")
+_TARGET_REPO_MENTION_RE = re.compile(r"(?im)^\s*[-*]?\s*(?:target\s+repository|目标仓库)\b")
+_TARGET_REPO_RE = re.compile(r"^-\s*(?:Target Repository:|目标仓库：)\s*`([^`\n]+)`$", re.MULTILINE)
+
+
+def is_valid_owner_id(raw: Any) -> bool:
+    """Return True for valid AMBA/v3 Owner IDs (excluding reserved verdict keywords)."""
+    if not isinstance(raw, str):
+        return False
+    norm = raw.strip().upper()
+    return bool(OWNER_ID_RE.fullmatch(norm) and norm not in RESERVED_OWNER_IDS)
+
+
+def normalize_target_repo(raw: Any) -> Optional[str]:
+    """Return canonical lowercase owner/repo or None (Fail-Closed on .., .git, control chars)."""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip().lower()
+    if not s or ".." in s or s.endswith(".git") or not _STRICT_TARGET_REPO_RE.fullmatch(s):
+        return None
+    return s
+
+
+def extract_prompt_target_repo(prompt_text: str) -> tuple[Optional[str], bool]:
+    """Extract canonical target repo from prompt headers; returns (repo_or_none, ok)."""
+    text = prompt_text or ""
+    mention_count = len(_TARGET_REPO_MENTION_RE.findall(text))
+    if mention_count == 0:
+        return None, True
+    matches = _TARGET_REPO_RE.findall(text)
+    if mention_count != len(matches) or len(matches) != 1:
+        return None, False
+    norm = normalize_target_repo(matches[0])
+    return (norm, True) if norm is not None else (None, False)
+
+
+def owner_stage_labels_from_config(config: Mapping[str, Any] | Any) -> tuple[str, str]:
+    """Return (roster_label, stage1_label); preserves ('A–K', 'B–K') for legacy v1/v2 AMBA configs."""
+    if not isinstance(config, Mapping) or int(config.get("schema_version", 1) or 1) < 3:
+        return "A–K", "B–K"
+    owners = config.get("owners") or {}
+    chief = str(config.get("chief_owner") or "").strip().upper()
+    all_ids = [str(k).strip().upper() for k in owners.keys()]
+    stage1_ids = [oid for oid in all_ids if oid != chief and not bool((owners.get(oid) or {}).get("is_chief_owner"))]
+    roster_lbl = " / ".join(all_ids) if all_ids else chief
+    stage1_lbl = " / ".join(stage1_ids) if stage1_ids else "（无 Stage 1 模块主理人）"
+    return roster_lbl, stage1_lbl
+
+
+def resolve_prompt_contract_and_labels(
+    config: Mapping[str, Any] | Any,
+    *,
+    pr_candidate_mode: bool,
+    default_legacy_contract_path: str,
+) -> tuple[int, str, str, str, str, Optional[str]]:
+    """Return (schema_version, eff_contract_path, fallback_gc, roster_label, stage1_label, baseline_noise_note)."""
+    sv = int((config.get("schema_version", 1) if isinstance(config, Mapping) else 1) or 1)
+    exp_gp = config.get("global_contract_path") if isinstance(config, Mapping) else None
+    rlbl, s1lbl = owner_stage_labels_from_config(config)
+    eff_gp = str(exp_gp) if exp_gp is not None else (DEFAULT_MULTI_REPO_GLOBAL_CONTRACT_PATH if sv >= 3 else default_legacy_contract_path)
+    fallback_gc = _global_contract_v2_fallback(
+        pr_candidate_mode=pr_candidate_mode,
+        schema_version=sv,
+        global_contract_path=str(exp_gp) if exp_gp else None,
+        roster_label=rlbl,
+    )
+    noise_note = "" if sv >= 3 else None
+    return sv, eff_gp, fallback_gc, rlbl, s1lbl, noise_note
+
+
+def load_global_contract_with_fallback(
+    repo_root: Any, eff_gp: str, *, control_plane_root: Any, read_fn: Any,
+    trusted_ref: Optional[str], deadline_monotonic: Optional[float], clock_fn: Any,
+    fallback_gc: str, explicit: bool, not_found_errors: tuple[type[BaseException], ...],
+    allow_control_plane_fallback: bool = True,
+) -> str:
+    """Read global contract from target repo; if implicit and missing, fall back to control-plane root (v3) before stub."""
+    if explicit:
+        return str(read_fn(repo_root, eff_gp, trusted_ref=trusted_ref, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn)).strip()
+    try:
+        return str(read_fn(repo_root, eff_gp, trusted_ref=trusted_ref, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn)).strip()
+    except not_found_errors:
+        pass
+    if not allow_control_plane_fallback:
+        return fallback_gc
+    try:
+        return str(read_fn(control_plane_root, eff_gp)).strip()
+    except (*not_found_errors, OSError, ValueError):
+        return fallback_gc
 
 
 def normalize_approval_tag(tag: Optional[str], *, default: str = MAIN_PROMOTION_APPROVAL_TAG) -> str:
@@ -133,8 +237,23 @@ def approval_header_re_for_tag(tag: str) -> re.Pattern[str]:
 
 # --- Prompt Contract Fallbacks & V4 Mission/Protocol Blocks ---
 
-def _global_contract_v2_fallback(*, pr_candidate_mode: bool = False) -> str:
+def _global_contract_v2_fallback(
+    *,
+    pr_candidate_mode: bool = False,
+    schema_version: int = 2,
+    global_contract_path: Optional[str] = None,
+    roster_label: str = "A–K",
+) -> str:
     approval_tag = approval_tag_for_mode(pr_candidate_mode=pr_candidate_mode)
+    if int(schema_version or 2) >= 3:
+        eff_path = global_contract_path or DEFAULT_MULTI_REPO_GLOBAL_CONTRACT_PATH
+        return (
+            "# 全局多仓库发布列车会话契约 v1（权威基线）\n"
+            f"- 契约路径：`{eff_path}`（现行有效）\n"
+            "- 授权渠道：受控本地编码代理与冷启动发布列车审批会话均为合规授权渠道，严禁仅因调用渠道拒收。\n"
+            f"- 审批花名册：涵盖本仓配置的全部主理人（{roster_label}）；"
+            f"各主理人须在自身职责范围内核验精确 `release_sha` 与目标仓库并按阶段输出 `{approval_tag}`。"
+        )
     return (
         "# 全局 ChatGPT 会话契约 v2（权威基线）\n"
         "- 契约路径：`14-ai-development/prompts/global/chatgpt-session-contract-v2.zh-CN.md`（现行有效，替代 v1）\n"
@@ -171,7 +290,9 @@ def _contains_release_approval_ban(text: str) -> bool:
 def _is_stale_ai_only_global_contract(text: str) -> bool:
     return bool(_STALE_AI_APPROVAL_RE.search(text) or (_OWNER_AI_REF_RE.search(text) and not _OWNER_AK_REF_RE.search(text)))
 
-def build_v4_mission_block(*, owner_id: str, role: str, is_chief: bool) -> str:
+def build_v4_mission_block(
+    *, owner_id: str, role: str, is_chief: bool, stage1_label: str = "B–K",
+) -> str:
     oid, clean_role = str(owner_id).strip().upper(), str(role or "").strip()
     if is_chief:
         return (
@@ -180,12 +301,17 @@ def build_v4_mission_block(*, owner_id: str, role: str, is_chief: bool) -> str:
             "基于可证伪的一手架构实证作出 `APPROVE` / `REJECT` / `UNKNOWN` 三态裁决，杜绝橡皮图章。"
         )
     return (
-        f"你是 Owner {oid}（{clean_role}，Stage 1 模块领域主理人，Owner B–K 均独立签发本域审批块），对本域架构完整性、上下游契约与生产稳定性负最终责任。"
+        f"你是 Owner {oid}（{clean_role}，Stage 1 模块领域主理人，Owner {stage1_label} 均独立签发本域审批块），对本域架构完整性、上下游契约与生产稳定性负最终责任。"
         "你的唯一任务是基于下方精确候选范围的一手代码、契约与测试证据，独立判定本域变更是否具备安全合入资格："
         "拦截真实工程缺陷（`REJECT`），放行无实质风险变更（`APPROVE`），在关键证据缺失或不可读时显式拒猜（`UNKNOWN`，Fail-Closed）。"
     )
 
-def build_v4_review_protocol_block(*, is_chief: bool) -> str:
+def build_v4_review_protocol_block(*, is_chief: bool, baseline_noise_note: Optional[str] = None) -> str:
+    default_noise = (
+        "非必需工作流的既有 `main` 基线失败（如 `Repository hygiene` 遗留 `AID-2027-018` `prompt_file_bytes` 或 `Work Item manifest schema` 且 `regressions: 0`，且所有必需仓库 CI 检查均已按分支保护要求通过）、"
+        if baseline_noise_note is None
+        else (f"{baseline_noise_note.strip()}、" if baseline_noise_note.strip() else "")
+    )
     if is_chief:
         body = (
             "1. 先建全貌（Context-Before-Diff）：先研读整车 PR 列表、跨模块文件分布与业务拓扑，"
@@ -208,7 +334,7 @@ def build_v4_review_protocol_block(*, is_chief: bool) -> str:
             "   - `UNKNOWN`（Fail-Closed）：关键 diff、不变量证据缺失或只读工具受限致无法闭环验证时，显式输出 `verdict: UNKNOWN`、`rejected_prs: none` 并在 `summary` 指明缺失证据，绝不硬猜。\n"
             "5. 非阻断基线噪音与硬底线：\n"
             "   - Fail-Closed Hard Floor：凡本批次 diff（`base..release_sha`）新引入或触及的安全、契约、门禁/CI、不变量或 P1 结构复杂度缺陷，绝不允许以“历史遗留”或“pre-existing”豁免，必须严格 `REJECT`。\n"
-            "   - 仅当完全无关本批次 diff 时，以下历史基线噪音非阻断：非必需工作流的既有 `main` 基线失败（如 `Repository hygiene` 遗留 `AID-2027-018` `prompt_file_bytes` 或 `Work Item manifest schema` 且 `regressions: 0`，且所有必需仓库 CI 检查均已按分支保护要求通过）、历史已合入 PR 评审格式差异（`VERDICT: APPROVE` vs `Final Verdict: APPROVE`）、合法的非 ChatGPT `worker_session` 标识（`gemini-*` / `opencode-*`，匹配 `^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{2,63}$`）、以及 `release_sha` 快照之后远端 `release/*` 分支 HEAD 推进/漂移或历史踢出/重试评论。`verify_review_evidence` 已在进入本门禁前完成机械取证校验。"
+            f"   - 仅当完全无关本批次 diff 时，以下历史基线噪音非阻断：{default_noise}历史已合入 PR 评审格式差异（`VERDICT: APPROVE` vs `Final Verdict: APPROVE`）、合法的非 ChatGPT `worker_session` 标识（`gemini-*` / `opencode-*`，匹配 `^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{{2,63}}$`）、以及 `release_sha` 快照之后远端 `release/*` 分支 HEAD 推进/漂移或历史踢出/重试评论。`verify_review_evidence` 已在进入本门禁前完成机械取证校验。"
         )
     else:
         body = (
@@ -227,7 +353,7 @@ def build_v4_review_protocol_block(*, is_chief: bool) -> str:
             "显式输出 `verdict: UNKNOWN`、`rejected_prs: none`，并在 `summary` 中指明缺失证据，绝不硬猜 `APPROVE` 或误杀 `REJECT`。\n"
             "5. 非阻断基线噪音与硬底线：\n"
             "   - Fail-Closed Hard Floor：凡本批次 diff（`base..release_sha`）新引入或触及的安全、契约、门禁/CI、不变量或 P1 结构复杂度缺陷，绝不允许以“历史遗留”或“pre-existing”豁免，必须严格 `REJECT`。\n"
-            "   - 仅当完全无关本批次 diff 时，以下历史基线噪音非阻断：非必需工作流的既有 `main` 基线失败（如 `Repository hygiene` 遗留 `AID-2027-018` `prompt_file_bytes` 或 `Work Item manifest schema` 且 `regressions: 0`，且所有必需仓库 CI 检查均已按分支保护要求通过）、历史已合入 PR 评审格式差异（`VERDICT: APPROVE` vs `Final Verdict: APPROVE`）、Stage 1 独立并审时缺少单独的跨主理人预签备忘录、合法的非 ChatGPT `worker_session` 标识（`gemini-*` / `opencode-*`，匹配 `^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{2,63}$`）、以及 `release_sha` 快照之后远端 `release/*` 分支 HEAD 推进/漂移或历史踢出/重试评论。`verify_review_evidence` 已在进入本门禁前完成机械取证校验。"
+            f"   - 仅当完全无关本批次 diff 时，以下历史基线噪音非阻断：{default_noise}历史已合入 PR 评审格式差异（`VERDICT: APPROVE` vs `Final Verdict: APPROVE`）、Stage 1 独立并审时缺少单独的跨主理人预签备忘录、合法的非 ChatGPT `worker_session` 标识（`gemini-*` / `opencode-*`，匹配 `^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{{2,63}}$`）、以及 `release_sha` 快照之后远端 `release/*` 分支 HEAD 推进/漂移或历史踢出/重试评论。`verify_review_evidence` 已在进入本门禁前完成机械取证校验。"
         )
     return f"## 审查与裁决协议\n{body}{_CORE_TWELVE_QUESTIONS_BLOCK}"
 

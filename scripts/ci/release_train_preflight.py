@@ -299,13 +299,14 @@ def run_ci_contract_check(repo_root: Path | None = None) -> dict[str, Any]:
         if a != e: raise PreflightContractError(f"CI contract: {l}={a!r} != {e!r}")
     for name in ("main-required-contexts.json", "release-owners.json"):
         _check_json_cfg(root / "scripts" / "ci" / "config" / name)
-    req = list(rts.load_required_checks(root))
-    if not req:
-        raise PreflightContractError("CI contract: empty required checks")
     rp = _load_ci("repo_profile")
     profiles = rp.load_all_repo_profiles(root / "scripts" / "ci" / "config" / "repo-profiles")
     if not profiles:
         raise PreflightContractError("CI contract: empty repo profiles directory")
+    amba_prof = next((p for p in profiles if p.repo.lower() == "oahcom/aimemorybrainarchitecture"), None)
+    req = list(rts.load_required_checks(root, profile=amba_prof, default_branch=(amba_prof.default_branch if amba_prof else "main")))
+    if not req:
+        raise PreflightContractError("CI contract: empty required checks")
     for attr in ("_verify_baseline_digest", "_resolve_baseline_digest_path", "run_startup_preflight"):
         if not hasattr(rt, attr):
             raise PreflightContractError(f"CI contract: missing {attr!r}")

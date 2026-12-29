@@ -68,11 +68,13 @@ def branch_kwargs_of(unlock_guard: Any) -> Dict[str, str]:
 
 
 def _load_pre_clone_checks(rt: Any, prof: Any, def_br: str) -> Sequence[str]:
-    if prof is not None and prof.required_ci.source == "inline_checks":
+    if prof is not None and (
+        prof.required_ci.source == "inline_checks"
+        or def_br != "main"
+        or prof.repo.lower() != "oahcom/aimemorybrainarchitecture"
+    ):
         return rt.load_required_checks(profile=prof, default_branch=def_br)
-    if def_br == "main":
-        return rt.load_required_checks()
-    return rt.load_required_checks(profile=prof, default_branch=def_br)
+    return rt.load_required_checks() if def_br == "main" else rt.load_required_checks(default_branch=def_br)
 
 
 class BranchUnlockGuard:
@@ -85,9 +87,6 @@ class BranchUnlockGuard:
 
     def mark_promotion_started(self) -> None:
         self.promotion_started = True
-
-    def branch_kwargs(self) -> Dict[str, str]:
-        return {"default_branch": self._default_branch} if self._default_branch != "main" else {}
 
     def unlock_if_unpromoted(self, *, propagate_errors: bool = False) -> None:
         if self.unlocked or self.promoted or self.promotion_started or self._dry:
@@ -212,6 +211,13 @@ def stage_preflight_and_branch(
     evf = (lambda r, n, p: gh._run_with_transient_retry(["gh", "api", f"repos/{r}/issues/{n}/events?per_page=100&page={p}"])) if hasattr(gh, "_run_with_transient_retry") else None
     for pr in (prs if en else ()):
         if lbl.strip().lower() in {str(x).strip().lower() for x in (getattr(pr, "labels", None) or ())} and (not to or verify_trusted_p0_hotfix_actor(cfg.repo, pr.number, label=lbl, trusted_logins=tl, fetch_events_fn=evf)[0]): thf.add(pr.number)
+    sel_kw: Dict[str, Any] = {}
+    if prof is not None and getattr(prof, "v2_ext", None) is not None and hasattr(gh, "_run_with_transient_retry"):
+        try:
+            from scripts.ci._single_pr_owner_gate import check_batch_pr_governance_paths
+        except ImportError:
+            from _single_pr_owner_gate import check_batch_pr_governance_paths  # type: ignore[no-redef]
+        sel_kw["governance_path_verifier"] = lambda pr: check_batch_pr_governance_paths(gh, cfg.repo, pr, prof)
     elig, skip = rt.select_eligible_prs(
         prs,
         require_review_evidence=cfg.require_review_evidence,
@@ -221,6 +227,7 @@ def stage_preflight_and_branch(
         repo_name=cfg.repo,
         trusted_hotfix_prs=frozenset(thf),
         allowed_base_branches=(tb,) if sel.today_branch_exists else (),
+        **sel_kw,
     )
     return PreflightContext(cfg, gh, sel, td, tnow, tb, nb, rt.daily_release_tag(tnow), sel.today_branch_exists, sv, isv, tuple(elig), tuple(skip), def_br), ug
 
@@ -247,7 +254,7 @@ def prepare_staging_workspace(
     from release_train_common import validate_git_branch_name
     gh = pf.gh
     prof = getattr(unlock_guard, "_profile", None)
-    def_br = validate_git_branch_name(getattr(unlock_guard, "_default_branch", "main"))
+    def_br = validate_git_branch_name(branch_name_of(unlock_guard))
     args = ["clone", "--no-tags", "--single-branch", "--branch", def_br]
     ref = os.environ.get("AIMBA_GIT_REFERENCE_REPO", "").strip()
     if ref and Path(ref).exists():

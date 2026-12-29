@@ -523,8 +523,8 @@ def _start_stdin_feeder(stream: Any, raw_send: bytes) -> threading.Thread:
     return thread
 
 
-def _decode_subprocess_output(data: bytes, encoding: str) -> str:
-    return data.decode(encoding).replace("\r\n", "\n").replace("\r", "\n")
+def _decode_subprocess_output(data: bytes, encoding: str, errors: str = "strict") -> str:
+    return data.decode(encoding, errors=errors).replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _validate_timeout_and_preflight(
@@ -565,6 +565,7 @@ def _run_communicate_loop(
     poll_interval: float,
     decode_text_enc: str,
     empty_out: Any,
+    errors: str = "strict",
 ) -> Tuple[Any, Any]:
     while True:
         deadline, wait_step = _check_loop_deadline(
@@ -575,7 +576,10 @@ def _run_communicate_loop(
         except subprocess.TimeoutExpired:
             continue
         if decode_text_enc:
-            return _decode_subprocess_output(out_raw or b"", decode_text_enc), _decode_subprocess_output(err_raw or b"", decode_text_enc)
+            return (
+                _decode_subprocess_output(out_raw or b"", decode_text_enc, errors=errors),
+                _decode_subprocess_output(err_raw or b"", decode_text_enc, errors=errors),
+            )
         return out_raw or empty_out, err_raw or empty_out
 
 
@@ -613,6 +617,7 @@ def run_cancellable_subprocess(
     poll_interval: float = 0.1,
     grace_seconds: float = 2.0,
     allow_during_cleanup: bool = False,
+    errors: str = "strict",
 ) -> subprocess.CompletedProcess[Any]:
     """Run argv in its own process group (start_new_session=True on POSIX) with cooperative cancellation."""
     send_data, empty_out = _resolve_subprocess_io(input_text, input_bytes, text)
@@ -623,7 +628,7 @@ def run_cancellable_subprocess(
     # Popen.communicate(input=None) >64KB pipe deadlock across TimeoutExpired retries.
     use_raw_stdin = send_data is not None
     text_enc = locale.getpreferredencoding(False) if (use_raw_stdin and text) else ""
-    raw_send = (send_data.encode(text_enc) if text else bytes(send_data)) if use_raw_stdin else b""
+    raw_send = (send_data.encode(text_enc, errors=errors) if text else bytes(send_data)) if use_raw_stdin else b""
     popen_kwargs: Dict[str, Any] = {
         "stdin": subprocess.PIPE if use_raw_stdin else subprocess.DEVNULL,
         "stdout": subprocess.PIPE,
@@ -632,6 +637,8 @@ def run_cancellable_subprocess(
         "cwd": cwd,
         "env": None if env is None else dict(env),
     }
+    if (not use_raw_stdin) and text:
+        popen_kwargs["errors"] = errors
     if _IS_POSIX:
         popen_kwargs["start_new_session"] = True
 
@@ -649,8 +656,8 @@ def run_cancellable_subprocess(
                 proc, raw_send, argv, timeout_val, deadline,
                 active_guard, cancel_event, allow_during_cleanup, poll_interval,
             )
-            out: Any = _decode_subprocess_output(out_b, text_enc) if text else out_b
-            err: Any = _decode_subprocess_output(err_b, text_enc) if text else err_b
+            out: Any = _decode_subprocess_output(out_b, text_enc, errors=errors) if text else out_b
+            err: Any = _decode_subprocess_output(err_b, text_enc, errors=errors) if text else err_b
             return subprocess.CompletedProcess(list(argv), proc.returncode, out or empty_out, err or empty_out)
         if use_raw_stdin and proc.stdin is not None:
             # Detach stdin ownership so Windows Popen._communicate(input=None) cannot
@@ -663,7 +670,7 @@ def run_cancellable_subprocess(
                 feeder = _start_stdin_feeder(stdin_stream, raw_send)
         out, err = _run_communicate_loop(
             proc, argv, timeout_val, deadline, active_guard, cancel_event,
-            allow_during_cleanup, poll_interval, text_enc, empty_out,
+            allow_during_cleanup, poll_interval, text_enc, empty_out, errors=errors,
         )
         return subprocess.CompletedProcess(list(argv), proc.returncode, out, err)
     except BaseException:

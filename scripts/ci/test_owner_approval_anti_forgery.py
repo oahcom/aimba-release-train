@@ -157,8 +157,8 @@ class TestOwnerApprovalAntiForgery(unittest.TestCase):
                 sid_bad = "55555555-5555-4555-8555-555555555555"
                 bad_hmac = ("0" if att_main["receipt_hmac"][0] != "0" else "1") + att_main["receipt_hmac"][1:]
                 con.execute(
-                    "INSERT INTO owner_approval_attestations VALUES (?,?,?,?,?,?,?,?,?)",
-                    (sid_bad, stage.MAIN_PROMOTION_APPROVAL_TAG, "C", sha, p_main_sha, r_main_sha, "chatgpt", att_main["created_at"], bad_hmac),
+                    "INSERT INTO owner_approval_attestations VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (sid_bad, stage.MAIN_PROMOTION_APPROVAL_TAG, "C", sha, p_main_sha, r_main_sha, "chatgpt", att_main["created_at"], bad_hmac, "", 1),
                 )
                 # 6) Cross-stage HMAC replay: release-domain HMAC inserted under MAIN_PROMOTION tag -> rejected
                 sid_replay = "66666666-6666-4666-8666-666666666666"
@@ -169,8 +169,8 @@ class TestOwnerApprovalAntiForgery(unittest.TestCase):
                     prompt_sha256=p_main_sha, reply_sha256=r_main_sha, created_at=att_main["created_at"],
                 )
                 con.execute(
-                    "INSERT INTO owner_approval_attestations VALUES (?,?,?,?,?,?,?,?,?)",
-                    (sid_replay, stage.MAIN_PROMOTION_APPROVAL_TAG, "C", sha, p_main_sha, r_main_sha, "chatgpt", att_main["created_at"], rel_hmac_for_replay),
+                    "INSERT INTO owner_approval_attestations VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (sid_replay, stage.MAIN_PROMOTION_APPROVAL_TAG, "C", sha, p_main_sha, r_main_sha, "chatgpt", att_main["created_at"], rel_hmac_for_replay, "", 1),
                 )
                 con.commit()
             finally:
@@ -207,14 +207,22 @@ class TestOwnerApprovalAntiForgery(unittest.TestCase):
                 )
                 p_sha = ledger.sha256_text(prompt)
                 r_sha = ledger.sha256_text(reply)
-                # Accepted for PR -> release, rejected for release -> main
+                # Accepted for PR -> release with matching repo; rejected without repo or for release -> main
                 self.assertTrue(ohmac.verify_owner_approval_attestation(
                     db, session_id=sid, approval_tag=stage.PR_CANDIDATE_APPROVAL_TAG,
-                    owner="B", release_sha=sha, prompt_sha256=p_sha, reply_sha256=r_sha, hmac_key_file=key_path,
+                    owner="B", release_sha=sha, prompt_sha256=p_sha, reply_sha256=r_sha,
+                    hmac_key_file=key_path, repo="oahcom/AiMemoryBrainArchitecture",
                 )[0])
+                ok_missing_repo, err_missing_repo = ohmac.verify_owner_approval_attestation(
+                    db, session_id=sid, approval_tag=stage.PR_CANDIDATE_APPROVAL_TAG,
+                    owner="B", release_sha=sha, prompt_sha256=p_sha, reply_sha256=r_sha, hmac_key_file=key_path,
+                )
+                self.assertFalse(ok_missing_repo)
+                self.assertIn("explicit repo binding", err_missing_repo)
                 self.assertFalse(ohmac.verify_owner_approval_attestation(
                     db, session_id=sid, approval_tag=stage.MAIN_PROMOTION_APPROVAL_TAG,
-                    owner="B", release_sha=sha, prompt_sha256=p_sha, reply_sha256=r_sha, hmac_key_file=key_path,
+                    owner="B", release_sha=sha, prompt_sha256=p_sha, reply_sha256=r_sha,
+                    hmac_key_file=key_path, repo="oahcom/AiMemoryBrainArchitecture",
                 )[0])
 
             # Default require_hmac=True -> Fail-Closed RuntimeError even without AIMBA_REQUIRE_OWNER_HMAC
@@ -300,13 +308,14 @@ class TestOwnerApprovalAntiForgery(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual((out_cid, out_acct, out_reply), (sid, "gemini", reply))
             self.assertEqual(marker.read_text(encoding="utf-8"), "dropped")
-            # Parent signed the attestation using the dedicated key
+            # Parent signed the v2 repo-bound attestation using the dedicated key
             ok, err = ohmac.verify_owner_approval_attestation(
                 db, session_id=sid, approval_tag=stage.PR_CANDIDATE_APPROVAL_TAG,
                 owner="B", release_sha=sha,
                 prompt_sha256=ledger.sha256_text(prompt),
                 reply_sha256=ledger.sha256_text(reply),
                 hmac_key_file=key_path,
+                repo="oahcom/AiMemoryBrainArchitecture",
             )
             self.assertTrue(ok, err)
 

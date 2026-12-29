@@ -26,6 +26,17 @@ _MOD = sys.modules[__name__]
 for _k in ("release_train_single_pr", "scripts.ci.release_train_single_pr"):
     sys.modules.setdefault(_k, _MOD)
 
+from _single_pr_owner_gate import (
+    check_deploy_cycle_budget,
+    check_profile_allows_auto_squash,
+    check_single_pr_files_gates as _check_pr_files_gates,
+    emit_deploy_deferred_health,
+    pending_deploy_path_for,
+    resolve_min_deploy_budget_seconds,
+    try_recover_pending_deploy,
+    verify_single_pr_owner_gate_receipt,
+    write_pending_deploy_marker,
+)
 from owner_gate_state import verify_trusted_p0_hotfix_actor
 from release_train_check_runs import check_run_recency_key
 from release_train_evidence import (
@@ -69,13 +80,6 @@ _MERGEABLE_POLL_INTERVAL_SECONDS = 2.0
 _MERGEABLE_POLL_BUDGET_SECONDS = 20.0
 _BEHIND_UPDATE_TTL_SECONDS = 600.0
 _BEHIND_UPDATE_SENT: Dict[tuple[str, str, int, str], float] = {}
-_GTOK = {
-    "**/": "(?:.*/)?",
-    "/**": "(?:/.*)?",
-    "**": ".*",
-    "*": "[^/]*",
-    "?": "[^/]",
-}
 
 
 @dataclass(frozen=True)
@@ -88,6 +92,7 @@ class _Cand:
     labels: frozenset[str]
     mergeable: Any
     mergeable_state: str
+    base_sha: str = ""
 
 
 def _flatten(raw: Any) -> list[dict[str, Any]]:
@@ -100,27 +105,6 @@ def _flatten(raw: Any) -> list[dict[str, Any]]:
         for item in (entry if isinstance(entry, list) else [entry])
         if isinstance(item, dict)
     ]
-
-
-def _match_glob(paths: Any, globs: Any) -> Optional[str]:
-    rxs = [
-        re.compile(
-            "^"
-            + re.sub(
-                r"\*\*/|/\*\*|\*\*|\*|\?|.",
-                lambda m: _GTOK.get(m.group(0), re.escape(m.group(0))),
-                g.strip().lstrip("/").removeprefix("./"),
-            )
-            + "$"
-        )
-        for g in globs
-        if g and g.strip()
-    ]
-    for path in paths if rxs else ():
-        norm = str(path or "").strip().lstrip("/").removeprefix("./")
-        if any(rx.fullmatch(norm) for rx in rxs):
-            return norm
-    return None
 
 
 def _norm(raw: Mapping[str, Any]) -> Optional[_Cand]:
@@ -143,6 +127,7 @@ def _norm(raw: Mapping[str, Any]) -> Optional[_Cand]:
         labels=labels,
         mergeable=raw.get("mergeable"),
         mergeable_state=str(raw.get("mergeable_state") or raw.get("mergeStateStatus") or "").strip().lower(),
+        base_sha=str(base.get("sha") or raw.get("baseRefOid") or "").strip().lower(),
     )
 
 
@@ -378,7 +363,7 @@ def _safe_write_cb(cb_path: str | Path, payload: Mapping[str, Any]) -> bool:
         return False
 
 
-def _check_gates(
+def _verify_review_gate(
     gh: Any,
     repo: str,
     pr: _Cand,
@@ -386,15 +371,24 @@ def _check_gates(
     session_db: Optional[str],
     verify_fn: Any,
     *,
-    sleep_fn: Callable[[float], None] = time.sleep,
-    mergeable_poll_max_retries: int = _MERGEABLE_POLL_MAX_RETRIES,
-    mergeable_poll_interval_seconds: float = _MERGEABLE_POLL_INTERVAL_SECONDS,
-    poll_budget: Optional[Dict[str, float]] = None,
-    behind_scope_key: str = "",
-    verify_evidence_fn: Any = verify_review_evidence,
+    verify_evidence_fn: Any,
+    receipt_public_key_pem: str | bytes | None = None,
+    require_receipt_signature: Optional[bool] = None,
 ) -> tuple[bool, str]:
-    validate_single_pr_squash_profile(prof, enforce_active_review_gate=True)
     rg = prof.review_gate
+    if rg.provider == "owner_gate_and_review_evidence":
+        return verify_single_pr_owner_gate_receipt(
+            gh,
+            repo,
+            pr.number,
+            pr.head_sha,
+            pr.created_at,
+            prof,
+            session_db,
+            verify_evidence_fn=verify_evidence_fn,
+            public_key_pem=receipt_public_key_pem,
+            require_signature=require_receipt_signature,
+        )
     ok_rec, rec_reason = _verify_receipts(
         repo,
         pr.number,
@@ -409,6 +403,33 @@ def _check_gates(
             gh, repo, pr.number, pr.head_sha, session_db,
             prior_reason=rec_reason, verify_evidence_fn=verify_evidence_fn,
         )
+    return ok_rec, rec_reason
+
+
+def _check_gates(
+    gh: Any,
+    repo: str,
+    pr: _Cand,
+    prof: Any,
+    session_db: Optional[str],
+    verify_fn: Any,
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    mergeable_poll_max_retries: int = _MERGEABLE_POLL_MAX_RETRIES,
+    mergeable_poll_interval_seconds: float = _MERGEABLE_POLL_INTERVAL_SECONDS,
+    poll_budget: Optional[Dict[str, float]] = None,
+    behind_scope_key: str = "",
+    verify_evidence_fn: Any = verify_review_evidence,
+    receipt_public_key_pem: str | bytes | None = None,
+    require_receipt_signature: Optional[bool] = None,
+) -> tuple[bool, str]:
+    validate_single_pr_squash_profile(prof, enforce_active_review_gate=True)
+    ok_rec, rec_reason = _verify_review_gate(
+        gh, repo, pr, prof, session_db, verify_fn,
+        verify_evidence_fn=verify_evidence_fn,
+        receipt_public_key_pem=receipt_public_key_pem,
+        require_receipt_signature=require_receipt_signature,
+    )
     if not ok_rec:
         return False, rec_reason
 
@@ -460,23 +481,9 @@ def _check_gates(
             sleep_fn(interval)
             retries_left -= 1
 
-    dp = prof.post_merge_deploy
-    if dp.deploy_unit_globs or dp.lockfile_globs:
-        raw_f = gh._run_with_transient_retry(
-            ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/pulls/{pr.number}/files?per_page=100"]
-        )
-        changed = [
-            str(entry[k]).strip()
-            for entry in _flatten(raw_f)
-            for k in ("filename", "previous_filename")
-            if isinstance(entry.get(k), str) and entry[k].strip()
-        ]
-        hit = _match_glob(changed, dp.deploy_unit_globs)
-        if hit is not None:
-            return False, f"blocked_deploy_unit_glob:{hit}"
-        hit = _match_glob(changed, dp.lockfile_globs)
-        if hit is not None:
-            return False, f"blocked_lockfile_glob:{hit}"
+    ok_files, files_reason = _check_pr_files_gates(gh, repo, pr, prof)
+    if not ok_files:
+        return False, files_reason
 
     if prof.merge_strategy.max_diff_bytes is not None:
         diff_txt = gh._run_with_transient_retry(
@@ -512,6 +519,7 @@ def _build_cb_payload(
     fallback_exc: Optional[BaseException] = None,
     relock_exc: Optional[BaseException] = None,
     deploy_exc: Optional[BaseException] = None,
+    deploy_deferred_reason: Optional[str] = None,
     returncode: Optional[int] = None,
 ) -> Dict[str, Any]:
     payload: Dict[str, Any] = {}
@@ -520,6 +528,8 @@ def _build_cb_payload(
     payload.update({"repo": repo, "pr_number": pr.number, "head_sha": pr.head_sha, "merge_sha": merge_sha, "service": service})
     if returncode is not None:
         payload["returncode"] = returncode
+    if deploy_deferred_reason is not None:
+        payload["deploy_deferred_reason"] = deploy_deferred_reason
     for k, ex in (("relock_error", relock_exc), ("deploy_error", deploy_exc), ("merge_error", merge_exc), ("fallback_error", fallback_exc)):
         if ex is not None:
             payload[k] = f"{type(ex).__name__}: {ex}"
@@ -573,6 +583,9 @@ def _select_candidate_pr(
     sleep_fn: Callable[[float], None], mergeable_poll_max_retries: int, mergeable_poll_interval_seconds: float,
     mergeable_poll_budget_seconds: float,
     behind_scope_key: str = "",
+    verify_evidence_fn: Any = verify_review_evidence,
+    receipt_public_key_pem: str | bytes | None = None,
+    require_receipt_signature: Optional[bool] = None,
 ) -> tuple[Optional[_Cand], set[int], list[Dict[str, Any]]]:
     from gh_transient_retry import RateLimitExceededError
 
@@ -631,6 +644,9 @@ def _select_candidate_pr(
                 mergeable_poll_interval_seconds=mergeable_poll_interval_seconds,
                 poll_budget=poll_budget,
                 behind_scope_key=behind_scope_key,
+                verify_evidence_fn=verify_evidence_fn,
+                receipt_public_key_pem=receipt_public_key_pem,
+                require_receipt_signature=require_receipt_signature,
             )
         except Exception as exc:
             if isinstance(exc, RateLimitExceededError):
@@ -727,6 +743,9 @@ def _finalize_merge_and_deploy(
     merged_sha: str, merge_exc: Optional[BaseException], merge_fallback_exc: Optional[BaseException],
     relock_exc: Optional[BaseException], is_hf: bool, sk_out: list[Dict[str, Any]],
     deploy_runner_fn: Optional[Callable[..., Any]],
+    cycle_deadline: Optional[float] = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+    min_deploy_budget_seconds: Optional[float] = None,
 ) -> Dict[str, Any]:
     svc = prof.post_merge_deploy.deploy_service
     if relock_exc is not None and cb:
@@ -737,24 +756,35 @@ def _finalize_merge_and_deploy(
         ))
 
     deploy_exc: Optional[Exception] = None
+    deploy_deferred_reason: Optional[str] = None
     if merged_sha and svc:
-        try:
-            _run_deploy(repo, sel, merged_sha, svc, cb, deploy_runner_fn)
-        except Exception as exc:
-            deploy_exc = exc
+        rem = (cycle_deadline - clock_fn()) if cycle_deadline is not None else None
+        ok_budget, budget_reason = check_deploy_cycle_budget(
+            rem, min_deploy_budget_seconds=min_deploy_budget_seconds,
+        )
+        if not ok_budget:
+            deploy_deferred_reason = budget_reason
+        else:
+            try:
+                _run_deploy(repo, sel, merged_sha, svc, cb, deploy_runner_fn)
+            except Exception as exc:
+                deploy_exc = exc
 
     if relock_exc is not None:
-        if cb and deploy_exc is not None:
+        if cb and (deploy_exc is not None or deploy_deferred_reason is not None):
+            cb_reason = "relock_and_deploy_failed" if deploy_exc is not None else ("merge_and_relock_failed" if merge_exc is not None else "relock_failed")
             _safe_write_cb(cb, _build_cb_payload(
                 repo, sel, merged_sha, svc, f"{type(relock_exc).__name__}: {relock_exc}",
-                reason="relock_and_deploy_failed", relock_exc=relock_exc, deploy_exc=deploy_exc,
+                reason=cb_reason, relock_exc=relock_exc, deploy_exc=deploy_exc,
+                deploy_deferred_reason=deploy_deferred_reason,
                 merge_exc=merge_exc, fallback_exc=merge_fallback_exc,
             ))
+        def_suffix = f"; deploy_deferred={deploy_deferred_reason}" if deploy_deferred_reason is not None else ""
         if deploy_exc is not None:
             raise RuntimeError(f"Post-merge deploy and relock failed: deploy={deploy_exc}; relock={relock_exc}") from relock_exc
         if merge_exc is not None:
-            raise RuntimeError(f"Merge and post-merge relock failed: merge={merge_exc}; relock={relock_exc}") from relock_exc
-        raise RuntimeError(f"Post-merge relock failed: {relock_exc}") from relock_exc
+            raise RuntimeError(f"Merge and post-merge relock failed: merge={merge_exc}; relock={relock_exc}{def_suffix}") from relock_exc
+        raise RuntimeError(f"Post-merge relock failed: {relock_exc}{def_suffix}") from relock_exc
 
     if deploy_exc is not None:
         raise deploy_exc
@@ -763,6 +793,25 @@ def _finalize_merge_and_deploy(
     if not merged_sha:
         raise RuntimeError(f"Merge completed without valid merge SHA for {repo} PR #{sel.number}")
 
+    if deploy_deferred_reason is not None:
+        pd_path = pending_deploy_path_for(cb)
+        try:
+            write_pending_deploy_marker(
+                pd_path, repo=repo, pr_number=sel.number, head_sha=sel.head_sha,
+                merge_sha=merged_sha, service=svc, reason=deploy_deferred_reason,
+            )
+        except Exception as exc:
+            if cb:
+                _safe_write_cb(cb, _build_cb_payload(repo, sel, merged_sha, svc, f"pending_deploy_persist_failed:{exc}", reason="deploy_deferred_persist_failed"))
+            raise RuntimeError(f"Post-merge deploy deferred and marker persist failed: {exc}") from exc
+        emit_deploy_deferred_health(repo, merged_sha, deploy_deferred_reason)
+        return {
+            "mode": "single_pr_squash", "repo": repo, "status": "merged_deploy_deferred", "promoted": True,
+            "retry_class": "blocked_transient", "retry_after_seconds": 60, "blocker_kind": "deploy_budget",
+            "pr_number": sel.number, "head_sha": sel.head_sha, "merge_sha": merged_sha,
+            "trusted_p0_hotfix": is_hf, "deploy_service": svc, "pending_deploy_path": str(pd_path),
+            "deployed": False, "deploy_deferred_reason": deploy_deferred_reason, "skipped_prs": sk_out,
+        }
     return {
         "mode": "single_pr_squash", "repo": repo, "status": "merged", "promoted": True,
         "retry_class": "progress", "retry_after_seconds": 0, "blocker_kind": "none",
@@ -770,6 +819,19 @@ def _finalize_merge_and_deploy(
         "trusted_p0_hotfix": is_hf, "deploy_service": svc,
         "deployed": bool(merged_sha and svc), "skipped_prs": sk_out,
     }
+
+
+def _resolve_cycle_deadline_from_env(cycle_deadline: Optional[float], clock_fn: Callable[[], float]) -> Optional[float]:
+    if cycle_deadline is not None:
+        return cycle_deadline
+    import math
+    raw_rem = (os.environ.get("AIMBA_SINGLE_PR_REMAINING_BUDGET_SECONDS") or "").strip()
+    if not raw_rem:
+        return None
+    rem_val = float(raw_rem)
+    if not math.isfinite(rem_val) or rem_val <= 0.0 or rem_val > 3600.0:
+        raise ValueError(f"AIMBA_SINGLE_PR_REMAINING_BUDGET_SECONDS={raw_rem!r} out of bounds (0, 3600]")
+    return clock_fn() + rem_val
 
 
 def run_single_pr_squash(
@@ -784,25 +846,36 @@ def run_single_pr_squash(
     deploy_runner_fn: Optional[Callable[..., Any]] = None,
     fetch_events_fn: Optional[Callable[..., Any]] = None,
     verify_receipt_fn: Any = verify_gemini_pr_review_receipt,
+    verify_evidence_fn: Any = verify_review_evidence,
+    receipt_public_key_pem: str | bytes | None = None,
+    require_receipt_signature: Optional[bool] = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     mergeable_poll_max_retries: int = _MERGEABLE_POLL_MAX_RETRIES,
     mergeable_poll_interval_seconds: float = _MERGEABLE_POLL_INTERVAL_SECONDS,
     mergeable_poll_budget_seconds: float = _MERGEABLE_POLL_BUDGET_SECONDS,
+    cycle_deadline: Optional[float] = None,
+    clock_fn: Callable[[], float] = time.monotonic,
 ) -> Dict[str, Any]:
     if repo.strip().lower() in FORBIDDEN_AUTO_MERGE_REPOS:
         raise RuntimeError(f"forbidden repo: {repo}")
+    env_pdir = (os.environ.get("AIMBA_REPO_PROFILES_DIR") or "").strip()
     prof = get_repo_profile(
         repo,
-        profiles_dir if profiles_dir is not None else DEFAULT_REPO_PROFILES_DIR,
+        profiles_dir if profiles_dir is not None else (Path(env_pdir) if env_pdir else DEFAULT_REPO_PROFILES_DIR),
     )
     if prof.enabled is not True:
         raise RuntimeError(f"profile.enabled is false for {prof.repo}")
     if prof.merge_strategy.mode != "single_pr_squash":
         raise RuntimeError(f"mode is {prof.merge_strategy.mode!r} for {prof.repo}")
+    ok_auto, auto_reason = check_profile_allows_auto_squash(prof)
+    if not ok_auto:
+        raise RuntimeError(f"{auto_reason} for {prof.repo}")
     try:
         validate_single_pr_squash_profile(prof, enforce_active_review_gate=True)
     except RepoProfileError as exc:
         raise RuntimeError(str(exc)) from exc
+    min_deploy_budget = resolve_min_deploy_budget_seconds() if prof.post_merge_deploy.deploy_service else None
+    cycle_deadline = _resolve_cycle_deadline_from_env(cycle_deadline, clock_fn)
 
     cb = circuit_breaker_path or prof.post_merge_deploy.circuit_breaker_path
     if cb and os.path.lexists(cb):
@@ -830,6 +903,16 @@ def run_single_pr_squash(
             else ShutdownSignalGuard()
         )
         with guard_cm as signal_guard:
+            if signal_guard.is_cancelled():
+                raise RunCancelledError("Run cancelled before pending deploy recovery")
+            pd_res = try_recover_pending_deploy(
+                repo, prof, cb, dry_run=dry_run, cycle_deadline=cycle_deadline, clock_fn=clock_fn,
+                min_deploy_budget=min_deploy_budget, deploy_runner_fn=deploy_runner_fn,
+                cand_cls=_Cand, run_deploy_fn=_run_deploy, emit_cycle_ok_fn=_emit_health_v1_cycle_ok,
+                is_cancelled_fn=signal_guard.is_cancelled, cancelled_exc_cls=RunCancelledError,
+            )
+            if pd_res is not None:
+                return pd_res
             gh = github_cli_cls(repo, dry_run=dry_run)
             from gh_transient_retry import check_github_rate_limit_budget
 
@@ -844,6 +927,9 @@ def run_single_pr_squash(
                 mergeable_poll_interval_seconds=mergeable_poll_interval_seconds,
                 mergeable_poll_budget_seconds=mergeable_poll_budget_seconds,
                 behind_scope_key=str(lock_path),
+                verify_evidence_fn=verify_evidence_fn,
+                receipt_public_key_pem=receipt_public_key_pem,
+                require_receipt_signature=require_receipt_signature,
             )
             if sel is None:
                 _emit_health_v1_cycle_ok()
@@ -866,6 +952,18 @@ def run_single_pr_squash(
             if signal_guard.is_cancelled():
                 raise RunCancelledError("Run cancelled before unlock and merge")
 
+            if prof.post_merge_deploy.deploy_service and cycle_deadline is not None:
+                ok_budget, budget_reason = check_deploy_cycle_budget(
+                    cycle_deadline - clock_fn(), min_deploy_budget_seconds=min_deploy_budget,
+                )
+                if not ok_budget:
+                    return {
+                        "mode": "single_pr_squash", "repo": repo, "status": "deferred_deploy_budget",
+                        "promoted": False, "retry_class": "blocked_transient", "retry_after_seconds": 60,
+                        "blocker_kind": "deploy_budget", "pr_number": sel.number, "head_sha": sel.head_sha,
+                        "detail": budget_reason, "skipped_prs": sk_out,
+                    }
+
             merged_sha, merge_exc, merge_fallback_exc, relock_exc = _unlock_merge_and_relock(
                 gh, repo, sel, prof, cb
             )
@@ -874,6 +972,9 @@ def run_single_pr_squash(
                 merged_sha=merged_sha, merge_exc=merge_exc,
                 merge_fallback_exc=merge_fallback_exc, relock_exc=relock_exc,
                 is_hf=is_hf, sk_out=sk_out, deploy_runner_fn=deploy_runner_fn,
+                cycle_deadline=cycle_deadline, clock_fn=clock_fn,
+                min_deploy_budget_seconds=min_deploy_budget,
             )
-            _emit_health_v1_cycle_ok()
+            if res.get("status") != "merged_deploy_deferred":
+                _emit_health_v1_cycle_ok()
             return res

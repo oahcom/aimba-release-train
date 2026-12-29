@@ -150,6 +150,24 @@ def promote_approved_candidates(
         wal.finalize_if_empty()
 
 
+def _resolve_promote_extra_kwargs(
+    promote_fn: Any, convergence_ref_override: Optional[str], default_branch: str,
+) -> Dict[str, Any]:
+    extra: Dict[str, Any] = {}
+    try:
+        params = inspect.signature(promote_fn).parameters
+    except (TypeError, ValueError):
+        params = None
+    has_varkw = bool(params and any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()))
+    if convergence_ref_override and params is not None and ("convergence_ref_override" in params or has_varkw):
+        extra["convergence_ref_override"] = convergence_ref_override
+    if default_branch != "main":
+        if params is None or not ("default_branch" in params or has_varkw):
+            raise RuntimeError(f"promote_fn does not support non-main default_branch {default_branch!r}")
+        extra["default_branch"] = default_branch
+    return extra
+
+
 def run_decoupled_promotion_with_owner_gate(
     gh: Any,
     *,
@@ -227,19 +245,7 @@ def run_decoupled_promotion_with_owner_gate(
         last_good_sha = approved_sha
         return approved_sha, approval_decision, gate_accepted
 
-    promote_extra_kwargs: Dict[str, Any] = {}
-    if convergence_ref_override:
-        try:
-            if "convergence_ref_override" in inspect.signature(promote_fn).parameters:
-                promote_extra_kwargs["convergence_ref_override"] = convergence_ref_override
-        except (TypeError, ValueError):
-            pass
-    if default_branch != "main":
-        try:
-            if "default_branch" in inspect.signature(promote_fn).parameters:
-                promote_extra_kwargs["default_branch"] = default_branch
-        except (TypeError, ValueError):
-            pass
+    promote_extra_kwargs = _resolve_promote_extra_kwargs(promote_fn, convergence_ref_override, default_branch)
     split_result = promote_fn(
         gh, repo=repo, repo_dir=repo_dir, lock_path=lock_path,
         today_branch=today_branch, tag_base=tag_base, expected_main_sha=main_sha,

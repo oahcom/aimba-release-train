@@ -106,6 +106,7 @@ def _invoke_merge(pr: dict[str, Any], *, get_pr_fn: Any, run_merge_fn: Any, lock
             get_pr_fn=get_pr_fn,
             get_comments_fn=lambda *_, **__: comments,
             get_check_runs_fn=lambda _r, _s: _green_checks(),
+            get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
             run_merge_fn=run_merge_fn,
             write_lock=lock,
             **extra,

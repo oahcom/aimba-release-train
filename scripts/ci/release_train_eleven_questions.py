@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import os
 import re
 import sys
 import unicodedata
@@ -37,8 +38,8 @@ ELEVEN_QUESTIONS: Tuple[Tuple[str, str], ...] = (
 )
 
 _ELEVEN_QUESTIONS_MAP: Dict[str, str] = dict(ELEVEN_QUESTIONS)
-DEFAULT_RMC_DEVICE = "vm-43-ubuntu"
-DEFAULT_TARGET_REPO = "oahcom/AiMemoryBrainArchitecture"
+DEFAULT_RMC_DEVICE = os.environ.get("AIMBA_DEFAULT_RMC_DEVICE", "vm-43-ubuntu")
+DEFAULT_TARGET_REPO = os.environ.get("AIMBA_DEFAULT_TARGET_REPO", "")
 
 ELEVEN_QUESTIONS_PROMPT_BLOCK = (
     f"## 强制十一问发布审计（{ELEVEN_QUESTIONS_MARKER}）\n"
