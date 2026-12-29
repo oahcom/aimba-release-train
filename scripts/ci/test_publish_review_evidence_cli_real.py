@@ -1485,6 +1485,370 @@ else:
                 self.assertEqual(ctx.exception.error_kind, "evidence_validation_error")
                 self.assertIn(var_name, str(ctx.exception))
 
+    def test_provider_contract_per_slot_gemini_mixed_local_verify_and_safe_id_guards(self) -> None:
+        import release_train_evidence as ev_mod
+        import release_train_evidence_cli as cli_mod
+        import release_train_receipt_ledger as ledger
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo_dir = root / "repo"
+            repo_dir.mkdir()
+            sha = _init_git_repo(repo_dir, "fix(ci): provider contract regression (#4890)\n")
+            pr_body = root / "pr_body.md"
+            pr_body_text = "Verified provider contract fix in scripts/ci/release_train_evidence_cli.py.\n"
+            pr_body.write_text(pr_body_text, encoding="utf-8")
+            p1, p2 = root / "p1.txt", root / "p2.txt"
+            r1, r2 = root / "r1.txt", root / "r2.txt"
+            p1.write_text(f"Independent review 1 of PR #4890 in oahcom/AiMemoryBrainArchitecture at {sha}.", encoding="utf-8")
+            p2.write_text(f"Independent review 2 of PR #4890 in oahcom/AiMemoryBrainArchitecture at {sha}.", encoding="utf-8")
+            r1.write_text("Reviewer 1 verified all invariants cleanly.\nFINAL_VERDICT: APPROVE\n", encoding="utf-8")
+            r2.write_text("Reviewer 2 verified all invariants independently.\nFINAL_VERDICT: APPROVE\n", encoding="utf-8")
+
+            key_file, db_path = _create_hmac_key_and_db(root)
+            chatgpt_r2 = "22222222-3333-4444-5555-666666666666"
+            con = sqlite3.connect(str(db_path))
+            try:
+                con.execute(
+                    "INSERT INTO chatgpt_jobs (conversation_id, operation, status, arguments_json, result_json) VALUES (?, ?, ?, ?, ?)",
+                    (chatgpt_r2, "session.create", "succeeded", "{}", "{}"),
+                )
+                con.execute(
+                    "INSERT INTO chatgpt_jobs (conversation_id, operation, status, arguments_json, result_json) VALUES (?, ?, ?, ?, ?)",
+                    (
+                        chatgpt_r2,
+                        "session.send",
+                        "succeeded",
+                        json.dumps({"prompt": p2.read_text(encoding="utf-8")}),
+                        json.dumps({
+                            "reply_state": "captured",
+                            "receipt_durable": True,
+                            "reply_sha256": ev_mod.sha256_text(r2.read_text(encoding="utf-8")),
+                        }),
+                    ),
+                )
+                con.commit()
+            finally:
+                con.close()
+
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            state_file = root / "gh_state.json"
+            state_file.write_text(json.dumps({"comments": [], "labels": []}), encoding="utf-8")
+            _write_exec(
+                fake_bin / "gh",
+                f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+state_p = Path({str(state_file)!r})
+st = json.loads(state_p.read_text(encoding="utf-8"))
+args = sys.argv[1:]
+if args[:2] == ["pr", "view"]:
+    print(json.dumps({{"body": {pr_body_text!r}, "headRefOid": {sha!r}, "comments": st["comments"], "labels": st["labels"]}}))
+elif args[:1] == ["api"] and any("/comments" in a for a in args):
+    print(json.dumps([st["comments"]]))
+elif args[:2] == ["pr", "comment"]:
+    url = f"https://github.com/oahcom/AiMemoryBrainArchitecture/pull/4890#issuecomment-{{len(st['comments']) + 1}}"
+    st["comments"].append({{"body": sys.stdin.read(), "url": url}})
+    state_p.write_text(json.dumps(st), encoding="utf-8")
+    print(url)
+else:
+    sys.exit(2)
+""",
+            )
+            fake_rcpt = _write_exec(
+                fake_bin / "svc-gemini-receipts",
+                f"""#!{sys.executable}
+import json, re, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, {str(CI_DIR)!r})
+import release_train_receipt_ledger as gr
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{{1,127}}$")
+sub = sys.argv[1]
+req = json.loads(sys.stdin.read())
+if not SAFE_ID_RE.fullmatch(str(req.get("review_id") or "")):
+    print(f"DENIED: review_id: invalid ({{req.get('review_id')!r}})", file=sys.stderr)
+    sys.exit(3)
+with tempfile.TemporaryDirectory() as td:
+    if sub == "record-pr-review":
+        pf = Path(td) / "p.txt"; rf = Path(td) / "r.txt"
+        pf.write_text(req["prompt"], encoding="utf-8")
+        rf.write_text(req["reply"], encoding="utf-8")
+        rc = gr.main([
+            "record-pr-review", "--session-db", {str(db_path)!r},
+            "--review-id", req["review_id"], "--repo", req["repo"],
+            "--pr", str(req["pr_number"]), "--head-sha", req["head_sha"],
+            "--reviewer-slot", req["reviewer_slot"],
+            "--prompt-file", str(pf), "--reply-file", str(rf),
+        ])
+        if rc != 0:
+            sys.exit(rc)
+    elif sub == "verify":
+        rec, reason = gr.verify_gemini_pr_review_receipt(
+            db_path=Path({str(db_path)!r}), role=req["reviewer_slot"], sid=req["review_id"],
+            head_sha=req["head_sha"], pr_number=int(req["pr_number"]), repo=req["repo"],
+            expected_prompt_sha256=req["expected_prompt_sha256"],
+            expected_reply_sha256=req.get("expected_reply_sha256", ""),
+            inline_reply=req["inline_reply"],
+        )
+        if rec is None:
+            print(json.dumps({{"ok": False, "error": reason}}), file=sys.stderr)
+            sys.exit(1)
+        print(json.dumps({{"ok": True, "verified": req["review_id"]}}))
+    else:
+        sys.exit(2)
+""",
+            )
+            env_real = {
+                "AIMBA_GEMINI_RECEIPT_HMAC_KEY_FILE": str(key_file),
+                "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+                "AIMBA_EVIDENCE_CLI_RECEIPT_CMD": str(fake_rcpt),
+                "AIMBA_EVIDENCE_CLI_USE_SUDO": "0",
+                "AIMBA_EVIDENCE_CLI_GH_MAX_RETRIES": "0",
+            }
+
+            # (a) --reviewer-1-provider gemini --reviewer-2-provider gemini WITHOUT --review-provider
+            # Must emit review_provider="gemini" AND pass real owner_gate verify_review_sessions_with_providers!
+            res_dual_per_slot = self._run_cli([
+                "submit", "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4890",
+                "--repo-dir", str(repo_dir), "--pr-body-file", str(pr_body),
+                "--worker-session", "gemini-worker-4890a",
+                "--reviewer-1", "gemini-r1-4890a", "--reviewer-2", "gemini-r2-4890a",
+                "--reviewer-1-account", "acct-alpha", "--reviewer-2-account", "acct-beta",
+                "--reviewer-1-provider", "gemini", "--reviewer-2-provider", "gemini",
+                "--reviewer-1-prompt-file", str(p1), "--reviewer-1-reply-file", str(r1),
+                "--reviewer-2-prompt-file", str(p2), "--reviewer-2-reply-file", str(r2),
+                "--session-db", str(db_path), "--apply", "--json",
+            ], env_extra=env_real)
+            self.assertEqual(res_dual_per_slot.returncode, 0, res_dual_per_slot.stderr + res_dual_per_slot.stdout)
+            out_a = json.loads(res_dual_per_slot.stdout)
+            self.assertEqual(out_a["payload"].get("review_provider"), "gemini")
+            prev_hmac = os.environ.get("AIMBA_GEMINI_RECEIPT_HMAC_KEY_FILE")
+            os.environ["AIMBA_GEMINI_RECEIPT_HMAC_KEY_FILE"] = str(key_file)
+            try:
+                sv_real = ev_mod.make_sqlite_session_verifier(db_path, repo="oahcom/AiMemoryBrainArchitecture")
+                ok_og, reason_og = ev_mod.verify_review_evidence(
+                    [out_a["comment_body"]], sha, session_verifier=sv_real,
+                    pr_number=4890, repo="oahcom/AiMemoryBrainArchitecture", min_schema_version=2,
+                )
+                self.assertTrue(ok_og, f"owner_gate verifier rejected dual per-slot gemini comment: {reason_og}")
+            finally:
+                if prev_hmac is None:
+                    os.environ.pop("AIMBA_GEMINI_RECEIPT_HMAC_KEY_FILE", None)
+                else:
+                    os.environ["AIMBA_GEMINI_RECEIPT_HMAC_KEY_FILE"] = prev_hmac
+
+            # (b) Mixed providers: gemini + chatgpt
+            res_mixed = self._run_cli([
+                "submit", "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4890",
+                "--repo-dir", str(repo_dir), "--pr-body-file", str(pr_body),
+                "--worker-session", "gemini-worker-4890b",
+                "--reviewer-1", "gemini-r1-4890b", "--reviewer-2", chatgpt_r2,
+                "--reviewer-1-account", "acct-alpha", "--reviewer-2-account", "acct-beta",
+                "--reviewer-1-provider", "gemini", "--reviewer-2-provider", "chatgpt",
+                "--reviewer-1-prompt-file", str(p1), "--reviewer-1-reply-file", str(r1),
+                "--reviewer-2-prompt-file", str(p2), "--reviewer-2-reply-file", str(r2),
+                "--session-db", str(db_path), "--apply", "--json",
+            ], env_extra=env_real)
+            self.assertEqual(res_mixed.returncode, 0, res_mixed.stderr + res_mixed.stdout)
+            out_b = json.loads(res_mixed.stdout)
+            self.assertEqual(out_b["payload"].get("reviewer_1_provider"), "gemini")
+            self.assertEqual(out_b["payload"].get("reviewer_2_provider"), "chatgpt")
+            self.assertNotIn("review_provider", out_b["payload"])
+
+            # (c) Fail-closed local rejection when non-UUID reviewer is submitted without gemini provider
+            res_no_prov = self._run_cli([
+                "submit", "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4890",
+                "--repo-dir", str(repo_dir), "--pr-body-file", str(pr_body),
+                "--worker-session", "gemini-worker-4890c",
+                "--reviewer-1", "gemini-r1-4890c", "--reviewer-2", "gemini-r2-4890c",
+                "--reviewer-1-account", "acct-alpha", "--reviewer-2-account", "acct-beta",
+                "--reviewer-1-prompt-file", str(p1), "--reviewer-1-reply-file", str(r1),
+                "--reviewer-2-prompt-file", str(p2), "--reviewer-2-reply-file", str(r2),
+                "--session-db", str(db_path), "--json",
+            ], env_extra=env_real)
+            self.assertNotEqual(res_no_prov.returncode, 0)
+            self.assertIn("not a valid UUID", res_no_prov.stderr)
+
+            # Verify local provider session verifier directly catches a payload missing review_provider
+            broken_payload = dict(out_a["payload"])
+            broken_payload.pop("review_provider", None)
+            broken_comment = cli_mod.render_submit_comment(
+                broken_payload, "oahcom/AiMemoryBrainArchitecture", 4890, 65536, ev_mod.render_review_evidence_marker,
+            )
+            local_sv = cli_mod._make_local_provider_session_verifier(ev_mod, expected_providers=("gemini", "gemini"))
+            ok_broken, err_broken = ev_mod.verify_review_evidence(
+                [broken_comment], sha, session_verifier=local_sv,
+                pr_number=4890, repo="oahcom/AiMemoryBrainArchitecture", min_schema_version=2,
+            )
+            self.assertFalse(ok_broken)
+            self.assertIn("provider mismatch", err_broken)
+
+            local_sv_any = cli_mod._make_local_provider_session_verifier(ev_mod)
+            ok_broken_any, err_broken_any = ev_mod.verify_review_evidence(
+                [broken_comment], sha, session_verifier=local_sv_any,
+                pr_number=4890, repo="oahcom/AiMemoryBrainArchitecture", min_schema_version=2,
+            )
+            self.assertFalse(ok_broken_any)
+            self.assertIn("not a valid UUID", err_broken_any)
+
+            # (d) Canonicalization / invalid session ID rejection (gemini: colon prefix & nil UUID)
+            for bad_r1, expected_msg in (
+                ("gemini:colon-r1-4890", "gemini:"),
+                ("00000000-0000-0000-0000-000000000000", "nil UUID"),
+                ("gemini-bad$id-4890", "neither a valid UUID nor a valid gemini reviewer ID"),
+            ):
+                res_pc = self._run_cli([
+                    "prompt-check", "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4890",
+                    "--repo-dir", str(repo_dir), "--pr-body-file", str(pr_body), "--prompt-file", str(p1),
+                    "--worker-session", "gemini-worker-4890d",
+                    "--reviewer-1", bad_r1, "--reviewer-2", "gemini-r2-4890d",
+                    "--reviewer-1-provider", "gemini", "--reviewer-2-provider", "gemini", "--json",
+                ], env_extra=env_real)
+                self.assertNotEqual(res_pc.returncode, 0, f"prompt-check must reject {bad_r1!r}")
+                self.assertIn(expected_msg, res_pc.stdout)
+
+                res_sb = self._run_cli([
+                    "submit", "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4890",
+                    "--repo-dir", str(repo_dir), "--pr-body-file", str(pr_body),
+                    "--worker-session", "gemini-worker-4890d",
+                    "--reviewer-1", bad_r1, "--reviewer-2", "gemini-r2-4890d",
+                    "--reviewer-1-account", "acct-alpha", "--reviewer-2-account", "acct-beta",
+                    "--reviewer-1-provider", "gemini", "--reviewer-2-provider", "gemini",
+                    "--reviewer-1-prompt-file", str(p1), "--reviewer-1-reply-file", str(r1),
+                    "--reviewer-2-prompt-file", str(p2), "--reviewer-2-reply-file", str(r2),
+                    "--session-db", str(db_path), "--json",
+                ], env_extra=env_real)
+                self.assertNotEqual(res_sb.returncode, 0, f"submit must reject {bad_r1!r}")
+                self.assertIn(expected_msg, res_sb.stderr)
+
+            # Ensure broken prior comment without review_provider is NOT matched as idempotent
+            self.assertIsNone(
+                cli_mod._find_existing_valid_evidence_url(
+                    [{"body": broken_comment, "url": "https://example.invalid/1"}],
+                    sha, 4890, "oahcom/AiMemoryBrainArchitecture", out_a["payload"],
+                )
+            )
+
+            # (e) Legacy marker compatibility/rejection contract for missing per-slot provider fields.
+            # #4900/#4904/#4906 legacy markers with only review_provider=gemini inherit it for both slots.
+            self.assertNotIn("reviewer_1_provider", out_a["payload"])
+            self.assertNotIn("reviewer_2_provider", out_a["payload"])
+            ok_legacy_global, err_legacy_global = ev_mod.verify_review_evidence(
+                [out_a["comment_body"]], sha,
+                session_verifier=cli_mod._make_local_provider_session_verifier(ev_mod, expected_providers=("gemini", "gemini")),
+                pr_number=4890, repo="oahcom/AiMemoryBrainArchitecture", min_schema_version=2,
+            )
+            self.assertTrue(ok_legacy_global, err_legacy_global)
+            self.assertEqual(
+                cli_mod._find_existing_valid_evidence_url(
+                    [{"body": out_a["comment_body"], "url": "https://example.invalid/legacy-global"}],
+                    sha, 4890, "oahcom/AiMemoryBrainArchitecture", out_a["payload"],
+                ),
+                "https://example.invalid/legacy-global",
+            )
+            legacy_expected = cli_mod.build_submit_payload(
+                schema_version=2, head_sha=sha, worker_session="gemini-worker-4890e",
+                reviewer_1="gemini-r1-4890e", reviewer_2="gemini-r2-4890e",
+                acc1="acct-alpha", acc2="acct-beta", pr_body=pr_body_text,
+                p1_text=p1.read_text(encoding="utf-8"), r1_text=r1.read_text(encoding="utf-8"),
+                p2_text=p2.read_text(encoding="utf-8"), r2_text=r2.read_text(encoding="utf-8"),
+                norm_p="chatgpt", p1="gemini", p2="gemini", g1=True, g2=True, all_comb=[],
+                is_gemini_fn=ev_mod.is_gemini_review_provider, sha256_fn=ev_mod.sha256_text,
+            )
+            self.assertEqual(legacy_expected.get("review_provider"), "gemini")
+            self.assertNotIn("reviewer_1_provider", legacy_expected)
+            self.assertNotIn("reviewer_2_provider", legacy_expected)
+            legacy_missing_payload = dict(legacy_expected)
+            legacy_missing_payload.pop("review_provider")
+            legacy_missing_comment = cli_mod.render_submit_comment(
+                legacy_missing_payload, "oahcom/AiMemoryBrainArchitecture", 4890, 65536, ev_mod.render_review_evidence_marker,
+            )
+            ok_legacy_missing, err_legacy_missing = ev_mod.verify_review_evidence(
+                [legacy_missing_comment], sha, session_verifier=cli_mod._make_local_provider_session_verifier(ev_mod),
+                pr_number=4890, repo="oahcom/AiMemoryBrainArchitecture", min_schema_version=2,
+            )
+            self.assertFalse(ok_legacy_missing)
+            self.assertIn("not a valid UUID", err_legacy_missing)
+            ok_legacy_missing_expected, err_legacy_missing_expected = ev_mod.verify_review_evidence(
+                [legacy_missing_comment], sha,
+                session_verifier=cli_mod._make_local_provider_session_verifier(ev_mod, expected_providers=("gemini", "gemini")),
+                pr_number=4890, repo="oahcom/AiMemoryBrainArchitecture", min_schema_version=2,
+            )
+            self.assertFalse(ok_legacy_missing_expected)
+            self.assertIn("provider mismatch", err_legacy_missing_expected)
+            self.assertIsNone(
+                cli_mod._find_existing_valid_evidence_url(
+                    [{"body": legacy_missing_comment, "url": "https://example.invalid/legacy-missing"}],
+                    sha, 4890, "oahcom/AiMemoryBrainArchitecture", legacy_expected,
+                )
+            )
+            # Re-running submit with per-slot gemini flags posts a corrected marker (not silent skip/manual repost).
+            state_before_repost = json.loads(state_file.read_text(encoding="utf-8"))
+            state_before_repost["comments"].append(
+                {"body": legacy_missing_comment, "url": "https://example.invalid/legacy-missing"}
+            )
+            state_file.write_text(json.dumps(state_before_repost), encoding="utf-8")
+            comment_count_before_repost = len(state_before_repost["comments"])
+            res_legacy_repost = self._run_cli([
+                "submit", "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4890",
+                "--repo-dir", str(repo_dir), "--pr-body-file", str(pr_body),
+                "--worker-session", "gemini-worker-4890e",
+                "--reviewer-1", "gemini-r1-4890e", "--reviewer-2", "gemini-r2-4890e",
+                "--reviewer-1-account", "acct-alpha", "--reviewer-2-account", "acct-beta",
+                "--reviewer-1-provider", "gemini", "--reviewer-2-provider", "gemini",
+                "--reviewer-1-prompt-file", str(p1), "--reviewer-1-reply-file", str(r1),
+                "--reviewer-2-prompt-file", str(p2), "--reviewer-2-reply-file", str(r2),
+                "--session-db", str(db_path), "--apply", "--json",
+            ], env_extra=env_real)
+            self.assertEqual(res_legacy_repost.returncode, 0, res_legacy_repost.stderr + res_legacy_repost.stdout)
+            out_legacy_repost = json.loads(res_legacy_repost.stdout)
+            self.assertFalse(out_legacy_repost["comment_skipped_idempotent"])
+            self.assertEqual(out_legacy_repost["payload"].get("review_provider"), "gemini")
+            state_after_repost = json.loads(state_file.read_text(encoding="utf-8"))
+            self.assertEqual(len(state_after_repost["comments"]), comment_count_before_repost + 1)
+            self.assertIn("AIMBA_REVIEW_EVIDENCE", state_after_repost["comments"][-1]["body"])
+
+            # A legacy global-only marker is accepted and matched idempotently (no duplicate post).
+            compat_expected = cli_mod.build_submit_payload(
+                schema_version=2, head_sha=sha, worker_session="gemini-worker-4890f",
+                reviewer_1="gemini-r1-4890f", reviewer_2="gemini-r2-4890f",
+                acc1="acct-alpha", acc2="acct-beta", pr_body=pr_body_text,
+                p1_text=p1.read_text(encoding="utf-8"), r1_text=r1.read_text(encoding="utf-8"),
+                p2_text=p2.read_text(encoding="utf-8"), r2_text=r2.read_text(encoding="utf-8"),
+                norm_p="chatgpt", p1="gemini", p2="gemini", g1=True, g2=True, all_comb=[],
+                is_gemini_fn=ev_mod.is_gemini_review_provider, sha256_fn=ev_mod.sha256_text,
+            )
+            compat_comment = cli_mod.render_submit_comment(
+                compat_expected, "oahcom/AiMemoryBrainArchitecture", 4890, 65536, ev_mod.render_review_evidence_marker,
+            )
+            state_before_compat = json.loads(state_file.read_text(encoding="utf-8"))
+            state_before_compat["comments"].append(
+                {"body": compat_comment, "url": "https://example.invalid/legacy-global-compat"}
+            )
+            state_file.write_text(json.dumps(state_before_compat), encoding="utf-8")
+            comment_count_before_compat = len(state_before_compat["comments"])
+            res_legacy_compat = self._run_cli([
+                "submit", "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4890",
+                "--repo-dir", str(repo_dir), "--pr-body-file", str(pr_body),
+                "--worker-session", "gemini-worker-4890f",
+                "--reviewer-1", "gemini-r1-4890f", "--reviewer-2", "gemini-r2-4890f",
+                "--reviewer-1-account", "acct-alpha", "--reviewer-2-account", "acct-beta",
+                "--reviewer-1-provider", "gemini", "--reviewer-2-provider", "gemini",
+                "--reviewer-1-prompt-file", str(p1), "--reviewer-1-reply-file", str(r1),
+                "--reviewer-2-prompt-file", str(p2), "--reviewer-2-reply-file", str(r2),
+                "--session-db", str(db_path), "--apply", "--json",
+            ], env_extra=env_real)
+            self.assertEqual(res_legacy_compat.returncode, 0, res_legacy_compat.stderr + res_legacy_compat.stdout)
+            out_legacy_compat = json.loads(res_legacy_compat.stdout)
+            self.assertTrue(out_legacy_compat["comment_skipped_idempotent"])
+            self.assertEqual(
+                out_legacy_compat["comment_url"], "https://example.invalid/legacy-global-compat",
+            )
+            state_after_compat = json.loads(state_file.read_text(encoding="utf-8"))
+            self.assertEqual(len(state_after_compat["comments"]), comment_count_before_compat)
+            _ = ledger  # keep explicit real ledger import verified
+
 
 if __name__ == "__main__":
     unittest.main()
