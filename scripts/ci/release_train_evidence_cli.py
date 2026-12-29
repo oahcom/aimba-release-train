@@ -442,7 +442,7 @@ def build_submit_payload(
         payload["reviewer_1_provider"], payload["reviewer_2_provider"] = p1, p2
         if g1 and g2:
             payload["review_provider"] = norm_p if is_gemini_fn(norm_p) else p1
-    elif g1 and g2:
+    elif p1 != "chatgpt":
         payload["review_provider"] = p1
     if all_comb:
         payload["combine_with_commits"] = list(all_comb)
@@ -600,20 +600,22 @@ def run_evidence_prompt_check(
     pr_comb, pr_att, errors = validate_pr_body_and_commit_trailers(pr_body, cm_text, pr_title=str((pr_snap or {}).get("title") or ""), repo_dir=repo_dir, cfg=cfg)
     prompt_items, warnings = [(f"prompt_{i + 1}", f"slot-{i + 1}", p) for i, p in enumerate(prompts)], []
     _check_prompts_bindings(ev_mod, prompt_items, clean_sha, pr_number, clean_repo, pr_comb, errors)
-    if worker_session is not None:
+    if worker_session is not None or reviewer_1 is not None or reviewer_2 is not None:
         norm_p, p1, p2, p_err = ev_mod.resolve_reviewer_providers(review_provider, reviewer_1_provider, reviewer_2_provider)
         if norm_p is None:
             errors.append(p_err)
         else:
-            ok_w, w_err = ev_mod.validate_canonical_worker_session(worker_session, allow_chatgpt_uuid=True)
-            if not ok_w:
-                errors.append(w_err)
-            elif ev_mod.UUID_SESSION_RE.fullmatch(worker_session.strip()):
-                warnings.append("pure UUID worker_session is only valid for a ChatGPT worker with a succeeded session.send record in so-mcp")
-            if reviewer_1 is not None and reviewer_2 is not None:
+            if worker_session is not None:
+                ok_w, w_err = ev_mod.validate_canonical_worker_session(worker_session, allow_chatgpt_uuid=True)
+                if not ok_w:
+                    errors.append(w_err)
+                elif ev_mod.UUID_SESSION_RE.fullmatch(worker_session.strip()):
+                    warnings.append("pure UUID worker_session is only valid for a ChatGPT worker with a succeeded session.send record in so-mcp")
+            if worker_session is not None and reviewer_1 is not None and reviewer_2 is not None:
                 ok_ids, id_err, _ = ev_mod.validate_session_ids(worker_session, reviewer_1, reviewer_2, review_provider=norm_p, reviewer_1_provider=p1, reviewer_2_provider=p2)
                 if not ok_ids:
                     errors.append(id_err)
+            if reviewer_1 is not None or reviewer_2 is not None:
                 errors.extend(_validate_cli_reviewer_ids(ev_mod, reviewer_1=reviewer_1, reviewer_2=reviewer_2, p1=p1, p2=p2))
     return {
         "ok": not errors, "repo": clean_repo, "pr_number": pr_number, "head_sha": clean_sha,

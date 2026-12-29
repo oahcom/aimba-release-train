@@ -1488,7 +1488,6 @@ else:
     def test_provider_contract_per_slot_gemini_mixed_local_verify_and_safe_id_guards(self) -> None:
         import release_train_evidence as ev_mod
         import release_train_evidence_cli as cli_mod
-        import release_train_receipt_ledger as ledger
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1847,7 +1846,124 @@ with tempfile.TemporaryDirectory() as td:
             )
             state_after_compat = json.loads(state_file.read_text(encoding="utf-8"))
             self.assertEqual(len(state_after_compat["comments"]), comment_count_before_compat)
-            _ = ledger  # keep explicit real ledger import verified
+
+    def test_somcp_heterogeneous_gemini_and_prompt_check_without_worker_session(self) -> None:
+        import release_train_evidence as ev_mod
+        import release_train_evidence_cli as cli_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo_dir = root / "repo"
+            repo_dir.mkdir()
+            sha = _init_git_repo(repo_dir, "fix(ci): so-mcp and prompt-check reviewer guards (#4891)\n")
+            pr_body = root / "pr_body.md"
+            pr_body.write_text("Verified so-mcp provider and prompt-check reviewer validation.\n", encoding="utf-8")
+            p1, p2 = root / "p1.txt", root / "p2.txt"
+            r1, r2 = root / "r1.txt", root / "r2.txt"
+            p1.write_text(f"Independent review 1 of PR #4891 in oahcom/AiMemoryBrainArchitecture at {sha}.", encoding="utf-8")
+            p2.write_text(f"Independent review 2 of PR #4891 in oahcom/AiMemoryBrainArchitecture at {sha}.", encoding="utf-8")
+            r1.write_text("Reviewer 1 verified all invariants cleanly.\nFINAL_VERDICT: APPROVE\n", encoding="utf-8")
+            r2.write_text("Reviewer 2 verified all invariants independently.\nFINAL_VERDICT: APPROVE\n", encoding="utf-8")
+
+            _, db_path = _create_hmac_key_and_db(root)
+            somcp_r1 = "aaaaaaaa-1111-4222-8333-444444444441"
+            somcp_r2 = "bbbbbbbb-1111-4222-8333-444444444442"
+            con = sqlite3.connect(str(db_path))
+            try:
+                for sid, p_file, r_file in ((somcp_r1, p1, r1), (somcp_r2, p2, r2)):
+                    con.execute(
+                        "INSERT INTO chatgpt_jobs (conversation_id, operation, status, arguments_json, result_json) VALUES (?, ?, ?, ?, ?)",
+                        (sid, "session.create", "succeeded", "{}", "{}"),
+                    )
+                    con.execute(
+                        "INSERT INTO chatgpt_jobs (conversation_id, operation, status, arguments_json, result_json) VALUES (?, ?, ?, ?, ?)",
+                        (
+                            sid,
+                            "session.send",
+                            "succeeded",
+                            json.dumps({"prompt": p_file.read_text(encoding="utf-8")}),
+                            json.dumps({
+                                "reply_state": "captured",
+                                "receipt_durable": True,
+                                "reply_sha256": ev_mod.sha256_text(r_file.read_text(encoding="utf-8")),
+                            }),
+                        ),
+                    )
+                con.commit()
+            finally:
+                con.close()
+
+            # 1. so-mcp provider via global --review-provider and via dual-slot --reviewer-{1,2}-provider
+            for extra_flags in (
+                ["--review-provider", "so-mcp"],
+                ["--reviewer-1-provider", "so-mcp", "--reviewer-2-provider", "so-mcp"],
+            ):
+                res_somcp = self._run_cli([
+                    "submit", "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4891",
+                    "--repo-dir", str(repo_dir), "--pr-body-file", str(pr_body),
+                    "--worker-session", "gemini-worker-4891",
+                    "--reviewer-1", somcp_r1, "--reviewer-2", somcp_r2,
+                    "--reviewer-1-account", "acct-alpha", "--reviewer-2-account", "acct-beta",
+                    *extra_flags,
+                    "--reviewer-1-prompt-file", str(p1), "--reviewer-1-reply-file", str(r1),
+                    "--reviewer-2-prompt-file", str(p2), "--reviewer-2-reply-file", str(r2),
+                    "--session-db", str(db_path), "--json",
+                ])
+                self.assertEqual(res_somcp.returncode, 0, res_somcp.stderr + res_somcp.stdout)
+                out_somcp = json.loads(res_somcp.stdout)
+                self.assertEqual(out_somcp["payload"].get("review_provider"), "so-mcp")
+                self.assertNotIn("reviewer_1_provider", out_somcp["payload"])
+                self.assertNotIn("reviewer_2_provider", out_somcp["payload"])
+                ok_somcp, err_somcp = ev_mod.verify_review_evidence(
+                    [out_somcp["comment_body"]], sha,
+                    session_verifier=cli_mod._make_local_provider_session_verifier(ev_mod, expected_providers=("so-mcp", "so-mcp")),
+                    pr_number=4891, repo="oahcom/AiMemoryBrainArchitecture", min_schema_version=2,
+                )
+                self.assertTrue(ok_somcp, err_somcp)
+
+            # 2. Heterogeneous dual Gemini: gemini + gemini-subagent
+            res_hetero = self._run_cli([
+                "submit", "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4891",
+                "--repo-dir", str(repo_dir), "--pr-body-file", str(pr_body),
+                "--worker-session", "gemini-worker-4891b",
+                "--reviewer-1", "gemini-r1-4891b", "--reviewer-2", "gemini-r2-4891b",
+                "--reviewer-1-account", "acct-alpha", "--reviewer-2-account", "acct-beta",
+                "--reviewer-1-provider", "gemini", "--reviewer-2-provider", "gemini-subagent",
+                "--reviewer-1-prompt-file", str(p1), "--reviewer-1-reply-file", str(r1),
+                "--reviewer-2-prompt-file", str(p2), "--reviewer-2-reply-file", str(r2),
+                "--session-db", str(db_path), "--json",
+            ])
+            self.assertEqual(res_hetero.returncode, 0, res_hetero.stderr + res_hetero.stdout)
+            out_hetero = json.loads(res_hetero.stdout)
+            self.assertEqual(out_hetero["payload"].get("review_provider"), "gemini")
+            self.assertEqual(out_hetero["payload"].get("reviewer_1_provider"), "gemini")
+            self.assertEqual(out_hetero["payload"].get("reviewer_2_provider"), "gemini-subagent")
+            ok_hetero, err_hetero = ev_mod.verify_review_evidence(
+                [out_hetero["comment_body"]], sha,
+                session_verifier=cli_mod._make_local_provider_session_verifier(ev_mod, expected_providers=("gemini", "gemini-subagent")),
+                pr_number=4891, repo="oahcom/AiMemoryBrainArchitecture", min_schema_version=2,
+            )
+            self.assertTrue(ok_hetero, err_hetero)
+
+            # 3. prompt-check without --worker-session still validates --reviewer-1 fail-closed
+            res_bad_pc = self._run_cli([
+                "prompt-check", "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4891",
+                "--repo-dir", str(repo_dir), "--pr-body-file", str(pr_body),
+                "--reviewer-1", "gemini:bad", "--review-provider", "gemini", "--json",
+            ])
+            self.assertNotEqual(res_bad_pc.returncode, 0, res_bad_pc.stdout + res_bad_pc.stderr)
+            out_bad_pc = json.loads(res_bad_pc.stdout)
+            self.assertFalse(out_bad_pc["ok"])
+            self.assertTrue(any("gemini:" in e and "SAFE_ID_RE" in e for e in out_bad_pc["errors"]), out_bad_pc)
+            self.assertFalse(any("reviewer_2" in e for e in out_bad_pc["errors"]), out_bad_pc)
+
+            res_ok_pc = self._run_cli([
+                "prompt-check", "--repo", "oahcom/AiMemoryBrainArchitecture", "--pr", "4891",
+                "--repo-dir", str(repo_dir), "--pr-body-file", str(pr_body),
+                "--reviewer-1", "gemini-r1-valid", "--review-provider", "gemini", "--json",
+            ])
+            self.assertEqual(res_ok_pc.returncode, 0, res_ok_pc.stdout + res_ok_pc.stderr)
+            self.assertTrue(json.loads(res_ok_pc.stdout)["ok"])
 
 
 if __name__ == "__main__":

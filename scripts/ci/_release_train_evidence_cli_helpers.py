@@ -176,13 +176,15 @@ def evidence_payload_fingerprint(obj: Mapping[str, Any]) -> tuple[Any, ...]:
 
 
 def _validate_cli_reviewer_ids(
-    ev_mod: Any, *, reviewer_1: str, reviewer_2: str, p1: str, p2: str,
+    ev_mod: Any, *, reviewer_1: str | None, reviewer_2: str | None, p1: str, p2: str,
 ) -> list[str]:
     """Fail-closed CLI guard ensuring reviewer IDs satisfy canonical format and svc-gemini-receipts SAFE_ID_RE."""
     nil_uuid = _load_ci("release_train_common").NIL_UUID_SESSION
     errs: list[str] = []
     for role, sid, prov in (("reviewer_1", reviewer_1, p1), ("reviewer_2", reviewer_2, p2)):
         cleaned = str(sid or "").strip()
+        if not cleaned:
+            continue
         if cleaned.lower() == nil_uuid:
             errs.append(f"{role} {sid!r} must not be the nil UUID")
         elif ev_mod.is_gemini_review_provider(prov):
