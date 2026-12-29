@@ -13,7 +13,7 @@ try:
     from scripts.ci._release_train_git_probes import (
         DEFAULT_REPLAY_GIT_TIMEOUT_SECONDS, REPLAY_GIT_TIMEOUT_SECONDS_ENV,
         _is_ancestor_prefix_evolution_path, _is_missing_ancestor_cherry_pick_conflict,
-        _ls_tree_entry_z, _read_head_hex40, merge_tree_conflicts,
+        _ls_tree_entry_z, _read_head_hex40, is_git_ancestor_tri, merge_tree_conflicts,
     )
     from scripts.ci._release_train_turbo_runtime import parse_bounded_float_env
     from scripts.ci.release_train_common import _LOWER_HEX40_RE as _HEX40_RE, is_hex40, is_positive_int
@@ -36,7 +36,7 @@ except ImportError:  # pragma: no cover
     from _release_train_git_probes import (  # type: ignore[no-redef]
         DEFAULT_REPLAY_GIT_TIMEOUT_SECONDS, REPLAY_GIT_TIMEOUT_SECONDS_ENV,
         _is_ancestor_prefix_evolution_path, _is_missing_ancestor_cherry_pick_conflict,
-        _ls_tree_entry_z, _read_head_hex40, merge_tree_conflicts,
+        _ls_tree_entry_z, _read_head_hex40, is_git_ancestor_tri, merge_tree_conflicts,
     )
     from _release_train_turbo_runtime import parse_bounded_float_env  # type: ignore[no-redef]
     from release_train_common import _LOWER_HEX40_RE as _HEX40_RE, is_hex40, is_positive_int  # type: ignore[no-redef]
@@ -92,12 +92,7 @@ def _run_git(
     return subprocess.run(argv, cwd=repo_dir, text=True, capture_output=True, check=False, timeout=eff_timeout)
 
 def _is_git_ancestor(repo_dir: str, anc: str, desc: str) -> Optional[bool]:
-    proc = _run_git(repo_dir, ["merge-base", "--is-ancestor", anc, desc])
-    if proc.returncode == 0:
-        return True
-    if proc.returncode == 1:
-        return False
-    return None
+    return is_git_ancestor_tri(repo_dir, anc, desc, run_git=lambda a: _run_git(repo_dir, a))
 
 def has_synced_main_trailer(
     repo_dir: str, release_ref: str, main_sha: str, *, verify_commit_trusted_fn: Optional[Callable[[str], bool]] = None,

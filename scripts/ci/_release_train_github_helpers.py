@@ -1,6 +1,7 @@
 """Private helpers for GitHubCLI branch-lock restoration and PR listing/enrichment."""
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import subprocess
@@ -17,6 +18,18 @@ except ImportError:  # pragma: no cover
 _ORIG_SUBPROCESS_RUN = subprocess.run
 
 
+@contextlib.contextmanager
+def cleanup_relock_scope(flag_var: Any, active: bool = True) -> Any:
+    if not active:
+        yield
+        return
+    token = flag_var.set(True)
+    try:
+        yield
+    finally:
+        flag_var.reset(token)
+
+
 def _extract_enabled_flag(prot: Dict[str, Any], key: str) -> Any:
     obj = prot.get(key)
     return obj.get("enabled") if isinstance(obj, dict) and "enabled" in obj else "unknown"
@@ -28,6 +41,7 @@ def verify_brief_unlock_restored(
     *,
     allow_force_push: bool,
     allow_merge_commit: bool,
+    restore_locked: bool = True,
 ) -> Tuple[bool, str]:
     try:
         live_prot = get_branch_protection_fn(branch)
@@ -36,7 +50,7 @@ def verify_brief_unlock_restored(
         live_linear = _extract_enabled_flag(live_prot, "required_linear_history")
         live_admins = _extract_enabled_flag(live_prot, "enforce_admins")
         restored = (
-            (live_locked is True)
+            (live_locked is bool(restore_locked))
             and (not allow_force_push or live_force is False)
             and (not allow_merge_commit or (live_linear is True and live_admins is True))
         )
@@ -57,6 +71,7 @@ def relock_after_brief_unlock(
     allow_force_push: bool,
     allow_merge_commit: bool,
     sleep_fn: Callable[[float], None],
+    restore_locked: bool = True,
 ) -> None:
     merge_relock = {"allow_merge_commit": False} if allow_merge_commit else {}
     last_exc: Optional[Exception] = None
@@ -65,7 +80,7 @@ def relock_after_brief_unlock(
             update_protection_fn(
                 branch,
                 allow_force=False if allow_force_push else None,
-                locked=True,
+                locked=bool(restore_locked),
                 **merge_relock,
             )
             return
@@ -79,6 +94,7 @@ def relock_after_brief_unlock(
         branch,
         allow_force_push=allow_force_push,
         allow_merge_commit=allow_merge_commit,
+        restore_locked=bool(restore_locked),
     )
     if restored:
         print(

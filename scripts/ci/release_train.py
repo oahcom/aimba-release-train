@@ -42,7 +42,6 @@ if __name__ in ("release_train", "__main__"):
 
 BLOCKED_EXIT_CODE, CANCELLED_EXIT_CODE = 2, 143
 
-
 def _load_classify_retry_outcome() -> Callable[..., Tuple[str, int, str]]:
     """Load classify_retry_outcome under both package and direct-script sys.path modes."""
     try:
@@ -266,6 +265,7 @@ def run_release_train(
             partial_convergence_refs: List[str] = []
             integration_lookup_cache = IntegrationLookupCache()
             if today_branch_exists:
+                converge_diverged_today_branch(gh, tmpdir, today_branch, main_sha, lock_path=lock_path, zero_diff_only=True, **branch_kwargs_of(unlock_guard))
                 integration_base_sha, integrated_prs = audit_and_replay_integration_branch(
                     gh, repo, tmpdir, main_sha, today_branch, staging_branch, active_required,
                     timeout_per_pr=timeout_per_pr,
@@ -377,7 +377,7 @@ def run_release_train(
                         gh, repo, tmpdir, main_sha, today_branch, ejected, lambda sha: resolve_pr_number_by_commit_sha(repo, sha, gh._run, rate_limit_query_fn=lambda: json.loads(gh._run(["gh", "api", "rate_limit"]))),
                         lookup_cache=integration_lookup_cache,
                     )
-                converge_diverged_today_branch(gh, tmpdir, today_branch, main_sha, **branch_kwargs_of(unlock_guard))
+                converge_diverged_today_branch(gh, tmpdir, today_branch, main_sha, lock_path=lock_path, **branch_kwargs_of(unlock_guard))
                 # Normal unpromoted exit: propagate unlock failure loudly; exception unwind uses release_guard.
                 unlock_guard.unlock_if_unpromoted(propagate_errors=True)
 

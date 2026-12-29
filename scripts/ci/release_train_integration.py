@@ -420,11 +420,16 @@ def _zero_diff_bridge_release_parent(
 
 
 def _is_clean_main_convergence_merge(
-    commit_sha: str, *, repo_dir: str | None, main_sha: str | None,
+    commit_sha: str,
+    *,
+    repo_dir: str | None,
+    main_sha: str | None,
+    verify_commit_trusted_fn: Callable[[str], bool] | None = None,
+    cycle_memo: Any = None,
 ) -> bool:
     """Return True iff commit_sha is a clean 2-parent merge of an ancestor of main into release."""
     return _int_helpers.is_clean_main_convergence_merge(
-        commit_sha, repo_dir=repo_dir, main_sha=main_sha,
+        commit_sha, repo_dir=repo_dir, main_sha=main_sha, verify_commit_trusted_fn=verify_commit_trusted_fn, cycle_memo=cycle_memo,
     )
 
 
@@ -585,6 +590,7 @@ def _audit_single_integrated_commit(
     idx: int = 0,
     verify_commit_trusted_fn: Callable[[str], bool] | None = None,
     sync_pr_compliance: SyncPrCompliance | None = None,
+    cycle_memo: Any = None,
 ) -> None:
     subject = _commit_subject(commit)
     numbers = extract_pr_numbers_from_commits([subject])
@@ -625,7 +631,7 @@ def _audit_single_integrated_commit(
             return
 
         if _is_clean_main_convergence_merge(
-            commit_sha, repo_dir=repo_dir, main_sha=main_sha,
+            commit_sha, repo_dir=repo_dir, main_sha=main_sha, verify_commit_trusted_fn=verify_commit_trusted_fn, cycle_memo=cycle_memo,
         ):
             return
 
@@ -807,7 +813,7 @@ def audit_integrated_commits(
                 main_sha=main_sha, list_earlier_release_bases=list_earlier_release_bases,
                 verified=vo, unverified=uo, blocked_attestors=bao,
                 commit_order=order_map, idx=idx, verify_commit_trusted_fn=verify_commit_trusted_fn,
-                sync_pr_compliance=eff_compliance,
+                sync_pr_compliance=eff_compliance, cycle_memo=cycle_memo,
             )
         _invoke_single_audit_with_memo(cycle_memo, memo_key, cand, raw_sha, _run_s, v_out, u_out, ba_out, idx=idx, order_map=order_map)
 

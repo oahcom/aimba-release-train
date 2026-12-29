@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+from contextvars import ContextVar
 import json
 import os
 import re
@@ -33,7 +34,7 @@ from release_train_check_runs import fetch_check_runs, wait_for_required_checks_
 from release_train_integration import build_integration_protection_payload
 from _release_train_github_helpers import (
     batch_fetch_tail_pr_comments, batch_fetch_tail_pr_light_meta,
-    build_candidate_prs, build_enrichment_plan, collect_ready_pr_metadata, relock_after_brief_unlock,
+    build_candidate_prs, build_enrichment_plan, cleanup_relock_scope, collect_ready_pr_metadata, relock_after_brief_unlock,
 )
 from release_train_issue_close import _extract_enrichment_issue_fields
 from release_train_selection import (
@@ -46,6 +47,7 @@ except ImportError:  # pragma: no cover
     from release_train_signal_guard import get_active_signal_guard, run_cancellable_subprocess  # type: ignore[no-redef]
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
+_CLEANUP_RELOCK_ACTIVE: ContextVar[bool] = ContextVar("_CLEANUP_RELOCK_ACTIVE", default=False)
 
 _AUTH_DEDUP_KEYS = frozenset({"http.https://github.com/.extraheader", "credential.helper"})
 
@@ -387,46 +389,42 @@ class GitHubCLI:
                 return
             raise
 
-    def get_branch_protection(self, branch: str) -> Dict[str, Any]:
-        out = self._run_with_transient_retry(["gh", "api", f"repos/{self.repo}/branches/{urllib.parse.quote(branch, safe='')}/protection"])
+    def get_branch_protection(self, branch: str, *, allow_during_cleanup: bool = False) -> Dict[str, Any]:
+        kw: Dict[str, Any] = {"allow_during_cleanup": True} if (allow_during_cleanup or _CLEANUP_RELOCK_ACTIVE.get()) else {}
+        out = self._run_with_transient_retry(["gh", "api", f"repos/{self.repo}/branches/{urllib.parse.quote(branch, safe='')}/protection"], **kw)
         return json.loads(out)
 
-    def _update_protection(self, branch: str, *, allow_force: Optional[bool], locked: bool, allow_merge_commit: Optional[bool] = None) -> None:
+    def _update_protection(self, branch: str, *, allow_force: Optional[bool], locked: bool, allow_merge_commit: Optional[bool] = None, allow_during_cleanup: bool = False) -> None:
         if self.dry_run:
             return
-        cur = self.get_branch_protection(branch)
+        eff_cleanup = allow_during_cleanup or _CLEANUP_RELOCK_ACTIVE.get()
+        with cleanup_relock_scope(_CLEANUP_RELOCK_ACTIVE, eff_cleanup):
+            cur = self.get_branch_protection(branch)
         rsc = cur.get("required_status_checks")
         payload: Dict[str, Any] = {
-            "required_status_checks": (
-                {"strict": bool(rsc.get("strict", False)), "checks": rsc.get("checks", [])}
-                if rsc
-                else None
-            ),
+            "required_status_checks": {"strict": bool(rsc.get("strict", False)), "checks": rsc.get("checks", [])} if rsc else None,
             "enforce_admins": (not allow_merge_commit) if allow_merge_commit is not None else bool((cur.get("enforce_admins") or {}).get("enabled", True)),
             "required_pull_request_reviews": None,
             "restrictions": None,
             "required_linear_history": (not allow_merge_commit) if allow_merge_commit is not None else bool((cur.get("required_linear_history") or {}).get("enabled", False)),
-            "allow_force_pushes": (
-                allow_force
-                if allow_force is not None
-                else bool((cur.get("allow_force_pushes") or {}).get("enabled", False))
-            ),
+            "allow_force_pushes": allow_force if allow_force is not None else bool((cur.get("allow_force_pushes") or {}).get("enabled", False)),
             "allow_deletions": bool((cur.get("allow_deletions") or {}).get("enabled", False)),
             "block_creations": bool((cur.get("block_creations") or {}).get("enabled", False)),
             "required_conversation_resolution": bool((cur.get("required_conversation_resolution") or {}).get("enabled", False)),
             "lock_branch": locked,
             "allow_fork_syncing": bool((cur.get("allow_fork_syncing") or {}).get("enabled", False)),
         }
+        kw: Dict[str, Any] = {"allow_during_cleanup": True} if eff_cleanup else {}
         self._run_with_transient_retry(
             ["gh", "api", "-X", "PUT", f"repos/{self.repo}/branches/{urllib.parse.quote(branch, safe='')}/protection", "--input", "-"],
-            input_text=json.dumps(payload),
+            input_text=json.dumps(payload), **kw,
         )
 
     def set_branch_lock(self, branch: str, locked: bool) -> None:
         self._update_protection(branch, allow_force=None, locked=locked)
 
     @contextlib.contextmanager
-    def brief_unlock(self, branch: str, *, allow_force_push: bool = False, allow_merge_commit: bool = False) -> Iterator[None]:
+    def brief_unlock(self, branch: str, *, allow_force_push: bool = False, allow_merge_commit: bool = False, restore_locked: bool = True) -> Iterator[None]:
         if self.dry_run:
             yield
             return
@@ -435,14 +433,12 @@ class GitHubCLI:
             self._update_protection(branch, allow_force=True if allow_force_push else None, locked=False, **merge_unlock)
             yield
         finally:
-            relock_after_brief_unlock(
-                self._update_protection,
-                self.get_branch_protection,
-                branch,
-                allow_force_push=allow_force_push,
-                allow_merge_commit=allow_merge_commit,
-                sleep_fn=time.sleep,
-            )
+            with cleanup_relock_scope(_CLEANUP_RELOCK_ACTIVE, True):
+                relock_after_brief_unlock(
+                    self._update_protection, self.get_branch_protection, branch,
+                    allow_force_push=allow_force_push, allow_merge_commit=allow_merge_commit,
+                    sleep_fn=time.sleep, restore_locked=bool(restore_locked),
+                )
 
     def _enrich_pr_via_rest(self, pr_number: int) -> Dict[str, Any]:
         return enrich_pr_via_rest(self.repo, pr_number, self._run)

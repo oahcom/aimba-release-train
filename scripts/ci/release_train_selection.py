@@ -31,7 +31,7 @@ from gh_transient_retry import fail_closed_on_transient_errors, pause_transient_
 from release_train_integration import (
     IntegrationAuditBlockedError,
     TransientAuditError,
-    _is_clean_main_convergence_merge,
+    _is_clean_main_convergence_merge, _int_helpers as _rt_int_helpers,
     _zero_diff_bridge_release_parent,
     extract_pr_numbers_from_commits, make_rest_commit_trust_verifier, merge_structural_skips_into_batch_state,
 )
@@ -474,9 +474,11 @@ def audit_and_replay_integration_branch(
             candidate_shas=set(raw_commit_shas),
             raw_commit_shas=raw_commit_shas,
         )
-        for sha in raw_commit_shas:
-            if sha not in already_replayed_shas and _is_clean_main_convergence_merge(sha, repo_dir=tmpdir, main_sha=main_sha):
-                already_replayed_shas.add(sha)
+        cycle_memo = _MemoCls.from_env()
+        rest_trust_verifier = make_rest_commit_trust_verifier(gh, repo, cycle_memo=cycle_memo)
+        already_replayed_shas.update(_rt_int_helpers.find_clean_main_convergence_merges(
+            raw_commit_shas, repo_dir=tmpdir, main_sha=main_sha, already_replayed_shas=already_replayed_shas, verify_commit_trusted_fn=rest_trust_verifier, cycle_memo=cycle_memo,
+        ))
         lookup_cache.record_already_replayed_shas(already_replayed_shas)
         get_pr_meta = lambda pr_num: lookup_cache.get_pr_metadata(pr_num, gh.get_pr_metadata_for_integration_audit)
         rate_limit_fn = lambda: json.loads(gh._run(["gh", "api", "rate_limit"]))
@@ -500,13 +502,12 @@ def audit_and_replay_integration_branch(
             m, gh=gh, repo=repo, tmpdir=tmpdir, verify_review_evidence_fn=verify_review_evidence_fn,
             integration_sess_verifier=integration_sess_verifier, issue_verifier=issue_verifier,
         ))
-        cycle_memo = _MemoCls.from_env()
         audit_kwargs = {
             "repo_dir": tmpdir, "fetch_commit": lambda sha: gh._git_remote(["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir),
             "resolve_pr_number": resolve_pr_num, "integration_branch": today_branch, "main_sha": main_sha,
             "verify_ancestor_release_base": base_resolver.verify_ancestor_release_base,
             "already_replayed_shas": already_replayed_shas, "list_earlier_release_bases": base_resolver.list_earlier_release_bases,
-            "repo": repo, "verify_commit_trusted_fn": make_rest_commit_trust_verifier(gh, repo, cycle_memo=cycle_memo), "cycle_memo": cycle_memo,
+            "repo": repo, "verify_commit_trusted_fn": rest_trust_verifier, "cycle_memo": cycle_memo,
         }
         effective_max = resolve_max_commits(max_commits)
         tail_blocked_attestor_ledger: List[Dict[str, Any]] = []

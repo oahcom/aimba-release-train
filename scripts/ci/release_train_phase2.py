@@ -337,10 +337,7 @@ def _verify_today_snapshot_before_main_push(
                 f"!= reviewed target_sha ({clean_target[:12]}); refusing to promote stale snapshot"
             )
     elif not partial_batch and live_today != clean_target:
-        adv = subprocess.run(
-            ["git", "merge-base", "--is-ancestor", clean_target, live_today],
-            cwd=cwd, capture_output=True, text=True, timeout=120,
-        )
+        adv = _run_phase2_git(["merge-base", "--is-ancestor", clean_target, live_today], cwd=cwd, timeout=120)
         if adv.returncode == 0:
             drift_reason = (
                 f"Phase 2 deferred (re-snapshot required): {today_branch} HEAD ({live_today[:12]}) "
@@ -358,28 +355,44 @@ def _verify_today_snapshot_before_main_push(
         raise TodayBranchSnapshotDriftError(drift_reason)
 
 
-def _brief_unlock_for_merge(gh: Any, branch: str) -> Any:
-    """Unlock branch allowing merge commits if gh.brief_unlock supports allow_merge_commit."""
+def _brief_unlock_for_merge(gh: Any, branch: str, *, restore_locked: bool = True) -> Any:
+    """Unlock branch allowing merge commits, forwarding restore_locked when supported."""
     try:
         params = inspect.signature(gh.brief_unlock).parameters
     except (TypeError, ValueError):
         params = {}
+    kw: Dict[str, Any] = {"allow_force_push": False}
     if "allow_merge_commit" in params:
-        return gh.brief_unlock(branch, allow_force_push=False, allow_merge_commit=True)
-    return gh.brief_unlock(branch, allow_force_push=False)
+        kw["allow_merge_commit"] = True
+    if "restore_locked" in params:
+        kw["restore_locked"] = bool(restore_locked)
+    return gh.brief_unlock(branch, **kw)
+
+
+def _resolve_trusted_commit_verifier(gh: Any) -> Optional[Callable[[str], bool]]:
+    repo_slug = str(getattr(gh, "repo", "") or "").strip()
+    if not repo_slug:
+        return None
+    from release_train_locking import resolve_repo_trusted_logins
+    from release_train_main_sync import _default_verify_commit_trusted
+
+    trusted = resolve_repo_trusted_logins(repo_slug)
+    return lambda sha: _default_verify_commit_trusted(repo_slug, sha, trusted)
 
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
 
 
 def _run_phase2_git(
-    args: Sequence[str], *, cwd: str, timeout: float, check: bool = False, allow_during_cleanup: bool = False,
+    args: Sequence[str], *, cwd: str, timeout: float = 120.0, check: bool = False, allow_during_cleanup: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     from release_train_git_utils import _SAFE_GIT_CONFIG_FLAGS
     from release_train_signal_guard import get_active_signal_guard, run_cancellable_subprocess
     full_argv = ["git", *_SAFE_GIT_CONFIG_FLAGS, *args]
     guard = get_active_signal_guard()
-    if guard is not None and subprocess.run is _ORIG_SUBPROCESS_RUN:
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=timeout, check=check)
+    if guard is not None:
         proc = run_cancellable_subprocess(full_argv, cwd=cwd, timeout=timeout, guard=guard, allow_during_cleanup=allow_during_cleanup)
         if check and proc.returncode != 0:
             raise subprocess.CalledProcessError(proc.returncode, full_argv, proc.stdout, proc.stderr)
@@ -395,60 +408,27 @@ def _merge_main_into_today_branch(
     target_sha: str,
     *,
     lock_path: Optional[Path] = None,
+    restore_locked: bool = True,
+    verify_commit_trusted_fn: Optional[Callable[[str], bool]] = None,
+    allow_clean_hotfix_merge: bool = True,
 ) -> bool:
-    """Converge a diverged release branch by merging main (target_sha) into today_branch."""
-    prev_head = _run_phase2_git(["symbolic-ref", "-q", "--short", "HEAD"], cwd=cwd, timeout=60)
-    restore_ref = prev_head.stdout.strip() if prev_head.returncode == 0 else None
-    if not restore_ref:
-        rev = _run_phase2_git(["rev-parse", "--verify", "HEAD"], cwd=cwd, timeout=60)
-        restore_ref = rev.stdout.strip() if rev.returncode == 0 else None
-    try:
-        co = _run_phase2_git(["checkout", "--detach", live_today_sha], cwd=cwd, timeout=120)
-        if co.returncode != 0:
-            print(
-                f"WARNING: could not checkout {today_branch} ({live_today_sha[:12]}) "
-                f"for merge convergence: {co.stderr.strip()}",
-                file=sys.stderr,
-            )
-            return False
-        try:
-            merge = _run_phase2_git(
-                [
-                    "-c", "user.name=aimba-release-train",
-                    "-c", "user.email=release-train@aimba.local",
-                    "merge", "--no-ff", "--no-edit",
-                    "-m", f"chore(release-train): merge main ({target_sha[:12]}) into {today_branch}",
-                    target_sha,
-                ],
-                cwd=cwd, timeout=120,
-            )
-        except BaseException:
-            try:
-                _run_phase2_git(["merge", "--abort"], cwd=cwd, timeout=60, allow_during_cleanup=True)
-            except Exception:
-                pass
-            raise
-        if merge.returncode != 0:
-            _run_phase2_git(["merge", "--abort"], cwd=cwd, timeout=60, allow_during_cleanup=True)
-            print(
-                f"WARNING: merge main ({target_sha[:12]}) into {today_branch} ({live_today_sha[:12]}) "
-                f"had conflicts; aborted merge and preserved {today_branch}: "
-                f"{(merge.stderr or merge.stdout).strip()}",
-                file=sys.stderr,
-            )
-            return False
-        merged_sha = _run_phase2_git(["rev-parse", "HEAD"], cwd=cwd, check=True, timeout=60).stdout.strip()
-        with _ref_update_lock_ctx(lock_path):
-            with _brief_unlock_for_merge(gh, today_branch):
-                gh._git_remote(["push", "origin", f"{merged_sha}:refs/heads/{today_branch}"], cwd=cwd)
-        print(
-            f"[release-train] converged diverged {today_branch} via merge main ({target_sha[:12]}) -> {merged_sha[:12]}",
-            file=sys.stderr,
-        )
-        return True
-    finally:
-        if restore_ref:
-            _run_phase2_git(["checkout", "-q", restore_ref], cwd=cwd, timeout=60, allow_during_cleanup=True)
+    """Converge a diverged release branch by creating and pushing a verified 2-parent merge commit."""
+    from _release_train_phase2_mergeback import execute_merge_main_into_today_branch
+
+    verifier = verify_commit_trusted_fn if verify_commit_trusted_fn is not None else _resolve_trusted_commit_verifier(gh)
+    return execute_merge_main_into_today_branch(
+        gh,
+        cwd,
+        today_branch,
+        live_today_sha,
+        target_sha,
+        lock_ctx_fn=_ref_update_lock_ctx,
+        brief_unlock_fn=_brief_unlock_for_merge,
+        lock_path=lock_path,
+        restore_locked=bool(restore_locked),
+        verify_commit_trusted_fn=verifier,
+        allow_clean_hotfix_merge=bool(allow_clean_hotfix_merge),
+    )
 
 
 def converge_diverged_today_branch(
@@ -458,42 +438,54 @@ def converge_diverged_today_branch(
     main_sha: str,
     *,
     default_branch: str = "main",
+    lock_path: Optional[Path] = None,
+    now: Optional[datetime] = None,
+    zero_diff_only: bool = False,
 ) -> bool:
-    """Best-effort merge of default branch into today_branch when diverged, even with 0 promoted PRs."""
+    """Best-effort 2-parent DAG convergence of default branch into today_branch when diverged."""
+    from release_train_signal_guard import RunCancelledError
+
     if not today_branch or not main_sha or len(main_sha.strip()) < 7:
         return False
     eff_branch = validate_git_branch_name(default_branch)
     rel_br = validate_git_branch_name(today_branch, label="today_branch")
     try:
         gh._git_remote(["fetch", "origin", "main" if eff_branch == "main" else f"+refs/heads/{eff_branch}:refs/remotes/origin/{eff_branch}"], cwd=cwd)
-        live_main_sha = gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=cwd).strip() or main_sha
+        if zero_diff_only:
+            live_main_sha = gh._run(["git", "rev-parse", "--verify", f"{main_sha.strip()}^{{commit}}"], cwd=cwd).strip()
+        else:
+            live_main_sha = gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=cwd).strip() or main_sha
         gh._git_remote(["fetch", "origin", f"+refs/heads/{rel_br}:refs/remotes/origin/{rel_br}"], cwd=cwd)
         live_today_sha = gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=cwd).strip()
-    except Exception as exc:
-        print(f"WARNING: converge_diverged_today_branch fetch failed for {today_branch}: {type(exc).__name__}: {exc}", file=sys.stderr)
-        return False
-    if not live_today_sha or live_today_sha == live_main_sha:
-        return False
-    anc = subprocess.run(
-        ["git", "merge-base", "--is-ancestor", live_today_sha, live_main_sha],
-        cwd=cwd, capture_output=True, text=True, timeout=60,
-    )
-    rev = subprocess.run(
-        ["git", "merge-base", "--is-ancestor", live_main_sha, live_today_sha],
-        cwd=cwd, capture_output=True, text=True, timeout=60,
-    )
-    if anc.returncode == 1 and rev.returncode == 1:
-        from release_train_git_utils import has_synced_main_trailer
-        from release_train_main_sync import _default_verify_commit_trusted
-        from release_train_locking import resolve_repo_trusted_logins
-
-        repo_slug = str(getattr(gh, "repo", "") or "").strip()
-        trusted = resolve_repo_trusted_logins(repo_slug)
-        verifier = (lambda sha: _default_verify_commit_trusted(repo_slug, sha, trusted)) if repo_slug else None
-        if has_synced_main_trailer(cwd, live_today_sha, live_main_sha, verify_commit_trusted_fn=verifier):
+        if not live_today_sha or not live_main_sha or live_today_sha == live_main_sha:
             return False
+        anc = _run_phase2_git(["merge-base", "--is-ancestor", live_today_sha, live_main_sha], cwd=cwd, timeout=120)
+        rev = _run_phase2_git(["merge-base", "--is-ancestor", live_main_sha, live_today_sha], cwd=cwd, timeout=120)
+    except (InterruptedError, RunCancelledError, ValueError):
+        raise
+    except Exception as exc:
+        print(f"WARNING: converge_diverged_today_branch probe failed for {today_branch}: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return False
+    if anc.returncode == 1 and rev.returncode == 1:
+        verifier = _resolve_trusted_commit_verifier(gh)
         try:
-            return _merge_main_into_today_branch(gh, cwd, today_branch, live_today_sha, live_main_sha)
+            restore_locked = not _should_unlock_today_branch(today_branch, now=now)
+        except Exception:
+            restore_locked = True
+        try:
+            return _merge_main_into_today_branch(
+                gh,
+                cwd,
+                today_branch,
+                live_today_sha,
+                live_main_sha,
+                lock_path=lock_path,
+                restore_locked=restore_locked,
+                verify_commit_trusted_fn=verifier,
+                allow_clean_hotfix_merge=not zero_diff_only,
+            )
+        except (InterruptedError, RunCancelledError, ValueError):
+            raise
         except Exception as exc:
             print(f"WARNING: converge_diverged_today_branch failed for {today_branch}: {type(exc).__name__}: {exc}", file=sys.stderr)
             return False
@@ -514,10 +506,7 @@ def _sync_today_branch_after_main_push(
     live_today_sha = gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=cwd).strip()
     if live_today_sha == target_sha:
         return True
-    ancestor = subprocess.run(
-        ["git", "merge-base", "--is-ancestor", live_today_sha, target_sha],
-        cwd=cwd, capture_output=True, text=True, timeout=120,
-    )
+    ancestor = _run_phase2_git(["merge-base", "--is-ancestor", live_today_sha, target_sha], cwd=cwd, timeout=120)
     if ancestor.returncode == 0:
         with _ref_update_lock_ctx(lock_path):
             with gh.brief_unlock(today_branch, allow_force_push=False):
@@ -530,15 +519,19 @@ def _sync_today_branch_after_main_push(
             f"Phase 2 aborted: cannot verify {today_branch} ancestry "
             f"(returncode={ancestor.returncode}; stderr={ancestor.stderr.strip()})"
         )
-    reverse_ancestor = subprocess.run(
-        ["git", "merge-base", "--is-ancestor", target_sha, live_today_sha],
-        cwd=cwd, capture_output=True, text=True, timeout=120,
-    )
+    reverse_ancestor = _run_phase2_git(["merge-base", "--is-ancestor", target_sha, live_today_sha], cwd=cwd, timeout=120)
     if reverse_ancestor.returncode == 0:
         return True  # today_branch already contains target_sha; never move it backwards.
     if reverse_ancestor.returncode == 1:
         return _merge_main_into_today_branch(
-            gh, cwd, today_branch, live_today_sha, target_sha, lock_path=lock_path,
+            gh,
+            cwd,
+            today_branch,
+            live_today_sha,
+            target_sha,
+            lock_path=lock_path,
+            restore_locked=True,
+            verify_commit_trusted_fn=_resolve_trusted_commit_verifier(gh),
         )
     raise RuntimeError(
         f"Phase 2 aborted: cannot verify reverse {today_branch} ancestry "
@@ -583,10 +576,7 @@ def run_phase2_promotion(
     live_main = gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=cwd).strip()
     today_locked_in_precheck = False
     if live_main != target_sha:
-        ancestor = subprocess.run(
-            ["git", "merge-base", "--is-ancestor", target_sha, live_main],
-            cwd=cwd, capture_output=True, text=True, timeout=120,
-        )
+        ancestor = _run_phase2_git(["merge-base", "--is-ancestor", target_sha, live_main], cwd=cwd, timeout=120)
         if ancestor.returncode == 0:
             pass  # main already contains target_sha; preserve any later commits.
         elif ancestor.returncode == 1:

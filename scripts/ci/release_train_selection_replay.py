@@ -33,7 +33,7 @@ try:
         _stream_item_sha, _stream_top_up_waves, bind_staging_init_kwargs,
         merge_replay_cap_deferred,
     )
-    from scripts.ci._release_train_git_probes import run_replay_git
+    from scripts.ci._release_train_git_probes import is_git_ancestor_tri, run_replay_git
     from scripts.ci._release_train_tree_prefix_skip import (
         _compute_verbatim_patch_id,
         _find_patch_id_promoted_queue_shas,
@@ -57,7 +57,7 @@ except ImportError:  # pragma: no cover
         _stream_item_sha, _stream_top_up_waves, bind_staging_init_kwargs,
         merge_replay_cap_deferred,
     )
-    from _release_train_git_probes import run_replay_git  # type: ignore[no-redef]
+    from _release_train_git_probes import is_git_ancestor_tri, run_replay_git  # type: ignore[no-redef]
     from _release_train_tree_prefix_skip import (  # type: ignore[no-redef]
         _compute_verbatim_patch_id,
         _find_patch_id_promoted_queue_shas,
@@ -285,11 +285,14 @@ def _verify_partial_batch_boundary(
 
 def _git_is_ancestor(repo_dir: str, ancestor: str, descendant: str) -> bool:
     """Fail-closed ancestry check: True/False for rc 0/1, raise on git error."""
-    proc = run_replay_git(repo_dir, ["merge-base", "--is-ancestor", ancestor, descendant], default_timeout=60.0)
-    if proc.returncode == 0:
-        return True
-    if proc.returncode == 1:
-        return False
+    captured: List[Any] = []
+    res = is_git_ancestor_tri(
+        repo_dir, ancestor, descendant,
+        run_git=lambda a: (captured.append(p := run_replay_git(repo_dir, a, default_timeout=60.0)) or p),
+    )
+    if res is not None:
+        return res
+    proc = captured[-1]
     detail = (proc.stderr or proc.stdout or "").strip()
     raise RuntimeError(
         f"Fail-Closed: cannot verify ancestry {ancestor[:12]}..{descendant[:12]} "

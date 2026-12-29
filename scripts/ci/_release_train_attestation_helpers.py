@@ -352,6 +352,8 @@ class CycleAuditMemo:
         self._lock = threading.RLock()
         self._commit_messages: Dict[Tuple[str, str], str] = {}
         self._patch_ids: Dict[Tuple[str, str], Optional[str]] = {}
+        self._u0_patch_ids: Dict[Tuple[str, str], str] = {}
+        self._clean_merges: Dict[Tuple[str, str, str, bool], bool] = {}
         self._main_mentions: Dict[Tuple[str, str, str], Tuple[str, ...]] = {}
         self._ancestors: Dict[Tuple[str, str, str], bool] = {}
         self._rest_trust: Dict[Tuple[str, str], bool] = {}
@@ -491,6 +493,32 @@ class CycleAuditMemo:
             if len(self._logged_once) < self.max_entries:
                 self._logged_once.add(key)
             return True
+
+    def get_u0_patch_id(self, repo_dir: str, sha: str) -> Tuple[bool, str]:
+        norm = str(sha or "").strip().lower()
+        if not (self.enabled and repo_dir and is_hex40(norm)):
+            return False, ""
+        hit, val = self._get(self._u0_patch_ids, "u0_patch_id", (os.path.realpath(repo_dir), norm))
+        return (True, str(val)) if hit else (False, "")
+
+    def put_u0_patch_id(self, repo_dir: str, sha: str, patch_id: str) -> None:
+        norm = str(sha or "").strip().lower()
+        if self.enabled and repo_dir and is_hex40(norm) and isinstance(patch_id, str):
+            with self._lock:
+                self._put_bounded(self._u0_patch_ids, (os.path.realpath(repo_dir), norm), patch_id)
+
+    def get_clean_merge(self, repo_dir: str, commit_sha: str, main_sha: str, has_trust_verifier: bool) -> Tuple[bool, bool]:
+        nc, nm = str(commit_sha or "").strip().lower(), str(main_sha or "").strip().lower()
+        if not (self.enabled and repo_dir and is_hex40(nc) and is_hex40(nm)):
+            return False, False
+        hit, val = self._get(self._clean_merges, "clean_merge", (os.path.realpath(repo_dir), nc, nm, bool(has_trust_verifier)))
+        return (True, bool(val)) if hit else (False, False)
+
+    def put_clean_merge(self, repo_dir: str, commit_sha: str, main_sha: str, has_trust_verifier: bool, value: bool) -> None:
+        nc, nm = str(commit_sha or "").strip().lower(), str(main_sha or "").strip().lower()
+        if self.enabled and repo_dir and is_hex40(nc) and is_hex40(nm):
+            with self._lock:
+                self._put_bounded(self._clean_merges, (os.path.realpath(repo_dir), nc, nm, bool(has_trust_verifier)), bool(value))
 
     def stats(self) -> Dict[str, Any]:
         with self._lock:

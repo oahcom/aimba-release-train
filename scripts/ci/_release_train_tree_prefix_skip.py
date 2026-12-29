@@ -11,10 +11,12 @@ sys.modules.setdefault("_release_train_tree_prefix_skip", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci._release_train_tree_prefix_skip", sys.modules[__name__])
 
 try:
+    from scripts.ci._release_train_git_probes import VERBATIM_U0_SHOW_FLAGS, parse_patch_id_stdout
     from scripts.ci._release_train_turbo_runtime import parse_bounded_float_env, parse_clamped_env
     from scripts.ci.release_train_common import is_hex40, parse_bool_env
     from scripts.ci.release_train_signal_guard import run_cancellable_subprocess
 except ImportError:  # pragma: no cover
+    from _release_train_git_probes import VERBATIM_U0_SHOW_FLAGS, parse_patch_id_stdout  # type: ignore[no-redef]
     from _release_train_turbo_runtime import parse_bounded_float_env, parse_clamped_env  # type: ignore[no-redef]
     from release_train_common import is_hex40, parse_bool_env  # type: ignore[no-redef]
     from release_train_signal_guard import run_cancellable_subprocess  # type: ignore[no-redef]
@@ -320,15 +322,11 @@ def _compute_verbatim_patch_id(gh: Any, tmpdir: str, sha: str, patch_ids: Dict[s
     """
     if sha in patch_ids:
         return patch_ids[sha]
-    patch = gh._run(
-        ["git", "show", "--first-parent", "--format=", "--unified=0", "--no-color", "--binary", sha],
-        cwd=tmpdir,
-    )
+    patch = gh._run(["git", *VERBATIM_U0_SHOW_FLAGS, sha], cwd=tmpdir)
     result = _run_git_cancellable(tmpdir, ["patch-id", "--verbatim"], input_text=patch)
     if result.returncode:
         raise RuntimeError(f"Could not compute verbatim patch-id for {sha}: {result.stderr.strip()}")
-    tokens = result.stdout.split()
-    patch_ids[sha] = tokens[0] if tokens else ""
+    patch_ids[sha] = parse_patch_id_stdout(result.stdout)
     return patch_ids[sha]
 
 
