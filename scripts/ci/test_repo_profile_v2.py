@@ -387,10 +387,10 @@ def test_existing_checked_in_v1_profiles_still_load_cleanly() -> None:
     }
     expected_v2_enabled = {
         "oahcom__mc-decision-knowledge.json",
+        "oahcom__ai-memory-adapter.json",
     }
     expected_v2_disabled = {
         "oahcom__AiMemoryBrain.json",
-        "oahcom__ai-memory-adapter.json",
         "oahcom__vm43-ops.json",
         "oahcom__auto-swicth-ip.json",
         "oahcom__9router.json",
