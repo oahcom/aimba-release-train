@@ -1,6 +1,6 @@
 {
-  "prod_total_sloc": 51254,
-  "prod_file_count": 86,
+  "prod_total_sloc": 52153,
+  "prod_file_count": 87,
   "max_function_cc": 25,
   "max_function_depth": 5,
   "function_cc_ratchet": {

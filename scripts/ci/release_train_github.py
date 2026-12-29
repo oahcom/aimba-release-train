@@ -29,7 +29,7 @@ from gh_transient_retry import (
     run_with_transient_retry,
 )
 _DEFAULT_RUN_WITH_TRANSIENT_RETRY = run_with_transient_retry
-from release_train_common import validate_git_branch_name
+from release_train_common import PR_METADATA_JSON_FIELDS, validate_git_branch_name
 from release_train_check_runs import fetch_check_runs, wait_for_required_checks_loop
 from release_train_integration import build_integration_protection_payload
 from _release_train_github_helpers import (
@@ -327,7 +327,7 @@ class GitHubCLI:
     def get_pr_metadata(self, pr_number: int) -> Dict[str, Any]:
         out = self._run_with_transient_retry([
             "gh", "pr", "view", str(pr_number), "-R", self.repo,
-            "--json", "number,title,body,headRefOid,createdAt,isDraft,labels,statusCheckRollup,comments,baseRefName,state,mergedAt,mergeCommit,closingIssuesReferences,files",
+            "--json", PR_METADATA_JSON_FIELDS,
         ])
         return json.loads(out)
 

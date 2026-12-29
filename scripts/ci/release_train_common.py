@@ -34,6 +34,10 @@ _FENCED_CODE_RE = re.compile(r"(?ms)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?^[ \t]*\1[ \t
 _INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
 _OWNER_REJECT_ISOLATION_HTML_RE = re.compile(r"<!--\s*aimba-owner-reject-isolation\b", re.IGNORECASE)
 PR_SUBJECT_SUFFIX_RE = re.compile(r"\(#([1-9][0-9]*)\)[ \t.,;:!?]*\Z")
+PR_METADATA_JSON_FIELDS = (
+    "number,title,body,headRefOid,createdAt,isDraft,labels,statusCheckRollup,"
+    "comments,baseRefName,state,mergedAt,mergeCommit,closingIssuesReferences,files,updatedAt"
+)
 
 
 def is_positive_int(value: Any) -> bool:
@@ -229,6 +233,10 @@ class IntegrationLookupCache:
         if is_positive_int(pr_number) and pr_number in self._pr_meta:
             return True, copy.deepcopy(self._pr_meta[pr_number])
         return False, None
+
+    def seed_pr_metadata(self, pr_number: int, payload: Any) -> None:
+        if is_positive_int(pr_number) and pr_number not in self._pr_meta:
+            self._pr_meta[pr_number] = copy.deepcopy(payload)
 
     def invalidate_pr_metadata(self, pr_numbers: Iterable[int]) -> None:
         for pr_number in pr_numbers:
