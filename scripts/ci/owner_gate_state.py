@@ -38,28 +38,13 @@ for _p in (_REPO_ROOT, _CI_DIR):
 sys.modules.setdefault("owner_gate_state", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.owner_gate_state", sys.modules[__name__])
 
-from scripts.ci._release_train_turbo_runtime import parse_bounded_float_env, parse_bounded_int_env
+from scripts.ci._release_train_turbo_runtime import parse_bounded_float_env, parse_bounded_int_env, parse_clamped_env
 
 from scripts.ci._release_train_auto_merge_helpers import _resolve_bounded_float, _resolve_bounded_int
 from scripts.ci.owner_scope_roster import collect_disjoint_pr_owner_scopes
-from scripts.ci.owner_verdict import (
-    OwnerApproval, VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED, VERDICT_CLASSIFICATION_BUG,
-    VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN, build_unknown_bug_diagnostic,
-    classify_unknown_bug_code, classify_verdict, parse_owner_approval, parse_owner_approval_tristate,
-)
-from scripts.ci._owner_approval_stage import (
-    MAIN_PROMOTION_APPROVAL_TAG,
-    infer_approval_tag_from_prompt,
-    normalize_approval_tag,
-    resolve_expected_approval_tag,
-)
-from scripts.ci.release_train_common import (
-    effective_run_dt as _effective_run_dt,
-    make_outcome_unknown_retry_resolver as _make_outcome_unknown_retry_resolver,
-    parse_iso_utc as _parse_iso_utc,
-    resolve_owner_gate_lock_timeout_seconds as _resolve_owner_gate_lock_timeout_seconds,
-    save_json_atomic as _save_attempt_state_atomic,
-)
+from scripts.ci.owner_verdict import OwnerApproval, VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED, VERDICT_CLASSIFICATION_BUG, VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN, build_unknown_bug_diagnostic, classify_unknown_bug_code, classify_verdict, parse_owner_approval, parse_owner_approval_tristate
+from scripts.ci._owner_approval_stage import MAIN_PROMOTION_APPROVAL_TAG, infer_approval_tag_from_prompt, normalize_approval_tag, resolve_expected_approval_tag
+from scripts.ci.release_train_common import effective_run_dt as _effective_run_dt, make_outcome_unknown_retry_resolver as _make_outcome_unknown_retry_resolver, parse_iso_utc as _parse_iso_utc, resolve_owner_gate_lock_timeout_seconds as _resolve_owner_gate_lock_timeout_seconds, save_json_atomic as _save_attempt_state_atomic
 from scripts.ci.release_train_drift_gate import normalize_repo_id
 from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
 from scripts.ci.release_train_status import _is_pid_alive
@@ -375,6 +360,21 @@ class PreDispatchBudgetExhaustedError(TimeoutError):
     transient = True
     consume_transient_quota = False
 
+
+class BaselineDigestDriftError(PreDispatchBudgetExhaustedError):
+    """Baseline digest is missing, stale, malformed, or behind fetched origin/main."""
+
+    def __init__(self, *, expected_sha: str, observed_sha: str, reason: str, wait_timeout_seconds: int) -> None:
+        self.expected_sha = expected_sha
+        self.observed_sha = observed_sha
+        self.reason = reason
+        self.wait_timeout_seconds = wait_timeout_seconds
+        super().__init__(
+            f"baseline_digest not synchronized before Owner Gate dispatch: reason={reason}; "
+            f"observed={observed_sha[:12] or 'unknown'} expected={expected_sha[:12]}; "
+            f"wait_timeout_seconds={wait_timeout_seconds}; deferred without transient rollback quota"
+        )
+
 class SharedAbortController:
     """Coordinates abort_event and a single shared absolute SIGTERM->SIGKILL deadline across workers."""
 
@@ -665,9 +665,22 @@ MAX_ALLOWED_TIME_BUDGET_SECONDS = 3600
 TIME_BUDGET_SECONDS_ENV = "AIMBA_OWNER_GATE_TIME_BUDGET_SECONDS"
 DEFAULT_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS = 7200
 MAX_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS = 86400
-MAX_TRANSIENT_RETRIES = 1
-MAX_TRANSIENT_ROLLBACKS_PER_ATTEMPT = MAX_TRANSIENT_RETRIES
+DEFAULT_MAX_TRANSIENT_ROLLBACKS_PER_ATTEMPT = 1
+MAX_ALLOWED_TRANSIENT_ROLLBACKS_PER_ATTEMPT = 5
+MAX_TRANSIENT_ROLLBACKS_PER_ATTEMPT_ENV = "AIMBA_OWNER_GATE_MAX_TRANSIENT_ROLLBACKS_PER_ATTEMPT"
 TRANSIENT_ROLLBACKS_STATE_KEY = "_transient_rollbacks"
+
+
+def resolve_max_transient_rollbacks_per_attempt() -> int:
+    """Resolve the per-attempt transient rollback cap from env; invalid values fall back and extremes clamp."""
+    return int(parse_clamped_env(
+        MAX_TRANSIENT_ROLLBACKS_PER_ATTEMPT_ENV,
+        DEFAULT_MAX_TRANSIENT_ROLLBACKS_PER_ATTEMPT,
+        min_value=0,
+        max_value=MAX_ALLOWED_TRANSIENT_ROLLBACKS_PER_ATTEMPT,
+        as_int=True,
+        log_prefix="[owner-gate]",
+    ))
 ATTEMPT_META_STATE_KEY = "_attempt_meta"
 LAYER1_FAILURE_STATE_KEY = "_layer1_failures"
 STALE_RECOVERIES_STATE_KEY = "_stale_recoveries"
@@ -1051,9 +1064,13 @@ def release_reserved_attempt_with_lock(
 
 def release_reserved_attempt_on_transient_error_with_lock(
     path: Path | None, repo: str, pr_number: int, run_number: int, head_sha: str,
-    *, lock_fn: Callable[..., Any], max_rollbacks: int = MAX_TRANSIENT_ROLLBACKS_PER_ATTEMPT,
+    *, lock_fn: Callable[..., Any], max_rollbacks: int | None = None,
 ) -> bool:
-    """Atomically roll back a reserved attempt on transient error up to max_rollbacks; fail-closed once cap reached."""
+    """Atomically roll back a reserved attempt on transient error up to the bounded runtime cap."""
+    if max_rollbacks is None:
+        max_rollbacks = resolve_max_transient_rollbacks_per_attempt()
+    if isinstance(max_rollbacks, bool) or not isinstance(max_rollbacks, int) or max_rollbacks < 0:
+        raise ValueError("max_rollbacks must be a non-negative integer")
     if max_rollbacks <= 0 or path is None or not path.exists():
         return False
     head_lc = head_sha.strip().lower()
@@ -1247,50 +1264,17 @@ def _make_unexpected_error_action(
 def _make_transient_rollback_action(
     pr_number: int, head_sha: str, exc: Exception, *, run_number: int = 0,
 ) -> PRGateAction:
+    is_digest_drift = isinstance(exc, BaselineDigestDriftError)
     return PRGateAction(
-        pr_number=pr_number, head_sha=head_sha, action="error", run_number=run_number,
-        status="transient_rolled_back", detail=str(exc),
+        pr_number=pr_number, head_sha=head_sha,
+        action="deferred_baseline_digest_drift" if is_digest_drift else "error",
+        run_number=run_number,
+        status="deferred" if is_digest_drift else "transient_rolled_back", detail=str(exc),
         verdict="", verdict_classification=VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK, is_bug=False,
     )
 
 # 5. Dual-DB (Gemini + ChatGPT chatgpt_jobs) Canonical / Scope / Per-PR Reuse
-from scripts.ci._owner_gate_receipt_reuse import (  # noqa: E402, F401
-    DEFAULT_DOMAIN_SCOPE_MAX_AGE_SECONDS,
-    EPHEMERAL_STAGING_BRANCH_RE,
-    _CANDIDATE_HEAD_SHA_RE,
-    _CORE_FOOTER_ANCHOR,
-    _DOMAIN_SCOPE_FP_RE,
-    _EXACT_DIFF_RANGE_RE,
-    _HEX40_RE,
-    _HEX64_RE,
-    _OWNER_ID_RE,
-    _STAGE1_HEADER_ANCHOR,
-    _ScopeMatchSpec,
-    _TARGET_REPO_MENTION_RE,
-    _TARGET_REPO_RE,
-    _TRUNCATION_NOTICE_ANCHOR,
-    _VerdictRecord,
-    _collect_approval_session_ids,
-    _evaluate_chatgpt_job_row,
-    _extract_domain_scope_binding,
-    _extract_target_repo,
-    _find_domain_scope_approval,
-    _is_reject_blocking_approve,
-    _match_prompt_for_reuse,
-    _parse_chatgpt_job_payload,
-    _parse_utc_timestamp,
-    _resolve_reuse_expected_tag,
-    _scan_chatgpt_jobs_canonical,
-    _scan_dual_db,
-    _scan_gemini_receipts_canonical,
-    _select_unblocked_approve,
-    _validate_reuse_lookup_inputs,
-    canonical_prompt_sha256,
-    canonicalize_owner_prompt_for_reuse,
-    find_per_pr_owner_scope_approval_in_receipts,
-    find_reusable_owner_approval_in_receipts,
-    prompt_core_spec_sha256,
-)
+from scripts.ci._owner_gate_receipt_reuse import DEFAULT_DOMAIN_SCOPE_MAX_AGE_SECONDS, EPHEMERAL_STAGING_BRANCH_RE, _CANDIDATE_HEAD_SHA_RE, _CORE_FOOTER_ANCHOR, _DOMAIN_SCOPE_FP_RE, _EXACT_DIFF_RANGE_RE, _HEX40_RE, _HEX64_RE, _OWNER_ID_RE, _STAGE1_HEADER_ANCHOR, _ScopeMatchSpec, _TARGET_REPO_MENTION_RE, _TARGET_REPO_RE, _TRUNCATION_NOTICE_ANCHOR, _VerdictRecord, _collect_approval_session_ids, _evaluate_chatgpt_job_row, _extract_domain_scope_binding, _extract_target_repo, _find_domain_scope_approval, _is_reject_blocking_approve, _match_prompt_for_reuse, _parse_chatgpt_job_payload, _parse_utc_timestamp, _resolve_reuse_expected_tag, _scan_chatgpt_jobs_canonical, _scan_dual_db, _scan_gemini_receipts_canonical, _select_unblocked_approve, _validate_reuse_lookup_inputs, canonical_prompt_sha256, canonicalize_owner_prompt_for_reuse, find_per_pr_owner_scope_approval_in_receipts, find_reusable_owner_approval_in_receipts, prompt_core_spec_sha256  # noqa: E402, F401
 
 # ---------------------------------------------------------------------------
 # 6. Stage 1 Parallel Owner Evaluation Dispatch & Reuse Orchestration

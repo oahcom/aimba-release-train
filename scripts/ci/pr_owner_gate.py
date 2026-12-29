@@ -59,7 +59,7 @@ from scripts.ci._release_train_integration_helpers import parse_retroactive_atte
 from scripts.ci.owner_gate_receipt_sig import maybe_sign_owner_gate_receipt
 from scripts.ci.owner_gate_state import (
     DEFAULT_ABORT_SHUTDOWN_GRACE_SECONDS, DEFAULT_MIN_DISPATCH_BUDGET_SECONDS, DEFAULT_OWNER_MAX_WORKERS,
-    DEFAULT_OWNER_RETRY_ATTEMPTS, MAX_TRANSIENT_ROLLBACKS_PER_ATTEMPT, P0_HOTFIX_LABEL, RETRY_LABEL,
+    DEFAULT_OWNER_RETRY_ATTEMPTS, P0_HOTFIX_LABEL, RETRY_LABEL,
     OwnerReviewOutcome, OwnerReviewProtocolBugError, PRGateAction, PreDispatchBudgetExhaustedError,
     SharedAbortController, TransientOwnerReviewError, _OPEN_PRS_GRAPHQL_QUERY, _READY_FOR_RELEASE_LABEL,
     _TRANSIENT_DISPATCH_ERROR_RE, _SubmitStaggerGate, _comment_author_login, _effective_run_dt, _entry_run_int,
