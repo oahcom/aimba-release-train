@@ -2,15 +2,12 @@
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
 import os
 import re
 import sqlite3
 import sys
-import urllib.error as _ue
 import urllib.parse as _up
-import urllib.request as _ur
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
@@ -22,44 +19,42 @@ _MOD = sys.modules[__name__]
 for _alias in ("release_train_evidence_cli", "scripts.ci.release_train_evidence_cli"):
     sys.modules.setdefault(_alias, _MOD)
 
-_HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+from _release_train_evidence_cli_helpers import (  # noqa: E402
+    DEFAULT_EVIDENCE_CLI_SOMCP_PROVENANCE_URL,
+    EVIDENCE_CLI_SOMCP_PROVENANCE_TIMEOUT_ENV,
+    EVIDENCE_CLI_SOMCP_PROVENANCE_URL_ENV,
+    EvidenceCliError,
+    _ATTESTS_HTML_RE,
+    _ATTESTS_TRAILER_RE,
+    _CANONICAL_GEMINI_REVIEWER_RE,
+    _HEX_SHA_RE,
+    _LOOPBACK_HOSTS,
+    _MAX_SOMCP_HTTP_RESPONSE_BYTES,
+    _NoRedirectHandler,
+    _PR_BODY_BRACE_PATH_RE,
+    _SAFE_RECEIPT_ID_RE,
+    _check_worker_via_somcp_http,
+    _is_receipt_absent_error,
+    _load_ci,
+    _make_local_provider_session_verifier,
+    _norm_sha_list,
+    _read_opt_utf8,
+    _validate_cli_reviewer_ids,
+    _validate_prompt_check_identities,
+    _validate_loopback_http_url,
+    check_pr_body_static_hazards,
+    evidence_payload_fingerprint,
+    parse_attests_commit_refs,
+)
+
 EXPECTED_SESSION_DB = "/var/lib/so-mcp/work-items.sqlite3"
 DEFAULT_EVIDENCE_CLI_RECEIPT_CMD = "/usr/local/sbin/svc-gemini-receipts"
-DEFAULT_EVIDENCE_CLI_SOMCP_PROVENANCE_URL = "http://127.0.0.1:8791/internal/provenance/worker-exists"
 EVIDENCE_CLI_SUBPROCESS_TIMEOUT_S_ENV = "AIMBA_EVIDENCE_CLI_SUBPROCESS_TIMEOUT_S"
 EVIDENCE_CLI_GH_MAX_RETRIES_ENV = "AIMBA_EVIDENCE_CLI_GH_MAX_RETRIES"
 EVIDENCE_CLI_RECEIPT_CMD_ENV = "AIMBA_EVIDENCE_CLI_RECEIPT_CMD"
-EVIDENCE_CLI_SOMCP_PROVENANCE_URL_ENV = "AIMBA_SOMCP_PROVENANCE_URL"
-EVIDENCE_CLI_SOMCP_PROVENANCE_TIMEOUT_ENV = "AIMBA_SOMCP_PROVENANCE_TIMEOUT_S"
 EVIDENCE_CLI_USE_SUDO_ENV = "AIMBA_EVIDENCE_CLI_USE_SUDO"
 EVIDENCE_CLI_ENABLE_TARGET_PREFLIGHT_ENV = "AIMBA_EVIDENCE_CLI_ENABLE_TARGET_PREFLIGHT"
 EVIDENCE_CLI_MAX_COMMENT_BYTES_ENV = "AIMBA_EVIDENCE_CLI_MAX_COMMENT_BYTES"
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-_MAX_SOMCP_HTTP_RESPONSE_BYTES = 65536
-
-_PR_BODY_BRACE_PATH_RE = re.compile(r"(?:[A-Za-z0-9_.-]+/)*\{[A-Za-z0-9_.-]+(?:,[A-Za-z0-9_.-]+)+\}(?:/[A-Za-z0-9_./-]+)?")
-_ATTESTS_TRAILER_RE = re.compile(r"(?im)^Aimba-Attests-Commit:\s*([0-9a-fA-F,\s]+?)\s*$")
-_ATTESTS_HTML_RE = re.compile(r"<!--\s*aimba-retroactive-attestation\b[^>]*?-->", re.IGNORECASE | re.DOTALL)
-
-
-def _load_ci(name: str) -> Any:
-    return sys.modules.get(f"scripts.ci.{name}") or sys.modules.get(name) or importlib.import_module(name)
-
-
-class EvidenceCliError(RuntimeError):
-    """Fail-Closed CLI error carrying structured error_kind (validation vs transient GitHub)."""
-
-    def __init__(self, message: str, *, error_kind: str = "evidence_validation_error") -> None:
-        super().__init__(message)
-        self.error_kind = error_kind
-
-
-def _validate_loopback_http_url(url: str) -> str:
-    clean = (url or "").strip()
-    p = _up.urlsplit(clean)
-    if p.scheme != "http" or p.hostname not in _LOOPBACK_HOSTS or p.username is not None or p.password is not None or p.fragment or "#" in clean:
-        raise EvidenceCliError(f"invalid {EVIDENCE_CLI_SOMCP_PROVENANCE_URL_ENV}={clean!r}: must be loopback http URL without userinfo or fragment")
-    return clean
 
 
 def load_evidence_cli_config(env: Mapping[str, str] | None = None) -> dict[str, Any]:
@@ -248,17 +243,6 @@ def resolve_cli_head_sha(
     return cand
 
 
-def _is_receipt_absent_error(exc: EvidenceCliError) -> bool:
-    """Return True only when svc-gemini-receipts verify explicitly reports a missing receipt/table."""
-    msg = str(exc).lower()
-    return (
-        "not found in trusted gemini receipts db" in msg
-        or "gemini receipts table missing" in msg
-        or "gemini receipts db absent at" in msg
-        or "no such table: gemini_pr_review_receipts" in msg
-    )
-
-
 def handle_gemini_receipts(
     *, slots: Sequence[tuple[str, str, str, str, str]], repo: str, pr_number: int, head_sha: str,
     apply: bool, skip_record: bool, cfg: Mapping[str, Any], is_gemini_fn: Callable[[str], bool], sha256_fn: Callable[[str], str],
@@ -352,50 +336,6 @@ def check_gemini_receipt_head_sha_protocol(
                 f"{role} {sid} prompt binds integration_commit_sha {integration_sha[:12]} without head_sha {head_sha[:12]}; "
                 "svc-gemini-receipts requires head_sha in Gemini review prompts when --apply or --skip-record-receipt is used"
             )
-
-
-class _NoRedirectHandler(_ur.HTTPRedirectHandler):
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
-        raise EvidenceCliError(f"so-mcp provenance HTTP redirect rejected (status={code})")
-
-
-def _check_worker_via_somcp_http(worker_session: str, *, cfg: Mapping[str, Any]) -> bool:
-    ev_mod = _load_ci("release_train_evidence")
-    sid = worker_session.strip().lower()
-    if not ev_mod.UUID_SESSION_RE.fullmatch(sid):
-        raise EvidenceCliError(f"worker_session {sid!r} is not a valid ChatGPT UUID")
-    url = _validate_loopback_http_url(str(cfg.get("somcp_provenance_url") or DEFAULT_EVIDENCE_CLI_SOMCP_PROVENANCE_URL))
-    raw_timeout = cfg.get("somcp_provenance_timeout_s")
-    try:
-        timeout_s = _load_ci("_release_train_turbo_runtime").parse_bounded_float_env(EVIDENCE_CLI_SOMCP_PROVENANCE_TIMEOUT_ENV, 5.0, min_value=0.5, max_value=30.0, strict_min=False, explicit=None if raw_timeout in (None, "") else raw_timeout, env={})
-    except ValueError as exc:
-        raise EvidenceCliError(f"invalid evidence CLI env config: {exc}") from exc
-    req = _ur.Request(f"{url}{'&' if '?' in url else '?'}{_up.urlencode({'conversation_id': sid})}", method="GET")
-    opener = _ur.build_opener(_ur.ProxyHandler({}), _NoRedirectHandler())
-    try:
-        with opener.open(req, timeout=timeout_s) as resp:
-            status, raw = int(getattr(resp, "status", resp.getcode())), resp.read(_MAX_SOMCP_HTTP_RESPONSE_BYTES + 1)
-    except EvidenceCliError:
-        raise
-    except _ue.HTTPError as exc:
-        raise EvidenceCliError(f"so-mcp provenance HTTP error (status={exc.code}) for {url}") from exc
-    except (_ue.URLError, TimeoutError, OSError) as exc:
-        raise EvidenceCliError(f"so-mcp provenance HTTP request failed for {url}: {exc}") from exc
-    if status != 200:
-        raise EvidenceCliError(f"so-mcp provenance HTTP returned unexpected status={status} for {url}")
-    if len(raw) > _MAX_SOMCP_HTTP_RESPONSE_BYTES:
-        raise EvidenceCliError(f"so-mcp provenance HTTP response exceeded {_MAX_SOMCP_HTTP_RESPONSE_BYTES} bytes for {url}")
-    try:
-        parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise EvidenceCliError(f"so-mcp provenance HTTP returned non-JSON: {raw[:200]!r}") from exc
-    if not isinstance(parsed, dict) or parsed.get("ok") is not True or not isinstance(parsed.get("exists"), bool):
-        raise EvidenceCliError(f"so-mcp provenance HTTP returned invalid payload: {parsed!r}")
-    if "conversation_id" in parsed and (not isinstance(parsed["conversation_id"], str) or parsed["conversation_id"] != sid):
-        raise EvidenceCliError(f"so-mcp provenance HTTP conversation_id mismatch: expected {sid!r}, got {parsed['conversation_id']!r}")
-    if parsed["exists"] is False:
-        raise EvidenceCliError(f"worker_session {sid} has no succeeded execution record in so-mcp")
-    return True
 
 
 def ensure_sqlite_db_readable(
@@ -501,8 +441,10 @@ def build_submit_payload(
     }
     if p1 != p2:
         payload["reviewer_1_provider"], payload["reviewer_2_provider"] = p1, p2
-    elif is_gemini_fn(norm_p):
-        payload["review_provider"] = norm_p
+        if g1 and g2:
+            payload["review_provider"] = norm_p if is_gemini_fn(norm_p) else p1
+    elif p1 != "chatgpt":
+        payload["review_provider"] = p1
     if all_comb:
         payload["combine_with_commits"] = list(all_comb)
     if integration_commit_sha:
@@ -527,38 +469,6 @@ def render_submit_comment(payload: Mapping[str, Any], repo: str, pr_number: int,
     if len(comment_body.encode("utf-8")) > max_bytes:
         raise EvidenceCliError(f"rendered comment size {len(comment_body.encode('utf-8'))} exceeds max_comment_bytes={max_bytes}")
     return comment_body
-
-
-def _norm_sha_list(raw: Any) -> tuple[str, ...]:
-    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
-        return ()
-    return tuple(sorted({str(x).strip().lower() for x in raw if str(x or "").strip()}))
-
-
-def evidence_payload_fingerprint(obj: Mapping[str, Any]) -> tuple[Any, ...]:
-    """Canonical fingerprint across all critical review-evidence fields for strict idempotency."""
-    raw_sv = obj.get("schema_version")
-    try:
-        sv: Any = int(raw_sv) if raw_sv is not None and not isinstance(raw_sv, bool) else raw_sv
-    except (TypeError, ValueError):
-        sv = str(raw_sv or "").strip()
-    return (
-        sv,
-        str(obj.get("head_sha") or "").strip().lower(),
-        str(obj.get("verified_pr_body_sha256") or "").strip().lower(),
-        str(obj.get("worker_session") or "").strip(),
-        str(obj.get("reviewer_1") or "").strip(),
-        str(obj.get("reviewer_2") or "").strip(),
-        str(obj.get("reviewer_1_account") or "").strip(),
-        str(obj.get("reviewer_2_account") or "").strip(),
-        str(obj.get("reviewer_1_prompt_sha256") or "").strip().lower(),
-        str(obj.get("reviewer_1_reply_sha256") or "").strip().lower(),
-        str(obj.get("reviewer_2_prompt_sha256") or "").strip().lower(),
-        str(obj.get("reviewer_2_reply_sha256") or "").strip().lower(),
-        str(obj.get("integration_commit_sha") or "").strip().lower(),
-        _norm_sha_list(obj.get("combine_with_commits")),
-        _norm_sha_list(obj.get("attests_commits")),
-    )
 
 
 def publish_submit_to_github(
@@ -592,33 +502,6 @@ def read_optional_commit_message(
     if proc.returncode == 0:
         return proc.stdout, "git"
     return None, "unavailable"
-
-
-def check_pr_body_static_hazards(pr_body: str) -> list[str]:
-    """Static fail-closed checks on PR body: brace-expansion paths and unclosed HTML comments."""
-    common_mod = _load_ci("release_train_common")
-    no_fenced = common_mod._FENCED_CODE_RE.sub(" ", pr_body or "")
-    errors = [f"CLAIM_BRACE_EXPANSION_UNSUPPORTED: expand brace path expression {m.group(0)!r}" for m in _PR_BODY_BRACE_PATH_RE.finditer(no_fenced) if "/" in m.group(0)]
-    no_code, pos = common_mod._INLINE_CODE_RE.sub(" ", no_fenced), 0
-    while (open_idx := no_code.find("<!--", pos)) != -1:
-        close_idx = no_code.find("-->", open_idx + 4)
-        if close_idx == -1:
-            errors.append("unclosed HTML comment '<!--' detected in PR body")
-            break
-        pos = close_idx + 3
-    return errors
-
-
-def parse_attests_commit_refs(text: str) -> frozenset[str]:
-    """Extract 40-char lowercase SHAs from Aimba-Attests-Commit trailers or attestation markers."""
-    common_mod = _load_ci("release_train_common")
-    cleaned = common_mod._INLINE_CODE_RE.sub(" ", common_mod._FENCED_CODE_RE.sub(" ", text or ""))
-    found: set[str] = set()
-    for grp in _ATTESTS_TRAILER_RE.findall(cleaned):
-        found.update(tok.lower() for tok in re.split(r"[,\s]+", grp.strip()) if common_mod.HEX40_RE.fullmatch(tok))
-    for block in _ATTESTS_HTML_RE.findall(cleaned):
-        found.update(sha.lower() for sha in re.findall(r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])", block, re.IGNORECASE))
-    return frozenset(found)
 
 
 def _check_trailer_subject(label: str, subject: str, comb_mod: Any, common_mod: Any, errors: list[str]) -> None:
@@ -718,20 +601,13 @@ def run_evidence_prompt_check(
     pr_comb, pr_att, errors = validate_pr_body_and_commit_trailers(pr_body, cm_text, pr_title=str((pr_snap or {}).get("title") or ""), repo_dir=repo_dir, cfg=cfg)
     prompt_items, warnings = [(f"prompt_{i + 1}", f"slot-{i + 1}", p) for i, p in enumerate(prompts)], []
     _check_prompts_bindings(ev_mod, prompt_items, clean_sha, pr_number, clean_repo, pr_comb, errors)
-    if worker_session is not None:
-        norm_p, p1, p2, p_err = ev_mod.resolve_reviewer_providers(review_provider, reviewer_1_provider, reviewer_2_provider)
-        if norm_p is None:
-            errors.append(p_err)
-        else:
-            ok_w, w_err = ev_mod.validate_canonical_worker_session(worker_session, allow_chatgpt_uuid=True)
-            if not ok_w:
-                errors.append(w_err)
-            elif ev_mod.UUID_SESSION_RE.fullmatch(worker_session.strip()):
-                warnings.append("pure UUID worker_session is only valid for a ChatGPT worker with a succeeded session.send record in so-mcp")
-            if reviewer_1 is not None and reviewer_2 is not None:
-                ok_ids, id_err, _ = ev_mod.validate_session_ids(worker_session, reviewer_1, reviewer_2, review_provider=norm_p, reviewer_1_provider=p1, reviewer_2_provider=p2)
-                if not ok_ids:
-                    errors.append(id_err)
+    id_errs, id_warns = _validate_prompt_check_identities(
+        ev_mod,
+        worker_session=worker_session, reviewer_1=reviewer_1, reviewer_2=reviewer_2,
+        review_provider=review_provider, reviewer_1_provider=reviewer_1_provider, reviewer_2_provider=reviewer_2_provider,
+    )
+    errors.extend(id_errs)
+    warnings.extend(id_warns)
     return {
         "ok": not errors, "repo": clean_repo, "pr_number": pr_number, "head_sha": clean_sha,
         "commit_message_source": cm_src, "combine_with_commits": list(pr_comb), "attests_commits": list(pr_att),
@@ -746,10 +622,11 @@ def _find_existing_valid_evidence_url(
     ev_mod = _load_ci("release_train_evidence")
     target_fp = evidence_payload_fingerprint(expected_payload)
     int_sha = str(expected_payload.get("integration_commit_sha") or "").strip() or None
+    local_sv = _make_local_provider_session_verifier(ev_mod)
     for item in reversed(comments or ()):
         body, matched = ev_mod._comment_body(item), {}
         if body and ev_mod.verify_review_evidence(
-            [body], head_sha, pr_number=pr_number, repo=repo, integration_commit_sha=int_sha,
+            [body], head_sha, session_verifier=local_sv, pr_number=pr_number, repo=repo, integration_commit_sha=int_sha,
             min_schema_version=ev_mod.LATEST_EVIDENCE_SCHEMA_VERSION, verified_marker_out=matched,
         )[0] and evidence_payload_fingerprint(matched) == target_fp:
             return str(item.get("url") or "existing_comment") if isinstance(item, Mapping) else "existing_comment"
@@ -779,6 +656,9 @@ def _validate_submit_identities(
     )
     if not ok_ids:
         raise EvidenceCliError(id_err)
+    cli_id_errs = _validate_cli_reviewer_ids(ev_mod, reviewer_1=reviewer_1, reviewer_2=reviewer_2, p1=p1, p2=p2)
+    if cli_id_errs:
+        raise EvidenceCliError("; ".join(cli_id_errs))
     return clean_repo, acc1, acc2, norm_p, p1, p2, g1, g2, worker_is_uuid
 
 
@@ -840,7 +720,8 @@ def run_evidence_submit(
         is_gemini_fn=ev_mod.is_gemini_review_provider, sha256_fn=ev_mod.sha256_text,
     )
     comment_body = render_submit_comment(payload, clean_repo, pr_number, int(cfg["max_comment_bytes"]), ev_mod.render_review_evidence_marker)
-    ok_ev, ev_err = ev_mod.verify_review_evidence([comment_body], clean_sha, session_verifier=None, pr_number=pr_number, repo=clean_repo, integration_commit_sha=clean_int, min_schema_version=ev_mod.LATEST_EVIDENCE_SCHEMA_VERSION)
+    local_sv = _make_local_provider_session_verifier(ev_mod, expected_providers=(p1, p2))
+    ok_ev, ev_err = ev_mod.verify_review_evidence([comment_body], clean_sha, session_verifier=local_sv, pr_number=pr_number, repo=clean_repo, integration_commit_sha=clean_int, min_schema_version=ev_mod.LATEST_EVIDENCE_SCHEMA_VERSION)
     if not ok_ev:
         raise EvidenceCliError(f"local verify_review_evidence failed: {ev_err}")
     if cfg["enable_target_preflight"]:
@@ -908,15 +789,6 @@ def _build_evidence_subcommand_parser() -> argparse.ArgumentParser:
     ):
         sb.add_argument(flag, **kw)
     return p
-
-
-def _read_opt_utf8(path_str: str | None) -> str | None:
-    if not path_str:
-        return None
-    try:
-        return Path(path_str).read_text(encoding="utf-8")
-    except OSError as exc:
-        raise EvidenceCliError(f"failed to read {path_str!r}: {exc}") from exc
 
 
 def main_evidence_subcommand(argv: Sequence[str]) -> int:
