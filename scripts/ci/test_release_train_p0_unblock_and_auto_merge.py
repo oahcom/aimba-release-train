@@ -273,6 +273,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
             get_pr_fn=lambda _r, _n: dict(pr),
             get_comments_fn=lambda _r, _n: list(comments),
             get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+            get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
             run_merge_fn=_fake_merge,
         )
         self.assertEqual(res.status, "merged")
@@ -327,6 +328,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 get_pr_fn=lambda _r, _n: dict(pr),
                 get_comments_fn=lambda _r, _n: list(comments),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                 run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
             )
         self.assertEqual(res_missing.status, "refused")
@@ -347,6 +349,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 get_pr_fn=lambda _r, _n: dict(pr),
                 get_comments_fn=lambda _r, _n: list(comments),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                 run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
             )
         self.assertEqual(res_fail.status, "refused")
@@ -372,6 +375,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 get_pr_fn=lambda _r, _n: dict(pr_no_ts),
                 get_comments_fn=lambda _r, _n: list(v1_comments),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                 run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
             )
         self.assertEqual(res_no_ts.status, "refused")
@@ -392,6 +396,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 get_pr_fn=lambda _r, _n: dict(pr_v1_ev),
                 get_comments_fn=lambda _r, _n: list(v1_comments),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                 run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
             )
         self.assertEqual(res_v1.status, "refused")
@@ -431,6 +436,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                     get_pr_fn=lambda _r, _n, lp=live_pr: dict(lp),
                     get_comments_fn=lambda _r, _n: list(comments),
                     get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                    get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                     run_merge_fn=lambda cmd, **_kw: merge_calls.append((label, cmd)),
                 )
                 self.assertEqual(res.status, expected_status, msg=f"{label} returned {res}")
@@ -451,6 +457,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 get_pr_fn=lambda _r, _n: (_ for _ in ()).throw(TimeoutError("gh pr view timed out")),
                 get_comments_fn=lambda _r, _n: list(comments),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
             )
         self.assertEqual(res_refresh_err.status, "transient_error")
 
@@ -469,6 +476,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
             get_pr_fn=lambda _r, _n: dict(live_updated),
             get_comments_fn=lambda _r, _n: list(comments),
             get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+            get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
             run_merge_fn=lambda cmd, *, input_text=None: (
                 seen_stdin.append(input_text),
                 subprocess.CompletedProcess(list(cmd), 0, stdout="", stderr=""),
@@ -494,6 +502,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
             get_pr_fn=lambda _r, _n: dict(pr),
             get_comments_fn=lambda _r, _n: list(comments),
             get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+            get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
             run_merge_fn=lambda c, **_kw: merge_calls.append(c),
         )
         self.assertEqual(res_disabled.status, "disabled")
@@ -512,6 +521,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
             get_pr_fn=lambda _r, _n: dict(pr),
             get_comments_fn=lambda _r, _n: list(comments),
             get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+            get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
             run_merge_fn=lambda c, **_kw: merge_calls.append(c),
         )
         self.assertEqual(res_dry.status, "dry_run")
@@ -582,6 +592,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                     get_pr_fn=lambda _r, _n, p=pr: dict(p),
                     get_comments_fn=lambda _r, _n, cm=comments: list(cm),
                     get_check_runs_fn=lambda _r, _sha, c=checks: c,
+                    get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                     run_merge_fn=lambda cmd, **_kw: merge_calls.append((label, cmd)),
                     sleep_fn=lambda _s: None,
                 )
@@ -608,6 +619,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
             get_pr_fn=lambda _r, _n: dict(pr),
             get_comments_fn=lambda _r, _n: list(comments),
             get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+            get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
             run_merge_fn=lambda cmd, **_kw: (
                 merge_calls.append(cmd),
                 subprocess.CompletedProcess(list(cmd), 0, stdout="merged", stderr=""),
@@ -691,6 +703,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                     get_pr_fn=lambda _r, _n, p=pr: dict(p),
                     get_comments_fn=lambda _r, _n, cm=comments: list(cm),
                     get_check_runs_fn=lambda _r, _sha, c=checks: c,
+                    get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                     run_merge_fn=lambda cmd, **_kw: merge_calls.append((label, cmd)),
                     sleep_fn=lambda _s: None,
                 )
@@ -718,6 +731,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 get_pr_fn=lambda _r, _n: dict(pr),
                 get_comments_fn=lambda _r, _n: list(run1_comments),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                 run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
                 sleep_fn=lambda _s: None,
             )
@@ -752,6 +766,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 get_pr_fn=lambda _r, _n: dict(pr),
                 get_comments_fn=lambda _r, _n: list(run1_comments),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                 run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
                 sleep_fn=lambda _s: None,
             )
@@ -796,6 +811,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 get_pr_fn=lambda _r, _n: dict(pr_malformed),
                 get_comments_fn=lambda _r, _n: list(comments),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                 run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
             )
         self.assertEqual(res1.status, "attestation_abort")
@@ -816,6 +832,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 get_pr_fn=lambda _r, _n: dict(pr_valid),
                 get_comments_fn=lambda _r, _n: list(comments),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                 run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
                 body_builder_fn=lambda _pr, _body: f"Header\n{_attestation_block([ATTESTED_SHA_1])}",
             )
@@ -837,6 +854,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
             get_pr_fn=lambda _r, _n: dict(pr_docs),
             get_comments_fn=lambda _r, _n: list(comments),
             get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+            get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
         )
         self.assertEqual(res3.status, "dry_run")
 
@@ -857,6 +875,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 get_pr_fn=lambda _r, _n: dict(pr),
                 get_comments_fn=lambda _r, _n: list(comments),
                 get_check_runs_fn=lambda _r, _sha: (_ for _ in ()).throw(TimeoutError("GH API timed out")),
+                get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
             )
         self.assertEqual(res_chk_timeout.status, "transient_error")
 
@@ -873,6 +892,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 get_pr_fn=lambda _r, _n: dict(pr),
                 get_comments_fn=lambda _r, _n: list(comments),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                 run_merge_fn=lambda cmd, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(list(cmd), 60)),
             )
         self.assertEqual(res_merge_timeout.status, "transient_error")
@@ -891,6 +911,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 get_pr_fn=lambda _r, _n: dict(pr),
                 get_comments_fn=lambda _r, _n: list(comments),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                 run_merge_fn=lambda cmd, **_kw: subprocess.CompletedProcess(list(cmd), 1, stdout="", stderr="HTTP 502 Bad Gateway"),
             )
         self.assertEqual(res_merge_502.status, "transient_error")
@@ -908,6 +929,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 get_pr_fn=lambda _r, _n: dict(pr),
                 get_comments_fn=lambda _r, _n: list(comments),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                 run_merge_fn=lambda cmd, **_kw: subprocess.CompletedProcess(
                     list(cmd), 1, stdout="", stderr="GraphQL: Head branch was modified. Review and try the merge again."
                 ),
@@ -931,6 +953,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 get_pr_fn=lambda _r, _n: dict(pr),
                 get_comments_fn=lambda _r, _n: list(comments),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                 run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
             )
         self.assertEqual(res.status, "refused")
@@ -965,6 +988,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                         get_pr_fn=lambda _r, _n, p=pr: dict(p),
                         get_comments_fn=lambda _r, _n: list(comments),
                         get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                        get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                         run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
                     )
                 self.assertEqual(res.status, "attestation_abort")
@@ -1020,6 +1044,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 get_pr_fn=lambda _r, _n: dict(pr),
                 get_comments_fn=lambda _r, _n: list(comments),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                 run_merge_fn=_real_git_squash_merge,
             )
             self.assertEqual(res.status, "merged")
@@ -1064,6 +1089,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
             get_pr_fn=lambda _r, n: (get_pr_called.append(n), dict(pr))[1],
             get_comments_fn=lambda _r, _n: list(comments),
             get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+            get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
             run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
             stop_requested_fn=lambda: True,
         )
@@ -1091,6 +1117,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
             get_pr_fn=_get_pr_then_stop,
             get_comments_fn=lambda _r, _n: list(comments),
             get_check_runs_fn=lambda _r, sha: (check_runs_called.append(sha), _green_check_runs())[1],
+            get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
             run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
             stop_requested_fn=lambda: stop_flag["stop"],
         )
@@ -1122,6 +1149,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                     get_pr_fn=lambda _r, _n: dict(pr),
                     get_comments_fn=lambda _r, _n: list(comments),
                     get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                    get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                     run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
                     abort_event=abort_ev,
                     write_lock=custom_lock,
@@ -1171,6 +1199,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                         get_pr_fn=lambda _r, _n: dict(pr),
                         get_comments_fn=lambda _r, _n: list(comments),
                         get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                        get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                         run_merge_fn=_run_merge,
                     )
                 ),
@@ -1300,6 +1329,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 get_pr_fn=_get_pr,
                 get_comments_fn=lambda *_: comments,
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                 run_merge_fn=_run_merge,
                 write_lock=custom_lock,
                 sleep_fn=lambda s: sleeps.append(s),
@@ -1339,6 +1369,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 get_pr_fn=_get_pr,
                 get_comments_fn=lambda *_: comments,
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                 run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
                 sleep_fn=lambda s: sleeps.append(s),
             )
@@ -1379,6 +1410,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 get_pr_fn=_get_pr_stop,
                 get_comments_fn=lambda *_: comments,
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                 run_merge_fn=lambda cmd, **_kw: merge_calls_stop.append(cmd),
                 stop_requested_fn=lambda: stop_flag["stop"],
                 sleep_fn=_sleep_then_stop,
@@ -1417,6 +1449,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 get_pr_fn=_get_pr_deadline,
                 get_comments_fn=lambda *_: comments,
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                 run_merge_fn=lambda cmd, **_kw: merge_calls_deadline.append(cmd),
                 cycle_deadline=101.0,
                 clock_fn=lambda: now["t"],
@@ -1455,6 +1488,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 get_pr_fn=lambda _r, _n: dict(pr),
                 get_comments_fn=lambda *_: comments,
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                 run_merge_fn=lambda cmd, **_kw: merge_calls_abort.append(cmd),
                 abort_event=abort_ev,
             )
@@ -1498,6 +1532,7 @@ class TestWiringOwnerGateAndTurboHooks(unittest.TestCase):
                 env={},
                 get_pr_fn=lambda _r, _n: dict(pr),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                 run_merge_fn=lambda cmd, *, input_text=None: (
                     merged_stdin.append(input_text),
                     subprocess.CompletedProcess(list(cmd), 0, stdout="merged", stderr=""),
@@ -1685,6 +1720,7 @@ class TestWiringOwnerGateAndTurboHooks(unittest.TestCase):
                 env={},
                 get_pr_fn=lambda _r, _n: dict(pr),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                 run_merge_fn=lambda cmd, *, input_text=None: (
                     merged_stdin.append(input_text),
                     subprocess.CompletedProcess(list(cmd), 0, stdout="merged", stderr=""),
@@ -1870,6 +1906,7 @@ class TestWiringOwnerGateAndTurboHooks(unittest.TestCase):
                     get_pr_fn=_get_pr,
                     get_comments_fn=lambda _r, _n: list(comments),
                     get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                    get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                     run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
                 )
             self.assertEqual(call_count["n"], 2, f"case={name} must perform secondary locked get_pr_fn")
@@ -1920,6 +1957,7 @@ class TestWiringOwnerGateAndTurboHooks(unittest.TestCase):
                     get_pr_fn=lambda _r, _n: dict(pr),
                     get_comments_fn=_get_comments,
                     get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                    get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                     run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
                 )
             self.assertEqual(res.status, expected_status, f"case={name} got {res}")
@@ -1948,6 +1986,7 @@ class TestWiringOwnerGateAndTurboHooks(unittest.TestCase):
                 env={},
                 get_pr_fn=lambda _r, _n: dict(pr),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                 run_merge_fn=lambda cmd, **_k: e2e_merge_calls.append(cmd),
                 **kw,
             )
@@ -2079,6 +2118,7 @@ class TestWiringOwnerGateAndTurboHooks(unittest.TestCase):
                 env={},
                 get_pr_fn=_get_pr,
                 get_check_runs_fn=_get_check_runs,
+                get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                 run_merge_fn=_run_merge,
                 **kw,
             )
@@ -2141,6 +2181,7 @@ class TestWiringOwnerGateAndTurboHooks(unittest.TestCase):
             get_pr_fn=_get_pr,
             get_comments_fn=_get_comments,
             get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+            get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
             run_merge_fn=lambda cmd, **_kw: subprocess.CompletedProcess(list(cmd), 0, stdout="merged", stderr=""),
             cycle_deadline=103.5,
             clock_fn=lambda: 100.0,
@@ -2164,6 +2205,7 @@ class TestWiringOwnerGateAndTurboHooks(unittest.TestCase):
             get_pr_fn=_get_pr,
             get_comments_fn=_get_comments,
             get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+            get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
             run_merge_fn=lambda cmd, **_kw: subprocess.CompletedProcess(list(cmd), 0, stdout="merged", stderr=""),
             cycle_deadline=200.0,
             clock_fn=lambda: 100.0,
@@ -2221,6 +2263,7 @@ class TestWiringOwnerGateAndTurboHooks(unittest.TestCase):
             get_pr_fn=_get_pr_budget,
             get_comments_fn=lambda _r, _n: list(comments),
             get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+            get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
             run_merge_fn=lambda cmd, **_kw: locked_net_calls.append("merge"),
             cycle_deadline=105.0,
             clock_fn=lambda: now_box["t"],
@@ -2275,6 +2318,7 @@ class TestWiringOwnerGateAndTurboHooks(unittest.TestCase):
                     get_pr_fn=lambda _r, _n: dict(pr),
                     get_comments_fn=_get_comments,
                     get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                    get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                     run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
                 )
             self.assertEqual(c_count["n"], 2, f"case={name} must re-fetch comments inside write_lock")
@@ -2313,6 +2357,7 @@ class TestWiringOwnerGateAndTurboHooks(unittest.TestCase):
                 session_verifier=_ok_session_verifier,
                 get_pr_fn=lambda _r, _n: dict(pr),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                 run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
             )
         mock_subproc.assert_called_once()
@@ -2334,6 +2379,7 @@ class TestWiringOwnerGateAndTurboHooks(unittest.TestCase):
                 get_pr_fn=lambda _r, _n: dict(pr),
                 get_comments_fn=None,  # type: ignore[arg-type]
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                 run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
             )
         self.assertEqual(res_none.status, "refused")
@@ -2360,6 +2406,7 @@ class TestWiringOwnerGateAndTurboHooks(unittest.TestCase):
                     get_pr_fn=lambda _r, _n: dict(pr),
                     get_comments_fn=lambda _r, _n, p=bad_payload: p,
                     get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                    get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                     run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
                 )
             self.assertEqual(res_bad.status, "refused", f"payload={label} got {res_bad}")
@@ -2394,6 +2441,7 @@ class TestWiringOwnerGateAndTurboHooks(unittest.TestCase):
             get_pr_fn=lambda _r, _n: dict(pr1),
             get_comments_fn=_comments_trigger_abort,
             get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+            get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
             run_merge_fn=lambda cmd, **_kw: merge_calls.append(3751),
             abort_event=abort_ev,
         )
@@ -2423,6 +2471,7 @@ class TestWiringOwnerGateAndTurboHooks(unittest.TestCase):
             get_pr_fn=lambda _r, _n: dict(pr1),
             get_comments_fn=_comments_exhaust_deadline,
             get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+            get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
             run_merge_fn=lambda cmd, **_kw: merge_calls.append(3751),
             cycle_deadline=20.0,
             clock_fn=lambda: clk["t"],
@@ -2449,6 +2498,7 @@ class TestWiringOwnerGateAndTurboHooks(unittest.TestCase):
                 env={},
                 get_pr_fn=lambda _r, n: dict(pr1 if n == 3751 else pr2),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                get_pr_files_fn=lambda _r, _n: [{"filename": "src/app.py", "status": "modified"}],
                 run_merge_fn=lambda cmd, **_k: (
                     merged_prs.append(int(p["number"])),
                     subprocess.CompletedProcess(list(cmd), 0, stdout="merged", stderr=""),

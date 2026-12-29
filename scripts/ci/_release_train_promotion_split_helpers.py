@@ -224,9 +224,13 @@ def resolve_pending_cleanup_dir(
     pending_dir: Optional[Path] = None,
     *,
     lock_file: Optional[str | Path] = None,
+    profile: Any = None,
 ) -> Path:
     if pending_dir is not None:
         return Path(pending_dir)
+    v2_ext = getattr(profile, "v2_ext", None)
+    if v2_ext is not None and getattr(v2_ext, "pending_cleanup_dir", None):
+        return Path(v2_ext.pending_cleanup_dir)
     state_dir = (
         (os.environ.get("AIMBA_RELEASE_TRAIN_STATE_DIR") or "").strip()
         or (os.environ.get("AIMBA_STATE_DIR") or "").strip()
@@ -301,6 +305,7 @@ class CleanupWAL:
         repo_dir: Optional[str] = None,
         tmp_dir: Optional[str] = None,
         invocation_id: Optional[str] = None,
+        repo: str = "",
     ) -> None:
         resolved_run_id = run_id if run_id is not None else uuid.uuid4().hex[:12]
         if not isinstance(resolved_run_id, str) or not _is_safe_token(resolved_run_id):
@@ -312,6 +317,7 @@ class CleanupWAL:
         self.invocation_id = (invocation_id if invocation_id is not None else os.environ.get("INVOCATION_ID", "")).strip()
         self.repo_dir = str(repo_dir or "")
         self.tmp_dir = str(tmp_dir or "")
+        self.repo = str(repo or "").strip()
         self.path = self.pending_dir / f"{self.run_id}.json"
         self._lock = threading.Lock()
         self._remote_branches: Dict[str, str] = {}
@@ -324,6 +330,7 @@ class CleanupWAL:
             "pid": self.pid,
             "proc_starttime_ticks": self.starttime_ticks,
             "invocation_id": self.invocation_id,
+            "repo": self.repo,
             "repo_dir": self.repo_dir,
             "tmp_dir": self.tmp_dir,
             "remote_branches": dict(self._remote_branches),
@@ -387,6 +394,8 @@ def _delete_remote_branch_with_lease(
     branch: str,
     expected_sha: str,
     git_remote_fn: Optional[Callable[[Sequence[str], str], str]] = None,
+    *,
+    allow_absent: bool = True,
 ) -> Tuple[bool, str]:
     """Delete a remote staging branch ONLY if its exact live remote SHA matches expected_sha."""
     if not _is_safe_remote_branch(branch):
@@ -415,7 +424,7 @@ def _delete_remote_branch_with_lease(
         if len((parts := line.strip().split())) >= 2 and parts[1] == target_ref
     ]
     if not matched_shas:
-        return True, "already_absent"
+        return (True, "already_absent") if allow_absent else (False, "remote_unknown_repo")
     if len(matched_shas) != 1 or matched_shas[0] != clean_expected:
         return False, f"lease_mismatch: remote={matched_shas[0][:12]} expected={clean_expected[:12]}"
 
@@ -432,6 +441,58 @@ def _delete_remote_branch_with_lease(
     if proc.returncode != 0:
         return False, proc.stderr.strip() or f"push rc={proc.returncode}"
     return True, "deleted"
+
+
+def _clean_github_pair(path_str: str) -> Optional[str]:
+    if path_str.endswith(".git"):
+        path_str = path_str[:-4]
+    segs = path_str.split("/")
+    if len(segs) != 2 or not all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", s) and s not in (".", "..") for s in segs):
+        return None
+    return f"{segs[0]}/{segs[1]}".lower()
+
+
+def _parse_github_url_slug(raw: str, *, allow_credentials: bool) -> Optional[str]:
+    import urllib.parse
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if (parsed.hostname or "").lower() != "github.com" or parsed.query or parsed.fragment:
+        return None
+    if scheme == "https":
+        if port not in (None, 443) or (not allow_credentials and (parsed.username is not None or parsed.password is not None)):
+            return None
+    elif not (scheme == "ssh" and port in (None, 22) and parsed.username == "git" and parsed.password is None):
+        return None
+    if parsed.path.startswith("//") or parsed.path.endswith("//"):
+        return None
+    return _clean_github_pair(parsed.path.lstrip("/").rstrip("/"))
+
+
+def _parse_strict_github_slug(raw: str, *, allow_credentials: bool = False) -> Optional[str]:
+    """Parse strictly validated owner/repo or github.com HTTPS/SSH URL; return lowercase owner/repo or None."""
+    import unicodedata
+    if (not isinstance(raw, str) or not raw or raw != raw.strip()
+            or any(ch.isspace() or ord(ch) <= 32 or ord(ch) == 127 or unicodedata.category(ch) in ("Cc", "Cf") for ch in raw)):
+        return None
+    if "://" in raw:
+        return _parse_github_url_slug(raw, allow_credentials=allow_credentials)
+    if raw.startswith("git@github.com:"):
+        ssh_path = raw[len("git@github.com:") :]
+        if ssh_path.startswith("//") or ssh_path.endswith("//"):
+            return None
+        return _clean_github_pair(ssh_path.lstrip("/").rstrip("/"))
+    return None if raw.endswith(".git") else _clean_github_pair(raw)
+
+
+def _is_valid_wal_repo_field(raw_repo: Any) -> bool:
+    """Whitelist WAL repo identities: empty/None, safe owner/repo (no .git), or strict credential-free github.com URL."""
+    if raw_repo is None or raw_repo == "":
+        return True
+    return isinstance(raw_repo, str) and _parse_strict_github_slug(raw_repo, allow_credentials=False) is not None
 
 
 def _parse_wal_record(wal_file: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
@@ -451,6 +512,8 @@ def _parse_wal_record(wal_file: Path) -> Tuple[Optional[Dict[str, Any]], Optiona
         raw_rems = data.get("remote_branches") or {}
         if not isinstance(raw_rems, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in raw_rems.items()):
             return None, f"bad_wal:{wal_file.name}:invalid_remote_branches"
+        if not _is_valid_wal_repo_field(data.get("repo")):
+            return None, f"bad_wal:{wal_file.name}:invalid_repo"
         return data, None
     except Exception as exc:
         return None, f"bad_wal:{wal_file.name}:{exc}"
@@ -462,10 +525,12 @@ def _delete_remote_branch_ephemeral(
     expected_sha: str,
     *,
     git_remote_fn: Optional[Callable[[Sequence[str], str], str]] = None,
+    allow_absent: bool = True,
+    allow_local_dir: bool = False,
 ) -> Tuple[bool, str]:
     remote_url = (
         repo_slug
-        if ("://" in repo_slug or repo_slug.startswith("git@") or Path(repo_slug).is_dir())
+        if ("://" in repo_slug or repo_slug.startswith("git@") or (allow_local_dir and Path(repo_slug).is_dir()))
         else f"https://github.com/{repo_slug}.git"
     )
     with tempfile.TemporaryDirectory(prefix="aimba-gc-remote-") as tmp_git_dir:
@@ -475,7 +540,54 @@ def _delete_remote_branch_ephemeral(
         rem_proc = _run_git_uncancellable(tmp_git_dir, ["remote", "add", "origin", remote_url], timeout=15)
         if rem_proc is None or rem_proc.returncode != 0:
             return False, f"ephemeral_remote_add:{rem_proc.stderr.strip() if rem_proc else 'oserror'}"
-        return _delete_remote_branch_with_lease(tmp_git_dir, branch, expected_sha, git_remote_fn=git_remote_fn)
+        return _delete_remote_branch_with_lease(tmp_git_dir, branch, expected_sha, git_remote_fn=git_remote_fn, allow_absent=allow_absent)
+
+
+def _normalize_repo_identity(raw: str) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if "://" not in s and not s.startswith("git@") and Path(s).exists():
+        return os.path.normcase(os.path.realpath(s))
+    return _parse_strict_github_slug(s, allow_credentials=True) or ""
+
+
+def _repo_dir_matches_target(data_repo_dir: str, target_repo: str) -> bool:
+    proc = _run_git_uncancellable(data_repo_dir, ["remote", "get-url", "origin"], timeout=10)
+    if proc is None or proc.returncode != 0:
+        return False
+    norm_origin = _normalize_repo_identity(proc.stdout)
+    norm_target = _normalize_repo_identity(target_repo)
+    return bool(norm_origin and norm_target and norm_origin == norm_target)
+
+
+def _resolve_wal_remote_target(
+    data: Mapping[str, Any], target_repo: str, repo_dir_fallback: Optional[str | Path],
+) -> Tuple[str, str, bool]:
+    """Return ``(remote_repo_dir, repo_slug, unverified_owner)`` for WAL remote branch GC."""
+    data_repo_dir = str(data.get("repo_dir") or "").strip()
+    data_dir_ok = bool(data_repo_dir and Path(data_repo_dir).is_dir())
+    wal_repo = str(data.get("repo") or "").strip()
+    target_norm = str(target_repo or "").strip()
+    unverified_owner = bool(not wal_repo and not data_dir_ok)
+    remote_repo = data_repo_dir if data_dir_ok else str(repo_dir_fallback or "")
+    repo_slug = wal_repo or target_norm or str(os.environ.get("GITHUB_REPOSITORY") or "").strip()
+    return remote_repo, repo_slug, unverified_owner
+
+
+def _should_skip_wal_entry(data: Mapping[str, Any], target_repo: str) -> bool:
+    wal_repo = str(data.get("repo") or "").strip()
+    exp_repo = str(target_repo or "").strip()
+    if wal_repo and exp_repo:
+        wn, en = _normalize_repo_identity(wal_repo), _normalize_repo_identity(exp_repo)
+        if not wn or not en or wn != en:
+            return True
+    if not wal_repo and exp_repo:
+        data_repo_dir = str(data.get("repo_dir") or "").strip()
+        if data_repo_dir and Path(data_repo_dir).is_dir() and not _repo_dir_matches_target(data_repo_dir, target_repo):
+            return True
+    pid = int(data.get("pid") or 0)
+    return pid == os.getpid() or (pid > 0 and is_process_instance_alive(pid, data.get("proc_starttime_ticks")))
 
 
 def prune_orphaned_worktrees_and_tmp(
@@ -505,9 +617,7 @@ def prune_orphaned_worktrees_and_tmp(
             failed.append(parse_err or f"bad_wal:{wal_file.name}")
             continue
 
-        pid = int(data.get("pid") or 0)
-        start_ticks = data.get("proc_starttime_ticks")
-        if pid == os.getpid() or (pid > 0 and is_process_instance_alive(pid, start_ticks)):
+        if _should_skip_wal_entry(data, repo):
             skipped_live.append(wal_file.name)
             continue
 
@@ -534,16 +644,20 @@ def prune_orphaned_worktrees_and_tmp(
             _run_git_uncancellable(repo_dir, ["worktree", "prune", "--expire=now"], timeout=20)
 
         remaining_remotes: Dict[str, str] = {}
-        remote_repo = repo_dir if (repo_dir and Path(repo_dir).is_dir()) else str(repo_dir_fallback or "")
-        repo_slug = str(data.get("repo") or repo or os.environ.get("GITHUB_REPOSITORY") or "").strip()
+        remote_repo, repo_slug, unverified_owner = _resolve_wal_remote_target(data, repo, repo_dir_fallback)
         for br, expected_sha in (data.get("remote_branches") or {}).items():
+            if unverified_owner and not remote_repo and git_remote_fn is not None:
+                failed.append(f"remote_unknown_repo:{br}")
+                remaining_remotes[br] = expected_sha
+                continue
             if (remote_repo and Path(remote_repo).is_dir()) or git_remote_fn is not None:
                 ok, detail = _delete_remote_branch_with_lease(
-                    remote_repo, br, expected_sha, git_remote_fn=git_remote_fn,
+                    remote_repo, br, expected_sha, git_remote_fn=git_remote_fn, allow_absent=not unverified_owner,
                 )
             elif repo_slug:
                 ok, detail = _delete_remote_branch_ephemeral(
-                    repo_slug, br, expected_sha, git_remote_fn=git_remote_fn,
+                    repo_slug, br, expected_sha, git_remote_fn=git_remote_fn, allow_absent=not unverified_owner,
+                    allow_local_dir=not bool(str(data.get("repo") or "").strip()),
                 )
             else:
                 failed.append(f"remote_no_repo:{br}")
@@ -551,6 +665,9 @@ def prune_orphaned_worktrees_and_tmp(
                 continue
             if ok:
                 deleted_remotes.append(br)
+            elif detail == "remote_unknown_repo":
+                failed.append(f"remote_unknown_repo:{br}")
+                remaining_remotes[br] = expected_sha
             elif detail.startswith(("lease_mismatch:", "invalid_branch:", "invalid_expected_sha:")):
                 failed.append(f"remote_lease_refused:{br}:{detail}")
             else:

@@ -153,7 +153,7 @@ def _comments(repo: str, number: int, api_url: str, token: str,
     return bodies
 
 
-def _validate_optional_evidence_fields(obj: dict[str, Any], head_sha: str) -> None:
+def _validate_optional_evidence_fields(obj: dict[str, Any], head_sha: str) -> tuple[str, str, str]:
     del head_sha
     if "schema_version" in obj:
         sv = obj["schema_version"]
@@ -170,24 +170,25 @@ def _validate_optional_evidence_fields(obj: dict[str, Any], head_sha: str) -> No
         obj.get("reviewer_1_provider") if "reviewer_1_provider" in obj else None,
         obj.get("reviewer_2_provider") if "reviewer_2_provider" in obj else None,
     )
-    if norm_provider is None:
+    if norm_provider is None or prov1 is None or prov2 is None:
         raise GateError("EVIDENCE_FIELDS_INVALID")
-    if evidence.is_gemini_review_provider(prov1) or evidence.is_gemini_review_provider(prov2):
-        raise GateError(
-            "GEMINI_REMOTE_VERIFIER_UNSUPPORTED: remote provenance-verifier (vm43-ops "
-            "/v1/provenance/verify) does not yet support Gemini or mixed review receipts"
-        )
+    return norm_provider, prov1, prov2
 
 
-def _validate_evidence_sessions_and_digests(obj: dict[str, Any]) -> tuple[str, str, str]:
+def _validate_reviewer_id(sid: str, provider: str) -> None:
+    pattern = evidence.GEMINI_REVIEWER_RE if evidence.is_gemini_review_provider(provider) else _UUID
+    if not pattern.fullmatch(sid):
+        raise GateError("REVIEWER_ID_INVALID")
+
+
+def _validate_evidence_sessions_and_digests(obj: dict[str, Any], prov1: str, prov2: str) -> tuple[str, str, str]:
     worker, reviewer1, reviewer2 = (
         obj[k].strip().lower() for k in ("worker_session", "reviewer_1", "reviewer_2")
     )
     if not (_UUID.fullmatch(worker) or _WORKER.fullmatch(worker)):
         raise GateError("WORKER_ID_INVALID")
-    for sid in (reviewer1, reviewer2):
-        if not _UUID.fullmatch(sid):
-            raise GateError("REVIEWER_ID_INVALID")
+    _validate_reviewer_id(reviewer1, prov1)
+    _validate_reviewer_id(reviewer2, prov2)
     if len({worker, reviewer1, reviewer2}) != 3:
         raise GateError("SESSION_ISOLATION_VIOLATION")
     for key in (
@@ -198,8 +199,13 @@ def _validate_evidence_sessions_and_digests(obj: dict[str, Any]) -> tuple[str, s
     return worker, reviewer1, reviewer2
 
 
-def _attach_supersedes_and_body_sha(obj: dict[str, Any], payload: dict[str, str | int | list[str]]) -> None:
-    _attach_supersedes_and_body_sha(obj, payload)
+def _attach_provider_fields(
+    payload: dict[str, str | int | list[str]], norm_provider: str, prov1: str, prov2: str,
+) -> None:
+    if evidence.is_gemini_review_provider(prov1) or evidence.is_gemini_review_provider(prov2):
+        payload["review_provider"] = norm_provider
+        payload["reviewer_1_provider"] = prov1
+        payload["reviewer_2_provider"] = prov2
 
 
 def _attach_combine_commits(obj: dict[str, Any], payload: dict[str, str | int | list[str]]) -> None:
@@ -247,10 +253,10 @@ def _extract_evidence(comments: list[str], head_sha: str,
         raise GateError("EVIDENCE_FIELDS_INVALID")
     if any(not isinstance(obj.get(k), str) for k in _FIELDS):
         raise GateError("EVIDENCE_TYPES_INVALID")
-    _validate_optional_evidence_fields(obj, head_sha)
+    norm_provider, prov1, prov2 = _validate_optional_evidence_fields(obj, head_sha)
     if obj["verdict"].upper() != "APPROVE_2X":
         raise GateError("EVIDENCE_VERDICT_INVALID")
-    worker, reviewer1, reviewer2 = _validate_evidence_sessions_and_digests(obj)
+    worker, reviewer1, reviewer2 = _validate_evidence_sessions_and_digests(obj, prov1, prov2)
     payload: dict[str, str | int | list[str]] = {
         "head_ref_oid": head_sha,
         "worker_session": worker,
@@ -260,6 +266,7 @@ def _extract_evidence(comments: list[str], head_sha: str,
         "reviewer_2_prompt_sha256": obj["reviewer_2_prompt_sha256"],
         "pr_number": number,
     }
+    _attach_provider_fields(payload, norm_provider, prov1, prov2)
     for key in ("reviewer_1_reply_sha256", "reviewer_2_reply_sha256"):
         val = obj.get(key)
         if isinstance(val, str) and val.strip():
@@ -327,11 +334,17 @@ def verify(args: argparse.Namespace) -> None:
         raise GateError("GITHUB_TOKEN_MISSING")
     if not oidc_url or not oidc_request_token:
         raise GateError("OIDC_ENV_MISSING")
+    raw_github_sha = str(getattr(args, "github_sha", None) or os.environ.get("GITHUB_SHA") or "").strip().lower()
+    if raw_github_sha and not _SHA40.fullmatch(raw_github_sha):
+        raise GateError("GITHUB_SHA_INVALID")
     _url(args.github_api_url, args.allow_insecure_localhost)
     verifier_url = _verifier_url(args.verifier_url, args.allow_insecure_localhost)
     comments = _comments(args.repo, args.pr_number, args.github_api_url,
                          github_token, args.timeout, args.allow_insecure_localhost)
     payload = _extract_evidence(comments, args.head_sha, args.pr_number)
+    payload["repo"] = args.repo
+    if raw_github_sha:
+        payload["github_sha"] = raw_github_sha
     jwt = _oidc_token(args.oidc_audience, oidc_url, oidc_request_token,
                       args.timeout, args.allow_insecure_localhost)
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -353,6 +366,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", required=True)
     parser.add_argument("--pr-number", type=int, required=True)
     parser.add_argument("--head-sha", required=True)
+    parser.add_argument("--github-sha", default="")
     parser.add_argument("--verifier-url", required=True)
     parser.add_argument("--oidc-audience", required=True)
     parser.add_argument("--github-api-url", default="https://api.github.com")

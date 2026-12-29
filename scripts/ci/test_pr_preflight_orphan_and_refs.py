@@ -21,7 +21,7 @@ import scripts.ci.release_train_evidence as rte
 import scripts.ci.release_train_receipt_ledger as rtgr
 import scripts.ci.pr_owner_gate as rtogc
 import scripts.ci.owner_gate_state as rtos
-from scripts.ci.pr_preflight_receipt_reuse_helpers import (
+from scripts.ci._test_pr_preflight_receipt_reuse_helpers import (
     PreflightReceiptReuseTestBase,
     _git_run,
     _make_11q_reply,

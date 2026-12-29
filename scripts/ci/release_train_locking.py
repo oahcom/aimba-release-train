@@ -10,6 +10,7 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
+from release_train_common import validate_git_branch_name
 from release_train_integration import retarget_open_prs, should_keep_release_branch_locked, sync_release_branch_to_main
 from release_train_selection import CST, format_release_notes, may_unlock_release_date
 
@@ -26,17 +27,21 @@ except ImportError:
 
 try:
     from scripts.ci._release_train_locking_helpers import (
-        build_skipped_train_active_result, compensate_today_branch_protection_failure,
-        load_active_checkpoint_state, reconcile_daily_branches,
-        reconcile_historical_release_branches, resolve_repo_trusted_logins,
-        resolve_today_branch_base_ref,
+        DEFAULT_SINGLE_PR_ROTATION_FILE, SINGLE_PR_CYCLE_BUDGET_ENV, SINGLE_PR_PER_REPO_TIMEOUT_ENV,
+        SINGLE_PR_REMAINING_BUDGET_ENV, _default_run_single_pr_subprocess, _handle_ensure_locks_cli,
+        build_skipped_train_active_result, compensate_today_branch_protection_failure, ensure_locks_all,
+        load_active_checkpoint_state, maybe_run_multi_repo_cli, reconcile_daily_branches,
+        reconcile_historical_release_branches, resolve_repo_trusted_logins, resolve_today_branch_base_ref,
+        run_all_single_pr,
     )
 except ImportError:
     from _release_train_locking_helpers import (  # type: ignore[no-redef]
-        build_skipped_train_active_result, compensate_today_branch_protection_failure,
-        load_active_checkpoint_state, reconcile_daily_branches,
-        reconcile_historical_release_branches, resolve_repo_trusted_logins,
-        resolve_today_branch_base_ref,
+        DEFAULT_SINGLE_PR_ROTATION_FILE, SINGLE_PR_CYCLE_BUDGET_ENV, SINGLE_PR_PER_REPO_TIMEOUT_ENV,
+        SINGLE_PR_REMAINING_BUDGET_ENV, _default_run_single_pr_subprocess, _handle_ensure_locks_cli,
+        build_skipped_train_active_result, compensate_today_branch_protection_failure, ensure_locks_all,
+        load_active_checkpoint_state, maybe_run_multi_repo_cli, reconcile_daily_branches,
+        reconcile_historical_release_branches, resolve_repo_trusted_logins, resolve_today_branch_base_ref,
+        run_all_single_pr,
     )
 
 try:
@@ -190,27 +195,52 @@ def _acquire_flock_with_retry(
             sleep_fn(min(poll_interval_seconds, remaining))
 
 
+def _load_checks_with_repo_root(
+    fn: Callable[..., Any], repo_root: Path, rp: Optional[RepoProfile], def_br: str,
+) -> Sequence[str]:
+    if rp is None and def_br == "main":
+        return fn(repo_root)
+    import inspect
+    try: params = inspect.signature(fn).parameters
+    except (TypeError, ValueError): params = {}
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kw: Dict[str, Any] = {}
+    if rp is not None:
+        if "profile" in params or has_varkw: kw["profile"] = rp
+        elif rp.required_ci.source == "inline_checks": raise RuntimeError(f"load_required_checks_fn does not support profile for {rp.repo!r}")
+    if def_br != "main":
+        if "default_branch" in params or has_varkw: kw["default_branch"] = def_br
+        else: raise RuntimeError(f"load_required_checks_fn does not support non-main default_branch {def_br!r}")
+    elif "default_branch" in params or has_varkw:
+        kw["default_branch"] = def_br
+    return fn(repo_root, **kw) if kw else fn(repo_root)
+
+
 def recover_phase2_checkpoint(
     gh: Any, repo: str, pending_tx: Dict[str, Any], lock_path: Path, train_status: Any,
     *, load_required_checks_fn: Callable[..., Any], run_phase2_promotion_fn: Optional[Callable[..., Any]] = None,
     retarget_open_prs_fn: Callable[..., Any] = retarget_open_prs,
     write_tx_checkpoint_fn: Callable[..., Any] = _write_tx_checkpoint,
     clear_tx_checkpoint_fn: Callable[..., Any] = _clear_tx_checkpoint,
+    default_branch: str = "main",
+    profile: Optional[RepoProfile] = None,
 ) -> Dict[str, Any]:
     """Resume an unfinished Phase 2 promotion checkpoint after cross-process crash recovery."""
     if run_phase2_promotion_fn is None:
         from release_train_phase2 import run_phase2_promotion as run_phase2_promotion_fn
+    branch = validate_git_branch_name(default_branch)
     with tempfile.TemporaryDirectory(prefix="aimba-release-recover-") as rdir:
         repo_url = f"https://github.com/{repo}.git"
         ref_repo = os.environ.get("AIMBA_GIT_REFERENCE_REPO", "").strip()
-        clone_args = ["clone", "--no-tags", "--single-branch", "--branch", "main"]
+        clone_args = ["clone", "--no-tags", "--single-branch", "--branch", branch]
         if ref_repo and Path(ref_repo).exists():
             clone_args.extend(["--reference-if-able", ref_repo])
         gh._git_remote([*clone_args, repo_url, rdir])
         gh._git_remote(["fetch", "origin", pending_tx["target_sha"]], cwd=rdir)
+        p2_kw: Dict[str, Any] = {"default_branch": branch} if branch != "main" else {}
         rec_tag = run_phase2_promotion_fn(
-            gh, rdir, pending_tx, lock_path, load_required_checks_fn(),
-            write_tx_checkpoint_fn, clear_tx_checkpoint_fn, retarget_open_prs_fn,
+            gh, rdir, pending_tx, lock_path, _load_checks_with_repo_root(load_required_checks_fn, Path(rdir), profile, branch),
+            write_tx_checkpoint_fn, clear_tx_checkpoint_fn, retarget_open_prs_fn, **p2_kw,
         )
         train_status.mark_finished(
             state="promoted", phase="recovered_phase2",
@@ -236,10 +266,12 @@ def execute_phase2_promotion_with_toctou(
     write_tx_checkpoint_fn: Callable[..., Any] = _write_tx_checkpoint,
     clear_tx_checkpoint_fn: Callable[..., Any] = _clear_tx_checkpoint,
     phase2_meta_out: Optional[Dict[str, Any]] = None,
+    default_branch: str = "main",
 ) -> str:
-    """Verify origin/main TOCTOU guard, persist Phase 2 tx checkpoint, and promote official branches."""
+    """Verify origin/<default_branch> TOCTOU guard, persist Phase 2 tx checkpoint, and promote official branches."""
     if run_phase2_promotion_fn is None:
         from release_train_phase2 import run_phase2_promotion as run_phase2_promotion_fn
+    branch = validate_git_branch_name(default_branch)
     notes = format_release_notes_fn(
         tag=tag_base, today_branch=today_branch, next_branch=next_branch,
         main_before=main_sha, main_after=last_good_sha,
@@ -248,12 +280,12 @@ def execute_phase2_promotion_with_toctou(
     approval_lines = ["", "## Canonical Owner Approvals (B-I -> A)", ""]
     approval_lines.extend(f"- Owner `{ap.owner}`: `{ap.verdict}` (session `{ap.session_id}`) — {ap.summary}" for ap in approval_decision.approvals)
     full_notes = notes + "\n".join(approval_lines) + "\n"
-    # TOCTOU guard: verify origin/main has not moved during approval
-    gh._git_remote(["fetch", "origin", "main"], cwd=tmpdir)
-    live_main_sha = gh._run(["git", "rev-parse", "origin/main"], cwd=tmpdir).strip()
+    # TOCTOU guard: verify default branch has not moved during approval
+    gh._git_remote(["fetch", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}"], cwd=tmpdir)
+    live_main_sha = gh._run(["git", "rev-parse", f"origin/{branch}"], cwd=tmpdir).strip()
     if live_main_sha not in (main_sha, last_good_sha):
         raise RuntimeError(
-            f"TOCTOU abort: main moved during approval ({main_sha[:12]} -> {live_main_sha[:12]}); official branches untouched"
+            f"TOCTOU abort: {branch} moved during approval ({main_sha[:12]} -> {live_main_sha[:12]}); official branches untouched"
         )
     phase2_tx = {
         "repo": repo, "today_branch": today_branch, "next_branch": next_branch,
@@ -264,8 +296,9 @@ def execute_phase2_promotion_with_toctou(
     }
     write_tx_checkpoint_fn(lock_path, phase2_tx)
     on_promotion_started()
+    p2_kw: Dict[str, Any] = {"default_branch": branch} if branch != "main" else {}
     release_tag = run_phase2_promotion_fn(
-        gh, tmpdir, phase2_tx, lock_path, active_required, write_tx_checkpoint_fn, clear_tx_checkpoint_fn, retarget_open_prs_fn,
+        gh, tmpdir, phase2_tx, lock_path, active_required, write_tx_checkpoint_fn, clear_tx_checkpoint_fn, retarget_open_prs_fn, **p2_kw,
     )
     if phase2_meta_out is not None:
         phase2_meta_out["today_branch_converged"] = bool(phase2_tx.get("today_branch_converged", True))
@@ -333,20 +366,41 @@ def _acquire_watchdog_lock(
 
 
 def resolve_optional_repo_profile(repo: str, *, profile: Optional[RepoProfile] = None, profiles_dir: Optional[Path] = None) -> Optional[RepoProfile]:
-    return profile if profile is not None else next((c for c in load_all_repo_profiles(profiles_dir or DEFAULT_REPO_PROFILES_DIR) if c.repo.lower() == repo.strip().lower()), None)
+    eff_dir = profiles_dir or (Path(raw) if (raw := (os.environ.get("AIMBA_REPO_PROFILES_DIR") or "").strip()) else DEFAULT_REPO_PROFILES_DIR)
+    return profile if profile is not None else next((c for c in load_all_repo_profiles(eff_dir) if c.repo.lower() == repo.strip().lower()), None)
 
 def _reconcile_main_with_profile(gh: Any, checks: Sequence[str], specs: Optional[Sequence[Tuple[str, int]]], p: Optional[RepoProfile], *, allow_during_cleanup: bool = False) -> None:
     import inspect
     try: params = inspect.signature(gh.reconcile_main_protection).parameters
     except (TypeError, ValueError): params = {}
     has_varkw = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
-    cleanup_kw: Dict[str, Any] = {"allow_during_cleanup": True} if (allow_during_cleanup and ("allow_during_cleanup" in params or has_varkw)) else {}
-    if p is None: gh.reconcile_main_protection(checks, locked=True, **cleanup_kw); return
+    def_br = validate_git_branch_name(getattr(p, "default_branch", "main"))
+    extra_kw: Dict[str, Any] = {"allow_during_cleanup": True} if (allow_during_cleanup and ("allow_during_cleanup" in params or has_varkw)) else {}
+    if def_br != "main":
+        if "branch" in params or has_varkw:
+            extra_kw["branch"] = def_br
+        else:
+            raise RuntimeError(f"reconcile_main_protection does not support non-main default_branch {def_br!r}")
+    if p is None: gh.reconcile_main_protection(checks, locked=True, **extra_kw); return
     bp = p.branch_protection
     supports_full = "required_linear_history" in params
     if supports_full or specs is not None or not bp.strict_status_checks or not bp.enforce_admins or bp.allow_force_pushes or bp.allow_deletions or bp.required_linear_history or bp.required_conversation_resolution:
-        gh.reconcile_main_protection(checks, locked=bp.lock_main, strict=bp.strict_status_checks, enforce_admins=bp.enforce_admins, allow_force_pushes=bp.allow_force_pushes, allow_deletions=bp.allow_deletions, required_linear_history=bp.required_linear_history, required_conversation_resolution=bp.required_conversation_resolution, check_specs=specs, **cleanup_kw)
-    else: gh.reconcile_main_protection(checks, locked=bp.lock_main, **cleanup_kw)
+        gh.reconcile_main_protection(checks, locked=bp.lock_main, strict=bp.strict_status_checks, enforce_admins=bp.enforce_admins, allow_force_pushes=bp.allow_force_pushes, allow_deletions=bp.allow_deletions, required_linear_history=bp.required_linear_history, required_conversation_resolution=bp.required_conversation_resolution, check_specs=specs, **extra_kw)
+    else: gh.reconcile_main_protection(checks, locked=bp.lock_main, **extra_kw)
+
+
+def _load_checks_for_profile(fn: Callable[..., Any], rp: Optional[RepoProfile], def_br: str) -> Sequence[str]:
+    if rp is None:
+        return fn()
+    import inspect
+    try: params = inspect.signature(fn).parameters
+    except (TypeError, ValueError): params = {}
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if "profile" in params or has_varkw:
+        return fn(profile=rp, default_branch=def_br)
+    if def_br != "main" and "default_branch" not in params:
+        raise RuntimeError(f"load_required_checks_fn does not support non-main default_branch {def_br!r}")
+    return fn(default_branch=def_br) if ("default_branch" in params or def_br != "main") else fn()
 
 
 def _ensure_branch_locks_impl(
@@ -387,12 +441,13 @@ def _ensure_branch_locks_impl(
             return skipped
 
         gh = github_cli_cls(repo, dry_run=False)
+        def_br = validate_git_branch_name(getattr(rp, "default_branch", "main"))
         if rp is not None and rp.required_ci.source == "inline_checks":
             check_specs: Optional[List[Tuple[str, int]]] = [(c.context, c.app_id) for c in rp.required_ci.checks]
             required_checks: Sequence[str] = [c.context for c in rp.required_ci.checks]
         else:
             check_specs = None
-            required_checks = load_required_checks_fn()
+            required_checks = _load_checks_for_profile(load_required_checks_fn, rp, def_br)
         locked: List[str] = []
         errors: List[str] = []
         sync_results: List[Dict[str, Any]] = []
@@ -400,9 +455,9 @@ def _ensure_branch_locks_impl(
         if rp is not None and not rp.branch_protection.reconcile_daily_release_branches:
             try:
                 _reconcile_main_with_profile(gh, required_checks, check_specs, rp)
-                if rp.branch_protection.lock_main: locked.append("main")
+                if rp.branch_protection.lock_main: locked.append(def_br)
             except Exception as exc:
-                raise RuntimeError(f"Watchdog reconciliation failed: main: {exc}") from exc
+                raise RuntimeError(f"Watchdog reconciliation failed: {def_br}: {exc}") from exc
             return {"mode": "ensure_locks", "repo": repo, "status": "reconciled", "active_phase": "idle", "has_phase2_checkpoint": False, "checkpoint_branch": None, "locked_branches": locked, "reconciled_main_checks": list(required_checks), "branch_sync": sync_results, "warnings": warnings}
         anchor_now = (now or datetime.now(CST)).astimezone(CST)
         today_branch, next_branch = daily_release_branches_fn(anchor_now)
@@ -413,10 +468,10 @@ def _ensure_branch_locks_impl(
         main_protection_ok = False
         try:
             _reconcile_main_with_profile(gh, required_checks, check_specs, rp)
-            if rp is None or rp.branch_protection.lock_main: locked.append("main")
+            if rp is None or rp.branch_protection.lock_main: locked.append(def_br)
             main_protection_ok = True
         except Exception as exc:
-            errors.append(f"main: {exc}")
+            errors.append(f"{def_br}: {exc}")
 
         today_exists = reconcile_daily_branches(
             gh, today_branch, next_branch, required_checks,
@@ -481,10 +536,13 @@ def _emergency_revert_tag_impl(
     github_cli_cls: Any,
     load_required_checks_fn: Callable[..., Any],
     wait_for_required_checks_fn: Callable[..., Any],
+    default_branch: str = "main",
+    profile: Optional[RepoProfile] = None,
 ) -> Dict[str, Any]:
-    """Forward-revert a released tag without rewriting main history."""
+    """Forward-revert a released tag without rewriting default branch history."""
     from repo_profile import FORBIDDEN_AUTO_MERGE_REPOS
     if repo.strip().lower() in FORBIDDEN_AUTO_MERGE_REPOS: raise RuntimeError(f"forbidden repo: {repo}")
+    branch = validate_git_branch_name(default_branch)
     lock_path = Path(lock_file)
     lock_fd = _open_lock_file(lock_path)
     with os.fdopen(lock_fd, "r+", encoding="utf-8") as lf:
@@ -495,10 +553,10 @@ def _emergency_revert_tag_impl(
         revert_tag = f"{tag}-revert.1"
         with tempfile.TemporaryDirectory(prefix="aimba-revert-") as tmpdir:
             repo_url = f"https://github.com/{repo}.git"
-            gh._git_remote(["clone", "--branch", "main", repo_url, tmpdir])
+            gh._git_remote(["clone", "--branch", branch, repo_url, tmpdir])
             gh._run(["git", "config", "user.name", "aimba-release-train"], cwd=tmpdir)
             gh._run(["git", "config", "user.email", "release-train@aimba.local"], cwd=tmpdir)
-            active_required = load_required_checks_fn(Path(tmpdir))
+            active_required = _load_checks_with_repo_root(load_required_checks_fn, Path(tmpdir), profile, branch)
             gh._git_remote(["fetch", "origin", "tag", tag], cwd=tmpdir)
             main_before = gh._run(["git", "rev-parse", "HEAD"], cwd=tmpdir).strip()
             target_sha = gh._run(["git", "rev-parse", f"{tag}^{{commit}}"], cwd=tmpdir).strip()
@@ -518,8 +576,8 @@ def _emergency_revert_tag_impl(
             if not ok:
                 raise RuntimeError(f"Emergency revert checks failed for {tag}: {failed}")
 
-            with gh.brief_unlock("main", allow_force_push=False):
-                gh._git_remote(["push", "origin", f"{cand_sha}:refs/heads/main"], cwd=tmpdir)
+            with gh.brief_unlock(branch, allow_force_push=False):
+                gh._git_remote(["push", "origin", f"{cand_sha}:refs/heads/{branch}"], cwd=tmpdir)
             notes = f"## Emergency Forward Revert `{revert_tag}`\n\n- Reverted release tag: `{tag}` (`{target_sha[:12]}`)\n- Main: `{main_before[:12]}` -> `{cand_sha[:12]}`\n"
             created_tag = gh.create_github_release(revert_tag, cand_sha, notes)
 

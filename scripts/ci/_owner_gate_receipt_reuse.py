@@ -24,7 +24,12 @@ sys.modules.setdefault("scripts.ci._owner_gate_receipt_reuse", sys.modules[__nam
 
 from scripts.ci._owner_approval_stage import (
     MAIN_PROMOTION_APPROVAL_TAG,
+    OWNER_ID_RE as _OWNER_ID_RE,
+    _TARGET_REPO_MENTION_RE,
+    _TARGET_REPO_RE,
+    extract_prompt_target_repo as _extract_target_repo,
     infer_approval_tag_from_prompt,
+    is_valid_owner_id,
     resolve_expected_approval_tag,
 )
 from scripts.ci.owner_scope_roster import collect_disjoint_pr_owner_scopes
@@ -34,10 +39,7 @@ from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_que
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-_OWNER_ID_RE = re.compile(r"^[A-Z]$")
 EPHEMERAL_STAGING_BRANCH_RE = re.compile(r"\brelease-staging/split-(\d{4}-\d{2}-\d{2})-[0-9a-f]{6,16}\b")
-_TARGET_REPO_MENTION_RE = re.compile(r"(?im)^\s*[-*]?\s*(?:target\s+repository|目标仓库)\b")
-_TARGET_REPO_RE = re.compile(r"^-\s*(?:Target Repository:|目标仓库：)\s*`([^`\n]+)`$", re.MULTILINE)
 _EXACT_DIFF_RANGE_RE = re.compile(
     r"^-\s*(?:Exact Diff Range \(`base\.\.head`\):|精确 Diff 范围（`base\.\.head`）：)\s*`([0-9a-f]{40})\.\.([0-9a-f]{40})`$",
     re.MULTILINE,
@@ -100,18 +102,6 @@ def _extract_domain_scope_binding(prompt_text: str) -> Optional[Tuple[str, str, 
     if head_m[0].lower() != r_sha:
         return None
     return b_sha, r_sha, fp_m[0].lower()
-
-
-def _extract_target_repo(prompt_text: str) -> Tuple[Optional[str], bool]:
-    text = prompt_text or ""
-    mention_count = len(_TARGET_REPO_MENTION_RE.findall(text))
-    if mention_count == 0:
-        return None, True
-    matches = _TARGET_REPO_RE.findall(text)
-    if mention_count != len(matches) or len(matches) != 1:
-        return None, False
-    norm = normalize_repo_id(matches[0])
-    return (norm, True) if norm is not None else (None, False)
 
 
 def _match_prompt_for_reuse(
@@ -230,7 +220,7 @@ def _scan_gemini_receipts_canonical(
             or verify_owner_approval_attestation(
                 session_db, session_id=sid, approval_tag=expected_approval_tag,
                 owner=oid, release_sha=matched_sha, prompt_sha256=norm_prompt_sha,
-                reply_sha256=reply_sha,
+                reply_sha256=reply_sha, repo=expected_repo,
             )[0]
         ):
             records.append(("gemini", parsed, _parse_utc_timestamp(created_at), int(rowid)))
@@ -284,16 +274,18 @@ def _evaluate_chatgpt_job_row(
     )
     if parsed is None:
         return None, False
+    from scripts.ci.release_train_receipt_ledger import _call_verify_owner_session
     if parsed.verdict == "APPROVE" and not (
-        verify_fn(
-            session_db, sid, matched_sha, expected_owner=oid, expected_approval=parsed,
-            comment_body=reply_text, expected_prompt_sha256=None,
+        _call_verify_owner_session(
+            verify_fn, session_db, sid, matched_sha,
+            expected_owner=oid, expected_approval=parsed,
+            comment_body=reply_text, expected_prompt_sha256=None, repo=expected_repo,
         )[0]
         and verify_owner_approval_attestation(
             session_db, session_id=sid, approval_tag=expected_approval_tag,
             owner=oid, release_sha=matched_sha,
             prompt_sha256=hashlib.sha256(prompt_text.encode("utf-8")).hexdigest(),
-            reply_sha256=r_sha,
+            reply_sha256=r_sha, repo=expected_repo,
         )[0]
     ):
         return None, False
@@ -448,7 +440,7 @@ def _validate_reuse_lookup_inputs(
     expected_approval_tag: Optional[str] = None,
 ) -> Optional[Tuple[str, str, Optional[str], str]]:
     oid, r_sha = (expected_owner or "").strip().upper(), (release_sha or "").strip().lower()
-    if not (_OWNER_ID_RE.fullmatch(oid) and _HEX40_RE.fullmatch(r_sha) and session_db and session_db.exists()):
+    if not (is_valid_owner_id(oid) and _HEX40_RE.fullmatch(r_sha) and session_db and session_db.exists()):
         return None
     norm_repo = normalize_repo_id(repo) if repo is not None else None
     if repo is not None and norm_repo is None:

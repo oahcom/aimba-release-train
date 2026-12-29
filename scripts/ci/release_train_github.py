@@ -28,6 +28,7 @@ from gh_transient_retry import (
     run_with_transient_retry,
 )
 _DEFAULT_RUN_WITH_TRANSIENT_RETRY = run_with_transient_retry
+from release_train_common import validate_git_branch_name
 from release_train_check_runs import fetch_check_runs, wait_for_required_checks_loop
 from release_train_integration import build_integration_protection_payload
 from _release_train_github_helpers import (
@@ -201,10 +202,10 @@ class GitHubCLI:
             )
         return self._run(["git", *subargs], cwd=cwd, env=env, timeout=timeout, **extra_kw)
 
-    def reconcile_main_protection(self, required_checks: Sequence[str], *, locked: bool = True, strict: bool = True, enforce_admins: bool = True, allow_force_pushes: bool = False, allow_deletions: bool = False, required_linear_history: Optional[bool] = None, required_conversation_resolution: Optional[bool] = None, check_specs: Optional[Sequence[Tuple[str, int]]] = None, allow_during_cleanup: bool = False) -> None:
-        """Declaratively reconcile main branch protection against the authoritative required contexts."""
-        if self.dry_run:
-            return
+    def reconcile_main_protection(self, required_checks: Sequence[str], *, locked: bool = True, strict: bool = True, enforce_admins: bool = True, allow_force_pushes: bool = False, allow_deletions: bool = False, required_linear_history: Optional[bool] = None, required_conversation_resolution: Optional[bool] = None, check_specs: Optional[Sequence[Tuple[str, int]]] = None, allow_during_cleanup: bool = False, branch: str = "main") -> None:
+        """Declaratively reconcile target default-branch protection against authoritative required contexts."""
+        if self.dry_run: return
+        eff_branch = urllib.parse.quote(validate_git_branch_name(branch, label="branch"), safe="")
         payload: Dict[str, Any] = {
             "required_status_checks": {
                 "strict": strict,
@@ -221,7 +222,7 @@ class GitHubCLI:
         if required_conversation_resolution is not None: payload["required_conversation_resolution"] = required_conversation_resolution
         extra_kw: Dict[str, Any] = {"allow_during_cleanup": True} if allow_during_cleanup else {}
         self._run_with_transient_retry(
-            ["gh", "api", "-X", "PUT", f"repos/{self.repo}/branches/main/protection", "--input", "-"],
+            ["gh", "api", "-X", "PUT", f"repos/{self.repo}/branches/{eff_branch}/protection", "--input", "-"],
             input_text=json.dumps(payload),
             **extra_kw,
         )

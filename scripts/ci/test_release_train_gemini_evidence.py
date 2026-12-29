@@ -569,7 +569,7 @@ class TestGeminiDualReviewEvidence(unittest.TestCase):
         self.assertFalse(ok_somcp)
         self.assertIn("not a valid UUID", reason_somcp)
 
-    def test_pr_gate_fail_closed_on_gemini_and_mixed_providers_while_keeping_chatgpt(self) -> None:
+    def test_pr_gate_accepts_gemini_and_mixed_providers_while_keeping_chatgpt_contract(self) -> None:
         # Pure ChatGPT 9-field payload remains 100% compatible with remote /v1/provenance/verify
         chatgpt_comment = _make_marker(
             review_provider="chatgpt",
@@ -587,8 +587,15 @@ class TestGeminiDualReviewEvidence(unittest.TestCase):
         self.assertEqual(extracted["reviewer_1"], REV1_UUID)
         self.assertEqual(extracted["reviewer_2"], REV2_UUID)
 
-        # Valid Gemini dual-review and mixed slots MUST fail closed for remote /v1/provenance/verify
+        # Valid Gemini dual-review and mixed slots now extract cleanly with explicit provider metadata
         valid_gemini = _make_marker(review_provider="gemini-subagent")
+        ext_gem = pr_gate._extract_evidence([valid_gemini], HEAD_SHA, PR_NUM)
+        self.assertEqual(ext_gem["review_provider"], "gemini-subagent")
+        self.assertEqual(ext_gem["reviewer_1_provider"], "gemini-subagent")
+        self.assertEqual(ext_gem["reviewer_2_provider"], "gemini-subagent")
+        self.assertEqual(ext_gem["reviewer_1"], REV1_ID)
+        self.assertEqual(ext_gem["reviewer_2"], REV2_ID)
+
         mixed_comment = _make_marker(
             review_provider="chatgpt",
             reviewer_1_provider="chatgpt",
@@ -596,12 +603,11 @@ class TestGeminiDualReviewEvidence(unittest.TestCase):
             reviewer_1=REV1_UUID,
             reviewer_2=REV2_ID,
         )
-        for label, comment in (("pure_gemini", valid_gemini), ("mixed_gemini", mixed_comment)):
-            with self.subTest(label=label):
-                with self.assertRaises(pr_gate.GateError) as ctx:
-                    pr_gate._extract_evidence([comment], HEAD_SHA, PR_NUM)
-                self.assertIn("GEMINI_REMOTE_VERIFIER_UNSUPPORTED", str(ctx.exception))
-                self.assertIn("vm43-ops", str(ctx.exception))
+        ext_mix = pr_gate._extract_evidence([mixed_comment], HEAD_SHA, PR_NUM)
+        self.assertEqual(ext_mix["reviewer_1_provider"], "chatgpt")
+        self.assertEqual(ext_mix["reviewer_2_provider"], "gemini-subagent")
+        self.assertEqual(ext_mix["reviewer_1"], REV1_UUID)
+        self.assertEqual(ext_mix["reviewer_2"], REV2_ID)
 
         fail_cases = [
             (

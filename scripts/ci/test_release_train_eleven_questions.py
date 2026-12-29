@@ -466,7 +466,7 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
                 )
             con.commit()
             con.close()
-            from scripts.ci.pr_preflight_receipt_reuse_helpers import (
+            from scripts.ci._test_pr_preflight_receipt_reuse_helpers import (
                 attest_test_owner_session_explicit,
                 scoped_owner_hmac_env,
             )

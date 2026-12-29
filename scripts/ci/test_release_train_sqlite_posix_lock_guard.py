@@ -44,6 +44,7 @@ _SQLITE_EXACT_NAMES = frozenset(
         "db_file",
         "db_path",
         "r_db",
+        "att_db",
         "session_db",
         "shm",
         "wal",
@@ -57,6 +58,7 @@ _SQLITE_VAR_HINTS = (
     "r_db",
     "session_db",
     "receipts_db",
+    "attestation_db",
     "database_path",
     "sqlite_path",
     "shm_path",
@@ -147,6 +149,8 @@ def _expr_references_sqlite_path(node: ast.AST, tainted: Set[str]) -> bool:
         if node.attr == "parent": return False
         if _name_suggests_sqlite_path(node.attr):
             return True
+        if (dotted := _dotted_name(node)) and dotted in tainted:
+            return True
         return _expr_references_sqlite_path(node.value, tainted)
     if isinstance(node, ast.JoinedStr):
         return any(_expr_references_sqlite_path(v, tainted) for v in node.values)
@@ -234,6 +238,40 @@ def _collect_scope_taints(
     for pname in param_names:
         if _name_suggests_sqlite_path(pname):
             tainted.add(pname)
+
+    def _taint_connect_expr(expr: ast.AST) -> None:
+        if _is_lock_file_expr(expr):
+            return
+        if isinstance(expr, ast.Name):
+            if "lock" not in expr.id.lower():
+                tainted.add(expr.id)
+        elif isinstance(expr, ast.Attribute):
+            dotted = _dotted_name(expr)
+            if expr.attr != "parent" and "lock" not in expr.attr.lower() and dotted:
+                tainted.add(dotted)
+        elif isinstance(expr, ast.JoinedStr):
+            for val in expr.values:
+                _taint_connect_expr(val)
+        elif isinstance(expr, ast.FormattedValue):
+            _taint_connect_expr(expr.value)
+        elif isinstance(expr, ast.BinOp):
+            _taint_connect_expr(expr.left)
+            _taint_connect_expr(expr.right)
+        elif isinstance(expr, ast.Call) and _dotted_name(expr.func) in _PATH_WRAPPER_CALLS:
+            for sub in expr.args:
+                _taint_connect_expr(sub)
+
+    def _collect_sqlite_connect_args(node: ast.AST) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(child, ast.Call) and _dotted_name(child.func) in ("sqlite3.connect", "connect"):
+                arg = _first_arg_or_kw(child, ("database",))
+                if arg is not None:
+                    _taint_connect_expr(arg)
+            _collect_sqlite_connect_args(child)
+
+    _collect_sqlite_connect_args(scope_node)
 
     changed = True
     while changed:
@@ -330,7 +368,7 @@ def _runtime_ci_python_files() -> List[Path]:
             or name.startswith("_test_")
             or name.endswith("_test_helpers.py")
             or name.endswith("_test_support.py")
-            or name == "pr_preflight_receipt_reuse_helpers.py"
+            or name == "_test_pr_preflight_receipt_reuse_helpers.py"
         ):
             continue
         files.append(path)
@@ -536,6 +574,56 @@ class TestSqlitePosixLockAstGuard(unittest.TestCase):
             ),
             "safe_io": "def f(db_path, c): (db_path.parent / 'a.jsonl').read_text(); Path(c).write_bytes(b'1'); shutil.copy2(c, '/tmp/x'); io.FileIO('/tmp/p.txt', 'r')\n",
         }
+        bad_cases["attestation_db_raw_open"] = (
+            "import os\n"
+            "def open_att(att_db):\n"
+            "    fd = os.open(str(att_db), os.O_RDWR | os.O_CREAT, 0o644)\n"
+            "    os.close(fd)\n"
+        )
+        bad_cases["sqlite3_connect_arbitrary_var"] = (
+            "import os, sqlite3\n"
+            "def open_any(ledger_path):\n"
+            "    con = sqlite3.connect(str(ledger_path))\n"
+            "    fd = os.open(str(ledger_path), os.O_RDWR)\n"
+            "    os.close(fd)\n"
+            "    con.close()\n"
+        )
+        bad_cases["sqlite3_connect_self_attr"] = (
+            "import os, sqlite3\n"
+            "class Store:\n"
+            "    def open_store(self):\n"
+            "        con = sqlite3.connect(str(self.ledger_path))\n"
+            "        fd = os.open(str(self.ledger_path), os.O_RDWR)\n"
+            "        os.close(fd)\n"
+            "        con.close()\n"
+        )
+        bad_cases["sqlite3_connect_uri_fstring"] = (
+            "import os, sqlite3\n"
+            "def open_uri(ledger_path):\n"
+            "    con = sqlite3.connect(f'file:{ledger_path}?mode=ro', uri=True)\n"
+            "    fd = os.open(str(ledger_path), os.O_RDWR)\n"
+            "    os.close(fd)\n"
+            "    con.close()\n"
+        )
+        bad_cases["sqlite3_connect_self_attr_uri"] = (
+            "import os, sqlite3\n"
+            "class Store:\n"
+            "    def open_uri(self):\n"
+            "        con = sqlite3.connect(f'file:{self.store_path}?mode=ro', uri=True)\n"
+            "        fd = os.open(self.store_path, os.O_RDONLY)\n"
+            "        os.close(fd)\n"
+            "        con.close()\n"
+        )
+        good_cases["self_attr_does_not_taint_local"] = (
+            "import sqlite3\n"
+            "class Store:\n"
+            "    def open_store(self):\n"
+            "        con = sqlite3.connect(self.ledger_path)\n"
+            "        ledger_path = '/tmp/readme.txt'\n"
+            "        with open(ledger_path, 'r') as fh:\n"
+            "            fh.read()\n"
+            "        con.close()\n"
+        )
         for label, snippet in good_cases.items():
             with self.subTest(good_case=label):
                 found = scan_source_for_sqlite_raw_opens(snippet, filename=f"{label}.py")
@@ -600,6 +688,71 @@ class TestInitReceiptsDbPosixLockPreservation(unittest.TestCase):
                 os.close(shm_lock_fd)
                 os.close(db_lock_fd)
                 ro_con.close()
+
+
+@unittest.skipUnless(os.name == "posix", "POSIX fcntl(F_SETLK) lock semantics require POSIX")
+class TestOpenAttestationDbPosixLockPreservation(unittest.TestCase):
+    def test_open_attestation_db_rw_preserves_fcntl_locks_mode_0644_delete_and_heals_journal(self) -> None:
+        import _owner_approval_hmac as ohmac
+
+        with tempfile.TemporaryDirectory() as td:
+            att_db = Path(td) / "owner_approval_attestations.sqlite3"
+            old_umask = os.umask(0o077)
+            try:
+                first_con = ohmac._open_attestation_db_rw(att_db)
+            finally:
+                os.umask(old_umask)
+            try:
+                self.assertEqual(stat.S_IMODE(att_db.lstat().st_mode), 0o644)
+                jmode = str(first_con.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+                self.assertEqual(jmode, "delete")
+                first_con.execute(
+                    "INSERT INTO owner_approval_attestations VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    ("s1", "AIMBA_RELEASE_APPROVAL", "B", "a" * 40, "b" * 64, "c" * 64, "chatgpt", "2026-12-27T00:00:00Z", "d" * 64, "oahcom/repo-a", 2),
+                )
+            finally:
+                first_con.close()
+
+            # Hold a real active SQLite read transaction (SHARED_LOCK) + POSIX fcntl(F_SETLK) lock
+            # on the DB inode in this process (mirroring TestInitReceiptsDbPosixLockPreservation).
+            ro_con = sqlite3.connect(f"file:{att_db}?mode=ro", uri=True, timeout=5.0, isolation_level=None)
+            ro_con.execute("BEGIN")
+            self.assertEqual(ro_con.execute("SELECT COUNT(*) FROM owner_approval_attestations").fetchone()[0], 1)
+            lock_fd = os.open(str(att_db), os.O_RDWR)
+            reopen_con: sqlite3.Connection | None = None
+            try:
+                fcntl.lockf(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, 0)
+                self.assertEqual(_subprocess_try_exclusive_fcntl_lock(att_db, 0), "BLOCKED")
+                reopen_con = ohmac._open_attestation_db_rw(att_db)
+                self.assertEqual(_subprocess_try_exclusive_fcntl_lock(att_db, 0), "BLOCKED")
+                self.assertEqual(stat.S_IMODE(att_db.lstat().st_mode), 0o644)
+                self.assertEqual(str(reopen_con.execute("PRAGMA journal_mode").fetchone()[0]).lower(), "delete")
+                self.assertEqual(reopen_con.execute("SELECT COUNT(*) FROM owner_approval_attestations").fetchone()[0], 1)
+                rogue_fd = os.open(str(att_db), os.O_RDONLY)
+                os.close(rogue_fd)
+                self.assertEqual(_subprocess_try_exclusive_fcntl_lock(att_db, 0), "ACQUIRED")
+            finally:
+                if reopen_con is not None:
+                    reopen_con.close()
+                os.close(lock_fd)
+                ro_con.close()
+
+            # Simulate leftover 0600 hot rollback journal from SIGKILL under UMask=0077;
+            # next root-privileged write transaction heals cleanly and keeps DELETE mode and rows.
+            journal_path = Path(f"{att_db}-journal")
+            journal_path.write_bytes(b"")
+            os.chmod(journal_path, 0o600)
+            healed = ohmac._open_attestation_db_rw(att_db)
+            try:
+                healed.execute(
+                    "INSERT INTO owner_approval_attestations VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    ("s2", "AIMBA_RELEASE_APPROVAL", "C", "e" * 40, "f" * 64, "1" * 64, "chatgpt", "2026-12-27T01:00:00Z", "2" * 64, "oahcom/repo-a", 2),
+                )
+                self.assertFalse(journal_path.exists())
+                self.assertEqual(str(healed.execute("PRAGMA journal_mode").fetchone()[0]).lower(), "delete")
+                self.assertEqual(healed.execute("SELECT COUNT(*) FROM owner_approval_attestations").fetchone()[0], 2)
+            finally:
+                healed.close()
 
 
 if __name__ == "__main__":

@@ -102,7 +102,7 @@ class TestHttpDeadlinePreConnectFailover(unittest.TestCase):
             n2 = []
             s2, t2, u2 = _start(n2)
             try:
-                from scripts.ci.pr_preflight_receipt_reuse_helpers import create_test_hmac_key_file
+                from scripts.ci._test_pr_preflight_receipt_reuse_helpers import create_test_hmac_key_file
                 hmac_key = create_test_hmac_key_file(Path(td))
                 _, prov, rep = gr.dispatch_gemini_bridge_with_receipt(
                     prompt,

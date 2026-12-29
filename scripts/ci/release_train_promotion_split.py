@@ -21,6 +21,7 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
+from release_train_common import validate_git_branch_name
 from release_train_git_utils import _HEX40_RE, _require_hex40, _run_git, resolve_open_pr_replay_commits
 from release_train_integration import replay_verified_commits
 from release_train_evidence import _patch_id, verify_rebased_review_evidence
@@ -357,19 +358,26 @@ def _resolve_today_exclude_refs(
     return tuple(exclude_refs_list), today_snapshot_sha
 
 
+def _bind_default_branch(fn: Callable[..., Any], branch: str) -> Callable[..., Any]:
+    return fn if branch == "main" else (lambda *a, **kw: fn(*a, **{**kw, "default_branch": branch}))
+
+
 def _guard_origin_main_unchanged(
     gh: Any,
     repo_dir: str,
     main_before: str,
     drift_message_prefix: str,
     drift_message_suffix: str,
+    *,
+    default_branch: str = "main",
 ) -> None:
-    """Fetch origin/main and raise BaselineDriftError if it moved since main_before."""
-    gh._git_remote(["fetch", "origin", "main"], cwd=repo_dir)
-    live_main = _require_hex40(gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=repo_dir), "live origin/main")
+    """Fetch origin/<default_branch> and raise BaselineDriftError if it moved since main_before."""
+    branch = validate_git_branch_name(default_branch)
+    gh._git_remote(["fetch", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}"], cwd=repo_dir)
+    live_main = _require_hex40(gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=repo_dir), f"live origin/{branch}")
     if live_main != main_before:
         raise BaselineDriftError(
-            f"{drift_message_prefix}: origin/main moved ({main_before[:12]} -> {live_main[:12]}); "
+            f"{drift_message_prefix}: origin/{branch} moved ({main_before[:12]} -> {live_main[:12]}); "
             f"{drift_message_suffix}"
         )
 
@@ -419,6 +427,7 @@ def promote_decoupled_batch(
     sync_staging_ref: Optional[Callable[[str], Any]] = None,
     max_owner_reject_rounds: int = DEFAULT_MAX_OWNER_REJECT_ROUNDS,
     convergence_ref_override: Optional[str] = None,
+    default_branch: str = "main",
 ) -> PromotionSplitResult:
     """Orchestrate decoupled promotion with HOL isolation, patch-id idempotency, and Phase 2 sync.
 
@@ -437,13 +446,14 @@ def promote_decoupled_batch(
     staging_branch = staging_branch or today_branch.replace("release/", "release-staging/split-", 1)
     diagnostics: List[str] = []
 
-    gh._git_remote(["fetch", "origin", "main"], cwd=repo_dir)
-    main_before = _require_hex40(gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=repo_dir), "origin/main")
+    eff_branch = validate_git_branch_name(default_branch)
+    gh._git_remote(["fetch", "origin", f"+refs/heads/{eff_branch}:refs/remotes/origin/{eff_branch}"], cwd=repo_dir)
+    main_before = _require_hex40(gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=repo_dir), f"origin/{eff_branch}")
     if expected_main_sha is not None:
         exp = _require_hex40(expected_main_sha, "expected_main_sha")
         if main_before != exp:
             raise BaselineDriftError(
-                f"Baseline drift before promotion: expected origin/main={exp[:12]}, live={main_before[:12]}"
+                f"Baseline drift before promotion: expected origin/{eff_branch}={exp[:12]}, live={main_before[:12]}"
             )
 
     promoted_patch_ids = collect_promoted_patch_ids(repo_dir, "FETCH_HEAD", lookback=idempotency_lookback)
@@ -518,7 +528,9 @@ def promote_decoupled_batch(
             diagnostics=diagnostics,
         )
 
-    _guard_origin_main_unchanged(
+    guard_fn = _bind_default_branch(_guard_origin_main_unchanged, eff_branch)
+    p2_fn = _bind_default_branch(run_phase2_promotion_fn, eff_branch)
+    guard_fn(
         gh,
         repo_dir,
         main_before,
@@ -559,7 +571,7 @@ def promote_decoupled_batch(
         max_owner_reject_rounds=max_owner_reject_rounds,
         resolve_candidate_commits_fn=_resolve_candidate_commit_shas,
         invoke_owner_approval_fn=_invoke_owner_approval_callback,
-        guard_main_unchanged_fn=_guard_origin_main_unchanged,
+        guard_main_unchanged_fn=guard_fn,
         unpromoted_result_fn=_make_unpromoted_result,
         isolated_failure_cls=IsolatedFailure,
         convergence_ref=effective_convergence_ref,
@@ -567,7 +579,7 @@ def promote_decoupled_batch(
     if early_result is not None:
         return early_result
 
-    _guard_origin_main_unchanged(
+    guard_fn(
         gh,
         repo_dir,
         main_before,
@@ -597,7 +609,7 @@ def promote_decoupled_batch(
         now=now,
         write_tx_checkpoint=write_tx_checkpoint,
         clear_tx_checkpoint=clear_tx_checkpoint,
-        run_phase2_promotion_fn=run_phase2_promotion_fn,
+        run_phase2_promotion_fn=p2_fn,
         on_promotion_started=on_promotion_started,
         format_release_notes_fn=format_release_notes,
         promotion_split_result_cls=PromotionSplitResult,
