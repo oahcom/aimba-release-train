@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional
 
@@ -122,6 +122,7 @@ class EvalSlotLease:
     owner_label: str
     acquired_at: float
     lease_expires_at: float
+    lease_lost: threading.Event = field(default_factory=threading.Event, compare=False, hash=False, repr=False)
 
 
 def _has_control_chars(value: str) -> bool:
@@ -655,12 +656,11 @@ def acquire_eval_slot(
         raise
 
     hb_stop = threading.Event()
-    lease_lost = threading.Event()
     hb_interval = max(0.2, min(float(cfg.lease_seconds) / 3.0, 60.0))
     hb_thread = _start_lease_heartbeat(
         lease, lease_seconds=float(cfg.lease_seconds), interval_seconds=hb_interval,
         stop_event=hb_stop, stop_requested_fn=stop_requested_fn, clock_fn=clock_fn,
-        lease_lost_event=lease_lost,
+        lease_lost_event=lease.lease_lost,
     )
     held_key = (os.path.normpath(str(cfg.db_path)), norm_repo.lower())
     held_set: set[tuple[str, str]] = getattr(_THREAD_HELD_SLOTS, "keys", None) or set()
@@ -673,7 +673,7 @@ def acquire_eval_slot(
         hb_stop.set()
         hb_thread.join(timeout=2.0)
         _release_lease_best_effort(lease)
-    if lease_lost.is_set():
+    if lease.lease_lost.is_set():
         raise EvalSlotError(f"Global eval slot lease lost during execution slot={lease.slot_id} repo={lease.repo}")
 
 

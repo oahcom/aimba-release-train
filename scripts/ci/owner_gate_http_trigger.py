@@ -521,12 +521,13 @@ def dispatch_single_pr_owner_gate(
     ):
         return {"repo": clean_repo, "pr_number": pr_number, "head_sha": clean_sha, "status": "ineligible_pr", "deduped": False}
     pool_cfg = _resolve_dispatch_eval_pool_config(eff_state_path, eval_slots_db_path, env)
-    with acquire_eval_slot(clean_repo, owner_label=f"pr#{pr_number}", config=pool_cfg, stop_requested_fn=stop_requested_fn):
+    with acquire_eval_slot(clean_repo, owner_label=f"pr#{pr_number}", config=pool_cfg, stop_requested_fn=stop_requested_fn) as eval_lease:
+        eff_stop = (lambda: bool(stop_requested_fn()) or eval_lease.lease_lost.is_set()) if stop_requested_fn is not None else eval_lease.lease_lost.is_set
         action: PRGateAction = evaluate_pr_owner_gate(
             clean_repo, pr, comments=list(eff_comments(clean_repo, pr_number)), trusted_logins=trusted, eval_cmd=eval_cmd,
             repo_root=repo_root, attempt_state_path=eff_state_path,
             run_owner_review_fn=eff_review, post_comment_fn=eff_post, rerun_pr_gate_fn=eff_rerun,
-            remove_retry_label_fn=eff_remove, stop_requested_fn=stop_requested_fn, session_db=session_db,
+            remove_retry_label_fn=eff_remove, stop_requested_fn=eff_stop, session_db=session_db,
             shutdown_deadline_fn=shutdown_deadline_fn, abort_grace_seconds=abort_grace_seconds,
         )
     if action.action == "in_progress_deduped":

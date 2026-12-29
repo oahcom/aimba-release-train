@@ -669,8 +669,9 @@ class TestMultiRepoOidcTriggerAndJti(unittest.TestCase):
             with self.assertRaisesRegex(pool.EvalSlotError, "lease lost"):
                 with mock.patch.object(pool, "renew_eval_slot", side_effect=sqlite3.OperationalError("database is locked")), \
                      mock.patch.object(pool, "_start_lease_heartbeat", side_effect=_fast_hb):
-                    with pool.acquire_eval_slot(REPO_A, config=cfg):
-                        time.sleep(0.15)
+                    with pool.acquire_eval_slot(REPO_A, config=cfg) as active_lease:
+                        # P2-1: active_lease.lease_lost must flip True INSIDE the block so stop_requested_fn aborts in-flight work.
+                        self.assertTrue(active_lease.lease_lost.wait(timeout=2.0))
 
     def test_run_all_single_pr_forwards_remaining_budget_to_child_env(self) -> None:
         import _release_train_locking_helpers as lh

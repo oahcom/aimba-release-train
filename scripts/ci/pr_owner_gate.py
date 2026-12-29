@@ -223,13 +223,14 @@ def evaluate_pr_owner_gate(
         if raw_pool:
             pcfg = resolve_eval_pool_config()
             if not is_eval_slot_held_by_thread(pcfg.db_path, repo):
-                with acquire_eval_slot(repo, owner_label=f"pr#{pr_number}", config=pcfg, stop_requested_fn=stop_requested_fn):
+                with acquire_eval_slot(repo, owner_label=f"pr#{pr_number}", config=pcfg, stop_requested_fn=stop_requested_fn) as eval_lease:
+                    eff_stop = (lambda: bool(stop_requested_fn()) or eval_lease.lease_lost.is_set()) if stop_requested_fn is not None else eval_lease.lease_lost.is_set
                     return _evaluate_pr_owner_gate_locked(
                         repo, pr, comments=comments, trusted_logins=trusted_logins,
                         eval_cmd=eval_cmd, repo_root=repo_root, attempt_state_path=attempt_state_path,
                         run_owner_review_fn=run_owner_review_fn, post_comment_fn=post_comment_fn,
                         rerun_pr_gate_fn=rerun_pr_gate_fn, remove_retry_label_fn=remove_retry_label_fn,
-                        stop_requested_fn=stop_requested_fn, session_db=session_db, session_verifier=session_verifier,
+                        stop_requested_fn=eff_stop, session_db=session_db, session_verifier=session_verifier,
                         dispatch_semaphore=dispatch_semaphore, submit_stagger_fn=submit_stagger_fn,
                         cycle_deadline=cycle_deadline, min_dispatch_budget_seconds=min_dispatch_budget_seconds,
                         clock_fn=clock_fn, shutdown_deadline_fn=shutdown_deadline_fn,
