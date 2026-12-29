@@ -630,7 +630,7 @@ class _OwnerGateTriggerHandler(BaseHTTPRequestHandler):
         repo, pr_num, sha, _gh_sha = parsed
         if repo != profile.repo or pr_num != int(match.group(1)):
             return self._send_json(403, {"error": "OIDC_PAYLOAD_MISMATCH"})
-        if "jti" in claims and not self._claim_jti_or_error(owner, claims["jti"], repo, claims["exp"]):
+        if not self._claim_jti_or_error(owner, claims.get("jti"), repo, claims["exp"]):
             return
         code, resp = owner.enqueue(repo, pr_num, sha)
         self._send_json(code, resp)
@@ -883,13 +883,14 @@ class OwnerGateHttpTriggerServer:
 
 
 def _ensure_dispatch_repo_root(repo: str, prof: RepoProfile | None, repo_root: Path, *, run_owner_review_fn: Any, env: Mapping[str, str] | None, permission_verifier: Callable[[str, str], None] | None, stop_requested_fn: Callable[[], bool] | None) -> Path:
-    if run_owner_review_fn is not _default_run_owner_review or prof is None or (repo_root / ".git").exists():
+    if run_owner_review_fn is not _default_run_owner_review or prof is None:
         return repo_root
     from scripts.ci import _release_train_turbo_helpers as _th
     v2 = getattr(prof, "v2_ext", None)
     if v2 is None:
         return _th.ensure_managed_target_repo(repo, target_dir=repo_root, env=env, stop_requested_fn=stop_requested_fn)
     clone_env = dict(os.environ if env is None else env)
+    clone_env.pop("AIMBA_GIT_REFERENCE_REPO", None)
     if v2.pre_review_only:
         ro_tok = resolve_repo_github_token(repo, prof, env=env, permission_verifier=permission_verifier)
         clone_env.pop("AIMBA_PRE_REVIEW_ONLY_GH_TOKEN", None)

@@ -1005,7 +1005,14 @@ class TestPr1dAuditFixRegressions(unittest.TestCase):
                     conn.close()
                     return resp.status, out
 
-                # 1. Legacy v1 AMBA without github_sha succeeds & enforces jti replay
+                # 1. Legacy v1 AMBA without github_sha succeeds & enforces jti replay; missing jti -> 401
+                amba_no_jti = jwt.encode({
+                    "iss": trig.ISSUER, "aud": cfg.audience, "iat": now, "nbf": now - 5, "exp": now + 300,
+                    "repository": amba, "repository_owner": "oahcom",
+                    "job_workflow_ref": f"{amba}/.github/workflows/owner-gate-oidc-trigger.yml@refs/pull/5017/merge",
+                }, priv, algorithm="RS256", headers={"kid": "pr1d-kid-1", "typ": "JWT"})
+                st_nj, b_nj = _post(amba_no_jti, {"repo": amba, "pr_number": 5017, "head_sha": HEAD_SHA})
+                self.assertEqual((st_nj, b_nj["error"]), (401, "OIDC_TOKEN_INVALID"))
                 amba_tok = jwt.encode({
                     "iss": trig.ISSUER, "aud": cfg.audience, "iat": now, "nbf": now - 5, "exp": now + 300,
                     "jti": "amba-jti-1", "repository": amba, "repository_owner": "oahcom",
@@ -1047,7 +1054,11 @@ class TestPr1dAuditFixRegressions(unittest.TestCase):
             root = Path(td)
             pdir = root / "profiles"
             pdir.mkdir()
-            prof_a = load_repo_profile(_write_v2_profile(pdir, root / "s", repo=REPO_A, oidc_enabled=True))
+            prof_path = _write_v2_profile(pdir, root / "s", repo=REPO_A, oidc_enabled=True)
+            raw_prof = json.loads(prof_path.read_text(encoding="utf-8"))
+            raw_prof["review_gate"]["owners_config_path"] = ".ai/owners/release-owners.json"
+            prof_path.write_text(json.dumps(raw_prof), encoding="utf-8")
+            prof_a = load_repo_profile(prof_path)
             prof_ro = load_repo_profile(_write_v2_profile(pdir, root / "s", repo=REPO_RO, enabled=False, pre_review_only=True, oidc_enabled=True, watchdog_enabled=False))
             amba = "oahcom/AiMemoryBrainArchitecture"
             sr = root / "s" / "amba"
@@ -1065,14 +1076,19 @@ class TestPr1dAuditFixRegressions(unittest.TestCase):
             }), encoding="utf-8")
             prof_amba = load_repo_profile(amba_path)
             cfg = trig.OwnerGateHttpTriggerConfig(multi_repo_mode=True, allowed_repository=amba, profiles_dir=pdir)
-            calls: list[tuple[str, Any, Any, str | None]] = []
+            calls: list[tuple[str, Any, Any, str | None, str | None]] = []
 
             def _fake_ensure(repo_slug: str, *, target_dir: Any = None, reference_repo: Any = None, env: Any = None, **_kw: Any) -> Path:
-                calls.append((repo_slug, target_dir, reference_repo, (env or {}).get("GH_TOKEN")))
+                calls.append((repo_slug, target_dir, reference_repo, (env or {}).get("GH_TOKEN"), (env or {}).get("AIMBA_GIT_REFERENCE_REPO")))
                 return Path(target_dir) if target_dir else (root / "amba-sync")
 
             guard = ShutdownSignalGuard(install_handlers=False)
-            base_env = {"GH_TOKEN": "ghp_main_secret_1234567890", "AIMBA_PRE_REVIEW_ONLY_GH_TOKEN": "ghp_ro_only_9876543210", "AIMBA_STATE_DIR": str(root / "state-dir")}
+            base_env = {
+                "GH_TOKEN": "ghp_main_secret_1234567890",
+                "AIMBA_PRE_REVIEW_ONLY_GH_TOKEN": "ghp_ro_only_9876543210",
+                "AIMBA_STATE_DIR": str(root / "state-dir"),
+                "AIMBA_GIT_REFERENCE_REPO": "/var/lib/aimba-release-train/mirror.git",
+            }
             seen_roots: list[tuple[str, Path]] = []
             with mock.patch.object(trig, "dispatch_single_pr_owner_gate", side_effect=lambda **kw: (seen_roots.append((kw["repo"], kw["repo_root"])), {"status": "evaluated"})[1]):
                 fn = trig._build_cli_dispatch_fn(
@@ -1094,6 +1110,8 @@ class TestPr1dAuditFixRegressions(unittest.TestCase):
                 "isCrossRepository": False, "author": {"login": "oahcom"}, "labels": [],
             }
             open_pr_rel = dict(open_pr_main, baseRefName="release/2026-12-29")
+            # Even when an empty/corrupt .git dir exists, _ensure_dispatch_repo_root must NOT skip ensure_managed_target_repo
+            (Path(prof_a.v2_ext.sync_repo_dir) / ".git").mkdir(parents=True, exist_ok=True)
             with mock.patch.object(rth, "ensure_managed_target_repo", side_effect=_fake_ensure), \
                  mock.patch.object(trig, "resolve_repo_github_token", return_value="ghp_ro_only_9876543210"), \
                  mock.patch.object(trig, "evaluate_pr_owner_gate", return_value=trig.PRGateAction(1, HEAD_SHA, "skipped", "ok")):
@@ -1115,8 +1133,78 @@ class TestPr1dAuditFixRegressions(unittest.TestCase):
                     fetch_pr_fn=lambda _r, _n: open_pr_rel, get_comments_fn=lambda _r, _n: [],
                 )
             self.assertEqual(calls[0][:3], (REPO_A, Path(prof_a.v2_ext.sync_repo_dir), prof_a.v2_ext.git_mirror_path))
-            self.assertEqual(calls[1], (REPO_RO, Path(prof_ro.v2_ext.sync_repo_dir), prof_ro.v2_ext.git_mirror_path, "ghp_ro_only_9876543210"))
+            self.assertIsNone(calls[0][4])  # AIMBA_GIT_REFERENCE_REPO stripped for v2 repo
+            self.assertEqual(calls[1], (REPO_RO, Path(prof_ro.v2_ext.sync_repo_dir), prof_ro.v2_ext.git_mirror_path, "ghp_ro_only_9876543210", None))
             self.assertEqual(calls[2][:3], (amba, root / "state-dir" / "aimba-sync-repo", None))
+            self.assertEqual(calls[2][4], "/var/lib/aimba-release-train/mirror.git")
+
+    def test_v2_default_run_owner_review_loads_target_v3_owners_and_forwards_baseline_env(self) -> None:
+        from scripts.ci import _pr_owner_gate_dispatch as disp
+        from scripts.ci import pr_preflight_cli as pcli
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdir = root / "profiles"
+            pdir.mkdir()
+            prof_path = _write_v2_profile(pdir, root / "s", repo=REPO_A, oidc_enabled=True)
+            raw_prof = json.loads(prof_path.read_text(encoding="utf-8"))
+            raw_prof["review_gate"]["owners_config_path"] = ".ai/owners/release-owners.json"
+            prof_path.write_text(json.dumps(raw_prof), encoding="utf-8")
+            prof_a = load_repo_profile(prof_path)
+            # Create a real target git repo with schema_version=3 .ai/owners/release-owners.json (NO 14-ai-development/)
+            origin = root / "origin.git"
+            repo_dir = root / "target"
+            subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+            subprocess.run(["git", "init", "-b", "main", str(repo_dir)], check=True, capture_output=True)
+            for k, v in (("user.name", "t"), ("user.email", "t@e.local")):
+                subprocess.run(["git", "-C", str(repo_dir), "config", k, v], check=True, capture_output=True)
+            (repo_dir / ".ai" / "owners").mkdir(parents=True)
+            (repo_dir / ".ai" / "owners" / "a.md").write_text("# Owner A prompt\nReview scripts.\n", encoding="utf-8")
+            (repo_dir / ".ai" / "owners" / "b.md").write_text("# Owner B prompt\nReview docs.\n", encoding="utf-8")
+            (repo_dir / ".ai" / "owners" / "release-owners.json").write_text(json.dumps({
+                "schema_version": 3, "repo": REPO_A, "chief_owner": "A",
+                "owners": {
+                    "A": {"role": "Chief", "is_chief_owner": True, "cross_cutting": False, "path_prefixes": ["src/"], "root_files": ["README.md"], "prompt_path": ".ai/owners/a.md"},
+                    "B": {"role": "Docs", "is_chief_owner": False, "cross_cutting": False, "path_prefixes": ["docs/"], "root_files": [], "prompt_path": ".ai/owners/b.md"},
+                },
+            }), encoding="utf-8")
+            (repo_dir / "docs").mkdir()
+            (repo_dir / "docs" / "note.md").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo_dir), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo_dir), "commit", "-m", "base"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo_dir), "remote", "add", "origin", str(origin)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo_dir), "push", "origin", "main"], check=True, capture_output=True)
+            base_sha = subprocess.check_output(["git", "-C", str(repo_dir), "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run(["git", "-C", str(repo_dir), "checkout", "-b", "feat/pr7"], check=True, capture_output=True)
+            (repo_dir / "docs" / "note.md").write_text("updated\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo_dir), "commit", "-am", "pr7"], check=True, capture_output=True)
+            head_sha = subprocess.check_output(["git", "-C", str(repo_dir), "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run(["git", "-C", str(repo_dir), "push", "origin", f"HEAD:refs/pull/7/head"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo_dir), "checkout", "main"], check=True, capture_output=True)
+
+            captured: dict[str, Any] = {}
+            def _fake_dispatch(plan: Mapping[str, Any], **kw: Any) -> dict[str, Any]:
+                captured["plan"] = plan
+                captured["kw"] = kw
+                return {"owner_B": {"owner": "B", "returncode": 0, "validation_ok": True, "verdict": "APPROVE", "verified_conversation_id": "conv-v3-1", "is_bug": False, "summary": "ok"}}
+
+            from scripts.ci import pr_owner_gate as pog
+            pr_obj = {"number": 7, "title": "test", "baseRefName": "main", "baseRefOid": base_sha, "headRefOid": head_sha}
+            with mock.patch("scripts.ci.release_train_locking.resolve_optional_repo_profile", return_value=prof_a), \
+                 mock.patch.object(pog, "_gh_api_paginate_list", return_value=[{"filename": "docs/note.md"}]), \
+                 mock.patch.object(disp, "_gh_api_paginate_list", return_value=[{"filename": "docs/note.md"}]), \
+                 mock.patch.object(pcli, "check_reusable_owner_receipts", return_value={}), \
+                 mock.patch.object(pcli, "dispatch_preflight_prompts", side_effect=_fake_dispatch):
+                outcome = disp._default_run_owner_review(REPO_A, pr_obj, eval_cmd="true", repo_root=repo_dir)
+            self.assertEqual(outcome.status, "passed")
+            self.assertEqual(captured["plan"]["chief_owner"], "A")
+            self.assertIn("owner_B", captured["plan"]["prompts"])
+            self.assertIn("全局多仓库发布列车会话契约", captured["plan"]["prompts"]["owner_B"]["prompt"])
+            self.assertEqual(captured["kw"]["extra_env"], {
+                "AIMBA_EXPECTED_REPO": prof_a.repo,
+                "AIMBA_BASELINE_MODE": "repo_baseline",
+                "AIMBA_BASELINE_DIGEST_PATH": prof_a.v2_ext.baseline_digest_path,
+                "AIMBA_BASELINE_MAX_AGE_SECONDS": str(prof_a.v2_ext.baseline_max_age_seconds),
+            })
 
 
 if __name__ == "__main__":
