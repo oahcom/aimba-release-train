@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hmac
 import json
 import os
@@ -44,7 +45,7 @@ BASELINE_MAX_AGE_BOUNDS = (60, 86400)
 _FORBIDDEN_CLASSIC_OAUTH_SCOPE_PREFIXES = ("repo", "public_repo", "workflow", "delete_repo", "write:", "admin:")
 _UNSET = object()
 _REUSABLE_WF_PREFIX_RE = re.compile(
-    r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml@$"
+    r"^(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?/)[A-Za-z0-9_.-]+/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml@$"
 )
 _CALLER_WF_PATH_RE = re.compile(r"^\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml$")
 
@@ -134,7 +135,7 @@ def _is_safe_abs(s: str) -> bool:
 
 def _require_safe_abs_path(val: Any, ctx: str) -> str:
     s = _require_str(val, ctx, min_len=1)
-    if not _is_safe_abs(s) or s.startswith("-") or ".." in Path(s).parts:
+    if not _is_safe_abs(s) or s.startswith("-") or ".." in Path(s).parts or len(Path(s).parts) <= 1:
         raise RepoProfileError(f"{ctx}: unsafe absolute path {s!r}")
     if _has_symlink_component(Path(s)):
         raise RepoProfileError(f"{ctx}: symlink rejected in path {s!r}")
@@ -154,7 +155,21 @@ def _has_symlink_component(path: Path) -> bool:
             descended = True
             cur = parent
             continue
-        except OSError:
+        except PermissionError:
+            parent = cur.parent
+            if parent == cur:
+                return False
+            descended = True
+            cur = parent
+            continue
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EPERM):
+                parent = cur.parent
+                if parent == cur:
+                    return False
+                descended = True
+                cur = parent
+                continue
             return True
         if stat.S_ISLNK(st.st_mode) or (descended and not stat.S_ISDIR(st.st_mode)):
             return True
@@ -172,7 +187,13 @@ def _resolve_canonical_path(raw_path: str) -> str:
     while not os.path.lexists(cur) and cur != cur.parent:
         missing.append(cur.name)
         cur = cur.parent
-    base = Path(os.path.realpath(cur))
+    try:
+        base = Path(os.path.realpath(cur))
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            base = cur
+        else:
+            raise
     for seg in reversed(missing):
         base = base / seg
     return os.path.normcase(os.path.normpath(str(base)))
@@ -378,12 +399,20 @@ def _validate_token_string(raw: Any, var_name: str) -> str:
     return raw.strip()
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
 def _default_fetch_repo_metadata(repo: str, token: str) -> tuple[Mapping[str, Any], Mapping[str, str]]:
+    url = f"https://api.github.com/repos/{repo}"
     req = urllib.request.Request(
-        f"https://api.github.com/repos/{repo}",
+        url,
         headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "aimba-release-train"},
     )
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with urllib.request.build_opener(_NoRedirectHandler()).open(req, timeout=15) as resp:
+        if resp.geturl() != url:
+            raise RepoProfileError(f"readonly token permission probe redirect refused for {repo!r}")
         data = json.loads(resp.read().decode("utf-8"))
         headers = {k.lower(): v for k, v in resp.headers.items()}
     return data, headers
@@ -395,7 +424,7 @@ def assert_readonly_comment_token_permissions(
     *,
     fetch_repo_fn: Callable[[str, str], tuple[Mapping[str, Any], Mapping[str, str]]] | None = None,
 ) -> None:
-    """Verify server-side GitHub permissions refuse write/admin Classic PAT scopes, redirects, and push/admin/maintain grants."""
+    """Verify server-side GitHub permissions refuse write/admin Classic PAT scopes, redirects, and push/admin/maintain/triage grants."""
     norm_repo = _require_str(repo, "repo").strip().lower()
     if not REPO_PATTERN.fullmatch(norm_repo):
         raise RepoProfileError(f"invalid repo slug for permission probe: {repo!r}")
@@ -418,7 +447,7 @@ def assert_readonly_comment_token_permissions(
     perms = data.get("permissions")
     if not isinstance(perms, Mapping):
         raise RepoProfileError(f"readonly token permission probe missing permissions dict for {norm_repo!r}")
-    for key in ("push", "admin", "maintain"):
+    for key in ("push", "admin", "maintain", "triage"):
         if perms.get(key) is not False:
             raise RepoProfileError(f"readonly token rejected for {norm_repo!r}: permissions.{key}={perms.get(key)!r} (must be False)")
 
@@ -429,7 +458,10 @@ def _resolve_profile_auth_mode(profile: Any, norm_repo: str) -> str:
     if raw_mode is _UNSET and v2_ext is not None:
         raw_mode = getattr(v2_ext, "github_auth_mode", _UNSET)
     if raw_mode is _UNSET:
-        if getattr(profile, "schema_version", 1) >= SCHEMA_VERSION_V2:
+        sv = getattr(profile, "schema_version", 1)
+        if isinstance(sv, bool) or not isinstance(sv, int):
+            raise RepoProfileError(f"invalid schema_version {sv!r} for repo {norm_repo!r}")
+        if sv >= SCHEMA_VERSION_V2:
             raise RepoProfileError(f"schema_version>=2 profile for {norm_repo!r} missing github_auth_mode")
         auth_mode = "default"
     else:
@@ -513,6 +545,104 @@ def _extract_isolation_records(item: RepoProfile | Mapping[str, Any]) -> list[tu
     if cb is not None:
         out.append((repo, "post_merge_deploy.circuit_breaker_path", _resolve_canonical_path(_require_safe_abs_path(cb, f"{repo}.circuit_breaker_path"))))
     return out
+
+
+def strip_v2_keys_for_base(data: Mapping[str, Any], ctx: str) -> dict[str, Any]:
+    """Return a shallow copy with v2-only keys stripped for base RepoProfile validation (Fail-Closed on missing required v2 keys)."""
+    req_top = {"pre_review_only", "github_auth_mode", "oidc_trigger", "governance_flags"}
+    missing = sorted(req_top - set(data))
+    if missing:
+        raise RepoProfileError(f"{ctx}.schema_version: schema_version=2 missing required v2 keys: {', '.join(missing)}")
+    base = {k: v for k, v in data.items() if k not in V2_ONLY_TOP_KEYS}
+    rg = data.get("review_gate")
+    if isinstance(rg, Mapping):
+        base["review_gate"] = {k: v for k, v in rg.items() if k not in V2_ONLY_REVIEW_KEYS}
+    si = data.get("state_isolation")
+    if isinstance(si, Mapping):
+        base["state_isolation"] = {k: v for k, v in si.items() if k not in V2_ONLY_STATE_KEYS}
+    return base
+
+
+def _validate_checks_rel_path(raw: object, ctx: str) -> str:
+    try:
+        from scripts.ci.release_train_common import validate_safe_rel_path
+    except ImportError:
+        from release_train_common import validate_safe_rel_path  # type: ignore[no-redef]
+    try:
+        return validate_safe_rel_path(raw, label=ctx)
+    except ValueError as exc:
+        raise RepoProfileError(f"{ctx} must be a safe POSIX relative path: {raw!r}") from exc
+
+
+def _read_worktree_checks_nofollow(repo_root: Path, eff_rel_path: str, ctx: str) -> str | None:
+    root_res = repo_root.resolve()
+    cur = root_res
+    parts = eff_rel_path.split("/")
+    for idx, seg in enumerate(parts):
+        cur = cur / seg
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(st.st_mode):
+            raise RepoProfileError(f"{ctx}: symlink rejected in worktree checks path {cur}")
+        is_last = idx == len(parts) - 1
+        if (is_last and not stat.S_ISREG(st.st_mode)) or (not is_last and not stat.S_ISDIR(st.st_mode)):
+            raise RepoProfileError(f"{ctx}: unsafe worktree checks path {cur}")
+    if not cur.resolve().is_relative_to(root_res):
+        raise RepoProfileError(f"{ctx}: worktree checks path escapes repo root: {cur}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(cur), flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise RepoProfileError(f"{ctx}: worktree checks path is not a regular file: {cur}")
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            return fh.read(262145)[:262144]
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def resolve_required_checks_for_repo(
+    repo_root: Path | None,
+    *,
+    profile: RepoProfile | None,
+    default_branch: str,
+    read_origin_fn: Callable[..., str | None],
+    parse_json_fn: Callable[[str, str], tuple[str, ...]],
+    rel_path: str,
+    local_config_path: Path,
+    fallback_checks: tuple[str, ...],
+) -> tuple[str, ...]:
+    """Resolve required CI check contexts honoring inline_checks profiles, custom file_path, and default_branch."""
+    if profile is not None and profile.required_ci.source == "inline_checks":
+        checks = tuple(c.context for c in profile.required_ci.checks)
+        if not checks:
+            raise RepoProfileError(f"{profile.repo}: required_ci.source='inline_checks' has empty checks")
+        return checks
+    eff_branch = profile.default_branch if profile is not None else default_branch
+    eff_rel_path = (
+        _validate_checks_rel_path(profile.required_ci.file_path, f"{profile.repo}.required_ci.file_path")
+        if (profile is not None and profile.required_ci.file_path)
+        else _validate_checks_rel_path(rel_path, "rel_path")
+    )
+    if repo_root is not None:
+        origin_raw = (
+            read_origin_fn(repo_root, default_branch=eff_branch, rel_path=eff_rel_path)
+            if eff_rel_path != rel_path
+            else read_origin_fn(repo_root, default_branch=eff_branch)
+        )
+        if origin_raw is not None:
+            return parse_json_fn(origin_raw, f"{repo_root} (origin/{eff_branch}:{eff_rel_path})")
+        wt_raw = _read_worktree_checks_nofollow(repo_root, eff_rel_path, f"{profile.repo if profile else repo_root}:{eff_rel_path}")
+        if wt_raw is not None:
+            return parse_json_fn(wt_raw, str(repo_root / eff_rel_path))
+    if profile is None and local_config_path.is_file():
+        return parse_json_fn(local_config_path.read_text(encoding="utf-8"), str(local_config_path))
+    if profile is not None:
+        raise RepoProfileError(f"{profile.repo}: missing required checks config on origin/{eff_branch}:{eff_rel_path}")
+    return fallback_checks
 
 
 def validate_cross_repo_state_isolation(profiles: Sequence[RepoProfile | Mapping[str, Any]]) -> None:

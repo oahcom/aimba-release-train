@@ -22,9 +22,8 @@ sys.modules.setdefault("scripts.ci.owner_verdict", sys.modules[__name__])
 
 from owner_rejection import parse_rejection_scope
 from _owner_approval_stage import (
-    CORE_TWELVE_QUESTIONS,
-    MAIN_PROMOTION_APPROVAL_TAG,
-    PR_CANDIDATE_APPROVAL_TAG,
+    CORE_TWELVE_QUESTIONS, DEFAULT_MULTI_REPO_GLOBAL_CONTRACT_PATH, MAIN_PROMOTION_APPROVAL_TAG,
+    OWNER_ID_INLINE_PATTERN, PR_CANDIDATE_APPROVAL_TAG,
     _CORE_TWELVE_QUESTIONS_BLOCK,
     _GLOBAL_CONTRACT_V2_FALLBACK,
     _OWNER_AI_REF_RE,
@@ -36,14 +35,8 @@ from _owner_approval_stage import (
     _global_contract_v2_fallback,
     _is_stale_ai_only_global_contract,
     _validate_owner_item_bindings,
-    approval_block_re_for_tag,
-    approval_tag_for_mode,
-    build_v4_mission_block,
-    build_v4_review_protocol_block,
-    infer_approval_tag_from_prompt,
-    inner_approval_header_re_for_tag,
-    normalize_approval_tag,
-    resolve_expected_approval_tag,
+    approval_block_re_for_tag, approval_tag_for_mode, build_v4_mission_block, build_v4_review_protocol_block,
+    infer_approval_tag_from_prompt, inner_approval_header_re_for_tag, load_global_contract_with_fallback, normalize_approval_tag, resolve_expected_approval_tag, resolve_prompt_contract_and_labels,
 )
 from owner_scope_roster import (
     _CONTROL_PLANE_ROOT, _read_repo_file,
@@ -384,7 +377,7 @@ _VERDICT_LABEL_RE = (
     r"(?:(?:overall|final|release|review|approval|my|owner|official|preliminary|current|gate)[ \t_-]+)?"
     r"(?:verdict|decision|conclusion|outcome|recommendation)"
     r"|(?:overall|final|release|review|approval|my|owner|official|preliminary|current|gate)[ \t_-]+status"
-    r"|owner[ \t]+[a-k]|最终裁决|最终结论|总体裁决|总体结论|整体裁决|整体结论|当前裁决|当前结论"
+    rf"|owner[ \t]+{OWNER_ID_INLINE_PATTERN}|最终裁决|最终结论|总体裁决|总体结论|整体裁决|整体结论|当前裁决|当前结论"
     r"|本人裁决|本人结论|审批裁决|审批结论|审批意见|审批决定|评审结论|(?:最终|总体|整体|当前|审批|评审|门禁)状态|裁决|结论"
 )
 _VERDICT_LABEL_OR_STATUS_RE = re.compile(rf"^(?:{_VERDICT_LABEL_RE}|status|状态)$", re.IGNORECASE)
@@ -735,10 +728,10 @@ _EN_PRECEDING_CONDITIONAL_RE = re.compile(r"^(?:(?:(?:checked|verified|confirmed
 _EN_MULTILINE_DENY_CORE_RE = rf"(?:(?:cannot|can['’]t|{_EN_MODAL_AUX_RE}[ \t\n]+not|{_EN_MODAL_CONTR_RE}|unable[ \t\n]+to)[ \t]*\n[ \t]*approve|{_EN_MODAL_AUX_RE}[ \t]*\n[ \t]*not[ \t\n]+approve|unable[ \t]*\n[ \t]*to[ \t\n]+approve|not[ \t]*\n[ \t]*approved|changes[ \t]*\n[ \t]*requested|request[ \t]*\n[ \t]*changes|do[ \t\n]+not[ \t]*\n[ \t]*merge|do[ \t]*\n[ \t]*not[ \t\n]+merge)"
 _MULTILINE_VERDICT_LABEL_CORE_RE = rf"(?:\b(?:final[ \t_\-*`~]+verdict|verdict|decision|status|conclusion|outcome|recommendation)|最终裁决|裁决|结论)[ \t]*[:：][ \t]*\n[ \t]*{_CONFLICT_TOKENS_PAT}\b"
 _MULTILINE_DENY_PHRASE_RE = re.compile(
-    rf"(?:^[ \t#>*+\-]*(?:(?:i|we|owner[ \t]+[a-k])[ \t]+)?(?:{_EN_MULTILINE_DENY_CORE_RE}|no[ \t]*\n[ \t]*approve)\b{_EN_EXPLICIT_REJECT_TAIL_RE}"
+    rf"(?:^[ \t#>*+\-]*(?:(?:i|we|owner[ \t]+{OWNER_ID_INLINE_PATTERN})[ \t]+)?(?:{_EN_MULTILINE_DENY_CORE_RE}|no[ \t]*\n[ \t]*approve)\b{_EN_EXPLICIT_REJECT_TAIL_RE}"
     rf"|^[ \t#>*+\-]*(?:\d+[.)][ \t]*)?(?:\[[ xX]\][ \t]*)?{_MULTILINE_VERDICT_LABEL_CORE_RE}"
-    rf"|^[ \t#>*+\-]*(?:(?:owner[ \t]+[a-k]|本[ \t]*owner)[ \t]*{_ZH_ADVERB_NO_LEAD_WS_RE}|{_ZH_LINE_LEAD_IN_RE})不(?=[ \t]*\n|[ \t]*[批通][ \t]*\n)[ \t\n]*(?:批[ \t\n]*准|通[ \t\n]*过){_ZH_EXPLICIT_REJECT_TAIL_RE}"
-    rf"|^[ \t#>*+\-]*(?:(?:owner[ \t]+[a-k]|本[ \t]*owner)[ \t]*|{_ZH_LINE_LEAD_IN_RE})暂(?=[ \t]*\n|[ \t]*不[ \t]*\n|[ \t]*不[ \t]*[批通同放合][ \t]*\n)[ \t\n]*不[ \t\n]*(?:批[ \t\n]*准|通[ \t\n]*过|同[ \t\n]*意|放[ \t\n]*行|合[ \t\n]*入){_ZH_EXPLICIT_REJECT_TAIL_RE}"
+    rf"|^[ \t#>*+\-]*(?:(?:owner[ \t]+{OWNER_ID_INLINE_PATTERN}|本[ \t]*owner)[ \t]*{_ZH_ADVERB_NO_LEAD_WS_RE}|{_ZH_LINE_LEAD_IN_RE})不(?=[ \t]*\n|[ \t]*[批通][ \t]*\n)[ \t\n]*(?:批[ \t\n]*准|通[ \t\n]*过){_ZH_EXPLICIT_REJECT_TAIL_RE}"
+    rf"|^[ \t#>*+\-]*(?:(?:owner[ \t]+{OWNER_ID_INLINE_PATTERN}|本[ \t]*owner)[ \t]*|{_ZH_LINE_LEAD_IN_RE})暂(?=[ \t]*\n|[ \t]*不[ \t]*\n|[ \t]*不[ \t]*[批通同放合][ \t]*\n)[ \t\n]*不[ \t\n]*(?:批[ \t\n]*准|通[ \t\n]*过|同[ \t\n]*意|放[ \t\n]*行|合[ \t\n]*入){_ZH_EXPLICIT_REJECT_TAIL_RE}"
     rf"|不(?=[ \t]*\n|[ \t]*[予能][ \t]*\n|[ \t]*[予能][ \t]*[批通][ \t]*\n)(?:[ \t\n]*予[ \t\n]*批[ \t\n]*准|[ \t\n]*能[ \t\n]*批[ \t\n]*准|[ \t\n]*予[ \t\n]*通[ \t\n]*过)"
     rf"|无(?=[ \t]*\n|[ \t]*法[ \t]*\n|[ \t]*法[ \t]*[批通合][ \t]*\n)[ \t\n]*法(?:[ \t\n]*批[ \t\n]*准|[ \t\n]*通[ \t\n]*过|[ \t\n]*合[ \t\n]*入)"
     rf"|拒(?=[ \t]*\n|[ \t]*绝[ \t]*\n|[ \t]*绝[ \t]*[合批][ \t]*\n)[ \t\n]*绝(?:[ \t\n]*合[ \t\n]*入|[ \t\n]*批[ \t\n]*准)"
@@ -761,7 +754,7 @@ _ZH_SUBJECT_REJECT_RE = re.compile(
 )
 _ZH_SUBJECT_CONDITIONAL_GUARD_RE = re.compile(r"^[ \t]*(?:的条件|的场景|的情况|的规则|的机制|时|触发|机制|规则)")
 _OWNER_SUBJECT_REJECT_RE = re.compile(
-    rf"^owner[ \t]+[a-k]\b(?:[ \t]*{_ZH_ADVERB_NO_LEAD_WS_RE}(?:无法批准|无法通过|无法合入|{_ZH_EXPLICIT_REJECT_TOKENS_RE}){_ZH_EXPLICIT_REJECT_TAIL_RE}"
+    rf"^owner[ \t]+{OWNER_ID_INLINE_PATTERN}\b(?:[ \t]*{_ZH_ADVERB_NO_LEAD_WS_RE}(?:无法批准|无法通过|无法合入|{_ZH_EXPLICIT_REJECT_TOKENS_RE}){_ZH_EXPLICIT_REJECT_TAIL_RE}"
     rf"|[ \t]+(?:(?:cannot|can['’]t|{_EN_MODAL_AUX_RE}[ \t]+not|{_EN_MODAL_CONTR_RE}|refuses?[ \t]+to|declines?[ \t]+to|is[ \t]+unable[ \t]+to)[ \t]+approve|(?:rejects?|requests?[ \t]+changes))\b{_EN_EXPLICIT_REJECT_TAIL_RE})",
     re.IGNORECASE,
 )
@@ -1369,15 +1362,8 @@ def build_owner_review_prompt(
             raise ValueError(f"Invalid repository identifier: {repo!r}")
     spec = config["owners"][owner_id]
     exp_gp = config.get("global_contract_path")
-    eff_gp = str(exp_gp) if exp_gp is not None else DEFAULT_GLOBAL_CONTRACT_PATH
-    fallback_gc = _global_contract_v2_fallback(pr_candidate_mode=pr_candidate_mode)
-    if exp_gp is not None:
-        gc = _read_repo_file(repo_root, eff_gp, trusted_ref=trusted_ref, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn).strip()
-    else:
-        try:
-            gc = _read_repo_file(repo_root, DEFAULT_GLOBAL_CONTRACT_PATH, trusted_ref=trusted_ref, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn).strip()
-        except (FileNotFoundError, subprocess.CalledProcessError):
-            gc = fallback_gc
+    sv, eff_gp, fallback_gc, _rlbl, s1lbl, noise_note = resolve_prompt_contract_and_labels(config, pr_candidate_mode=pr_candidate_mode, default_legacy_contract_path=DEFAULT_GLOBAL_CONTRACT_PATH)
+    gc = load_global_contract_with_fallback(repo_root, eff_gp, control_plane_root=_CONTROL_PLANE_ROOT, read_fn=_read_repo_file, trusted_ref=trusted_ref, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn, fallback_gc=fallback_gc, explicit=exp_gp is not None, not_found_errors=(FileNotFoundError, subprocess.CalledProcessError), allow_control_plane_fallback=(sv >= 3))
     gc = strip_leading_yaml_frontmatter(gc).strip()
     if config.get("schema_version", 1) >= 2 and _is_stale_ai_only_global_contract(gc):
         try:
@@ -1397,7 +1383,7 @@ def build_owner_review_prompt(
         raise ValueError(f"Owner {owner_id} baseline prompt contains legacy non-approving / AIMBA_RELEASE_APPROVAL ban clause even after control-plane fallback ({pp})")
 
     role, is_chief = spec["role"], bool(spec.get("is_chief_owner"))
-    prior_block = _build_stage1_prior_approvals_block(prior_module_approvals)
+    prior_block = _build_stage1_prior_approvals_block(prior_module_approvals, stage1_label=s1lbl)
     roster_block = "" if is_chief else _build_stage1_roster_block(owner_id, config, release_sha=release_sha, changed_files=changed_files, impacted_owners=impacted_owners, owner_statuses=owner_statuses, prior_module_approvals=prior_module_approvals)
     pr_list = ", ".join(f"#{n}" for n in pr_numbers) if pr_numbers else "（无）"
     sr = scope_owner_review_context(owner_id, config, changed_files=changed_files, diff_summary=diff_summary) if domain_scoped else None
@@ -1442,7 +1428,7 @@ def build_owner_review_prompt(
             f"{diff_ln}{fp_ln}- 包含 PR：{pr_list}\n\n"
             f"{_build_release_train_context_line(release_branch=release_branch, pr_numbers=pr_numbers, integrated_pr_numbers=integrated_pr_numbers, baseline_only=baseline_only, partial_batch=partial_batch, source_release_branch=source_release_branch)}"
         )
-    rmc_repo, rmc_base = norm_repo or "oahcom/AiMemoryBrainArchitecture", base_sha or trusted_ref or "main"
+    rmc_repo, rmc_base = norm_repo or (normalize_repo_id(config.get("repo")) if sv >= 3 else None) or "oahcom/AiMemoryBrainArchitecture", base_sha or trusted_ref or "main"
     rmc_blk = (
         f"### Rmc 仓库只读核查入口（按需取证）\n- 设备与仓库：`vm-43-ubuntu` / `{rmc_repo}`\n"
         f"- 只读入口：内联信息不足时，按需通过 Rmc 只读工具（`exec_command`、`read`、`search`）执行 "
@@ -1462,10 +1448,10 @@ def build_owner_review_prompt(
         ed_body = f"（精简提示词：按需直接核查精确 git 范围 `{base_sha}..{release_sha}` 及包含 PR {pr_list}，原始 diff 已省略。）"
     f_hdr = f"### 变更文件（`{base_sha}..{release_sha}`）\n" if (pr_candidate_mode and base_sha) else f"### 变更文件（`main..{release_branch}`）\n"
     br = enforce_owner_prompt_byte_budget(
-        mission_block=build_v4_mission_block(owner_id=owner_id, role=role, is_chief=is_chief),
+        mission_block=build_v4_mission_block(owner_id=owner_id, role=role, is_chief=is_chief, stage1_label=s1lbl),
         global_contract=gc, baseline_prompt=bp, header_block=hdr, roster_block=roster_block, prior_block=prior_block,
         files_header=f_hdr, files_body=fp_prev, diff_header="### Diff 摘要\n", diff_body=ed_body,
-        core_footer_block=f"{build_v4_review_protocol_block(is_chief=is_chief)}\n\n{out_blk}",
+        core_footer_block=f"{build_v4_review_protocol_block(is_chief=is_chief, baseline_noise_note=noise_note)}\n\n{out_blk}",
         scope_tail_block=f"{rmc_blk}{bo_blk}{pb_blk}", wrap_rules_tag=True,
     )
     if sr is not None:

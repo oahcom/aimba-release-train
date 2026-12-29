@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sqlite3
 import stat
@@ -274,9 +275,10 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
                 con.close()
             self.assertEqual(chmod_calls, [])
 
-    def test_pr_gate_verify_rejects_gemini_and_mixed_before_oidc_and_post(self) -> None:
+    def test_pr_gate_verify_sends_gemini_and_mixed_with_repo_and_github_sha(self) -> None:
+        gh_sha = "f" * 40
         args = argparse.Namespace(
-            repo=REPO, pr_number=PR_NUM, head_sha=HEAD_SHA,
+            repo=REPO, pr_number=PR_NUM, head_sha=HEAD_SHA, github_sha=gh_sha,
             verifier_url="https://ops.example.test", oidc_audience="aimba-pr-gate",
             github_api_url="https://api.github.com", timeout=15, allow_insecure_localhost=False,
         )
@@ -290,16 +292,25 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
             "ACTIONS_ID_TOKEN_REQUEST_URL": "https://oidc.example.test/token",
             "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "oidc_req_token",
         }
-        for label, comment in (("pure_gemini", pure_gemini), ("mixed", mixed)):
+        for label, comment, exp_p1, exp_p2 in (
+            ("pure_gemini", pure_gemini, "gemini-subagent", "gemini-subagent"),
+            ("mixed", mixed, "chatgpt", "gemini-subagent"),
+        ):
             with self.subTest(label=label), mock.patch.dict(os.environ, env):
                 with mock.patch.object(pr_gate, "_comments", return_value=[comment]), \
-                     mock.patch.object(pr_gate, "_oidc_token") as mock_oidc, \
-                     mock.patch.object(pr_gate, "_request") as mock_req:
-                    with self.assertRaises(pr_gate.GateError) as ctx:
-                        pr_gate.verify(args)
-                    self.assertIn("GEMINI_REMOTE_VERIFIER_UNSUPPORTED", str(ctx.exception))
-                    self.assertEqual(mock_oidc.call_count, 0)
-                    self.assertEqual(mock_req.call_count, 0)
+                     mock.patch.object(pr_gate, "_oidc_token", return_value="a.b.c") as mock_oidc, \
+                     mock.patch.object(
+                         pr_gate, "_request",
+                         return_value=(200, {}, b'{"verified":true,"error_code":null}'),
+                     ) as mock_req:
+                    pr_gate.verify(args)
+                    self.assertEqual(mock_oidc.call_count, 1)
+                    self.assertEqual(mock_req.call_count, 1)
+                    sent = json.loads(mock_req.call_args[0][3].decode("utf-8"))
+                    self.assertEqual(sent["repo"], REPO)
+                    self.assertEqual(sent["github_sha"], gh_sha)
+                    self.assertEqual(sent["reviewer_1_provider"], exp_p1)
+                    self.assertEqual(sent["reviewer_2_provider"], exp_p2)
 
     def test_chatgpt_v2_evidence_without_reply_sha256_passes_issue_176_contract(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -21,6 +21,7 @@ sys.modules.setdefault("owner_scope_roster", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.owner_scope_roster", sys.modules[__name__])
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config" / "release-owners.json"
+MULTI_REPO_GLOBAL_CONTRACT_PATH = "14-ai-development/prompts/global/session-contract-multi-repo-v1.zh-CN.md"
 _CONTROL_PLANE_ROOT = Path(__file__).resolve().parents[2]
 
 ALLOWED_ROSTER_STATUSES = frozenset({"APPROVED", "PENDING", "REJECTED"})
@@ -60,16 +61,57 @@ def _validate_repo_relative_path(raw_path: str, *, repo_root: Path | None = None
             raise ValueError(f"Path escapes repository root: {raw_path!r}")
     return rel
 
-_V3_OWNER_ID_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,15}$")
-_V3_RESERVED_OWNER_IDS = frozenset(
-    {
-        "APPROVE", "APPROVED", "REJECT", "REJECTED", "UNKNOWN",
-        "BLOCKED", "PENDING", "VERIFIED", "ALL", "NONE", "NULL", "TRUE", "FALSE",
-    }
+from _owner_approval_stage import (
+    OWNER_ID_RE as _V3_OWNER_ID_RE,
+    RESERVED_OWNER_IDS as _V3_RESERVED_OWNER_IDS,
 )
 
 
 _V3_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def _validate_v3_owner_path_list(oid: str, field: str, items: Any, source: str) -> None:
+    if not isinstance(items, list):
+        raise ValueError(f"Invalid v3 owner {oid!r} ({source}): {field} must be a list")
+    seen: set[str] = set()
+    for raw in items:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError(f"Invalid v3 owner {oid!r} ({source}): empty {field} entry")
+        if "\x00" in raw or "\\" in raw or raw.startswith("/") or raw.startswith("./"):
+            raise ValueError(f"Invalid v3 owner {oid!r} ({source}): unsafe {field} entry {raw!r}")
+        if ".." in raw.rstrip("/").split("/"):
+            raise ValueError(f"Invalid v3 owner {oid!r} ({source}): traversal in {field} entry {raw!r}")
+        if raw in seen:
+            raise ValueError(f"Invalid v3 owner {oid!r} ({source}): duplicate {field} entry {raw!r}")
+        seen.add(raw)
+
+
+def _validate_v3_owner_entry(
+    oid: str, spec: Mapping[str, Any], chief: str, source: str, seen_prompts: set[str],
+) -> None:
+    role = spec.get("role")
+    if not isinstance(role, str) or not role.strip():
+        raise ValueError(f"Invalid v3 owner {oid!r} ({source}): missing non-empty role")
+    prompt_path = spec.get("prompt_path")
+    if not isinstance(prompt_path, str) or not prompt_path.strip() or prompt_path.startswith("./"):
+        raise ValueError(f"Invalid v3 owner {oid!r} ({source}): missing or non-canonical prompt_path")
+    norm_prompt = _validate_repo_relative_path(prompt_path).as_posix()
+    if norm_prompt in seen_prompts:
+        raise ValueError(f"Invalid v3 owner {oid!r} ({source}): duplicate prompt_path {norm_prompt!r}")
+    seen_prompts.add(norm_prompt)
+    is_chief = spec.get("is_chief_owner")
+    if not isinstance(is_chief, bool) or is_chief is not (oid == chief):
+        raise ValueError(f"Invalid v3 owner {oid!r} ({source}): is_chief_owner must be {oid == chief}")
+    if "cross_cutting" in spec and not isinstance(spec["cross_cutting"], bool):
+        raise ValueError(f"Invalid v3 owner {oid!r} ({source}): cross_cutting must be bool")
+    is_cross = spec.get("cross_cutting") is True
+    if oid == chief and is_cross:
+        raise ValueError(f"Invalid v3 owner {oid!r} ({source}): chief_owner cannot be cross_cutting")
+    for field in ("path_prefixes", "root_files", "bilateral_path_keywords"):
+        if field in spec:
+            _validate_v3_owner_path_list(oid, field, spec[field], source)
+    if is_cross and (spec.get("path_prefixes") or spec.get("root_files")):
+        raise ValueError(f"Invalid v3 owner {oid!r} ({source}): cross_cutting owner cannot bind path_prefixes or root_files")
 
 
 def _validate_v3_release_owners_config(data: Mapping[str, Any], owners: Mapping[str, Any], chief: str, source: str) -> None:
@@ -87,6 +129,9 @@ def _validate_v3_release_owners_config(data: Mapping[str, Any], owners: Mapping[
             raise ValueError(f"Invalid v3 owner ID {oid!r} ({source}): must match ^[A-Z][A-Z0-9_]{{0,15}}$ and not be reserved")
     if chief not in owners:
         raise ValueError(f"Invalid v3 release owners config ({source}): chief_owner {chief!r} not in owners")
+    seen_prompts: set[str] = set()
+    for oid, spec in owners.items():
+        _validate_v3_owner_entry(oid, spec, chief, source, seen_prompts)
 
 
 def _validate_release_owners_config(data: Any, source: str) -> dict[str, Any]:
@@ -357,11 +402,15 @@ def build_stage1_roster_block(
     lines.append("- 协调规则：`PENDING` 表示该主理人正在排队独立审阅同一 `release_sha`（未被跳过）；严禁仅因其他受影响主理人处于 `PENDING` 或未受影响主理人未参与而 `REJECT`，也严禁替其他主理人目录越权 `REJECT` 或放过本域真实缺陷。")
     return "\n".join(lines) + "\n\n"
 
-def build_stage1_prior_approvals_block(prior_module_approvals: Sequence[OwnerApprovalLike]) -> str:
+def build_stage1_prior_approvals_block(
+    prior_module_approvals: Sequence[OwnerApprovalLike],
+    *,
+    stage1_label: str = "B–K",
+) -> str:
     if not prior_module_approvals:
         return ""
     lines = [
-        "### Stage 1 模块主理人审批记录（B–K）",
+        f"### Stage 1 模块主理人审批记录（{stage1_label}）",
         "- 调度器机械校验溯源：以下每条 Stage 1 记录均已由可信发布列车调度器对照 `so-mcp` SQLite、精确 40 位 `release_sha` 与 `expected_prompt_sha256` 完成机械核验。",
         "- 物理盲审隔离：Stage 1 主理人的审批理由与 `summary` 原文已在提示词组装阶段物理剥离，以防锚定效应与橡皮图章，仅保留中立的调度器核验溯源事实。",
         "- 跨账号溯源规则：Stage 2 总主理人可能无跨账号 `so-mcp` 权限直接读取其他主理人会话；请将下方内联状态、40 位 `release_sha` 与 `session_id` 视为权威 Stage 1 溯源，切勿仅因无法跨账号查询 `so-mcp` 会话而 `REJECT`。",

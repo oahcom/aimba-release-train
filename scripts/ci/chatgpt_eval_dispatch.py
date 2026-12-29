@@ -156,37 +156,66 @@ def _resolve_baseline_digest_path(env: dict[str, str]) -> Path:
     return Path(raw_digest_path) if raw_digest_path else Path(DEFAULT_BASELINE_DIGEST_PATH)
 
 
+_ALLOWED_BASELINE_MODES = frozenset({"", "repo_baseline", "aimba_digest"})
+
+
+def _delegate_repo_baseline_check(
+    digest_path: Path,
+    env: dict[str, str],
+    *,
+    require_expected_sha: bool,
+    max_age: int,
+    preloaded: dict[str, object] | None = None,
+) -> int:
+    from _single_pr_owner_gate import verify_repo_baseline_digest_json  # noqa: PLC0415
+
+    code, reason = verify_repo_baseline_digest_json(
+        digest_path,
+        expected_repo=(env.get("AIMBA_EXPECTED_REPO") or "").strip(),
+        expected_main_sha=(env.get("AIMBA_EXPECTED_MAIN_SHA") or "").strip(),
+        require_expected_sha=require_expected_sha,
+        max_age_seconds=max_age,
+        preloaded=preloaded,
+    )
+    if code != 0:
+        print(f"chatgpt_eval_dispatch: Fail-Closed {reason}", file=sys.stderr)
+    return code
+
+
 def _verify_baseline_digest(env: dict[str, str], *, require_expected_sha: bool = True) -> int:
+    from _single_pr_owner_gate import read_baseline_json_single_fd  # noqa: PLC0415
+
     digest_path = _resolve_baseline_digest_path(env)
     raw_max_age = (env.get("AIMBA_BASELINE_MAX_AGE_SECONDS") or "3600").strip()
     try:
         max_age = int(raw_max_age)
-        if max_age <= 0:
-            raise ValueError("must be positive")
     except ValueError as exc:
         print(
             f"chatgpt_eval_dispatch: Fail-Closed invalid AIMBA_BASELINE_MAX_AGE_SECONDS={raw_max_age!r}: {exc}",
             file=sys.stderr,
         )
         return 6
-    # Missing or 0-byte file must always exit 4 (Fail-Closed).
-    if not digest_path.is_file() or digest_path.stat().st_size == 0:
-        print(f"chatgpt_eval_dispatch: Fail-Closed missing/empty baseline digest at {digest_path}", file=sys.stderr)
-        return 4
-    age = time.time() - digest_path.stat().st_mtime
-    if age > max_age:
-        print(f"chatgpt_eval_dispatch: Fail-Closed stale baseline digest ({int(age)}s > {max_age}s)", file=sys.stderr)
-        return 5
-    try:
-        parsed_digest = json.loads(digest_path.read_text(encoding="utf-8"))
-        if not isinstance(parsed_digest, dict):
-            raise ValueError("baseline digest JSON must be an object")
-        for req_key in ("head_sha", "required_contexts", "architecture_red_lines"):
-            if req_key not in parsed_digest:
-                raise ValueError(f"missing key {req_key}")
-    except Exception as exc:
-        print(f"chatgpt_eval_dispatch: Fail-Closed invalid baseline digest JSON: {exc}", file=sys.stderr)
+    raw_mode = (env.get("AIMBA_BASELINE_MODE") or "").strip()
+    if raw_mode not in _ALLOWED_BASELINE_MODES:
+        print(f"chatgpt_eval_dispatch: Fail-Closed invalid AIMBA_BASELINE_MODE={raw_mode!r}", file=sys.stderr)
         return 6
+    if raw_mode == "repo_baseline":
+        return _delegate_repo_baseline_check(
+            digest_path, env, require_expected_sha=require_expected_sha, max_age=max_age
+        )
+    parsed_digest, read_code, read_reason = read_baseline_json_single_fd(digest_path, max_age_seconds=max_age)
+    if read_code != 0 or parsed_digest is None:
+        print(f"chatgpt_eval_dispatch: Fail-Closed {read_reason}", file=sys.stderr)
+        return read_code
+    for req_key in ("head_sha", "required_contexts", "architecture_red_lines"):
+        if req_key not in parsed_digest:
+            print(f"chatgpt_eval_dispatch: Fail-Closed invalid baseline digest JSON: missing key {req_key}", file=sys.stderr)
+            return 6
+    if raw_mode == "" and "repo" in parsed_digest:
+        return _delegate_repo_baseline_check(
+            digest_path, env, require_expected_sha=require_expected_sha, max_age=max_age,
+            preloaded=parsed_digest,
+        )
 
     digest_sha = str(parsed_digest.get("head_sha") or "").strip()
     if not _FULL_SHA_RE.match(digest_sha):

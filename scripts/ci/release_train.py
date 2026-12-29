@@ -112,7 +112,7 @@ from release_train_selection import (
 )
 from _release_train_batch_floor import batch_floor_result_fields, classify_run_with_batch_floor, deferred_promotion_stub, evaluate_run_batch_floor, promotion_meta_result_fields
 from release_train_stages import (
-    ApprovalStageResult, IntegrationAuditContext, RehearsalContext, TrainRunConfig,
+    ApprovalStageResult, IntegrationAuditContext, RehearsalContext, TrainRunConfig, branch_kwargs_of, branch_name_of,
     build_dry_run_result, prepare_staging_workspace, stage_preflight_and_branch, stage_promotion_and_rotation,
 )
 from release_train_signal_guard import RunCancelledError, format_cancelled_run_payload
@@ -238,15 +238,15 @@ def run_release_train(
                 gh, repo, pending_tx, lock_path, _train_status,
                 load_required_checks_fn=load_required_checks,
                 run_phase2_promotion_fn=run_phase2_promotion, retarget_open_prs_fn=retarget_open_prs,
-                write_tx_checkpoint_fn=_write_tx_checkpoint, clear_tx_checkpoint_fn=_clear_tx_checkpoint,
+                write_tx_checkpoint_fn=_write_tx_checkpoint, clear_tx_checkpoint_fn=_clear_tx_checkpoint, profile=getattr(unlock_guard, "_profile", None), **branch_kwargs_of(unlock_guard),
             )
 
-        # Enforce freeze on main before starting.
-        gh.set_branch_lock("main", True)
+        # Enforce freeze on default branch before starting.
+        gh.set_branch_lock(branch_name_of(unlock_guard), True)
 
         ejected: List[Dict[str, Any]] = []
         blocking_ancestors_payload, ejection_reasons_by_sha = [], {}
-        with managed_temp_workspace(prefix="aimba-release-train-", wal=CleanupWAL(resolve_pending_cleanup_dir(lock_file=lock_path))) as tmpdir, contextlib.ExitStack() as staging_guard:
+        with managed_temp_workspace(prefix="aimba-release-train-", wal=CleanupWAL(resolve_pending_cleanup_dir(lock_file=lock_path), repo=repo)) as tmpdir, contextlib.ExitStack() as staging_guard:
             main_sha, active_required, staging_branch, staging_lease = prepare_staging_workspace(
                 preflight, tmpdir=tmpdir, unlock_guard=unlock_guard, staging_guard=staging_guard, rt=_THIS_MODULE,
             )
@@ -345,7 +345,7 @@ def run_release_train(
                             session_verifier=sess_verifier, verify_owner_session_fn=verify_owner_session_in_sqlite,
                             run_owner_approval_gate_fn=run_owner_approval_gate, on_promotion_started=_mark_promotion_started,
                             write_tx_checkpoint_fn=_write_tx_checkpoint, clear_tx_checkpoint_fn=_clear_tx_checkpoint,
-                            run_phase2_promotion_fn=run_phase2_promotion, promote_fn=promote_approved_candidates,
+                            run_phase2_promotion_fn=run_phase2_promotion, promote_fn=promote_approved_candidates, **branch_kwargs_of(unlock_guard),
                         )
                     else:
                         last_good_sha, accepted, approval_decision, approval_diagnostics, impacted_module_owners, chief_owner = run_owner_approval_gate(
@@ -377,7 +377,7 @@ def run_release_train(
                         gh, repo, tmpdir, main_sha, today_branch, ejected, lambda sha: resolve_pr_number_by_commit_sha(repo, sha, gh._run, rate_limit_query_fn=lambda: json.loads(gh._run(["gh", "api", "rate_limit"]))),
                         lookup_cache=integration_lookup_cache,
                     )
-                converge_diverged_today_branch(gh, tmpdir, today_branch, main_sha)
+                converge_diverged_today_branch(gh, tmpdir, today_branch, main_sha, **branch_kwargs_of(unlock_guard))
                 # Normal unpromoted exit: propagate unlock failure loudly; exception unwind uses release_guard.
                 unlock_guard.unlock_if_unpromoted(propagate_errors=True)
 
@@ -447,6 +447,8 @@ def ensure_branch_locks(
     now: Optional[datetime] = None,
     lock_file: Optional[str] = None,
     sync_active_branches: bool = True,
+    profile: Any = None,
+    profiles_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Declarative reconciler with shared flock mutex and Fail-Loud error reporting."""
     return _ensure_branch_locks_impl(
@@ -454,6 +456,8 @@ def ensure_branch_locks(
         now=now,
         lock_file=lock_file,
         sync_active_branches=sync_active_branches,
+        profile=profile,
+        profiles_dir=profiles_dir,
         github_cli_cls=GitHubCLI,
         load_required_checks_fn=load_required_checks,
         daily_release_branches_fn=daily_release_branches,
@@ -473,17 +477,16 @@ def emergency_revert_tag(
     timeout_seconds: int = 2700,
 ) -> Dict[str, Any]:
     """Forward-revert a released tag without rewriting main history."""
+    prof = resolve_optional_repo_profile(repo)
     return _emergency_revert_tag_impl(
-        repo,
-        tag,
-        lock_file=lock_file,
-        timeout_seconds=timeout_seconds,
-        github_cli_cls=GitHubCLI,
-        load_required_checks_fn=load_required_checks,
-        wait_for_required_checks_fn=wait_for_required_checks,
+        repo, tag, lock_file=lock_file, timeout_seconds=timeout_seconds,
+        github_cli_cls=GitHubCLI, load_required_checks_fn=load_required_checks, wait_for_required_checks_fn=wait_for_required_checks,
+        default_branch=(prof.default_branch if prof is not None else "main"), profile=prof,
     )
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    from release_train_locking import _handle_ensure_locks_cli, maybe_run_multi_repo_cli
+    if (mc := maybe_run_multi_repo_cli(argv, ensure_locks_fn=ensure_branch_locks)) is not None: return mc
     parser = argparse.ArgumentParser(description="Run daily AIMBA release train (release/YYYY-MM-DD -> main)")
     parser.add_argument("--repo", default="oahcom/AiMemoryBrainArchitecture")
     parser.add_argument("--dry-run", action="store_true")
@@ -504,12 +507,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--session-db", default=DEFAULT_SESSION_DB, help="Read-only path to so-mcp work-items.sqlite3 (mandatory in strict mode)")
     args = parser.parse_args(argv)
     if args.repo.strip().lower() in FORBIDDEN_AUTO_MERGE_REPOS: print(json.dumps({"error": f"forbidden repo: {args.repo}"}), file=sys.stderr); return 1
-    if args.ensure_locks:
-        raw_argv = sys.argv[1:] if argv is None else list(argv)
-        prof = None if any(a == "--lock-file" or a.startswith("--lock-file=") for a in raw_argv) else resolve_optional_repo_profile(args.repo)
-        lf = prof.state_isolation.lock_file if prof else args.lock_file
-        print(json.dumps(ensure_branch_locks(args.repo, lock_file=lf), ensure_ascii=False, indent=2))
-        return 0
+    if args.ensure_locks: return _handle_ensure_locks_cli(args, argv, ensure_branch_locks, resolve_optional_repo_profile)
     effective_timeout = args.timeout_per_pr
     if effective_timeout is None:
         raw_to = (os.environ.get("AIMBA_CI_TIMEOUT_SECONDS") or "").strip()
