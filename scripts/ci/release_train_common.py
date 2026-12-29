@@ -586,48 +586,26 @@ def read_origin_main_required_checks_raw(repo_root: Path, *, default_branch: str
     ref_name = f"refs/remotes/origin/{branch}"
     git_timeout = parse_bounded_float_env("AIMBA_REQUIRED_CHECKS_GIT_TIMEOUT_SECONDS", 15.0, min_value=1.0, max_value=120.0, strict_min=False)
     try:
-        verify = _run_guard_safe_subprocess(
-            ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", ref_name],
-            timeout=git_timeout,
-        )
+        verify = _run_guard_safe_subprocess(["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", ref_name], timeout=git_timeout)
     except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(
-            f"Failed to verify origin/{branch} in {repo_root}: git rev-parse timed out after {exc.timeout}s"
-        ) from exc
+        raise RuntimeError(f"Failed to verify origin/{branch} in {repo_root}: git rev-parse timed out after {exc.timeout}s") from exc
     except OSError as exc:
         raise RuntimeError(f"Failed to verify origin/{branch} in {repo_root}: {exc}") from exc
     if verify.returncode != 0:
         err = (verify.stderr or "").strip()
-        if (verify.returncode == 1 and not err) or (
-            verify.returncode == 128
-            and "not a git repository" in err.lower()
-            and not os.path.lexists(repo_root / ".git")
-        ):
+        if (verify.returncode == 1 and not err) or (verify.returncode == 128 and "not a git repository" in err.lower() and not os.path.lexists(repo_root / ".git")):
             return None
         detail = err or (verify.stdout or "").strip() or f"exit_code={verify.returncode}"
-        raise RuntimeError(
-            f"Failed to verify origin/{branch} in {repo_root} (rc={verify.returncode}): {detail}"
-        )
+        raise RuntimeError(f"Failed to verify origin/{branch} in {repo_root} (rc={verify.returncode}): {detail}")
     try:
-        show = _run_guard_safe_subprocess(
-            ["git", "-C", str(repo_root), "show", f"origin/{branch}:{rel_path}"],
-            timeout=git_timeout,
-        )
+        show = _run_guard_safe_subprocess(["git", "-C", str(repo_root), "show", f"origin/{branch}:{rel_path}"], timeout=git_timeout)
     except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(
-            f"Failed to read origin/{branch}:{rel_path} in {repo_root}: "
-            f"git show timed out after {exc.timeout}s"
-        ) from exc
+        raise RuntimeError(f"Failed to read origin/{branch}:{rel_path} in {repo_root}: git show timed out after {exc.timeout}s") from exc
     except OSError as exc:
-        raise RuntimeError(
-            f"Failed to read origin/{branch}:{rel_path} in {repo_root}: {exc}"
-        ) from exc
+        raise RuntimeError(f"Failed to read origin/{branch}:{rel_path} in {repo_root}: {exc}") from exc
     if show.returncode != 0:
         detail = (show.stderr or show.stdout or "").strip() or f"exit_code={show.returncode}"
-        raise RuntimeError(
-            f"Failed to read origin/{branch}:{rel_path} in {repo_root} "
-            f"(rc={show.returncode}): {detail}"
-        )
+        raise RuntimeError(f"Failed to read origin/{branch}:{rel_path} in {repo_root} (rc={show.returncode}): {detail}")
     return show.stdout
 
 
