@@ -41,15 +41,25 @@ def _write(path: Path, payload: dict[str, Any]) -> Path:
 
 
 def test_load_checked_in_profiles_and_selectors() -> None:
-    all_repos = {
+    v1_repos = {
         "oahcom/AiMemoryBrainArchitecture",
         "oahcom/chatgpt-session-ops",
         "oahcom/aimba-release-train",
     }
-    assert {p.repo for p in load_all_repo_profiles(DEFAULT_REPO_PROFILES_DIR)} == all_repos
+    all_repos = v1_repos | {
+        "oahcom/AiMemoryBrain",
+        "oahcom/ai-memory-adapter",
+        "oahcom/vm43-ops",
+        "oahcom/auto-swicth-ip",
+        "oahcom/9router",
+        "oahcom/mc-decision-knowledge",
+        "oahcom/opencode-supervisor",
+    }
+    loaded = load_all_repo_profiles(DEFAULT_REPO_PROFILES_DIR)
+    assert {p.repo for p in loaded} == all_repos
 
     watchdog = list_watchdog_profiles(DEFAULT_REPO_PROFILES_DIR)
-    assert {p.repo for p in watchdog} == all_repos
+    assert {p.repo for p in watchdog} == v1_repos
     assert all(p.branch_protection.lock_main for p in watchdog)
 
     enabled = list_enabled_profiles(DEFAULT_REPO_PROFILES_DIR)
@@ -57,6 +67,16 @@ def test_load_checked_in_profiles_and_selectors() -> None:
         "oahcom/AiMemoryBrainArchitecture",
         "oahcom/chatgpt-session-ops",
     }
+
+    vm43 = get_repo_profile("oahcom/vm43-ops")
+    assert vm43.schema_version == 2
+    assert vm43.enabled is False
+    assert vm43.branch_protection.lock_main is False
+    assert vm43.branch_protection.watchdog_enabled is False
+    assert vm43.v2_ext is not None
+    assert vm43.v2_ext.pre_review_only is True
+    assert vm43.v2_ext.github_auth_mode == "readonly_comment_only"
+    assert vm43.v2_ext.governance_flags.auto_squash_merge is False
 
     amba = get_repo_profile("oahcom/AiMemoryBrainArchitecture")
     assert amba.enabled and amba.merge_strategy.mode == "daily_batch_ff"

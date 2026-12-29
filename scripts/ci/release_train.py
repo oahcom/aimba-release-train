@@ -447,6 +447,8 @@ def ensure_branch_locks(
     now: Optional[datetime] = None,
     lock_file: Optional[str] = None,
     sync_active_branches: bool = True,
+    profile: Any = None,
+    profiles_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Declarative reconciler with shared flock mutex and Fail-Loud error reporting."""
     return _ensure_branch_locks_impl(
@@ -454,6 +456,8 @@ def ensure_branch_locks(
         now=now,
         lock_file=lock_file,
         sync_active_branches=sync_active_branches,
+        profile=profile,
+        profiles_dir=profiles_dir,
         github_cli_cls=GitHubCLI,
         load_required_checks_fn=load_required_checks,
         daily_release_branches_fn=daily_release_branches,

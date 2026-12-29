@@ -475,20 +475,23 @@ def fetch_work_identity(
     main_sha = ""
     branch_sha = ""
     eligible: list[int] = []
+    from scripts.ci.release_train_common import validate_git_branch_name
+    from scripts.ci.release_train_locking import resolve_optional_repo_profile
+    def_br = validate_git_branch_name(getattr(resolve_optional_repo_profile(repo), "default_branch", "main"))
     try:
-        p = run_gh_fn(["gh", "api", f"repos/{repo}/git/ref/heads/main", "--jq", ".object.sha"])
+        p = run_gh_fn(["gh", "api", f"repos/{repo}/git/ref/heads/{def_br}", "--jq", ".object.sha"])
     except (InterruptedError, _turbo_helpers.UnreapedChildProcessError):
         raise
     except Exception as exc:
-        raise WorkIdentityFetchError(f"failed to query main ref: {exc}") from exc
+        raise WorkIdentityFetchError(f"failed to query {def_br} ref: {exc}") from exc
     if p.returncode != 0:
-        raise WorkIdentityFetchError(f"gh api main ref failed (rc={p.returncode}): {p.stderr.strip()}")
+        raise WorkIdentityFetchError(f"gh api {def_br} ref failed (rc={p.returncode}): {p.stderr.strip()}")
     main_sha = p.stdout.strip().lower()
     if not _HEX_SHA_RE.fullmatch(main_sha):
         raise WorkIdentityFetchError(f"invalid main_sha returned: {main_sha!r}")
     try:
         target_dt = dt.datetime.combine(dt.date.fromisoformat(cst_date), dt.time(12, 0), tzinfo=CST_TZ)
-        sel = resolve_target_release_branch(build_gh_cli_fn(), release_date=None, now=target_dt)
+        sel = resolve_target_release_branch(build_gh_cli_fn(), release_date=None, now=target_dt, default_branch=def_br)
     except (InterruptedError, _turbo_helpers.UnreapedChildProcessError):
         raise
     except Exception as exc:
