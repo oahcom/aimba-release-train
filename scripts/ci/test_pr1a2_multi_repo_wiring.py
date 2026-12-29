@@ -38,7 +38,7 @@ def _v2_profile_dict(tmp_path: Path, repo: str = "oahcom/single-og", **overrides
             "target_branch_pattern": "^main$",
             "max_diff_bytes": 28672,
             "max_commits_per_batch": 1,
-            "require_linked_issue": True,
+            "require_linked_issue": False,  # single_pr_squash does not yet enforce linked-issue checks (Fail-Closed).
         },
         "review_gate": {
             "provider": "owner_gate_and_review_evidence",
@@ -111,7 +111,7 @@ def test_repo_profile_v2_wired_and_cross_repo_collision_rejected(tmp_path: Path)
     assert p1.schema_version == 2 and p1.v2_ext is not None
     assert p1.merge_strategy.mode == "single_pr_squash"
     assert p1.review_gate.provider == "owner_gate_and_review_evidence"
-    assert p1.merge_strategy.require_linked_issue is True
+    assert p1.merge_strategy.require_linked_issue is False
 
     # vm43-ops v2 readonly_comment_only passes end-to-end
     ro = _v2_profile_dict(tmp_path, repo="oahcom/vm43-ops")
@@ -759,11 +759,16 @@ def test_pr507_r1_non_main_phase2_toctou_recover_converge_and_dispatch(tmp_path:
     # 2) recover_phase2_checkpoint forwards default_branch
     unlocks.clear(); pushes.clear()
     tx = {"repo": "oahcom/v2", "today_branch": "release/2026-12-27", "next_branch": "", "tag_base": "v2026.12.27", "main_before": m, "target_sha": t, "release_notes": "n", "completed_stages": []}
+    seen_rec_checks: list[tuple[Path, str]] = []
+    def _rec_checks(rr: Path, *, default_branch: str = "main") -> tuple[str, ...]:
+        seen_rec_checks.append((rr, default_branch))
+        return ("ci",)
     rtl.recover_phase2_checkpoint(
         _P2GH(), "oahcom/v2", tx, tmp_path / "rec.lock", type("S", (), {"mark_finished": lambda *a, **k: None})(),
-        load_required_checks_fn=lambda: ("ci",), run_phase2_promotion_fn=rtp2.run_phase2_promotion,
+        load_required_checks_fn=_rec_checks, run_phase2_promotion_fn=rtp2.run_phase2_promotion,
         write_tx_checkpoint_fn=lambda *_a: None, clear_tx_checkpoint_fn=lambda *_a: None, default_branch="release/v2",
     )
+    assert len(seen_rec_checks) == 1 and seen_rec_checks[0][1] == "release/v2"
     assert ("release/v2", False) in unlocks and ["push", "origin", f"{t}:refs/heads/release/v2"] in pushes
 
     # 3) stage_promotion_and_rotation threads PreflightContext.default_branch

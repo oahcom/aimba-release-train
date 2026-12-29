@@ -795,10 +795,14 @@ def _norm_default_branch(default_branch: str) -> str:
     return validate_git_branch_name(default_branch)
 
 
-def _resolve_sync_required_checks(repo_path: Path, required_checks: Sequence[str] | None, eff_branch: str) -> list[str]:
+def _resolve_sync_required_checks(repo_path: Path, required_checks: Sequence[str] | None, eff_branch: str, *, repo: str = "") -> list[str]:
     if required_checks is not None:
         return list(required_checks)
-    return list(load_required_checks(repo_path) if eff_branch == "main" else load_required_checks(repo_path, default_branch=eff_branch))
+    from scripts.ci.release_train_locking import resolve_optional_repo_profile
+    prof = resolve_optional_repo_profile(repo) if repo else None
+    if prof is not None or eff_branch != "main":
+        return list(load_required_checks(repo_path, profile=prof, default_branch=eff_branch))
+    return list(load_required_checks(repo_path))
 
 
 def sync_main_to_active_release(
@@ -859,7 +863,7 @@ def sync_main_to_active_release(
             if _is_mid_relay_cherry_pick_only(repo_path, main_sha=main_sha, release_sha=release_sha):
                 return MainSyncResult(action="skipped_mid_relay_cherry_pick", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, detail="all main commits ahead of release are verbatim cherry-picks from this release branch")
 
-            req_checks = _resolve_sync_required_checks(repo_path, required_checks, eff_branch)
+            req_checks = _resolve_sync_required_checks(repo_path, required_checks, eff_branch, repo=repo)
             open_pr = (
                 find_open_sync_pr_fn(repo, sync_branch, active_release_branch, trusted_logins=trusted, gh_run_fn=gh_run_fn)
                 if find_open_sync_pr_fn is _default_find_open_sync_pr

@@ -424,6 +424,30 @@ class TestPhase2IssueCloseAndConvergenceFixes(unittest.TestCase):
             author = _git_ok(work, "show", "-s", "--format=%an <%ae>", merged_head)
             self.assertEqual(author, "aimba-release-train <release-train@aimba.local>")
 
+    def test_merge_main_into_today_branch_aborts_merge_on_cancellation(self) -> None:
+        from scripts.ci.release_train_signal_guard import RunCancelledError
+        from scripts.ci import release_train_phase2 as phase2
+
+        calls: List[tuple[List[str], bool]] = []
+
+        def fake_git(args: List[str], *, cwd: str, timeout: int = 120, check: bool = False, allow_during_cleanup: bool = False) -> Any:
+            calls.append((list(args), allow_during_cleanup))
+            if args[:3] == ["symbolic-ref", "-q", "--short"]:
+                return mock.Mock(returncode=0, stdout="main\n", stderr="")
+            if args[:2] == ["checkout", "--detach"]:
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            if "merge" in args and "--abort" not in args:
+                raise RunCancelledError("SIGTERM during merge")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(phase2, "_run_phase2_git", side_effect=fake_git):
+            with self.assertRaises(RunCancelledError):
+                _merge_main_into_today_branch(mock.Mock(), "/tmp/repo", "release/2026-12-28", "1" * 40, "2" * 40)
+        abort_calls = [(a, allow) for a, allow in calls if a == ["merge", "--abort"]]
+        restore_calls = [(a, allow) for a, allow in calls if a == ["checkout", "-q", "main"]]
+        self.assertEqual(abort_calls, [(["merge", "--abort"], True)])
+        self.assertEqual(restore_calls, [(["checkout", "-q", "main"], True)])
+
 
 class TestSelectionReplayAndGitUtilsFixes(unittest.TestCase):
     """Verify no double-accounting in _stream_top_up_waves, incremental merge-tree, and empty cherry-pick skip."""
@@ -821,7 +845,7 @@ class TestPhase2RecoveryAndExecutePropagation(unittest.TestCase):
                 pending,
                 lock_path,
                 status_mock,
-                load_required_checks_fn=lambda: ["pytest"],
+                load_required_checks_fn=lambda _rr, **_kw: ["pytest"],
                 run_phase2_promotion_fn=lambda gh_, rdir, ptx, lp, req, wcp, ccp, ret: run_phase2_promotion(
                     gh_, rdir, ptx, lp, req, wcp, ccp, ret,
                     now=datetime(2026, 12, 12, 22, 5, tzinfo=CST),

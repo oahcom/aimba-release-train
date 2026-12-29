@@ -40,6 +40,10 @@ class RepoProfileError(ValueError):
     """Raised when a repo profile fails Fail-Closed schema or security validation."""
 
 
+class RepoProfileNotFoundError(RepoProfileError):
+    """Raised when no profile file exists for the requested repository."""
+
+
 @dataclass(frozen=True)
 class MergeStrategy:
     mode: str
@@ -333,7 +337,7 @@ def validate_single_pr_squash_profile(
         raise RepoProfileError(
             f"{src}.required_ci: single_pr_squash requires required_ci.source='inline_checks' with non-empty checks"
         )
-    if profile.schema_version < 2 and profile.merge_strategy.require_linked_issue:
+    if profile.merge_strategy.require_linked_issue:
         raise RepoProfileError(
             f"{src}.merge_strategy.require_linked_issue: single_pr_squash does not support require_linked_issue=true"
         )
@@ -354,6 +358,10 @@ def validate_single_pr_squash_profile(
         if rg.provider == "gemini_receipts" and (rg.clean_review_rounds < 1 or rg.reviews_per_round < 1):
             raise RepoProfileError(
                 f"{src}.review_gate: single_pr_squash requires clean_review_rounds >= 1 and reviews_per_round >= 1, got {rg.clean_review_rounds}x{rg.reviews_per_round}"
+            )
+        if rg.provider == "owner_gate_and_review_evidence" and not (rg.owners_config_path and rg.owners_config_path.strip()):
+            raise RepoProfileError(
+                f"{src}.review_gate.owners_config_path: single_pr_squash with provider='owner_gate_and_review_evidence' requires non-empty owners_config_path"
             )
 
 
@@ -581,7 +589,7 @@ def get_repo_profile(repo: str, profiles_dir: str | Path = DEFAULT_REPO_PROFILES
     for profile in load_all_repo_profiles(profiles_dir):
         if profile.repo.lower() == target:
             return profile
-    raise RepoProfileError(f"repo profile not found: {repo!r}")
+    raise RepoProfileNotFoundError(f"repo profile not found: {repo!r}")
 
 
 def list_watchdog_profiles(profiles_dir: str | Path = DEFAULT_REPO_PROFILES_DIR) -> list[RepoProfile]:

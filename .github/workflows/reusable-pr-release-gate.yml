@@ -1,0 +1,295 @@
+name: Reusable PR Release Gate
+
+on:
+  workflow_call:
+    inputs:
+      release_mode:
+        description: "Release strategy: daily_batch_ff or single_pr_squash (server-side control plane enforces authoritative repo profile)."
+        type: string
+        required: false
+        default: "daily_batch_ff"
+      target_branch_pattern:
+        description: "Regex matching governed PR target branches (empty defaults to ^release/ or ^<default_branch>$ by mode)."
+        type: string
+        required: false
+        default: ""
+      trusted_logins:
+        description: "Optional comma-separated subset of control-plane trusted logins."
+        type: string
+        required: false
+        default: ""
+      require_signature:
+        description: "Must be '1'; disabling Ed25519 receipt signature verification is rejected."
+        type: string
+        required: false
+        default: "1"
+      trigger_url:
+        description: "Optional canonical HTTPS OIDC trigger endpoint (must match control-plane allowlist)."
+        type: string
+        required: false
+        default: ""
+      oidc_audience:
+        description: "Optional canonical OIDC audience (must match control-plane allowlist when trigger_url is set)."
+        type: string
+        required: false
+        default: ""
+      enable_owner_gate:
+        description: "Must be '1'; disabling Owner Gate is rejected fail-closed."
+        type: string
+        required: false
+        default: "1"
+    secrets:
+      signing_pubkey:
+        description: "Ed25519 receipt signing public key (PEM or base64 PEM) passed via secret, not plaintext input."
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: reusable-pr-release-gate-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  pr-release-gate:
+    name: Multi-Repo PR Release Gate
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install crypto dependencies
+        run: python3 -m pip install --no-cache-dir "PyJWT>=2.10,<3" "cryptography>=44,<48"
+
+      - name: Resolve pinned control-plane SHA from verified OIDC job_workflow_ref
+        id: cp_ref
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, sys, urllib.parse, urllib.request
+          import jwt
+          from jwt.algorithms import RSAAlgorithm
+          ISSUER = "https://token.actions.githubusercontent.com"
+          JWKS_URL = f"{ISSUER}/.well-known/jwks"
+          AUD = "aimba-control-plane-sha"
+          REF_RE = re.compile(r"\Aoahcom/aimba-release-train/\.github/workflows/reusable-pr-release-gate\.yml@([0-9a-f]{40})\Z")
+          class _NoRedir(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *a, **kw): return None
+          opener = urllib.request.build_opener(_NoRedir())
+          oidc_url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "").strip()
+          oidc_tok = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "").strip()
+          if not oidc_url.startswith("https://") or not oidc_tok:
+              sys.exit("::error::OIDC token environment unavailable; refusing mutable ref fallback.")
+          p = urllib.parse.urlsplit(oidc_url)
+          if p.scheme != "https" or p.username is not None or p.password is not None or p.fragment or not p.hostname:
+              sys.exit("::error::Invalid ACTIONS_ID_TOKEN_REQUEST_URL.")
+          q = [(k, v) for k, v in urllib.parse.parse_qsl(p.query, keep_blank_values=True) if k != "audience"] + [("audience", AUD)]
+          req_url = urllib.parse.urlunsplit(p._replace(query=urllib.parse.urlencode(q)))
+          req = urllib.request.Request(req_url, headers={"Authorization": f"Bearer {oidc_tok}", "Accept": "application/json"})
+          with opener.open(req, timeout=10) as resp:
+              if resp.geturl() != req_url:
+                  sys.exit("::error::OIDC token endpoint redirect refused.")
+              tok_raw = resp.read(65537)
+          if len(tok_raw) > 65536:
+              sys.exit("::error::OIDC token response too large.")
+          tok = json.loads(tok_raw.decode("utf-8")).get("value", "")
+          hdr = jwt.get_unverified_header(tok)
+          if (hdr.get("alg") != "RS256" or not isinstance(hdr.get("kid"), str)
+                  or not hdr["kid"] or len(hdr["kid"]) > 256
+                  or set(hdr) - {"alg", "kid", "typ", "x5t"}
+                  or hdr.get("typ", "JWT") != "JWT"):
+              sys.exit("::error::Invalid OIDC JWT header.")
+          with opener.open(JWKS_URL, timeout=10) as resp:
+              if resp.geturl() != JWKS_URL:
+                  sys.exit("::error::OIDC JWKS redirect refused.")
+              jwks_raw = resp.read(262145)
+          if len(jwks_raw) > 262144:
+              sys.exit("::error::OIDC JWKS response too large.")
+          keys = json.loads(jwks_raw.decode("utf-8")).get("keys")
+          if not isinstance(keys, list) or not (1 <= len(keys) <= 100):
+              sys.exit("::error::Invalid OIDC JWKS payload.")
+          matches = [
+              k for k in keys
+              if isinstance(k, dict) and k.get("kid") == hdr["kid"] and k.get("kty") == "RSA"
+              and k.get("use", "sig") == "sig" and k.get("alg", "RS256") == "RS256"
+              and not (set(k) & {"d", "p", "q", "dp", "dq", "qi", "oth"})
+          ]
+          if len(matches) != 1:
+              sys.exit("::error::OIDC JWKS signing key missing or ambiguous.")
+          pub = RSAAlgorithm.from_jwk(json.dumps(matches[0]))
+          if pub.key_size < 2048:
+              sys.exit("::error::OIDC JWKS RSA key too weak.")
+          claims = jwt.decode(tok, key=pub, algorithms=["RS256"], audience=AUD, issuer=ISSUER, leeway=30, options={"require": ["iss", "aud", "exp", "nbf", "iat", "job_workflow_ref"]})
+          m = REF_RE.fullmatch(str(claims.get("job_workflow_ref") or ""))
+          if not m:
+              sys.exit("::error::Caller must pin reusable-pr-release-gate.yml to a 40-hex commit SHA.")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"sha={m.group(1)}\n")
+          PY
+
+      - name: Checkout trusted control-plane reusable scripts at exact pinned SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: oahcom/aimba-release-train
+          ref: ${{ steps.cp_ref.outputs.sha }}
+          path: _control_plane
+          sparse-checkout: scripts/reusable
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout target PR base commit safely (full commit graph, blobless)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: _target_repo
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Fetch PR base and head commits into target repo
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          auth_hdr="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+          git -C _target_repo -c core.hooksPath=/dev/null -c core.fsmonitor=false -c "http.${GITHUB_SERVER_URL}/.extraheader=${auth_hdr}" \
+            fetch --no-tags --filter=blob:none origin "+refs/heads/${PR_BASE_REF}:refs/remotes/origin/${PR_BASE_REF}" "${PR_HEAD_SHA}" \
+            || git -C _target_repo -c core.hooksPath=/dev/null -c core.fsmonitor=false -c "http.${GITHUB_SERVER_URL}/.extraheader=${auth_hdr}" \
+            fetch --no-tags --filter=blob:none origin "+refs/heads/${PR_BASE_REF}:refs/remotes/origin/${PR_BASE_REF}" "refs/pull/${PR_NUMBER}/head"
+
+      - name: Run PR Base Release Guard
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+          AIMBA_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          AIMBA_RELEASE_MODE: ${{ inputs.release_mode }}
+          GITHUB_EVENT_PATH: ${{ github.event_path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          auth_hdr="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+          cd _target_repo
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="$auth_hdr" \
+            env -u PYTHONPATH python3 ../_control_plane/scripts/reusable/check_pr_base_release_guard.py "$GITHUB_EVENT_PATH"
+
+      - name: Run Release Boarding Preflight
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_EVENT_PATH: ${{ github.event_path }}
+          AIMBA_GIT_REPO_ROOT: ${{ github.workspace }}/_target_repo
+          AIMBA_BASE_REF: ${{ github.event.pull_request.base.sha }}
+          AIMBA_RELEASE_MODE: ${{ inputs.release_mode }}
+          AIMBA_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          INPUT_TARGET_PATTERN: ${{ inputs.target_branch_pattern }}
+          AIMBA_BOARDING_PREFLIGHT_TRUSTED_LOGINS: ${{ inputs.trusted_logins }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          derived_pattern="$(python3 - <<'PY'
+          import os, re, sys
+          mode = os.environ["AIMBA_RELEASE_MODE"].strip()
+          if mode == "single_pr_squash":
+              print("^" + re.escape(os.environ["AIMBA_DEFAULT_BRANCH"]) + "$")
+          elif mode == "daily_batch_ff":
+              print("^release/")
+          else:
+              sys.exit(f"::error::Unsupported release_mode: {mode!r}")
+          PY
+          )"
+          if [ -n "$INPUT_TARGET_PATTERN" ] && [ "$INPUT_TARGET_PATTERN" != "$derived_pattern" ]; then
+            echo "::error::Caller target_branch_pattern does not match authoritative release_mode pattern." >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import os, sys
+          allowed = {"oahcom", "aimba-release-train", "github-actions[bot]"}
+          raw = os.environ.get("AIMBA_BOARDING_PREFLIGHT_TRUSTED_LOGINS", "")
+          extra = [s.strip().lower() for s in raw.split(",") if s.strip()]
+          bad = [s for s in extra if s not in allowed]
+          if bad:
+              sys.exit(f"::error::Untrusted caller trusted_logins override rejected: {bad!r}")
+          PY
+          export AIMBA_TARGET_BRANCH_PATTERN="$derived_pattern"
+          env -u PYTHONPATH python3 _control_plane/scripts/reusable/check_release_boarding_preflight.py "$GITHUB_EVENT_PATH"
+
+      - name: Run Owner Gate Verification
+        if: "!github.event.pull_request.draft"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_EVENT_PATH: ${{ github.event_path }}
+          GITHUB_SHA: ${{ github.sha }}
+          AIMBA_GIT_REPO_ROOT: ${{ github.workspace }}/_target_repo
+          AIMBA_BASE_REF: ${{ github.event.pull_request.base.sha }}
+          AIMBA_RELEASE_MODE: ${{ inputs.release_mode }}
+          AIMBA_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          INPUT_TARGET_PATTERN: ${{ inputs.target_branch_pattern }}
+          INPUT_ENABLE_OWNER_GATE: ${{ inputs.enable_owner_gate }}
+          INPUT_REQUIRE_SIGNATURE: ${{ inputs.require_signature }}
+          AIMBA_OWNER_GATE_TRUSTED_LOGINS: ${{ inputs.trusted_logins }}
+          AIMBA_OWNER_GATE_SIGNING_PUBKEY: ${{ secrets.signing_pubkey }}
+          AIMBA_OWNER_GATE_REQUIRE_SIG: "1"
+          AIMBA_OWNER_GATE_TRIGGER_URL: ${{ inputs.trigger_url }}
+          AIMBA_OWNER_GATE_OIDC_AUDIENCE: ${{ inputs.oidc_audience }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$INPUT_ENABLE_OWNER_GATE" != "1" ]; then
+            echo "::error::Caller cannot disable enable_owner_gate." >&2
+            exit 1
+          fi
+          if [ "$INPUT_REQUIRE_SIGNATURE" != "1" ]; then
+            echo "::error::Caller cannot disable require_signature." >&2
+            exit 1
+          fi
+          CANONICAL_TRIGGER="https://so-mcp.oachom0831.xyz/v1/owner-gate/trigger"
+          if [ -n "$AIMBA_OWNER_GATE_TRIGGER_URL" ]; then
+            if [ "$AIMBA_OWNER_GATE_TRIGGER_URL" != "$CANONICAL_TRIGGER" ] || [ "$AIMBA_OWNER_GATE_OIDC_AUDIENCE" != "$CANONICAL_TRIGGER" ]; then
+              echo "::error::Caller trigger_url/oidc_audience does not match control-plane allowlist." >&2
+              exit 1
+            fi
+          elif [ -n "$AIMBA_OWNER_GATE_OIDC_AUDIENCE" ]; then
+            echo "::error::oidc_audience must be empty when trigger_url is empty." >&2
+            exit 1
+          fi
+          derived_pattern="$(python3 - <<'PY'
+          import os, re, sys
+          mode = os.environ["AIMBA_RELEASE_MODE"].strip()
+          if mode == "single_pr_squash":
+              print("^" + re.escape(os.environ["AIMBA_DEFAULT_BRANCH"]) + "$")
+          elif mode == "daily_batch_ff":
+              print("^release/")
+          else:
+              sys.exit(f"::error::Unsupported release_mode: {mode!r}")
+          PY
+          )"
+          if [ -n "$INPUT_TARGET_PATTERN" ] && [ "$INPUT_TARGET_PATTERN" != "$derived_pattern" ]; then
+            echo "::error::Caller target_branch_pattern does not match authoritative release_mode pattern." >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import os, sys
+          allowed = {"oahcom", "aimba-release-train", "github-actions[bot]"}
+          raw = os.environ.get("AIMBA_OWNER_GATE_TRUSTED_LOGINS", "")
+          extra = [s.strip().lower() for s in raw.split(",") if s.strip()]
+          bad = [s for s in extra if s not in allowed]
+          if bad:
+              sys.exit(f"::error::Untrusted caller trusted_logins override rejected: {bad!r}")
+          PY
+          export AIMBA_TARGET_BRANCH_PATTERN="$derived_pattern"
+          env -u PYTHONPATH python3 _control_plane/scripts/reusable/check_release_pr_owner_gate.py "$GITHUB_EVENT_PATH"

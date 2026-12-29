@@ -222,7 +222,8 @@ def _valid_row_bound_to_owner(obj: Mapping[str, Any], oid: str, sha: str) -> boo
 def _corrupt_row_bound_to_owner(raw: str, oid: str, sha: str) -> bool:
     txt = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), raw or "")
     low, sl = txt.lower(), sha.lower()
-    owners = {m.group(1).upper() for m in re.finditer(rf"(?:(?i:Role\s*:\s*Owner\s+)|\\?['\"]?(?i:owner)\\?['\"]?\s*:\s*\\?['\"]?|(?i:\bOwner\s+))({_stage.OWNER_ID_INLINE_PATTERN})\b", txt)}
+    pat_id = rf"(?:{_stage.OWNER_ID_INLINE_PATTERN}|(?i:{re.escape(oid)}))" if oid else _stage.OWNER_ID_INLINE_PATTERN
+    owners = {m.group(1).upper() for m in re.finditer(rf"(?:(?i:Role\s*:\s*Owner\s+)|\\?['\"]?(?i:owner)\\?['\"]?\s*:\s*\\?['\"]?|(?i:\bOwner\s+))({pat_id})\b", txt)}
     hints_target = _text_hints_sha(low, sl)
     if not owners:
         return hints_target
