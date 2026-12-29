@@ -349,32 +349,34 @@ def ensure_locks_all(
     ensure_locks_fn: Callable[..., Dict[str, Any]],
 ) -> Dict[str, Any]:
     """Run watchdog branch-lock reconciliation across all watchdog_enabled repos with fault isolation."""
+    import inspect
     from repo_profile import FORBIDDEN_AUTO_MERGE_REPOS, load_all_repo_profiles
     eff_dir = _resolve_effective_profiles_dir(profiles_dir)
     results: List[Dict[str, Any]] = []
     skipped: List[Dict[str, str]] = []
     failed_count = 0
-    old_pdir = os.environ.get("AIMBA_REPO_PROFILES_DIR")
-    os.environ["AIMBA_REPO_PROFILES_DIR"] = str(eff_dir)
-    try:
-        for prof in load_all_repo_profiles(eff_dir):
-            if prof.repo.strip().lower() in FORBIDDEN_AUTO_MERGE_REPOS:
-                skipped.append({"repo": prof.repo, "reason": "forbidden_repo"})
-                continue
-            if not prof.branch_protection.watchdog_enabled:
-                skipped.append({"repo": prof.repo, "reason": "watchdog_disabled"})
-                continue
-            try:
-                res = ensure_locks_fn(prof.repo, lock_file=prof.state_isolation.lock_file)
-                results.append({"repo": prof.repo, "status": "ok", "result": res})
-            except Exception as exc:
-                failed_count += 1
-                results.append({"repo": prof.repo, "status": "error", "error": f"{type(exc).__name__}: {exc}"[:300]})
-    finally:
-        if old_pdir is None:
-            os.environ.pop("AIMBA_REPO_PROFILES_DIR", None)
-        else:
-            os.environ["AIMBA_REPO_PROFILES_DIR"] = old_pdir
+    params = inspect.signature(ensure_locks_fn).parameters
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    accepts_profile = has_varkw or ("profile" in params)
+    accepts_profiles_dir = has_varkw or ("profiles_dir" in params)
+    for prof in load_all_repo_profiles(eff_dir):
+        if prof.repo.strip().lower() in FORBIDDEN_AUTO_MERGE_REPOS:
+            skipped.append({"repo": prof.repo, "reason": "forbidden_repo"})
+            continue
+        if not prof.branch_protection.watchdog_enabled:
+            skipped.append({"repo": prof.repo, "reason": "watchdog_disabled"})
+            continue
+        extra_kw: Dict[str, Any] = {}
+        if accepts_profile:
+            extra_kw["profile"] = prof
+        if accepts_profiles_dir:
+            extra_kw["profiles_dir"] = eff_dir
+        try:
+            res = ensure_locks_fn(prof.repo, lock_file=prof.state_isolation.lock_file, **extra_kw)
+            results.append({"repo": prof.repo, "status": "ok", "result": res})
+        except Exception as exc:
+            failed_count += 1
+            results.append({"repo": prof.repo, "status": "error", "error": f"{type(exc).__name__}: {exc}"[:300]})
     return {
         "mode": "ensure_locks_all",
         "status": "ok" if failed_count == 0 else "partial_failure",

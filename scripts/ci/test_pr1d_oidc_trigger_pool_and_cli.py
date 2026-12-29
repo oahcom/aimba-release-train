@@ -717,10 +717,10 @@ class TestMultiRepoCliAndP3Fixes(unittest.TestCase):
             _write_v2_profile(pdir, root / "state", repo=REPO_RO, enabled=False, pre_review_only=True, watchdog_enabled=False)
             rot = root / "rotation.json"
 
-            seen_pdir_env: list[str | None] = []
+            seen_pdirs: list[tuple[str | None, Any, str | None]] = []
 
-            def _locks(repo: str, *, lock_file: str) -> dict[str, Any]:
-                seen_pdir_env.append(os.environ.get("AIMBA_REPO_PROFILES_DIR"))
+            def _locks(repo: str, *, lock_file: str, profile: Any = None, profiles_dir: Any = None) -> dict[str, Any]:
+                seen_pdirs.append((str(profiles_dir) if profiles_dir is not None else None, getattr(profile, "repo", None), os.environ.get("AIMBA_REPO_PROFILES_DIR")))
                 if repo == REPO_A:
                     raise RuntimeError("boom-a")
                 return {"status": "reconciled", "lock_file": lock_file}
@@ -728,7 +728,7 @@ class TestMultiRepoCliAndP3Fixes(unittest.TestCase):
             lres = rl.ensure_locks_all(profiles_dir=pdir, ensure_locks_fn=_locks)
             self.assertEqual(lres["failed_count"], 1)
             self.assertEqual(lres["status"], "partial_failure")
-            self.assertEqual(seen_pdir_env, [str(pdir), str(pdir)])
+            self.assertEqual(seen_pdirs, [(str(pdir), REPO_A, None), (str(pdir), REPO_B, None)])
             self.assertIsNone(os.environ.get("AIMBA_REPO_PROFILES_DIR"))
             self.assertTrue(any(s["repo"] == REPO_RO for s in lres["skipped"]))
 

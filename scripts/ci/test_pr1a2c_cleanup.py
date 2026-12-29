@@ -102,6 +102,29 @@ class TestPr1a2cCleanup(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(seen, [f"oahcom/dev-repo:{pdir}"])
 
+    def test_ensure_locks_all_passes_profile_without_mutating_process_environ(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdir = root / "profiles"
+            pdir.mkdir()
+            _write_develop_profile(pdir, root / "state")
+            captured: list[tuple[str, Any, Any, str | None]] = []
+
+            def _locks_aware(repo: str, *, lock_file: str, profile: Any = None, profiles_dir: Any = None) -> dict[str, Any]:
+                captured.append((repo, profile, profiles_dir, os.environ.get("AIMBA_REPO_PROFILES_DIR")))
+                return {"status": "reconciled", "lock_file": lock_file}
+
+            sentinel = "/sentinel/untouched/profiles"
+            with mock.patch.dict(os.environ, {"AIMBA_REPO_PROFILES_DIR": sentinel}):
+                out = lh.ensure_locks_all(profiles_dir=pdir, ensure_locks_fn=_locks_aware)
+                self.assertEqual(os.environ.get("AIMBA_REPO_PROFILES_DIR"), sentinel)
+            self.assertEqual(out["status"], "ok")
+            self.assertEqual(len(captured), 1)
+            self.assertEqual(captured[0][0], "oahcom/dev-repo")
+            self.assertEqual(getattr(captured[0][1], "default_branch", None), "develop")
+            self.assertEqual(Path(captured[0][2]), pdir)
+            self.assertEqual(captured[0][3], sentinel)
+
     def test_governance_run_git_bytes_uses_binary_mode_preserving_crlf_and_non_utf8(self) -> None:
         from release_train_signal_guard import run_cancellable_subprocess
         with ShutdownSignalGuard(install_handlers=False) as guard:
