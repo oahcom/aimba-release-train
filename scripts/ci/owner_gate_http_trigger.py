@@ -520,6 +520,7 @@ def dispatch_single_pr_owner_gate(
         active_release_branch=active_release_branch, current_cst_date_fn=current_cst_date_fn,
     ):
         return {"repo": clean_repo, "pr_number": pr_number, "head_sha": clean_sha, "status": "ineligible_pr", "deduped": False}
+    repo_root = _ensure_dispatch_repo_root(clean_repo, eff_prof, repo_root, run_owner_review_fn=run_owner_review_fn, env=env, permission_verifier=permission_verifier, stop_requested_fn=stop_requested_fn)
     pool_cfg = _resolve_dispatch_eval_pool_config(eff_state_path, eval_slots_db_path, env)
     with acquire_eval_slot(clean_repo, owner_label=f"pr#{pr_number}", config=pool_cfg, stop_requested_fn=stop_requested_fn) as eval_lease:
         eff_stop = (lambda: bool(stop_requested_fn()) or eval_lease.lease_lost.is_set()) if stop_requested_fn is not None else eval_lease.lease_lost.is_set
@@ -606,15 +607,47 @@ class _OwnerGateTriggerHandler(BaseHTTPRequestHandler):
         )
         self._send_json(status, {"error": exc.code})
 
+    def _claim_jti_or_error(self, owner: "OwnerGateHttpTriggerServer", jti_raw: Any, repo: str, exp: Any) -> bool:
+        if not isinstance(jti_raw, str) or not (1 <= len(jti_raw) <= 256) or any(ord(c) < 32 or ord(c) == 127 for c in jti_raw):
+            self._send_json(401, {"error": "OIDC_TOKEN_INVALID"}); return False
+        try:
+            claimed = owner.jti_store.claim(jti_raw, repo, exp)
+        except Exception:
+            self._send_json(503, {"error": "OIDC_JTI_STORE_UNAVAILABLE"}); return False
+        if not claimed:
+            self._send_json(401, {"error": "OIDC_TOKEN_REPLAYED"}); return False
+        return True
+
+    def _post_multi_repo_v1_legacy(self, owner: "OwnerGateHttpTriggerServer", claims: Mapping[str, Any], profile: RepoProfile, length: int) -> None:
+        wf_ref = claims.get("job_workflow_ref")
+        match = owner.config.workflow_ref_pattern().fullmatch(wf_ref) if isinstance(wf_ref, str) else None
+        if claims.get("repository_owner") != owner.config.allowed_owner or match is None or int(match.group(1)) <= 0:
+            return self._send_json(403, {"error": "OIDC_CLAIM_MISMATCH"})
+        parsed, err = self._read_trigger_payload(length, require_github_sha=False)
+        if err is not None:
+            return self._send_json(err[0], {"error": err[1]})
+        assert parsed is not None
+        repo, pr_num, sha, _gh_sha = parsed
+        if repo != profile.repo or pr_num != int(match.group(1)):
+            return self._send_json(403, {"error": "OIDC_PAYLOAD_MISMATCH"})
+        if "jti" in claims and not self._claim_jti_or_error(owner, claims["jti"], repo, claims["exp"]):
+            return
+        code, resp = owner.enqueue(repo, pr_num, sha)
+        self._send_json(code, resp)
+
     def _post_multi_repo(self, owner: "OwnerGateHttpTriggerServer", token: str, length: int) -> None:
-        # Authenticate JWT signature and required envelope claims BEFORE payload routing/profile lookup
         try:
             claims = _decode_verified_jwt(
                 token, owner.config, owner.jwks,
-                required_claims=("iss", "aud", "exp", "nbf", "iat", "jti", "sha", "ref", "repository", "repository_owner", "job_workflow_ref", "workflow_ref"),
+                required_claims=("iss", "aud", "exp", "nbf", "iat", "repository", "repository_owner", "job_workflow_ref"),
             )
         except OIDCError as exc:
             return self._handle_oidc_error(exc)
+        jwt_prof = owner.lookup_profile(str(claims.get("repository") or ""))
+        if jwt_prof is not None and getattr(jwt_prof, "v2_ext", None) is None and jwt_prof.enabled is True and jwt_prof.repo == owner.config.allowed_repository:
+            return self._post_multi_repo_v1_legacy(owner, claims, jwt_prof, length)
+        if any(k not in claims for k in ("jti", "sha", "ref", "workflow_ref")):
+            return self._send_json(401, {"error": "OIDC_TOKEN_INVALID"})
         parsed, err = self._read_trigger_payload(length, require_github_sha=True)
         if err is not None:
             return self._send_json(err[0], {"error": err[1]})
@@ -629,12 +662,8 @@ class _OwnerGateTriggerHandler(BaseHTTPRequestHandler):
             return self._handle_oidc_error(exc)
         if repo != profile.repo or pr_num != token_pr:
             return self._send_json(403, {"error": "OIDC_PAYLOAD_MISMATCH"})
-        try:
-            claimed = owner.jti_store.claim(str(claims["jti"]), repo, claims["exp"])
-        except Exception:
-            return self._send_json(503, {"error": "OIDC_JTI_STORE_UNAVAILABLE"})
-        if not claimed:
-            return self._send_json(401, {"error": "OIDC_TOKEN_REPLAYED"})
+        if not self._claim_jti_or_error(owner, claims["jti"], repo, claims["exp"]):
+            return
         code, resp = owner.enqueue(repo, pr_num, sha)
         self._send_json(code, resp)
 
@@ -853,6 +882,35 @@ class OwnerGateHttpTriggerServer:
         self._workers.clear()
 
 
+def _ensure_dispatch_repo_root(repo: str, prof: RepoProfile | None, repo_root: Path, *, run_owner_review_fn: Any, env: Mapping[str, str] | None, permission_verifier: Callable[[str, str], None] | None, stop_requested_fn: Callable[[], bool] | None) -> Path:
+    if run_owner_review_fn is not _default_run_owner_review or prof is None or (repo_root / ".git").exists():
+        return repo_root
+    from scripts.ci import _release_train_turbo_helpers as _th
+    v2 = getattr(prof, "v2_ext", None)
+    if v2 is None:
+        return _th.ensure_managed_target_repo(repo, target_dir=repo_root, env=env, stop_requested_fn=stop_requested_fn)
+    clone_env = dict(os.environ if env is None else env)
+    if v2.pre_review_only:
+        ro_tok = resolve_repo_github_token(repo, prof, env=env, permission_verifier=permission_verifier)
+        clone_env.pop("AIMBA_PRE_REVIEW_ONLY_GH_TOKEN", None)
+        clone_env["GH_TOKEN"] = clone_env["GITHUB_TOKEN"] = ro_tok
+    return _th.ensure_managed_target_repo(repo, target_dir=repo_root, reference_repo=v2.git_mirror_path, env=clone_env, stop_requested_fn=stop_requested_fn)
+
+
+def _resolve_cli_repo_root(repo: str, prof: RepoProfile | None, cfg: OwnerGateHttpTriggerConfig, eff_env: Mapping[str, str]) -> Path:
+    if not cfg.multi_repo_mode:
+        return Path(prof.v2_ext.sync_repo_dir) if (prof is not None and prof.v2_ext is not None) else Path(_REPO_ROOT)
+    if prof is not None and prof.v2_ext is not None and str(prof.v2_ext.sync_repo_dir or "").strip():
+        return Path(prof.v2_ext.sync_repo_dir)
+    if prof is not None and prof.v2_ext is None and prof.enabled is True and prof.repo == cfg.allowed_repository:
+        raw_sync = (eff_env.get("AIMBA_SYNC_REPO_DIR") or "").strip()
+        if raw_sync:
+            return Path(raw_sync)
+        state_dir = (eff_env.get("AIMBA_STATE_DIR") or "/var/lib/aimba-release-train").strip() or "/var/lib/aimba-release-train"
+        return Path(state_dir) / "aimba-sync-repo"
+    raise ValueError(f"Multi-repo dispatch requires v2 profile with sync_repo_dir (or allowed legacy v1) for {repo!r}")
+
+
 def _build_cli_dispatch_fn(
     cfg: OwnerGateHttpTriggerConfig, *, eval_cmd: str, session_db: str | None,
     profiles: Mapping[str, RepoProfile], guard: ShutdownSignalGuard,
@@ -864,12 +922,7 @@ def _build_cli_dispatch_fn(
 
     def _dispatch(repo: str, pr_number: int, head_sha: str) -> dict[str, Any]:
         prof = profiles.get(repo.lower())
-        if cfg.multi_repo_mode:
-            if prof is None or prof.v2_ext is None or not str(prof.v2_ext.sync_repo_dir or "").strip():
-                raise ValueError(f"Multi-repo dispatch requires v2 profile with sync_repo_dir for {repo!r}")
-            repo_root = Path(prof.v2_ext.sync_repo_dir)
-        else:
-            repo_root = Path(prof.v2_ext.sync_repo_dir) if (prof is not None and prof.v2_ext is not None) else Path(_REPO_ROOT)
+        repo_root = _resolve_cli_repo_root(repo, prof, cfg, eff_env)
         state_path = Path(prof.state_isolation.attempt_state_file) if (prof is not None and cfg.multi_repo_mode) else cfg.attempt_state_path
         return dispatch_single_pr_owner_gate(
             repo=repo, pr_number=pr_number, head_sha=head_sha,

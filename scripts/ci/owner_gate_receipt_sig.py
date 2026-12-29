@@ -8,8 +8,10 @@ and verified in GitHub Actions CI without shared secrets.
 from __future__ import annotations
 
 import base64
+import hmac
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -18,7 +20,9 @@ from typing import Mapping
 
 SIGNING_KEY_PATH_ENV = "AIMBA_OWNER_GATE_SIGNING_KEY_PATH"
 SIGNING_PUBKEY_ENV = "AIMBA_OWNER_GATE_SIGNING_PUBKEY"
+SIGNING_PUBKEY_PATH_ENV = "AIMBA_OWNER_GATE_SIGNING_PUBKEY_PATH"
 REQUIRE_SIGNING_ENV = "AIMBA_OWNER_GATE_REQUIRE_SIGNING"
+_MAX_PUBKEY_FILE_BYTES = 8192
 
 _REPO_RE = re.compile(r"^[a-z0-9_.-]+/[a-z0-9_.-]+$")
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -31,6 +35,7 @@ __all__ = [
     "REQUIRE_SIGNING_ENV",
     "SIGNING_KEY_PATH_ENV",
     "SIGNING_PUBKEY_ENV",
+    "SIGNING_PUBKEY_PATH_ENV",
     "canonical_owner_gate_receipt_payload",
     "maybe_sign_owner_gate_receipt",
     "normalize_public_key_pem",
@@ -259,6 +264,46 @@ def maybe_sign_owner_gate_receipt(
     )
 
 
+def _read_pubkey_pem_file(raw_path: str) -> bytes:
+    cleaned = (raw_path or "").strip()
+    if not cleaned or "\x00" in cleaned or not os.path.isabs(cleaned):
+        raise ValueError("Invalid signing public key path")
+    p = Path(cleaned)
+    if ".." in p.parts:
+        raise ValueError("Path traversal rejected in signing public key path")
+    cur = p.parent
+    while True:
+        if stat.S_ISLNK(os.lstat(cur).st_mode):
+            raise ValueError("Symlink ancestor rejected in signing public key path")
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(str(p), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > _MAX_PUBKEY_FILE_BYTES:
+            raise ValueError("Signing public key file must be a bounded regular file")
+        raw = os.read(fd, _MAX_PUBKEY_FILE_BYTES + 1)
+    finally:
+        os.close(fd)
+    if not raw or len(raw) > _MAX_PUBKEY_FILE_BYTES:
+        raise ValueError("Signing public key file size out of bounds")
+    return normalize_public_key_pem(raw.decode("utf-8", errors="strict"))
+
+
+def _resolve_pubkey_pem_from_env(eff_env: Mapping[str, str]) -> bytes | None:
+    raw_pub = (eff_env.get(SIGNING_PUBKEY_ENV) or "").strip()
+    raw_path = (eff_env.get(SIGNING_PUBKEY_PATH_ENV) or "").strip()
+    if not raw_pub and not raw_path:
+        return None
+    from_env = normalize_public_key_pem(raw_pub) if raw_pub else None
+    from_path = _read_pubkey_pem_file(raw_path) if raw_path else None
+    if from_env is not None and from_path is not None and not hmac.compare_digest(from_env, from_path):
+        raise ValueError("Conflicting signing public key between env value and file path")
+    return from_env if from_env is not None else from_path
+
+
 def verify_owner_gate_receipt_signature(
     *,
     repo: str,
@@ -277,12 +322,11 @@ def verify_owner_gate_receipt_signature(
         return False
     if public_key_pem is None:
         eff_env = os.environ if env is None else env
-        raw_pub = (eff_env.get(SIGNING_PUBKEY_ENV) or "").strip()
-        if not raw_pub:
-            return False
         try:
-            pub_bytes = normalize_public_key_pem(raw_pub)
-        except ValueError:
+            pub_bytes = _resolve_pubkey_pem_from_env(eff_env)
+        except (OSError, UnicodeError, ValueError):
+            return False
+        if pub_bytes is None:
             return False
     elif isinstance(public_key_pem, bytes):
         pub_bytes = public_key_pem

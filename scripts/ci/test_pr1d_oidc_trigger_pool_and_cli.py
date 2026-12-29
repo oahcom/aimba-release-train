@@ -959,6 +959,165 @@ class TestPr1dAuditFixRegressions(unittest.TestCase):
             })
         self.assertIn("conflicting AIMBA_REPO_PROFILES_DIR", str(ctx.exception))
 
+    def test_stage2_l0_multi_repo_v1_amba_legacy_bridge_and_v2_isolation(self) -> None:
+        priv, jwk = _make_rsa()
+        amba = "oahcom/AiMemoryBrainArchitecture"
+        other_v1 = "oahcom/legacy-other"
+        with tempfile.TemporaryDirectory() as td, _JWKSServer(jwk) as jwks_srv:
+            root = Path(td)
+            pdir = root / "profiles"
+            pdir.mkdir()
+            _write_v2_profile(pdir, root / "state", repo=REPO_A, oidc_enabled=True)
+            for repo_slug, en in ((amba, True), (other_v1, True)):
+                slug = repo_slug.replace("/", "__")
+                sr = root / "state" / slug
+                sr.mkdir(parents=True, exist_ok=True)
+                (pdir / f"{slug}.json").write_text(json.dumps({
+                    "schema_version": 1, "repo": repo_slug, "enabled": en, "default_branch": "main",
+                    "merge_strategy": {"mode": "daily_batch_ff", "target_branch_pattern": r"^release/", "max_diff_bytes": None, "max_commits_per_batch": 10, "require_linked_issue": False},
+                    "review_gate": {"provider": "owner_gate_and_review_evidence", "owners_config_path": "scripts/ci/config/release-owners.json", "eval_provider": None, "require_review_evidence": True, "clean_review_rounds": 0, "reviews_per_round": 0, "gemini_hmac_key_path": None, "baseline_mode": "aimba_digest", "trusted_logins": ["oahcom"]},
+                    "required_ci": {"source": "repo_origin_main_file", "file_path": "scripts/ci/config/main-required-contexts.json", "checks": []},
+                    "branch_protection": {"lock_main": True, "watchdog_enabled": False, "strict_status_checks": False, "enforce_admins": True, "allow_force_pushes": False, "allow_deletions": False, "required_linear_history": False, "required_conversation_resolution": False, "reconcile_daily_release_branches": False},
+                    "post_merge_deploy": {"deploy_service": None, "circuit_breaker_path": None, "deploy_unit_globs": [], "lockfile_globs": []},
+                    "state_isolation": {"lock_file": str(sr / "t.lock"), "status_file": str(sr / "s.json"), "attempt_state_file": str(sr / "a.json")},
+                    "hotfix_priority": {"enabled": False, "label": "priority:p0-hotfix", "trusted_only": True},
+                }), encoding="utf-8")
+            dispatched: list[tuple[str, int, str]] = []
+            cfg = trig.OwnerGateHttpTriggerConfig(
+                host="127.0.0.1", port=0, jwks_url=jwks_srv.url,
+                allowed_repository=amba, allowed_owner="oahcom",
+                allowed_workflow_path=".github/workflows/owner-gate-oidc-trigger.yml",
+                multi_repo_mode=True, profiles_dir=pdir,
+                jti_replay_db_path=root / "jti.sqlite3", eval_slots_db_path=root / "slots.sqlite3",
+            )
+            srv = trig.OwnerGateHttpTriggerServer(cfg, dispatch_fn=lambda r, n, s: (dispatched.append((r, n, s)), {"status": "evaluated"})[1])
+            srv.start()
+            try:
+                host, port = srv.server_address
+                now = int(time.time())
+
+                def _post(tok: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+                    raw = json.dumps(body).encode("utf-8")
+                    conn = http.client.HTTPConnection(host, port, timeout=5)
+                    conn.request("POST", "/v1/owner-gate/trigger", body=raw, headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json", "Content-Length": str(len(raw))})
+                    resp = conn.getresponse()
+                    out = json.loads(resp.read().decode("utf-8"))
+                    conn.close()
+                    return resp.status, out
+
+                # 1. Legacy v1 AMBA without github_sha succeeds & enforces jti replay
+                amba_tok = jwt.encode({
+                    "iss": trig.ISSUER, "aud": cfg.audience, "iat": now, "nbf": now - 5, "exp": now + 300,
+                    "jti": "amba-jti-1", "repository": amba, "repository_owner": "oahcom",
+                    "job_workflow_ref": f"{amba}/.github/workflows/owner-gate-oidc-trigger.yml@refs/pull/5017/merge",
+                }, priv, algorithm="RS256", headers={"kid": "pr1d-kid-1", "typ": "JWT"})
+                st1, b1 = _post(amba_tok, {"repo": amba, "pr_number": 5017, "head_sha": HEAD_SHA})
+                self.assertEqual((st1, b1["status"]), (202, "accepted"))
+                st_rep, b_rep = _post(amba_tok, {"repo": amba, "pr_number": 5017, "head_sha": HEAD_SHA})
+                self.assertEqual((st_rep, b_rep["error"]), (401, "OIDC_TOKEN_REPLAYED"))
+
+                # 2. Non-allowed v1 repo CANNOT use legacy bridge (401 missing v2 claims / 403)
+                other_tok = jwt.encode({
+                    "iss": trig.ISSUER, "aud": cfg.audience, "iat": now, "nbf": now - 5, "exp": now + 300,
+                    "jti": "other-jti-1", "repository": other_v1, "repository_owner": "oahcom",
+                    "job_workflow_ref": f"{other_v1}/.github/workflows/owner-gate-oidc-trigger.yml@refs/pull/9/merge",
+                }, priv, algorithm="RS256", headers={"kid": "pr1d-kid-1", "typ": "JWT"})
+                st_o, b_o = _post(other_tok, {"repo": other_v1, "pr_number": 9, "head_sha": HEAD_SHA})
+                self.assertEqual((st_o, b_o["error"]), (401, "OIDC_TOKEN_INVALID"))
+
+                # 3. v2 repo CANNOT bypass github_sha / workflow_ref via v1 bridge
+                v2_short_tok = jwt.encode({
+                    "iss": trig.ISSUER, "aud": cfg.audience, "iat": now, "nbf": now - 5, "exp": now + 300,
+                    "jti": "v2-short-1", "repository": REPO_A, "repository_owner": "oahcom",
+                    "job_workflow_ref": f"{REPO_A}/.github/workflows/owner-gate.yml@refs/pull/42/merge",
+                }, priv, algorithm="RS256", headers={"kid": "pr1d-kid-1", "typ": "JWT"})
+                st_v2b, b_v2b = _post(v2_short_tok, {"repo": REPO_A, "pr_number": 42, "head_sha": HEAD_SHA})
+                self.assertEqual((st_v2b, b_v2b["error"]), (401, "OIDC_TOKEN_INVALID"))
+
+                # 4. Strict v2 repo with full claims still works alongside v1 AMBA
+                v2_tok = _mint_v2_oidc(priv, repo=REPO_A, pr_num=42, jti="v2-full-1")
+                st_v2, b_v2 = _post(v2_tok, {"repo": REPO_A, "pr_number": 42, "head_sha": HEAD_SHA, "github_sha": GH_SHA})
+                self.assertEqual((st_v2, b_v2["status"]), (202, "accepted"))
+            finally:
+                srv.stop()
+
+    def test_stage2_l0_cli_dispatch_auto_clones_v2_pre_review_and_v1_amba(self) -> None:
+        from scripts.ci import _release_train_turbo_helpers as rth
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdir = root / "profiles"
+            pdir.mkdir()
+            prof_a = load_repo_profile(_write_v2_profile(pdir, root / "s", repo=REPO_A, oidc_enabled=True))
+            prof_ro = load_repo_profile(_write_v2_profile(pdir, root / "s", repo=REPO_RO, enabled=False, pre_review_only=True, oidc_enabled=True, watchdog_enabled=False))
+            amba = "oahcom/AiMemoryBrainArchitecture"
+            sr = root / "s" / "amba"
+            sr.mkdir(parents=True, exist_ok=True)
+            amba_path = pdir / "oahcom__AiMemoryBrainArchitecture.json"
+            amba_path.write_text(json.dumps({
+                "schema_version": 1, "repo": amba, "enabled": True, "default_branch": "main",
+                "merge_strategy": {"mode": "daily_batch_ff", "target_branch_pattern": r"^release/", "max_diff_bytes": None, "max_commits_per_batch": 10, "require_linked_issue": False},
+                "review_gate": {"provider": "owner_gate_and_review_evidence", "owners_config_path": "scripts/ci/config/release-owners.json", "eval_provider": None, "require_review_evidence": True, "clean_review_rounds": 0, "reviews_per_round": 0, "gemini_hmac_key_path": None, "baseline_mode": "aimba_digest", "trusted_logins": ["oahcom"]},
+                "required_ci": {"source": "repo_origin_main_file", "file_path": "scripts/ci/config/main-required-contexts.json", "checks": []},
+                "branch_protection": {"lock_main": True, "watchdog_enabled": False, "strict_status_checks": False, "enforce_admins": True, "allow_force_pushes": False, "allow_deletions": False, "required_linear_history": False, "required_conversation_resolution": False, "reconcile_daily_release_branches": False},
+                "post_merge_deploy": {"deploy_service": None, "circuit_breaker_path": None, "deploy_unit_globs": [], "lockfile_globs": []},
+                "state_isolation": {"lock_file": str(sr / "t.lock"), "status_file": str(sr / "s.json"), "attempt_state_file": str(sr / "a.json")},
+                "hotfix_priority": {"enabled": False, "label": "priority:p0-hotfix", "trusted_only": True},
+            }), encoding="utf-8")
+            prof_amba = load_repo_profile(amba_path)
+            cfg = trig.OwnerGateHttpTriggerConfig(multi_repo_mode=True, allowed_repository=amba, profiles_dir=pdir)
+            calls: list[tuple[str, Any, Any, str | None]] = []
+
+            def _fake_ensure(repo_slug: str, *, target_dir: Any = None, reference_repo: Any = None, env: Any = None, **_kw: Any) -> Path:
+                calls.append((repo_slug, target_dir, reference_repo, (env or {}).get("GH_TOKEN")))
+                return Path(target_dir) if target_dir else (root / "amba-sync")
+
+            guard = ShutdownSignalGuard(install_handlers=False)
+            base_env = {"GH_TOKEN": "ghp_main_secret_1234567890", "AIMBA_PRE_REVIEW_ONLY_GH_TOKEN": "ghp_ro_only_9876543210", "AIMBA_STATE_DIR": str(root / "state-dir")}
+            seen_roots: list[tuple[str, Path]] = []
+            with mock.patch.object(trig, "dispatch_single_pr_owner_gate", side_effect=lambda **kw: (seen_roots.append((kw["repo"], kw["repo_root"])), {"status": "evaluated"})[1]):
+                fn = trig._build_cli_dispatch_fn(
+                    cfg, eval_cmd="true", session_db=None,
+                    profiles={REPO_A.lower(): prof_a, REPO_RO.lower(): prof_ro, amba.lower(): prof_amba},
+                    guard=guard, env=base_env,
+                )
+                fn(REPO_A, 1, HEAD_SHA)
+                fn(REPO_RO, 2, HEAD_SHA)
+                fn(amba, 3, HEAD_SHA)
+            self.assertEqual(seen_roots[0], (REPO_A, Path(prof_a.v2_ext.sync_repo_dir)))
+            self.assertEqual(seen_roots[1], (REPO_RO, Path(prof_ro.v2_ext.sync_repo_dir)))
+            self.assertEqual(seen_roots[2], (amba, root / "state-dir" / "aimba-sync-repo"))
+
+            # Verify dispatch_single_pr_owner_gate auto-clones missing .git with isolated token for pre_review_only
+            open_pr_main = {
+                "number": 1, "title": "t", "state": "OPEN", "isDraft": False,
+                "baseRefName": "main", "baseRefOid": "b" * 40, "headRefName": "feat/x", "headRefOid": HEAD_SHA,
+                "isCrossRepository": False, "author": {"login": "oahcom"}, "labels": [],
+            }
+            open_pr_rel = dict(open_pr_main, baseRefName="release/2026-12-29")
+            with mock.patch.object(rth, "ensure_managed_target_repo", side_effect=_fake_ensure), \
+                 mock.patch.object(trig, "resolve_repo_github_token", return_value="ghp_ro_only_9876543210"), \
+                 mock.patch.object(trig, "evaluate_pr_owner_gate", return_value=trig.PRGateAction(1, HEAD_SHA, "skipped", "ok")):
+                trig.dispatch_single_pr_owner_gate(
+                    repo=REPO_A, pr_number=1, head_sha=HEAD_SHA, repo_root=Path(prof_a.v2_ext.sync_repo_dir),
+                    eval_cmd="true", profile=prof_a, eval_slots_db_path=root / "slots.sqlite3", env=base_env,
+                    fetch_pr_fn=lambda _r, _n: open_pr_main, get_comments_fn=lambda _r, _n: [],
+                )
+                trig.dispatch_single_pr_owner_gate(
+                    repo=REPO_RO, pr_number=2, head_sha=HEAD_SHA, repo_root=Path(prof_ro.v2_ext.sync_repo_dir),
+                    eval_cmd="true", profile=prof_ro, eval_slots_db_path=root / "slots.sqlite3", env=base_env,
+                    permission_verifier=lambda _r, _t: None,
+                    fetch_pr_fn=lambda _r, _n: open_pr_main, get_comments_fn=lambda _r, _n: [],
+                )
+                trig.dispatch_single_pr_owner_gate(
+                    repo=amba, pr_number=3, head_sha=HEAD_SHA, repo_root=root / "state-dir" / "aimba-sync-repo",
+                    eval_cmd="true", profile=prof_amba, eval_slots_db_path=root / "slots.sqlite3", env=base_env,
+                    active_release_branch="release/2026-12-29",
+                    fetch_pr_fn=lambda _r, _n: open_pr_rel, get_comments_fn=lambda _r, _n: [],
+                )
+            self.assertEqual(calls[0][:3], (REPO_A, Path(prof_a.v2_ext.sync_repo_dir), prof_a.v2_ext.git_mirror_path))
+            self.assertEqual(calls[1], (REPO_RO, Path(prof_ro.v2_ext.sync_repo_dir), prof_ro.v2_ext.git_mirror_path, "ghp_ro_only_9876543210"))
+            self.assertEqual(calls[2][:3], (amba, root / "state-dir" / "aimba-sync-repo", None))
+
 
 if __name__ == "__main__":
     unittest.main()

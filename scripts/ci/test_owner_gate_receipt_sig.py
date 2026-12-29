@@ -279,3 +279,68 @@ def test_openssl_pkeyutl_fallback_when_cryptography_missing(monkeypatch, tmp_pat
         signature_hex=sig_hex,
         public_key_pem=pub_pem,
     )
+
+
+def test_verify_pubkey_path_env_security_and_conflict_fail_closed(tmp_path: Path) -> None:
+    priv, pub_pem = _generate_ed25519_keypair(tmp_path)
+    pub_file = tmp_path / "signing.pub"
+    sig_hex = sig_mod.sign_owner_gate_receipt(
+        repo=REPO, pr_number=5100, run=1, head_sha=SHA_1, status="passed",
+        diff_fingerprint=FP_1, private_key_path=priv,
+    )
+    assert sig_hex is not None
+
+    # 1. Valid absolute pubkey path verifies cleanly
+    assert sig_mod.verify_owner_gate_receipt_signature(
+        repo=REPO, pr_number=5100, run=1, head_sha=SHA_1, status="passed",
+        diff_fingerprint=FP_1, signature_hex=sig_hex,
+        env={sig_mod.SIGNING_PUBKEY_PATH_ENV: str(pub_file)},
+    )
+
+    # 2. Both env PEM and path set identically -> passes; conflicting -> fails closed
+    assert sig_mod.verify_owner_gate_receipt_signature(
+        repo=REPO, pr_number=5100, run=1, head_sha=SHA_1, status="passed",
+        diff_fingerprint=FP_1, signature_hex=sig_hex,
+        env={sig_mod.SIGNING_PUBKEY_ENV: pub_pem, sig_mod.SIGNING_PUBKEY_PATH_ENV: str(pub_file)},
+    )
+    _, other_pub_pem = _generate_ed25519_keypair(tmp_path / "other" if (tmp_path / "other").mkdir() or True else tmp_path)
+    assert not sig_mod.verify_owner_gate_receipt_signature(
+        repo=REPO, pr_number=5100, run=1, head_sha=SHA_1, status="passed",
+        diff_fingerprint=FP_1, signature_hex=sig_hex,
+        env={sig_mod.SIGNING_PUBKEY_ENV: other_pub_pem, sig_mod.SIGNING_PUBKEY_PATH_ENV: str(pub_file)},
+    )
+
+    # 3. Private key file, relative path, '..' traversal, oversized file, and symlink all fail closed
+    assert not sig_mod.verify_owner_gate_receipt_signature(
+        repo=REPO, pr_number=5100, run=1, head_sha=SHA_1, status="passed",
+        diff_fingerprint=FP_1, signature_hex=sig_hex,
+        env={sig_mod.SIGNING_PUBKEY_PATH_ENV: str(priv)},
+    )
+    assert not sig_mod.verify_owner_gate_receipt_signature(
+        repo=REPO, pr_number=5100, run=1, head_sha=SHA_1, status="passed",
+        diff_fingerprint=FP_1, signature_hex=sig_hex,
+        env={sig_mod.SIGNING_PUBKEY_PATH_ENV: "relative/signing.pub"},
+    )
+    assert not sig_mod.verify_owner_gate_receipt_signature(
+        repo=REPO, pr_number=5100, run=1, head_sha=SHA_1, status="passed",
+        diff_fingerprint=FP_1, signature_hex=sig_hex,
+        env={sig_mod.SIGNING_PUBKEY_PATH_ENV: str(tmp_path / "sub" / ".." / "signing.pub")},
+    )
+    big_file = tmp_path / "big.pub"
+    big_file.write_text(pub_pem + ("A" * 9000), encoding="utf-8")
+    assert not sig_mod.verify_owner_gate_receipt_signature(
+        repo=REPO, pr_number=5100, run=1, head_sha=SHA_1, status="passed",
+        diff_fingerprint=FP_1, signature_hex=sig_hex,
+        env={sig_mod.SIGNING_PUBKEY_PATH_ENV: str(big_file)},
+    )
+    sym = tmp_path / "sym.pub"
+    try:
+        sym.symlink_to(pub_file)
+    except OSError:
+        sym = None
+    if sym is not None:
+        assert not sig_mod.verify_owner_gate_receipt_signature(
+            repo=REPO, pr_number=5100, run=1, head_sha=SHA_1, status="passed",
+            diff_fingerprint=FP_1, signature_hex=sig_hex,
+            env={sig_mod.SIGNING_PUBKEY_PATH_ENV: str(sym)},
+        )
