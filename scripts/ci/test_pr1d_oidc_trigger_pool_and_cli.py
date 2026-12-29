@@ -1203,7 +1203,7 @@ class TestPr1dAuditFixRegressions(unittest.TestCase):
                 "AIMBA_EXPECTED_REPO": prof_a.repo,
                 "AIMBA_BASELINE_MODE": "repo_baseline",
                 "AIMBA_BASELINE_DIGEST_PATH": prof_a.v2_ext.baseline_digest_path,
-                "AIMBA_BASELINE_MAX_AGE_SECONDS": str(prof_a.v2_ext.baseline_max_age_seconds),
+                "AIMBA_BASELINE_MAX_AGE_SECONDS": None if prof_a.v2_ext.baseline_max_age_seconds is None else str(prof_a.v2_ext.baseline_max_age_seconds),
             })
 
 
