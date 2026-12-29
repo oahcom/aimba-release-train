@@ -238,7 +238,7 @@ def run_release_train(
                 gh, repo, pending_tx, lock_path, _train_status,
                 load_required_checks_fn=load_required_checks,
                 run_phase2_promotion_fn=run_phase2_promotion, retarget_open_prs_fn=retarget_open_prs,
-                write_tx_checkpoint_fn=_write_tx_checkpoint, clear_tx_checkpoint_fn=_clear_tx_checkpoint, **branch_kwargs_of(unlock_guard),
+                write_tx_checkpoint_fn=_write_tx_checkpoint, clear_tx_checkpoint_fn=_clear_tx_checkpoint, profile=getattr(unlock_guard, "_profile", None), **branch_kwargs_of(unlock_guard),
             )
 
         # Enforce freeze on default branch before starting.
@@ -447,6 +447,8 @@ def ensure_branch_locks(
     now: Optional[datetime] = None,
     lock_file: Optional[str] = None,
     sync_active_branches: bool = True,
+    profile: Any = None,
+    profiles_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Declarative reconciler with shared flock mutex and Fail-Loud error reporting."""
     return _ensure_branch_locks_impl(
@@ -454,6 +456,8 @@ def ensure_branch_locks(
         now=now,
         lock_file=lock_file,
         sync_active_branches=sync_active_branches,
+        profile=profile,
+        profiles_dir=profiles_dir,
         github_cli_cls=GitHubCLI,
         load_required_checks_fn=load_required_checks,
         daily_release_branches_fn=daily_release_branches,
@@ -473,17 +477,16 @@ def emergency_revert_tag(
     timeout_seconds: int = 2700,
 ) -> Dict[str, Any]:
     """Forward-revert a released tag without rewriting main history."""
+    prof = resolve_optional_repo_profile(repo)
     return _emergency_revert_tag_impl(
-        repo,
-        tag,
-        lock_file=lock_file,
-        timeout_seconds=timeout_seconds,
-        github_cli_cls=GitHubCLI,
-        load_required_checks_fn=load_required_checks,
-        wait_for_required_checks_fn=wait_for_required_checks,
+        repo, tag, lock_file=lock_file, timeout_seconds=timeout_seconds,
+        github_cli_cls=GitHubCLI, load_required_checks_fn=load_required_checks, wait_for_required_checks_fn=wait_for_required_checks,
+        default_branch=(prof.default_branch if prof is not None else "main"), profile=prof,
     )
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    from release_train_locking import _handle_ensure_locks_cli, maybe_run_multi_repo_cli
+    if (mc := maybe_run_multi_repo_cli(argv, ensure_locks_fn=ensure_branch_locks)) is not None: return mc
     parser = argparse.ArgumentParser(description="Run daily AIMBA release train (release/YYYY-MM-DD -> main)")
     parser.add_argument("--repo", default="oahcom/AiMemoryBrainArchitecture")
     parser.add_argument("--dry-run", action="store_true")
@@ -504,12 +507,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--session-db", default=DEFAULT_SESSION_DB, help="Read-only path to so-mcp work-items.sqlite3 (mandatory in strict mode)")
     args = parser.parse_args(argv)
     if args.repo.strip().lower() in FORBIDDEN_AUTO_MERGE_REPOS: print(json.dumps({"error": f"forbidden repo: {args.repo}"}), file=sys.stderr); return 1
-    if args.ensure_locks:
-        raw_argv = sys.argv[1:] if argv is None else list(argv)
-        prof = None if any(a == "--lock-file" or a.startswith("--lock-file=") for a in raw_argv) else resolve_optional_repo_profile(args.repo)
-        lf = prof.state_isolation.lock_file if prof else args.lock_file
-        print(json.dumps(ensure_branch_locks(args.repo, lock_file=lf), ensure_ascii=False, indent=2))
-        return 0
+    if args.ensure_locks: return _handle_ensure_locks_cli(args, argv, ensure_branch_locks, resolve_optional_repo_profile)
     effective_timeout = args.timeout_per_pr
     if effective_timeout is None:
         raw_to = (os.environ.get("AIMBA_CI_TIMEOUT_SECONDS") or "").strip()

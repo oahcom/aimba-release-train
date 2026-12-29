@@ -18,8 +18,12 @@ _LAYER1_PR_REVIEW_HEADER_RE = re.compile(r"^[ \t]*#[ \t]+Layer 1 Independent PR 
 OWNER_ID_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,15}$")
 RESERVED_OWNER_IDS = frozenset(
     {
-        "APPROVE", "APPROVED", "REJECT", "REJECTED", "UNKNOWN",
+        "APPROVE", "APPROVED", "APPROVAL", "REJECT", "REJECTED", "UNKNOWN",
         "BLOCKED", "PENDING", "VERIFIED", "ALL", "NONE", "NULL", "TRUE", "FALSE",
+        "NOTE", "MUST", "REVIEW", "SUMMARY", "STATUS", "DECISION", "VERDICT",
+        "COMMENT", "SHOULD", "WILL", "CAN", "CANNOT", "NOT", "YES", "NO",
+        "OK", "PASS", "FAIL", "TODO", "INFO", "WARN", "ERROR", "SKIP", "HOLD",
+        "WAIT", "NEED", "NEEDS", "CHECK", "RESULT", "FINAL", "GATE",
     }
 )
 _RESERVED_OWNER_ALT = "|".join(sorted(RESERVED_OWNER_IDS))

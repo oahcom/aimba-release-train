@@ -821,6 +821,28 @@ def try_recover_pending_deploy(
     return {"mode": "single_pr_squash", "repo": repo, "status": "recovered_pending_deploy", "promoted": False, "deployed": True, "merge_sha": p_msha, "deploy_service": p_svc, "retry_class": "progress", "retry_after_seconds": 0, "blocker_kind": "none"}
 
 
+def check_batch_pr_governance_paths(gh: Any, repo: str, pr: Any, prof: Any) -> tuple[bool, str]:
+    """Batch-mode SHA-bound governance path check for v2 profiles with protected_governance_paths."""
+    if prof is None or getattr(prof, "v2_ext", None) is None:
+        return True, "ok"
+    pr_num = int(getattr(pr, "number", 0) or 0)
+    head_sha = str(getattr(pr, "head_sha", "") or "").strip().lower()
+    if pr_num <= 0 or not _HEX40_RE.fullmatch(head_sha):
+        return False, "governance_path_unknown:invalid_pr_ref"
+    det = _parse_json_object(gh._run_with_transient_retry(["gh", "api", f"repos/{repo}/pulls/{pr_num}"]), "pr_detail")
+    head_obj = det.get("head") if isinstance(det, Mapping) else None
+    live_sha = str((head_obj.get("sha") if isinstance(head_obj, Mapping) else "") or "").strip().lower()
+    if live_sha != head_sha:
+        return False, "stale_head_sha"
+    base_obj = det.get("base") if isinstance(det, Mapping) else None
+    base_sha = str((base_obj.get("sha") if isinstance(base_obj, Mapping) else "") or "").strip().lower()
+    protected = resolve_effective_protected_paths(profile=prof)
+    ok_gov, gov_reason, _entries = fetch_and_check_sha_bound_api_governance(
+        gh._run_with_transient_retry, repo, base_sha, head_sha, protected_patterns=protected,
+    )
+    return ok_gov, gov_reason
+
+
 def auto_merge_gov_and_body_gate(
     repo: str, pr_number: int, base_sha: str, head_sha: str, live_pr: Mapping[str, Any], *,
     subject: str, repo_root: Optional[Path], get_pr_files_fn: Optional[Callable[..., Sequence[Mapping[str, Any]]]],

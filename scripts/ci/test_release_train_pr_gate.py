@@ -153,6 +153,7 @@ class GateTests(unittest.TestCase):
         self.state.lock = threading.Lock()
         self.env = {
             "GITHUB_TOKEN": GITHUB_TOKEN,
+            "GITHUB_SHA": None,
             "ACTIONS_ID_TOKEN_REQUEST_URL": self.base + "/oidc?api-version=2.0&access_token=" + OIDC_URL_SECRET,
             "ACTIONS_ID_TOKEN_REQUEST_TOKEN": OIDC_REQUEST_TOKEN,
         }
@@ -214,10 +215,22 @@ class GateTests(unittest.TestCase):
         self.assertEqual(set(payload), {
             "head_ref_oid", "worker_session", "reviewer_1", "reviewer_2",
             "reviewer_1_prompt_sha256", "reviewer_2_prompt_sha256",
-            "reviewer_1_reply_sha256", "reviewer_2_reply_sha256", "pr_number",
+            "reviewer_1_reply_sha256", "reviewer_2_reply_sha256", "pr_number", "repo",
         })
         self.assertEqual(payload["head_ref_oid"], SHA)
         self.assertEqual(payload["pr_number"], 7)
+        self.assertEqual(payload["repo"], "o/r")
+        self.assert_no_secrets(out + err)
+
+    def test_github_sha_env_is_forwarded(self):
+        gh_sha = "f" * 40
+        self.env["GITHUB_SHA"] = gh_sha
+        code, out, err = self.run_gate()
+        self.assertEqual(code, 0, err)
+        post = next(r for r in self.state.requests if r[0] == "POST")
+        payload = json.loads(post[3])
+        self.assertEqual(payload["repo"], "o/r")
+        self.assertEqual(payload["github_sha"], gh_sha)
         self.assert_no_secrets(out + err)
 
     def test_evidence_fail_closed_matrix(self):

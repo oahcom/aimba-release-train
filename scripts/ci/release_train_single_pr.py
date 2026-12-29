@@ -519,6 +519,7 @@ def _build_cb_payload(
     fallback_exc: Optional[BaseException] = None,
     relock_exc: Optional[BaseException] = None,
     deploy_exc: Optional[BaseException] = None,
+    deploy_deferred_reason: Optional[str] = None,
     returncode: Optional[int] = None,
 ) -> Dict[str, Any]:
     payload: Dict[str, Any] = {}
@@ -527,6 +528,8 @@ def _build_cb_payload(
     payload.update({"repo": repo, "pr_number": pr.number, "head_sha": pr.head_sha, "merge_sha": merge_sha, "service": service})
     if returncode is not None:
         payload["returncode"] = returncode
+    if deploy_deferred_reason is not None:
+        payload["deploy_deferred_reason"] = deploy_deferred_reason
     for k, ex in (("relock_error", relock_exc), ("deploy_error", deploy_exc), ("merge_error", merge_exc), ("fallback_error", fallback_exc)):
         if ex is not None:
             payload[k] = f"{type(ex).__name__}: {ex}"
@@ -768,17 +771,20 @@ def _finalize_merge_and_deploy(
                 deploy_exc = exc
 
     if relock_exc is not None:
-        if cb and deploy_exc is not None:
+        if cb and (deploy_exc is not None or deploy_deferred_reason is not None):
+            cb_reason = "relock_and_deploy_failed" if deploy_exc is not None else ("merge_and_relock_failed" if merge_exc is not None else "relock_failed")
             _safe_write_cb(cb, _build_cb_payload(
                 repo, sel, merged_sha, svc, f"{type(relock_exc).__name__}: {relock_exc}",
-                reason="relock_and_deploy_failed", relock_exc=relock_exc, deploy_exc=deploy_exc,
+                reason=cb_reason, relock_exc=relock_exc, deploy_exc=deploy_exc,
+                deploy_deferred_reason=deploy_deferred_reason,
                 merge_exc=merge_exc, fallback_exc=merge_fallback_exc,
             ))
+        def_suffix = f"; deploy_deferred={deploy_deferred_reason}" if deploy_deferred_reason is not None else ""
         if deploy_exc is not None:
             raise RuntimeError(f"Post-merge deploy and relock failed: deploy={deploy_exc}; relock={relock_exc}") from relock_exc
         if merge_exc is not None:
-            raise RuntimeError(f"Merge and post-merge relock failed: merge={merge_exc}; relock={relock_exc}") from relock_exc
-        raise RuntimeError(f"Post-merge relock failed: {relock_exc}") from relock_exc
+            raise RuntimeError(f"Merge and post-merge relock failed: merge={merge_exc}; relock={relock_exc}{def_suffix}") from relock_exc
+        raise RuntimeError(f"Post-merge relock failed: {relock_exc}{def_suffix}") from relock_exc
 
     if deploy_exc is not None:
         raise deploy_exc
@@ -815,6 +821,19 @@ def _finalize_merge_and_deploy(
     }
 
 
+def _resolve_cycle_deadline_from_env(cycle_deadline: Optional[float], clock_fn: Callable[[], float]) -> Optional[float]:
+    if cycle_deadline is not None:
+        return cycle_deadline
+    import math
+    raw_rem = (os.environ.get("AIMBA_SINGLE_PR_REMAINING_BUDGET_SECONDS") or "").strip()
+    if not raw_rem:
+        return None
+    rem_val = float(raw_rem)
+    if not math.isfinite(rem_val) or rem_val <= 0.0 or rem_val > 3600.0:
+        raise ValueError(f"AIMBA_SINGLE_PR_REMAINING_BUDGET_SECONDS={raw_rem!r} out of bounds (0, 3600]")
+    return clock_fn() + rem_val
+
+
 def run_single_pr_squash(
     repo: str,
     *,
@@ -839,9 +858,10 @@ def run_single_pr_squash(
 ) -> Dict[str, Any]:
     if repo.strip().lower() in FORBIDDEN_AUTO_MERGE_REPOS:
         raise RuntimeError(f"forbidden repo: {repo}")
+    env_pdir = (os.environ.get("AIMBA_REPO_PROFILES_DIR") or "").strip()
     prof = get_repo_profile(
         repo,
-        profiles_dir if profiles_dir is not None else DEFAULT_REPO_PROFILES_DIR,
+        profiles_dir if profiles_dir is not None else (Path(env_pdir) if env_pdir else DEFAULT_REPO_PROFILES_DIR),
     )
     if prof.enabled is not True:
         raise RuntimeError(f"profile.enabled is false for {prof.repo}")
@@ -855,6 +875,7 @@ def run_single_pr_squash(
     except RepoProfileError as exc:
         raise RuntimeError(str(exc)) from exc
     min_deploy_budget = resolve_min_deploy_budget_seconds() if prof.post_merge_deploy.deploy_service else None
+    cycle_deadline = _resolve_cycle_deadline_from_env(cycle_deadline, clock_fn)
 
     cb = circuit_breaker_path or prof.post_merge_deploy.circuit_breaker_path
     if cb and os.path.lexists(cb):

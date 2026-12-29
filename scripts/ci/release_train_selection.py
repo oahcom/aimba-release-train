@@ -178,6 +178,7 @@ def select_eligible_prs(
     repo_name: str = "",
     trusted_hotfix_prs: frozenset[int] = frozenset(),
     allowed_base_branches: Optional[Sequence[str]] = None,
+    governance_path_verifier: Optional[Callable[[CandidatePR], Tuple[bool, str]]] = None,
 ) -> Tuple[List[CandidatePR], List[Tuple[int, str]]]:
     eligible: List[CandidatePR] = []
     skipped: List[Tuple[int, str]] = []
@@ -217,6 +218,10 @@ def select_eligible_prs(
             if not ok_rev:
                 skipped.append((pr.number, rev_reason))
                 continue
+        if governance_path_verifier is not None:
+            ok_gov, gov_reason = governance_path_verifier(pr)
+            if not ok_gov:
+                skipped.append((pr.number, gov_reason)); continue
         eligible.append(pr)
     return eligible, skipped
 

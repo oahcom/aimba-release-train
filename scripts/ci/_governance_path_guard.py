@@ -91,16 +91,28 @@ def compile_governance_glob(raw_pattern: str) -> tuple[str, re.Pattern[str]]:
     return pat, re.compile("".join(parts), re.IGNORECASE)
 
 
+def _run_git_bytes(argv: Sequence[str], *, cwd: Path, timeout: float) -> bytes:
+    """Run git using safe flags and cancellable subprocess when a ShutdownSignalGuard is active."""
+    try:
+        from scripts.ci.release_train_git_utils import _SAFE_GIT_CONFIG_FLAGS
+        from scripts.ci.release_train_signal_guard import get_active_signal_guard, run_cancellable_subprocess
+    except ImportError:
+        from release_train_git_utils import _SAFE_GIT_CONFIG_FLAGS  # type: ignore[no-redef]
+        from release_train_signal_guard import get_active_signal_guard, run_cancellable_subprocess  # type: ignore[no-redef]
+    full_argv = ["git", *_SAFE_GIT_CONFIG_FLAGS, *argv]
+    guard = get_active_signal_guard()
+    if guard is not None:
+        proc = run_cancellable_subprocess(full_argv, cwd=str(cwd), env=_git_env(), timeout=timeout, guard=guard, text=False)
+        if proc.returncode != 0:
+            raise subprocess.CalledProcessError(proc.returncode, full_argv, proc.stdout, proc.stderr)
+        return proc.stdout if isinstance(proc.stdout, bytes) else (proc.stdout or "").encode("utf-8", errors="surrogateescape")
+    done = subprocess.run(full_argv, cwd=str(cwd), env=_git_env(), capture_output=True, timeout=timeout, check=True)
+    return done.stdout
+
+
 def _read_symlink_target(repo_root: Path, commit_sha: str, rel_path: str, timeout: float) -> str:
-    proc = subprocess.run(
-        ["git", "-c", "core.quotePath=false", "show", f"{commit_sha}:{rel_path}"],
-        cwd=str(repo_root),
-        env=_git_env(),
-        capture_output=True,
-        timeout=timeout,
-        check=True,
-    )
-    return proc.stdout.decode("utf-8", errors="surrogateescape")
+    raw = _run_git_bytes(["-c", "core.quotePath=false", "show", f"{commit_sha}:{rel_path}"], cwd=repo_root, timeout=timeout)
+    return raw.decode("utf-8", errors="surrogateescape")
 
 
 def _is_raw_absolute_path(raw_path: str) -> bool:
@@ -191,19 +203,16 @@ def collect_pr_governance_diff_entries(
         raise ValueError(f"Expected 40-char commit SHAs, got base={base_sha!r}, head={head_sha!r}")
     if b == h:
         return ()
-    proc = subprocess.run(
+    raw_diff = _run_git_bytes(
         [
-            "git", "-c", "core.quotePath=false", "diff",
+            "-c", "core.quotePath=false", "diff",
             "--raw", "--no-abbrev", "-z", "-M", "-C", "--no-ext-diff", "--ignore-submodules=none",
             b, h,
         ],
-        cwd=str(repo_root),
-        env=_git_env(),
-        capture_output=True,
+        cwd=repo_root,
         timeout=timeout,
-        check=True,
     )
-    tokens = proc.stdout.decode("utf-8", errors="surrogateescape").split("\x00")
+    tokens = raw_diff.decode("utf-8", errors="surrogateescape").split("\x00")
     if tokens and tokens[-1] == "":
         tokens.pop()
     entries: list[GovernanceDiffEntry] = []

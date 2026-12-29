@@ -774,7 +774,9 @@ def maybe_auto_squash_merge(
         return comments_err or _refuse(pr_number, head_sha, "live comments refresh failed")
 
     try:
-        req_checks = tuple(required_checks) if required_checks is not None else tuple(load_required_checks(repo_root))
+        from scripts.ci.release_train_locking import _load_checks_with_repo_root, resolve_optional_repo_profile
+        _p = resolve_optional_repo_profile(repo)
+        req_checks = tuple(required_checks) if required_checks is not None else tuple(_load_checks_with_repo_root(load_required_checks, repo_root, _p, _p.default_branch if _p else "main"))
     except Exception as exc:
         return _refuse(pr_number, head_sha, f"failed to load required checks: {exc}")
     if not req_checks:
