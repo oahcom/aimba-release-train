@@ -380,6 +380,78 @@ def test_cross_repo_isolation_detects_nesting_same_repo_and_real_symlink(tmp_pat
 
 def test_existing_checked_in_v1_profiles_still_load_cleanly() -> None:
     prof_dir = Path(__file__).resolve().parent / "config" / "repo-profiles"
-    for p in sorted(prof_dir.glob("*.json")):
-        loaded = load_repo_profile(p)
+    expected_v1 = {
+        "oahcom__AiMemoryBrainArchitecture.json",
+        "oahcom__chatgpt-session-ops.json",
+        "oahcom__aimba-release-train.json",
+    }
+    expected_v2_disabled = {
+        "oahcom__AiMemoryBrain.json",
+        "oahcom__ai-memory-adapter.json",
+        "oahcom__vm43-ops.json",
+        "oahcom__auto-swicth-ip.json",
+        "oahcom__9router.json",
+        "oahcom__mc-decision-knowledge.json",
+        "oahcom__opencode-supervisor.json",
+    }
+    files = {p.name: p for p in sorted(prof_dir.glob("*.json"))}
+    assert set(files) == expected_v1 | expected_v2_disabled
+
+    for name in sorted(expected_v1):
+        loaded = load_repo_profile(files[name])
         assert loaded.schema_version == 1
+        assert loaded.v2_ext is None
+
+    for name in sorted(expected_v2_disabled):
+        loaded = load_repo_profile(files[name])
+        assert loaded.schema_version == 2
+        assert loaded.v2_ext is not None
+        assert loaded.enabled is False
+        assert loaded.branch_protection.lock_main is False
+        assert loaded.branch_protection.watchdog_enabled is False
+        assert loaded.v2_ext.oidc_trigger.enabled is False
+
+
+def test_v3_owner_roster_rejects_traversal_duplicates_and_crosscutting_paths() -> None:
+    import pytest
+    from owner_scope_roster import _validate_release_owners_config
+
+    def _base() -> dict:
+        return {
+            "schema_version": 3,
+            "repo": "oahcom/sample-repo",
+            "chief_owner": "A",
+            "owners": {
+                "A": {"role": "Chief", "prompt_path": ".ai/owners/a.md", "is_chief_owner": True},
+                "B": {"role": "Core", "prompt_path": ".ai/owners/b.md", "is_chief_owner": False, "path_prefixes": ["src/"]},
+                "K": {"role": "Cross", "prompt_path": ".ai/owners/k.md", "is_chief_owner": False, "cross_cutting": True},
+            },
+        }
+
+    _validate_release_owners_config(_base(), "test")
+
+    for bad_path in ("../etc/", "/abs/path", "a\\b", "src/\x00bad", "./src/"):
+        cfg = _base()
+        cfg["owners"]["B"]["path_prefixes"] = [bad_path]
+        with pytest.raises(ValueError):
+            _validate_release_owners_config(cfg, "test")
+
+    cfg_dup_path = _base()
+    cfg_dup_path["owners"]["B"]["path_prefixes"] = ["src/", "src/"]
+    with pytest.raises(ValueError):
+        _validate_release_owners_config(cfg_dup_path, "test")
+
+    cfg_dup_prompt = _base()
+    cfg_dup_prompt["owners"]["B"]["prompt_path"] = ".ai/owners/a.md"
+    with pytest.raises(ValueError):
+        _validate_release_owners_config(cfg_dup_prompt, "test")
+
+    cfg_dot_prompt = _base()
+    cfg_dot_prompt["owners"]["B"]["prompt_path"] = "./.ai/owners/b.md"
+    with pytest.raises(ValueError):
+        _validate_release_owners_config(cfg_dot_prompt, "test")
+
+    cfg_cross = _base()
+    cfg_cross["owners"]["K"]["path_prefixes"] = ["tests/"]
+    with pytest.raises(ValueError):
+        _validate_release_owners_config(cfg_cross, "test")
