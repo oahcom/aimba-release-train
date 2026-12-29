@@ -105,11 +105,13 @@ class TestReusableStaticBudgetsAndWorkflowSecurity(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in prod_files), sorted(EXPECTED_SCRIPTS))
         cc_violations: list[tuple[str, int]] = []
         depth_violations: list[tuple[str, int]] = []
+        total_sloc = 0
         for py in prod_files:
             raw = py.read_bytes()
             self.assertNotIn(b"\r", raw, f"{py.name} must use pure LF")
             src = raw.decode("utf-8")
             lines = src.splitlines()
+            total_sloc += len(lines)
             self.assertLess(len(lines), 1000, f"{py.name} has {len(lines)} lines (>= 1000)")
             tree = ast.parse(src, filename=str(py))
             for qualname, node in _iter_scoped_functions(tree):
@@ -118,8 +120,32 @@ class TestReusableStaticBudgetsAndWorkflowSecurity(unittest.TestCase):
                     cc_violations.append((f"{py.name}:{qualname}", cc))
                 if depth > 5:
                     depth_violations.append((f"{py.name}:{qualname}", depth))
+        self.assertLessEqual(total_sloc, 2152, f"scripts/reusable/ total SLOC ratchet exceeded: {total_sloc} > 2152")
         self.assertEqual(cc_violations, [], f"CC > 25 violations: {cc_violations}")
         self.assertEqual(depth_violations, [], f"depth > 5 violations: {depth_violations}")
+
+    def test_cp_ref_oidc_bootstrap_byte_parity_across_all_reusable_workflows(self) -> None:
+        """cp_ref must stay inline before actions/checkout; enforce byte-level parity across all 3 workflows."""
+        normalized: dict[str, str] = {}
+        for name in EXPECTED_WORKFLOWS:
+            doc = yaml.safe_load((WORKFLOWS_DIR / name).read_text(encoding="utf-8"))
+            cp_runs = [
+                step["run"]
+                for job in doc["jobs"].values()
+                for step in job.get("steps", [])
+                if step.get("id") == "cp_ref"
+            ]
+            self.assertEqual(len(cp_runs), 1, f"{name} must declare exactly one cp_ref step")
+            escaped = name.replace(".", r"\.")
+            self.assertIn(escaped, cp_runs[0], f"{name} cp_ref must pin its own workflow filename")
+            normalized[name] = cp_runs[0].replace(escaped, "<WORKFLOW_FILE>").replace(name, "<WORKFLOW_FILE>")
+        baseline_name = EXPECTED_WORKFLOWS[0]
+        for other in EXPECTED_WORKFLOWS[1:]:
+            self.assertEqual(
+                normalized[other],
+                normalized[baseline_name],
+                f"{other} cp_ref drifted from {baseline_name}",
+            )
 
     def test_reusable_workflows_pinned_sha_no_identity_inputs_and_safe_shell(self) -> None:
         for name in EXPECTED_WORKFLOWS:
