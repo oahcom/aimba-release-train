@@ -296,6 +296,87 @@ class ReleaseTrainChecksAndReleasesTests(unittest.TestCase):
         self.assertEqual(len(creates), 1)
         sleep_mock.assert_not_called()
 
+    def test_create_github_release_advances_past_r9_to_r10(self) -> None:
+        from unittest import mock
+        from scripts.ci.release_train import GitHubCLI
+
+        gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
+        target = "b" * 40
+        taken = {"v2026.12.29", *(f"v2026.12.29-r{i}" for i in range(2, 10))}
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append(list(args))
+            if args[:2] == ["gh", "api"] and "git/ref/tags/" in args[2]:
+                tag_name = args[2].rsplit("/", 1)[-1]
+                if tag_name in taken:
+                    return json.dumps({"object": {"type": "commit", "sha": "a" * 40}})
+                raise RuntimeError("gh: Not Found (HTTP 404)")
+            if args[:3] == ["gh", "release", "create"]:
+                return "url"
+            raise AssertionError(f"Unexpected call: {args}")
+
+        with mock.patch.object(gh, "_run", side_effect=fake_run), \
+             mock.patch.object(gh, "_gh_exists", return_value=False):
+            tag = gh.create_github_release("v2026.12.29", target, "notes")
+
+        self.assertEqual(tag, "v2026.12.29-r10")
+        creates = [c for c in calls if c[:3] == ["gh", "release", "create"]]
+        self.assertEqual(len(creates), 1)
+        self.assertEqual(creates[0][3], "v2026.12.29-r10")
+        self.assertEqual(creates[0][creates[0].index("--target") + 1], target)
+
+    def test_create_github_release_is_idempotent_at_r10(self) -> None:
+        from unittest import mock
+        from scripts.ci.release_train import GitHubCLI
+
+        gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
+        target = "b" * 40
+        older = {"v2026.12.29", *(f"v2026.12.29-r{i}" for i in range(2, 10))}
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append(list(args))
+            if args[:2] == ["gh", "api"] and "git/ref/tags/" in args[2]:
+                tag_name = args[2].rsplit("/", 1)[-1]
+                if tag_name in older:
+                    return json.dumps({"object": {"type": "commit", "sha": "a" * 40}})
+                if tag_name == "v2026.12.29-r10":
+                    return json.dumps({"object": {"type": "commit", "sha": target}})
+                raise RuntimeError("gh: Not Found (HTTP 404)")
+            if args[:3] == ["gh", "release", "create"]:
+                return "url"
+            raise AssertionError(f"Unexpected call: {args}")
+
+        with mock.patch.object(gh, "_run", side_effect=fake_run), \
+             mock.patch.object(gh, "_gh_exists", return_value=True):
+            tag = gh.create_github_release("v2026.12.29", target, "notes")
+
+        self.assertEqual(tag, "v2026.12.29-r10")
+        self.assertFalse(any(c[:3] == ["gh", "release", "create"] for c in calls))
+
+    def test_create_github_release_fails_closed_when_suffixes_exhausted(self) -> None:
+        from unittest import mock
+        from scripts.ci.release_train import GitHubCLI
+
+        gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
+        gh._MAX_RELEASE_TAG_SUFFIX = 4
+        creates = []
+
+        def fake_run(args, **kwargs):
+            if args[:2] == ["gh", "api"] and "git/ref/tags/" in args[2]:
+                return json.dumps({"object": {"type": "commit", "sha": "a" * 40}})
+            if args[:3] == ["gh", "release", "create"]:
+                creates.append(list(args))
+                return "url"
+            raise AssertionError(f"Unexpected call: {args}")
+
+        with mock.patch.object(gh, "_run", side_effect=fake_run):
+            with self.assertRaisesRegex(RuntimeError, "Exhausted release tag suffixes"):
+                gh.create_github_release("v2026.12.29", "b" * 40, "notes")
+
+        self.assertEqual(creates, [])
+
     def test_load_required_checks_prefers_origin_main_over_old_release_checkout(self) -> None:
         import subprocess
         import tempfile

@@ -530,30 +530,28 @@ class GitHubCLI:
             return str((tag_obj.get("object") or {}).get("sha") or "").strip() or None
         return sha
 
+    _MAX_RELEASE_TAG_SUFFIX = 1000
+
     def create_github_release(self, tag: str, target_sha: str, notes: str) -> str:
         if self.dry_run:
             return tag
         final_tag = tag
-        for suffix in range(2, 10):
+        for suffix in range(2, self._MAX_RELEASE_TAG_SUFFIX + 1):
             try:
-                tag_out = self._run_with_transient_retry([
-                    "gh", "api", f"repos/{self.repo}/git/ref/tags/{urllib.parse.quote(final_tag, safe='')}",
-                ], timeout=60)
+                tag_out = self._run_with_transient_retry(["gh", "api", f"repos/{self.repo}/git/ref/tags/{urllib.parse.quote(final_tag, safe='')}"], timeout=60)
             except RuntimeError as exc:
                 if is_not_found_error(str(exc)):
                     break
                 raise
             if not tag_out.strip():
                 break
-            existing_sha = self._resolve_tag_commit_sha(json.loads(tag_out))
-            if existing_sha == target_sha:
-                # Idempotent recovery: tag already points to target_sha; ensure release exists and reuse tag
+            if self._resolve_tag_commit_sha(json.loads(tag_out)) == target_sha:
                 if not self._gh_exists(["gh", "release", "view", final_tag, "-R", self.repo]):
-                    # Bare on purpose: retry after lost response hits 422; tag check + tx checkpoint handle recovery.
                     self._run(["gh", "release", "create", final_tag, "-R", self.repo, "--title", f"Daily Release {final_tag}", "--notes", notes])
                 return final_tag
             final_tag = f"{tag}-r{suffix}"
-        # Bare on purpose: retrying an already-created release yields 422; tag-exists check handles recovery.
+        else:
+            raise RuntimeError(f"Exhausted release tag suffixes for {tag} (limit={self._MAX_RELEASE_TAG_SUFFIX})")
         self._run(["gh", "release", "create", final_tag, "-R", self.repo, "--target", target_sha, "--title", f"Daily Release {final_tag}", "--notes", notes])
         return final_tag
 
