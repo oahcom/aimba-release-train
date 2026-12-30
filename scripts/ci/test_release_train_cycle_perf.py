@@ -577,6 +577,7 @@ class TestFailClosedTailAndSummaryPerf(unittest.TestCase):
         self.assertEqual(blocked, set())
         self.assertNotIn(sha1, fallback_resolve_calls)
         self.assertNotIn(701, fallback_meta_calls)
+        self.assertNotIn(702, fallback_meta_calls)
         self.assertEqual(len(batch_calls), 1)
 
         # Second call reuses cached light_meta (only uncached 704 is re-requested, 701/702/703 are cached -> 0 dupes).

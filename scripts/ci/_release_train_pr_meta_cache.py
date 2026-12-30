@@ -352,6 +352,13 @@ def _parse_stamp_rollup(
     return (str(state_val) if state_val is not None else None), tuple(sorted(cmp_items)), tuple(sorted(hash_items))
 
 
+def _is_confirmed_non_pr_node(node: Any) -> bool:
+    if not isinstance(node, Mapping):
+        return False
+    typename = node.get("__typename")
+    return isinstance(typename, str) and bool(typename) and typename != "PullRequest"
+
+
 def _parse_stamp_node(pr_num: int, node: Any) -> Optional[_PrFreshnessStamp]:
     if not isinstance(node, Mapping) or node.get("__typename") != "PullRequest":
         return None
@@ -488,6 +495,7 @@ def batch_fetch_pr_freshness_stamps(
     max_workers: int = 4,
     timeout: int = 30,
     run_cmd: Optional[Callable[[Sequence[str], int], Tuple[int, str]]] = None,
+    non_pr_out: Optional[set[int]] = None,
 ) -> Dict[int, _PrFreshnessStamp]:
     """Fetch composite GraphQL freshness stamps for MERGED PRs (Fail-Closed)."""
     split = _split_repo(repo)
@@ -499,7 +507,7 @@ def batch_fetch_pr_freshness_stamps(
     chunks = [nums[i : i + step] for i in range(0, len(nums), step)]
     runner = run_cmd if run_cmd is not None else (lambda a, t: _run_cancellable_cmd(a, timeout=t))
 
-    def _fetch_chunk(chunk: List[int]) -> Dict[int, _PrFreshnessStamp]:
+    def _fetch_chunk(chunk: List[int]) -> Tuple[Dict[int, _PrFreshnessStamp], set[int]]:
         fields = " ".join(
             f"p{idx}: issueOrPullRequest(number: {pn}) {{ __typename ... on PullRequest {{ "
             f"number updatedAt state mergedAt headRefOid baseRefName isDraft mergeCommit {{ oid }} "
@@ -518,20 +526,27 @@ def batch_fetch_pr_freshness_stamps(
         )
         repo_node = _parse_graphql_repo_node(rc, stdout)
         if repo_node is None:
-            return {}
+            return {}, set()
         chunk_out: Dict[int, _PrFreshnessStamp] = {}
+        chunk_non_prs: set[int] = set()
         for idx, pn in enumerate(chunk):
             alias = f"p{idx}"
             if alias not in repo_node:
                 continue
-            parsed = _parse_stamp_node(pn, repo_node[alias])
+            node = repo_node[alias]
+            if _is_confirmed_non_pr_node(node):
+                chunk_non_prs.add(pn)
+                continue
+            parsed = _parse_stamp_node(pn, node)
             if parsed is not None:
                 chunk_out[pn] = parsed
-        return chunk_out
+        return chunk_out, chunk_non_prs
 
     out: Dict[int, _PrFreshnessStamp] = {}
-    for _, chunk_res in _run_cancellable_pool(chunks, _fetch_chunk, max_workers, label="pr_meta_stamp"):
+    for _, (chunk_res, chunk_non_prs) in _run_cancellable_pool(chunks, _fetch_chunk, max_workers, label="pr_meta_stamp"):
         out.update(chunk_res)
+        if non_pr_out is not None:
+            non_pr_out.update(chunk_non_prs)
     return out
 
 
@@ -895,7 +910,7 @@ def prefetch_pr_metadata_for_audit(
     t0 = time.monotonic()
     cfg = _resolve_cache_config(lock_file, env=env)
     stats: Dict[str, Any] = {
-        "total": 0, "stamped": 0, "cache_hits": 0, "cache_misses": 0,
+        "total": 0, "stamped": 0, "non_prs": 0, "cache_hits": 0, "cache_misses": 0,
         "prefetched": 0, "persisted": 0, "issues_prefetched": 0,
         "elapsed_ms": 0, "workers": cfg.prefetch_workers, "db_enabled": int(cfg.db_path is not None),
     }
@@ -907,16 +922,26 @@ def prefetch_pr_metadata_for_audit(
     replayed_set = set(already_replayed_shas)
     pending_shas = [sha for sha in raw_commit_shas if sha not in replayed_set]
     candidate_prs = _extract_pending_pr_numbers(gh, tmpdir, pending_shas, max_prs=cfg.max_prs)
-    to_fetch = [pn for pn in candidate_prs if not lookup_cache.peek_pr_metadata(pn)[0]]
+    tail_light = getattr(lookup_cache, "_tail_light_meta", None)
+    to_fetch = [
+        pn for pn in candidate_prs
+        if not lookup_cache.peek_pr_metadata(pn)[0]
+        and not (isinstance(tail_light, Mapping) and pn in tail_light and tail_light[pn] is None)
+    ]
     stats["total"] = len(to_fetch)
     if not to_fetch:
         return stats
 
+    non_prs: set[int] = set()
     stamps = batch_fetch_pr_freshness_stamps(
         repo, to_fetch, batch_size=cfg.stamp_batch_size, max_workers=cfg.prefetch_workers,
-        timeout=cfg.prefetch_timeout_seconds, run_cmd=run_graphql_cmd,
+        timeout=cfg.prefetch_timeout_seconds, run_cmd=run_graphql_cmd, non_pr_out=non_prs,
     )
+    if isinstance(tail_light, dict):
+        for pn in non_prs:
+            tail_light.setdefault(pn, None)
     stats["stamped"] = len(stamps)
+    stats["non_prs"] = len(non_prs)
     store = _PrMetaSqliteStore(cfg.db_path) if cfg.db_path is not None else None
     hits = store.load_hits(repo, stamps, ttl_seconds=cfg.ttl_seconds) if store is not None else {}
     seeded_payloads: Dict[int, Mapping[str, Any]] = {}
@@ -925,7 +950,7 @@ def prefetch_pr_metadata_for_audit(
         seeded_payloads[pn] = payload
     stats["cache_hits"] = len(hits)
 
-    misses = [pn for pn in to_fetch if pn not in hits]
+    misses = [pn for pn in to_fetch if pn not in hits and pn not in non_prs]
     stats["cache_misses"] = len(misses)
     to_persist: List[Tuple[int, str, Dict[str, Any]]] = []
     if misses:
@@ -956,7 +981,7 @@ def prefetch_pr_metadata_for_audit(
     stats["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
     print(
         f"[release-train] event=pr_meta_prefetch total={stats['total']} stamped={stats['stamped']} "
-        f"cache_hits={stats['cache_hits']} cache_misses={stats['cache_misses']} "
+        f"non_prs={stats['non_prs']} cache_hits={stats['cache_hits']} cache_misses={stats['cache_misses']} "
         f"prefetched={stats['prefetched']} persisted={stats['persisted']} "
         f"issues_prefetched={stats['issues_prefetched']} elapsed_ms={stats['elapsed_ms']} "
         f"workers={stats['workers']} db_enabled={stats['db_enabled']}",
