@@ -24,6 +24,9 @@ All managed repository profiles live under `scripts/ci/config/repo-profiles/*.js
 ## 2. Developer / Agent Boarding Workflow
 
 ### 1. Submitting PRs to `AiMemoryBrainArchitecture` (Daily Batch Train)
+
+> **[Mandatory Rule — Task Expansion for Unpromoted Legacy Commits]** Always prioritize promoting legacy commits first (barring explicit force majeure). **If a developer or agent wants to promote their own PR to `main` while unpromoted legacy commits remain on `release/YYYY-MM-DD`, their task scope MUST automatically expand to "promote the legacy commits + promote their own commit"** — they MUST first (or jointly) triage, unblock, and promote the backlogged legacy commits rather than pushing only their own PR while leaving legacy commits behind.
+
 1. **Branch baseline**: Cut feature branches from the current CST day's `release/YYYY-MM-DD`, and set the PR `base` to `release/YYYY-MM-DD` (never target `main` directly, except authorized hotfix PRs carrying the hotfix label).
 2. **Issue linking**: State the linked Issue in the PR title or body (e.g., `Fixes #1234`), and never reference the PR's own number as an Issue.
 3. **Publish dual-review evidence**: After independent blind review, write `AIMBA_REVIEW_EVIDENCE` using the repository's unified publisher script (never hand-craft or forge evidence blocks):
@@ -270,8 +273,10 @@ When `cycle_end` stalls, diagnose directly by log keywords:
 | `event=stale_check_rerun` / `event=stale_check_rerun_cap_reached` | A failed `pr-gate.yml` predated the latest valid receipt or 2/2 Review Evidence and was idempotently rerun, or the per-head cap (`AIMBA_OWNER_GATE_STALE_RERUN_MAX_PER_HEAD`) was reached | `stale_check_rerun` is normal self-healing—wait for green checks to auto-merge on the next tick; `stale_check_rerun_cap_reached` indicates repeated real failures on the same `head_sha`, requiring inspection of the actual `pr-gate.yml` failure logs. |
 | `circuit-open-*.json` present (`cso` repo) | Post-merge `so-mcp` deployment failed; single-PR train halted | Inspect `so-mcp` logs and health checks, restore service health, then clear the breaker via `vm43-ops` procedure. |
 
-### Golden Rule for Historical Blocking PRs
-When an old integrated commit fails attestation or replay, **check the current heads of `release/YYYY-MM-DD` and `main` first** to confirm whether the change was already superseded or reconciled by later commits. If already resolved at HEAD, apply a reconciliation patch or retroactive attestation at the branch head rather than churning obsolete SHAs.
+### Golden Rules for Historical Blocking PRs
+
+1. **[Mandatory Priority] Always prioritize promoting legacy commits first (barring force majeure)**: Whenever the active `release/YYYY-MM-DD` branch still holds unpromoted historical commits (including ejected, conflicting, unverified, or atomic-unit rolled-back legacy PRs), all operators and agents **MUST treat triaging, attesting, reconciling, and promoting legacy commits to `main` as the highest priority**; **if a developer or agent wants to promote their own PR while unpromoted legacy commits remain on `release/YYYY-MM-DD`, their task scope MUST automatically expand to "promote the legacy commits + promote their own commit"**, and they MUST NOT bypass backlogged legacy commits to push only their own new changes. Temporary preemption is allowed only under **explicit force majeure** (e.g., production P0 emergency hotfixes, root-cause CI/release-train fixes that directly unblock legacy promotion, or hard external permission/branch-lock blocks awaiting human intervention), must be recorded with rationale, and must return immediately to legacy commit promotion once cleared.
+2. **Converge at the latest branch heads instead of churning obsolete SHAs**: When an old integrated commit fails attestation or replay, **check the current heads of `release/YYYY-MM-DD` and `main` first** to confirm whether the change was already superseded or reconciled by later commits. If already resolved at HEAD, apply a reconciliation patch or retroactive attestation at the branch head rather than churning obsolete SHAs.
 
 ---
 
@@ -332,3 +337,4 @@ All 10 guardrails below come from 2026-12-24 through 2026-12-25 production incid
 1. **Never bypass branch protection**: Never force-push `refs/heads/main`, never permanently disable `lock_branch` outside authorized workflows, and never skip CI or Owner gates.
 2. **Never hand-edit production systemd units**: Always update `oahcom/vm43-ops` and apply via `apply.sh`.
 3. **Never run global `gh auth switch` on `vm-43-ubuntu`**: Multiple services share the default `gh` auth context; when elevated permissions are needed, inject `GH_TOKEN` only within a single command subshell.
+4. **Never sideline backlogged legacy commits or evade joint promotion ownership without force majeure**: While unpromoted historical commits remain on the release branch, never skip legacy commits to push only your own PR or easier unrelated work; any developer or agent seeking to promote their own PR MUST automatically expand their task to "promote legacy commits + promote their own commit" (unless justified and recorded under explicit force majeure above).
