@@ -353,10 +353,7 @@ def _parse_stamp_rollup(
 
 
 def _is_confirmed_non_pr_node(node: Any) -> bool:
-    if not isinstance(node, Mapping):
-        return False
-    typename = node.get("__typename")
-    return isinstance(typename, str) and bool(typename) and typename != "PullRequest"
+    return isinstance(node, Mapping) and node.get("__typename") == "Issue"
 
 
 def _parse_stamp_node(pr_num: int, node: Any) -> Optional[_PrFreshnessStamp]:
@@ -901,6 +898,31 @@ def prefetch_linked_issues_for_verifier(
     return int(issue_verifier.seed_verified_issues(merged)) if merged else 0
 
 
+def _prefetch_pr_misses(
+    gh: Any, repo: str, misses: Sequence[int], stamps: Mapping[int, _PrFreshnessStamp],
+    lookup_cache: IntegrationLookupCache, seeded_payloads: Dict[int, Mapping[str, Any]],
+    *, direct: bool, cfg: _CacheConfig,
+) -> Tuple[int, List[Tuple[int, str, Dict[str, Any]]]]:
+    if not misses:
+        return 0, []
+    fetched = _run_cancellable_pool(
+        misses, lambda pn: _fetch_single_pr_miss(gh, repo, pn, direct=direct, timeout=cfg.prefetch_timeout_seconds),
+        cfg.prefetch_workers, label="pr_meta_prefetch",
+    )
+    prefetched = 0
+    to_persist: List[Tuple[int, str, Dict[str, Any]]] = []
+    for pn, payload in fetched:
+        if not isinstance(payload, dict):
+            continue
+        lookup_cache.seed_pr_metadata(pn, payload)
+        seeded_payloads[pn] = copy.deepcopy(payload)
+        prefetched += 1
+        stamp = stamps.get(pn)
+        if stamp is not None and _payload_matches_stamp(payload, stamp) and _comments_settled_for_persist(stamp):
+            to_persist.append((pn, stamp.stamp_hash, payload))
+    return prefetched, to_persist
+
+
 def prefetch_pr_metadata_for_audit(
     gh: Any, repo: str, tmpdir: str, raw_commit_shas: Sequence[str], already_replayed_shas: Iterable[str],
     lookup_cache: IntegrationLookupCache, *, lock_file: Any = None, issue_verifier: Any = None,
@@ -952,23 +974,9 @@ def prefetch_pr_metadata_for_audit(
 
     misses = [pn for pn in to_fetch if pn not in hits and pn not in non_prs]
     stats["cache_misses"] = len(misses)
-    to_persist: List[Tuple[int, str, Dict[str, Any]]] = []
-    if misses:
-        fetched = _run_cancellable_pool(
-            misses,
-            lambda pn: _fetch_single_pr_miss(gh, repo, pn, direct=direct, timeout=cfg.prefetch_timeout_seconds),
-            cfg.prefetch_workers,
-            label="pr_meta_prefetch",
-        )
-        for pn, payload in fetched:
-            if not isinstance(payload, dict):
-                continue
-            lookup_cache.seed_pr_metadata(pn, payload)
-            seeded_payloads[pn] = copy.deepcopy(payload)
-            stats["prefetched"] += 1
-            stamp = stamps.get(pn)
-            if stamp is not None and _payload_matches_stamp(payload, stamp) and _comments_settled_for_persist(stamp):
-                to_persist.append((pn, stamp.stamp_hash, payload))
+    stats["prefetched"], to_persist = _prefetch_pr_misses(
+        gh, repo, misses, stamps, lookup_cache, seeded_payloads, direct=direct, cfg=cfg,
+    )
     if store is not None and to_persist:
         stats["persisted"] = store.store_batch(
             repo, to_persist, ttl_seconds=cfg.ttl_seconds, max_rows=cfg.max_rows,

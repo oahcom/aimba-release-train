@@ -152,6 +152,8 @@ class NonPrIssuePrefetchTest(unittest.TestCase):
                 ("invalid_json", (0, "not-json")),
                 ("null_node", (0, json.dumps({"data": {"repository": {"p0": None}}}))),
                 ("malformed_node_no_typename", (0, json.dumps({"data": {"repository": {"p0": {}}}}))),
+                ("whitespace_typename", (0, json.dumps({"data": {"repository": {"p0": {"__typename": "   "}}}}))),
+                ("unexpected_typename", (0, json.dumps({"data": {"repository": {"p0": {"__typename": "Discussion"}}}}))),
                 ("open_pr_is_still_pr", (0, json.dumps({"data": {"repository": {"p0": {"__typename": "PullRequest", "number": 4464, "state": "OPEN"}}}}))),
             ]
             for label, (rc, stdout) in cases:
@@ -311,6 +313,54 @@ class NonPrIssuePrefetchTest(unittest.TestCase):
         self.assertEqual(blocked, set())
         self.assertIn(4464, meta_calls)
         self.assertNotIn(4464, cache._tail_light_meta)
+
+    def test_tail_confirmed_non_pr_resolve_pr_num_raises_blocks_seed_issues_fail_closed(self) -> None:
+        repo = "oahcom/AiMemoryBrainArchitecture"
+        sha_fail = "5" * 40
+        subjects = {sha_fail: "fix: commit referencing issue (#4464)"}
+
+        class _IssueTailGH:
+            def batch_fetch_tail_pr_light_meta(self, nums: Sequence[int]) -> Dict[int, Optional[Dict[str, Any]]]:
+                return batch_fetch_tail_pr_light_meta(
+                    repo, nums,
+                    run_proc=lambda _a, _t: SimpleNamespace(
+                        returncode=0,
+                        stdout=json.dumps({"data": {"repository": {"p0": {"__typename": "Issue"}}}}),
+                        stderr="",
+                    ),
+                )
+
+        meta_calls: List[int] = []
+
+        def _get_pr_meta(pr_num: int) -> Dict[str, Any]:
+            meta_calls.append(pr_num)
+            raise AssertionError(f"gh pr view must NOT be called for confirmed Issue #{pr_num}")
+
+        def _raising_resolve_by_sha(_sha: str) -> Optional[int]:
+            raise RuntimeError("transient commit-PR lookup failure")
+
+        resolver = build_tail_pr_resolver(
+            gh=_IssueTailGH(),
+            repo_dir=None,
+            get_subject=lambda s: subjects[s],
+            get_pr_meta=_get_pr_meta,
+            resolve_pr_num=_raising_resolve_by_sha,
+            lookup_cache=IntegrationLookupCache(),
+        )
+        seed = [{
+            "pr_number": 4500,
+            "pr_meta": {
+                "number": 4500,
+                "title": "seed",
+                "body": "",
+                "labels": [],
+                "closingIssuesReferences": [{"number": 99, "url": f"https://github.com/{repo}/issues/99", "repository": {"nameWithOwner": repo}}],
+            },
+        }]
+        hits, blocked = find_tail_same_issue_shas(seed, [sha_fail], resolver, _get_pr_meta, repo)
+        self.assertEqual(hits, [])
+        self.assertEqual(blocked, {99})
+        self.assertEqual(meta_calls, [])
 
 
 if __name__ == "__main__":
