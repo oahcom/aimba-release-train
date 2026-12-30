@@ -204,5 +204,124 @@ class TestS01ReleaseProtectionDedup(unittest.TestCase):
             self.assertIn((REPO.lower(), "release/b-65"), helpers._RELEASE_PROTECTION_CACHE)
 
 
+    def test_g_main_sync_pr_wait_reconciles_active_release_protection_while_skipping_owner_gate(self) -> None:
+        for action in ("pr_created", "pr_pending", "pr_updated"):
+            calls: list[str] = []
+            with contextlib.redirect_stdout(io.StringIO()):
+                summary = helpers.run_pre_cycle_governance_hooks(
+                    repo=REPO,
+                    cst_date="2026-12-30",
+                    repo_dir=self.tmp,
+                    active_release_branch="release/2026-12-29",
+                    main_sync_fn=lambda **_kw: (calls.append("main_sync"), type("R", (), {"action": action, "pr_number": 5077})())[1],
+                    reconcile_protection_fn=lambda _r, br, _d: (calls.append(f"prot:{br}"), {"branch": br, "status": "reconciled", "locked": False})[1],
+                    retarget_rollover_fn=lambda _r, br: (calls.append(f"rollover:{br}"), {"status": "retargeted"})[1],
+                    owner_gate_fn=lambda **_kw: (calls.append("gate"), [])[1],
+                )
+            self.assertEqual(calls, ["main_sync", "prot:release/2026-12-29"], msg=f"action={action}")
+            self.assertTrue(summary["main_sync_blocked"])
+            self.assertEqual(summary["main_sync_wait_mode"], "waiting")
+            self.assertEqual(summary["release_protection"]["status"], "reconciled")
+            self.assertIsNone(summary["rollover_retarget"])
+            self.assertEqual(summary["owner_gate"]["action"], "owner_gate_skipped_main_sync_blocked")
+
+        # Default _reconcile_active_release_protection also runs when main_sync is pr_pending
+        with mock.patch.object(helpers, "_reconcile_active_release_protection", return_value={"status": "reconciled", "locked": False}) as mock_rec, \
+             contextlib.redirect_stdout(io.StringIO()):
+            summary_def = helpers.run_pre_cycle_governance_hooks(
+                repo=REPO,
+                cst_date="2026-12-30",
+                repo_dir=self.tmp,
+                active_release_branch="release/2026-12-29",
+                run_owner_gate=False,
+                main_sync_fn=lambda **_kw: type("R", (), {"action": "pr_pending", "pr_number": 5077})(),
+            )
+        mock_rec.assert_called_once()
+        self.assertEqual(summary_def["release_protection"]["status"], "reconciled")
+
+    def test_h_main_sync_permanent_block_does_not_reconcile_release_protection(self) -> None:
+        for action in ("pr_checks_failed", "conflict_unresolvable", "error"):
+            calls: list[str] = []
+            with contextlib.redirect_stdout(io.StringIO()):
+                summary = helpers.run_pre_cycle_governance_hooks(
+                    repo=REPO,
+                    cst_date="2026-12-30",
+                    repo_dir=self.tmp,
+                    active_release_branch="release/2026-12-29",
+                    main_sync_fn=lambda **_kw: (calls.append("main_sync"), type("R", (), {"action": action, "pr_number": 5077})())[1],
+                    reconcile_protection_fn=lambda _r, br, _d: (calls.append(f"prot:{br}"), {"branch": br, "status": "reconciled"})[1],
+                    owner_gate_fn=lambda **_kw: (calls.append("gate"), [])[1],
+                )
+            self.assertEqual(calls, ["main_sync"], msg=f"action={action}")
+            self.assertTrue(summary["main_sync_blocked"])
+            self.assertEqual(summary["main_sync_wait_mode"], "permanent")
+            self.assertIsNone(summary["release_protection"])
+
+        calls_exc: list[str] = []
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            summary_exc = helpers.run_pre_cycle_governance_hooks(
+                repo=REPO,
+                cst_date="2026-12-30",
+                repo_dir=self.tmp,
+                active_release_branch="release/2026-12-29",
+                main_sync_fn=lambda **_kw: (_ for _ in ()).throw(RuntimeError("boom")),
+                reconcile_protection_fn=lambda _r, br, _d: (calls_exc.append(f"prot:{br}"), {"branch": br, "status": "reconciled"})[1],
+                owner_gate_fn=lambda **_kw: (calls_exc.append("gate"), [])[1],
+            )
+        self.assertEqual(calls_exc, [])
+        self.assertIsNone(summary_exc["release_protection"])
+
+    def test_i_turbo_run_once_clears_protection_cache_after_cycle_subprocess(self) -> None:
+        from scripts.ci import release_train_turbo as turbo
+        from datetime import datetime, timezone
+
+        lock_file = self.tmp / "train.lock"
+        digest_file = self.tmp / "digest.md"
+        digest_file.write_text("# digest\n", encoding="utf-8")
+        cache_key = (REPO.lower(), "release/2026-12-29")
+
+        # 1) wait_main_sync_pending does NOT invoke cycle subprocess -> preserves TTL cache across polling ticks
+        helpers._RELEASE_PROTECTION_CACHE[cache_key] = (1000.0, ("pr-gate",), {"status": "reconciled"})
+        sup_wait = turbo.TurboSupervisor(
+            repo=REPO,
+            release_train_cmd=["true"],
+            lock_file=str(lock_file),
+            baseline_digest_path=str(digest_file),
+            pre_cycle_hooks_fn=lambda _d: {"active_release_branch": "release/2026-12-29", "main_sync_blocked": True, "main_sync_wait_mode": "waiting"},
+            health_check_fn=lambda: turbo.HealthCheckResult(True, "ok"),
+            now_utc_fn=lambda: datetime(2026, 12, 30, 3, 20, tzinfo=timezone.utc),
+        )
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                act_w, _ = sup_wait.run_once()
+            self.assertEqual(act_w, "wait_main_sync_pending")
+            self.assertIn(cache_key, helpers._RELEASE_PROTECTION_CACHE)
+        finally:
+            sup_wait.close()
+
+        # 2) Completing a release_train.py cycle subprocess clears the protection cache
+        sup_run = turbo.TurboSupervisor(
+            repo=REPO,
+            release_train_cmd=["true"],
+            lock_file=str(lock_file),
+            baseline_digest_path=str(digest_file),
+            pre_cycle_hooks_fn=lambda _d: {"active_release_branch": "release/2026-12-29", "main_sync_blocked": False},
+            health_check_fn=lambda: turbo.HealthCheckResult(True, "ok"),
+            digest_wait_fn=lambda _d: turbo.DigestCheckResult(True, "fresh"),
+            fetch_work_identity_fn=lambda d: turbo.compute_work_identity(
+                cst_date=d, main_sha="a" * 40, today_branch="release/2026-12-29",
+                today_branch_sha="b" * 40, eligible_prs=(101,),
+            ),
+            run_cycle_fn=lambda _cmd, _d: (0, '{"promoted": true, "mode": "promote"}', ""),
+            now_utc_fn=lambda: datetime(2026, 12, 30, 3, 20, tzinfo=timezone.utc),
+        )
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                sup_run.run_once()
+            self.assertEqual(len(helpers._RELEASE_PROTECTION_CACHE), 0)
+        finally:
+            sup_run.close()
+
+
 if __name__ == "__main__":
     unittest.main()
