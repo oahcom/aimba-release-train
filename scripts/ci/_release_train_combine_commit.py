@@ -22,6 +22,12 @@ from release_train_issue_binding import (
     _extract_repo_full_name,
     extract_linked_issue_numbers,
 )
+try:
+    from scripts.ci.release_train_signal_guard import run_cancellable_subprocess
+except ImportError:  # pragma: no cover
+    from release_train_signal_guard import run_cancellable_subprocess  # type: ignore[no-redef]
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 # Cutoff protecting existing pre-cutoff commits on release/2026-12-21 while hard-rejecting
 # new Aimba-Supersedes-Commit / `ours` silent drops after this timestamp.
@@ -385,7 +391,11 @@ def _mktree(git_dir: str, entries: Mapping[str, Tuple[str, str, str]]) -> Option
     if not entries:
         return _EMPTY_TREE_OID
     payload = "".join(f"{m} {t} {o}\t{n}\0" for n, (m, t, o) in sorted(entries.items()))
-    proc = subprocess.run(["git", "--git-dir", git_dir, "mktree", "-z"], input=payload, text=True, capture_output=True, check=False)
+    argv = ["git", "--git-dir", git_dir, "mktree", "-z"]
+    if subprocess.run is _ORIG_SUBPROCESS_RUN:
+        proc = run_cancellable_subprocess(argv, input_text=payload, text=True, timeout=60.0)
+    else:
+        proc = subprocess.run(argv, input=payload, text=True, capture_output=True, check=False, timeout=60.0)
     oid = (proc.stdout or "").strip().lower()
     return oid if (proc.returncode == 0 and is_hex40(oid)) else None
 

@@ -51,6 +51,15 @@ try:
 except ImportError:
     from scripts.ci.release_train_prompt_budget import MAX_PROMPT_UTF8_BYTES, PROMPT_HARD_BYTE_LIMIT  # type: ignore[no-redef]
 
+try:
+    from _release_train_turbo_runtime import parse_bounded_int_env
+except ImportError:
+    from scripts.ci._release_train_turbo_runtime import parse_bounded_int_env  # type: ignore[no-redef]
+
+DEFAULT_OWNER_DISPATCH_TIMEOUT_SECONDS = 1800
+MIN_OWNER_DISPATCH_TIMEOUT_SECONDS = 1
+MAX_OWNER_DISPATCH_TIMEOUT_SECONDS = 7200
+
 DB_PATH = Path("/var/lib/so-mcp/work-items.sqlite3")
 SO_MCP_ROOT = "/srv/chatgpt-session-ops"
 TARGET_USER = "so-mcp"
@@ -787,6 +796,24 @@ def _dispatch_with_retry(
 
     raise RuntimeError("so-mcp dispatch exhausted retries unexpectedly")
 
+def _resolve_owner_dispatch_timeouts(env: dict[str, str] | None = None) -> tuple[int, int]:
+    create_timeout = parse_bounded_int_env(
+        "AIMBA_OWNER_CREATE_TIMEOUT_SECONDS",
+        DEFAULT_OWNER_DISPATCH_TIMEOUT_SECONDS,
+        min_value=MIN_OWNER_DISPATCH_TIMEOUT_SECONDS,
+        max_value=MAX_OWNER_DISPATCH_TIMEOUT_SECONDS,
+        env=env,
+    )
+    send_timeout = parse_bounded_int_env(
+        "AIMBA_OWNER_SEND_TIMEOUT_SECONDS",
+        DEFAULT_OWNER_DISPATCH_TIMEOUT_SECONDS,
+        min_value=MIN_OWNER_DISPATCH_TIMEOUT_SECONDS,
+        max_value=MAX_OWNER_DISPATCH_TIMEOUT_SECONDS,
+        env=env,
+    )
+    return create_timeout, send_timeout
+
+
 def _execute_dispatch_session(
     prompt: str,
     *,
@@ -798,8 +825,7 @@ def _execute_dispatch_session(
     from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
 
     env = dict(os.environ)
-    create_timeout = int(env.get("AIMBA_OWNER_CREATE_TIMEOUT_SECONDS", "1800"))
-    send_timeout = int(env.get("AIMBA_OWNER_SEND_TIMEOUT_SECONDS", "1800"))
+    create_timeout, send_timeout = _resolve_owner_dispatch_timeouts(env)
     reuse_session_id = (env.get("AIMBA_OWNER_SESSION_ID") or "").strip() or None
     allow_new_session_on_retry = (env.get("AIMBA_DISPATCH_ALLOW_NEW_SESSION_ON_RETRY") or "").strip().lower() in (
         "1",
