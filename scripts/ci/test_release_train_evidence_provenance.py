@@ -720,7 +720,36 @@ class TestTrackBRootCauses(unittest.TestCase):
     ok, rsn = rte.verify_review_evidence([m], h, session_verifier=rte.make_sqlite_session_verifier(db, repo=repo), pr_number=99, repo=repo, min_schema_version=rte.EVIDENCE_SCHEMA_V2)
    self.assertTrue(ok, rsn)
    self.assertEqual(spy_connect.call_count, 1)
-if __name__ == "__main__": unittest.main()
+
+
+class AuditHardeningEvidenceTests(unittest.TestCase):
+    def test_563_multiline_evidence_and_case_insensitive_sha_and_malformed_diagnostics(self) -> None:
+        from scripts.ci import release_train_evidence as rte
+
+        head = "abcdef1234567890abcdef1234567890abcdef12"
+        pretty_payload = json.dumps(
+            {
+                "head_sha": head.upper(),
+                "worker_session": "w1",
+                "reviewer_1": "r1",
+                "reviewer_2": "r2",
+                "verdict": "APPROVE_2X",
+            },
+            indent=2,
+        )
+        multiline_comment = f"<!-- AIMBA_REVIEW_EVIDENCE:\n{pretty_payload}\n-->"
+        ok, reason = rte.verify_review_evidence([multiline_comment], head)
+        self.assertTrue(ok, reason)
+
+        # Malformed JSON marker must surface explicit malformed error instead of generic missing message
+        ok_bad, reason_bad = rte.verify_review_evidence(["<!-- AIMBA_REVIEW_EVIDENCE: {not valid json} -->"], head)
+        self.assertFalse(ok_bad)
+        self.assertIn("malformed AIMBA_REVIEW_EVIDENCE JSON", reason_bad)
+
+        # Earlier unclosed '{' before '-->' must NOT swallow a subsequent valid marker
+        combined = f"<!-- AIMBA_REVIEW_EVIDENCE: {{\"truncated\": 1 -->\nprose\n{multiline_comment}"
+        ok_combined, reason_combined = rte.verify_review_evidence([combined], head)
+        self.assertTrue(ok_combined, reason_combined)
 
 
 if __name__ == "__main__":

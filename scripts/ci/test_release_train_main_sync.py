@@ -1384,6 +1384,173 @@ class TestMainSyncMergeStateAndConcurrentChecks(unittest.TestCase):
         self.assertEqual(res.action, "pr_pending")
         self.assertEqual(merge_calls, [])
 
+    def test_563_evaluate_sync_pr_checks_empty_required_checks_fails_closed(self) -> None:
+        clean_pr = {
+            "number": 4893,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": [],
+        }
+        for bad_reqs in ([], (), ["", "   "], "BMCP conformance suite (hard gate)"):
+            with self.subTest(required_checks=bad_reqs):
+                self.assertEqual(msync._evaluate_sync_pr_checks(clean_pr, required_checks=bad_reqs), "failed")  # type: ignore[arg-type]
+        merge_calls: list[int] = []
+        res = msync._handle_existing_open_sync_pr(
+            clean_pr,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            active_release_branch="release/2026-12-30",
+            sync_branch="sync/main-to-release-2026-12-30",
+            main_sha="a" * 40,
+            release_sha="b" * 40,
+            req_checks=[],
+            merge_sync_pr_fn=lambda _r, n, **_kw: merge_calls.append(n),
+            gh_run_fn=None,
+        )
+        self.assertEqual(res.action, "pr_checks_failed")
+        self.assertEqual(merge_calls, [])
+
+    def test_563_create_sync_pr_retries_without_label_only_on_missing_label_error(self) -> None:
+        calls: list[list[str]] = []
+
+        def _fake_gh_missing_label(argv: list[str], *, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+            calls.append(list(argv))
+            if "--label" in argv:
+                return subprocess.CompletedProcess(argv, 1, "", "could not add label: 'sync-main-to-release' not found")
+            return subprocess.CompletedProcess(argv, 0, "https://github.com/oahcom/AiMemoryBrainArchitecture/pull/5100\n", "")
+
+        pr_num = msync._default_create_or_update_sync_pr(
+            "oahcom/AiMemoryBrainArchitecture",
+            sync_branch="sync/main-to-release-2026-12-30",
+            active_release_branch="release/2026-12-30",
+            main_sha="a" * 40,
+            had_conflicts=False,
+            existing_pr_number=None,
+            gh_run_fn=_fake_gh_missing_label,
+        )
+        self.assertEqual(pr_num, 5100)
+        self.assertEqual(len(calls), 2)
+
+        for err_msg in (
+            "HTTP 429: secondary rate limit exceeded",
+            "HTTP 403: resource not accessible by integration",
+            "Post https://api.github.com/graphql: context deadline exceeded",
+            "a pull request for branch \"sync/main-to-release-2026-12-30\" already exists",
+        ):
+            with self.subTest(stderr=err_msg):
+                non_label_calls: list[list[str]] = []
+
+                def _fake_gh_err(argv: list[str], *, timeout: int = 30, _msg: str = err_msg) -> subprocess.CompletedProcess[str]:
+                    non_label_calls.append(list(argv))
+                    return subprocess.CompletedProcess(argv, 1, "", _msg)
+
+                with self.assertRaises(RuntimeError) as ctx:
+                    msync._default_create_or_update_sync_pr(
+                        "oahcom/AiMemoryBrainArchitecture",
+                        sync_branch="sync/main-to-release-2026-12-30",
+                        active_release_branch="release/2026-12-30",
+                        main_sha="a" * 40,
+                        had_conflicts=False,
+                        existing_pr_number=None,
+                        gh_run_fn=_fake_gh_err,
+                    )
+                self.assertEqual(len(non_label_calls), 1)
+                self.assertIn(err_msg[:30], str(ctx.exception))
+
+    def test_563_handle_existing_open_sync_pr_returns_merge_failed_and_propagates_cancel(self) -> None:
+        from scripts.ci.release_train_signal_guard import RunCancelledError
+
+        clean_pr = {
+            "number": 4894,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": [
+                {"name": c, "status": "COMPLETED", "conclusion": "SUCCESS", "completedAt": "2026-12-30T07:05:00Z"}
+                for c in REQUIRED_CHECKS
+            ],
+        }
+
+        def _boom(_r: str, _n: int, **_kw: Any) -> None:
+            raise RuntimeError("HTTP 405 merge conflict race")
+
+        res = msync._handle_existing_open_sync_pr(
+            clean_pr,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            active_release_branch="release/2026-12-30",
+            sync_branch="sync/main-to-release-2026-12-30",
+            main_sha="a" * 40,
+            release_sha="b" * 40,
+            req_checks=REQUIRED_CHECKS,
+            merge_sync_pr_fn=_boom,
+            gh_run_fn=None,
+        )
+        self.assertEqual(res.action, "merge_failed")
+        self.assertEqual(res.pr_number, 4894)
+        self.assertIn("HTTP 405", res.detail)
+
+        def _cancel(_r: str, _n: int, **_kw: Any) -> None:
+            raise RunCancelledError("sigterm")
+
+        with self.assertRaises(RunCancelledError):
+            msync._handle_existing_open_sync_pr(
+                clean_pr,
+                repo="oahcom/AiMemoryBrainArchitecture",
+                active_release_branch="release/2026-12-30",
+                sync_branch="sync/main-to-release-2026-12-30",
+                main_sha="a" * 40,
+                release_sha="b" * 40,
+                req_checks=REQUIRED_CHECKS,
+                merge_sync_pr_fn=_cancel,
+                gh_run_fn=None,
+            )
+
+    def test_563_cleanup_sync_worktree_logs_timeout_and_prunes_orphans_on_next_run(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+
+        with tempfile.TemporaryDirectory(prefix="aimba-563-wt-") as td:
+            work = Path(td) / "repo"
+            work.mkdir()
+            _git(work, "init", "-b", "main")
+            _git(work, "config", "user.name", "Test")
+            _git(work, "config", "user.email", "test@example.com")
+            (work / "f.txt").write_text("base\n", encoding="utf-8")
+            _git(work, "add", "f.txt")
+            _git(work, "commit", "-m", "base")
+            rel_sha = _git(work, "rev-parse", "HEAD")
+
+            wt_parent = Path(tempfile.mkdtemp(prefix="aimba-test-orphan-"))
+            wt_dir = wt_parent / "wt"
+            _git(work, "worktree", "add", "--detach", str(wt_dir), rel_sha)
+            self.assertTrue(wt_dir.is_dir())
+
+            # Simulate lock TimeoutError during finally cleanup: must log warning and remove wt_parent
+            stderr_buf = io.StringIO()
+            with mock.patch.object(msync, "managed_repo_lock", side_effect=TimeoutError("lock busy")):
+                with redirect_stderr(stderr_buf):
+                    msync._cleanup_sync_worktree(work, wt_dir, wt_parent)
+            self.assertFalse(wt_parent.exists())
+            self.assertIn("worktree cleanup lock timeout", stderr_buf.getvalue())
+            self.assertIn("prunable", _git(work, "worktree", "list", "--porcelain"))
+
+            # Next worktree cleanup with failing `worktree remove` must prune orphan metadata under lock
+            wt_parent2 = Path(tempfile.mkdtemp(prefix="aimba-test-orphan2-"))
+            wt_dir2 = wt_parent2 / "wt"
+            _git(work, "worktree", "add", "--detach", str(wt_dir2), rel_sha)
+            orig_run_git = msync._run_git
+
+            def _fail_remove_only(args: list[str], **kw: Any) -> subprocess.CompletedProcess[Any]:
+                if args[:2] == ["worktree", "remove"]:
+                    return subprocess.CompletedProcess(["git", *args], 128, "", "fatal: simulated remove failure")
+                return orig_run_git(args, **kw)
+
+            stderr_buf2 = io.StringIO()
+            with mock.patch.object(msync, "_run_git", side_effect=_fail_remove_only):
+                with redirect_stderr(stderr_buf2):
+                    msync._cleanup_sync_worktree(work, wt_dir2, wt_parent2)
+            self.assertFalse(wt_parent2.exists())
+            self.assertIn("worktree remove failed", stderr_buf2.getvalue())
+            self.assertNotIn("prunable", _git(work, "worktree", "list", "--porcelain"))
+
 
 
 if __name__ == "__main__":
