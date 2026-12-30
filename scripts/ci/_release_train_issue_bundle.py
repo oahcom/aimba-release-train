@@ -128,18 +128,20 @@ def _resolve_tail_pr_num(
     get_subject: Callable[[str], str],
     get_pr_meta: Callable[[int], Any],
     resolve_pr_num: Callable[[str], Optional[int]],
+    is_confirmed_non_pr: Optional[Callable[[int], bool]] = None,
 ) -> Optional[int]:
     """Resolve tail commit PR number; trust subject (#NNN) only when PR metadata matches sha."""
     norm_sha = _norm_sha(sha)
     match = PR_SUBJECT_SUFFIX_RE.search(str(get_subject(sha) or ""))
     if match is not None:
         cand_pr = int(match.group(1))
-        try:
-            meta = get_pr_meta(cand_pr)
-        except Exception:
-            meta = None
-        if _meta_matches_commit_sha(meta, norm_sha):
-            return cand_pr
+        if not (callable(is_confirmed_non_pr) and is_confirmed_non_pr(cand_pr)):
+            try:
+                meta = get_pr_meta(cand_pr)
+            except Exception:
+                meta = None
+            if _meta_matches_commit_sha(meta, norm_sha):
+                return cand_pr
     return resolve_pr_num(sha)
 
 
@@ -204,6 +206,27 @@ def _classify_supersedes_candidates(
     return keep, need_comments
 
 
+def _keep_supersedes_comment_matches(
+    need_comments: Sequence[Tuple[str, int]], needle: str, gh: Any, lookup_cache: Optional[Any],
+) -> set[str]:
+    if not need_comments:
+        return set()
+    comment_fetcher = getattr(gh, "batch_fetch_tail_pr_comments", None)
+    if not callable(comment_fetcher):
+        return {norm for norm, _ in need_comments}
+    prs = list(dict.fromkeys(pr_num for _, pr_num in need_comments))
+    if lookup_cache is not None and callable(getattr(lookup_cache, "prefetch_tail_sup_comments", None)):
+        comments_by_pr = lookup_cache.prefetch_tail_sup_comments(prs, comment_fetcher)
+    else:
+        comments_by_pr = comment_fetcher(prs)
+    kept: set[str] = set()
+    for norm, pr_num in need_comments:
+        entry = comments_by_pr.get(pr_num) if isinstance(comments_by_pr, Mapping) else None
+        if entry is None or entry[1] or any(needle in b.lower() for b in entry[0]):
+            kept.add(norm)
+    return kept
+
+
 def build_tail_pr_resolver(
     *,
     gh: Any,
@@ -214,9 +237,18 @@ def build_tail_pr_resolver(
     lookup_cache: Optional[Any] = None,
 ) -> Callable[[str], Optional[int]]:
     """Build tail PR resolver with optional Fail-Closed batched GraphQL prefetch/prefilter hooks."""
+    confirmed_non_prs: set[int] = set()
+
+    def _is_confirmed_non_pr(pr_num: int) -> bool:
+        if pr_num in confirmed_non_prs:
+            return True
+        tail_light = getattr(lookup_cache, "_tail_light_meta", None) if lookup_cache is not None else None
+        return isinstance(tail_light, Mapping) and pr_num in tail_light and tail_light[pr_num] is None
+
     def _resolve(sha: str) -> Optional[int]:
         return _resolve_tail_pr_num(
             sha, get_subject=get_subject, get_pr_meta=get_pr_meta, resolve_pr_num=resolve_pr_num,
+            is_confirmed_non_pr=_is_confirmed_non_pr,
         )
 
     if not callable(getattr(gh, "batch_fetch_tail_pr_light_meta", None)):
@@ -226,6 +258,7 @@ def build_tail_pr_resolver(
         sha_to_pr, light_meta = _batch_fetch_tail_light_meta_for_shas(
             shas, gh=gh, repo_dir=repo_dir, get_subject=get_subject, lookup_cache=lookup_cache,
         )
+        confirmed_non_prs.update(pn for pn, meta in light_meta.items() if meta is None)
         verified: Dict[str, Tuple[int, Dict[str, Any]]] = {}
         for norm, pr_num in sha_to_pr.items():
             meta = light_meta.get(pr_num)
@@ -241,21 +274,9 @@ def build_tail_pr_resolver(
         sha_to_pr, light_meta = _batch_fetch_tail_light_meta_for_shas(
             later_shas, gh=gh, repo_dir=repo_dir, get_subject=get_subject, lookup_cache=lookup_cache,
         )
+        confirmed_non_prs.update(pn for pn, meta in light_meta.items() if meta is None)
         keep, need_comments = _classify_supersedes_candidates(later_shas, needle, sha_to_pr, light_meta)
-        if need_comments:
-            comment_fetcher = getattr(gh, "batch_fetch_tail_pr_comments", None)
-            if not callable(comment_fetcher):
-                keep.update(norm for norm, _ in need_comments)
-            else:
-                prs = list(dict.fromkeys(pr_num for _, pr_num in need_comments))
-                if lookup_cache is not None and callable(getattr(lookup_cache, "prefetch_tail_sup_comments", None)):
-                    comments_by_pr = lookup_cache.prefetch_tail_sup_comments(prs, comment_fetcher)
-                else:
-                    comments_by_pr = comment_fetcher(prs)
-                for norm, pr_num in need_comments:
-                    entry = comments_by_pr.get(pr_num) if isinstance(comments_by_pr, Mapping) else None
-                    if entry is None or entry[1] or any(needle in b.lower() for b in entry[0]):
-                        keep.add(norm)
+        keep.update(_keep_supersedes_comment_matches(need_comments, needle, gh, lookup_cache))
         return [sha for sha in later_shas if _norm_sha(sha) in keep]
 
     setattr(_resolve, "prefetch_tail_light_meta", _prefetch_tail_light_meta)
