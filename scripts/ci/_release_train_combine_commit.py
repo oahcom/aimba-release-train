@@ -455,6 +455,64 @@ def _try_parity_aligned_merge(base_parent: str, head_sha: str, combined_tree: st
         return None
     return _first_oid(run_git(["merge-tree", "--write-tree", f"--merge-base={base_parent}", head_sha, aligned_commit]))
 
+def _build_parity_aligned_combined_tree(base_parent: str, a_sha: str, member_shas: Sequence[str], head_sha: str, run_git: Callable[[Sequence[str]], Any]) -> Optional[str]:
+    if not member_shas or not is_hex40(member_shas[-1]):
+        return None
+    last_sha = member_shas[-1]
+    if any(not _first_oid(run_git(["rev-parse", "--verify", f"{r}^{{tree}}"])) for r in (head_sha, last_sha)):
+        return None
+    cur_tree = _first_oid(run_git(["rev-parse", "--verify", f"{a_sha}^{{tree}}"]))
+    if not cur_tree:
+        return None
+    gd_proc = run_git(["rev-parse", "--absolute-git-dir"])
+    git_dir = str(getattr(gd_proc, "stdout", "") or "").strip()
+    if getattr(gd_proc, "returncode", 1) != 0 or not git_dir:
+        return None
+    prev_sha = a_sha
+    for msha in member_shas:
+        mparent = _first_oid(run_git(["rev-parse", "--verify", f"{msha}^1"]))
+        if not mparent:
+            return None
+        if mparent.lower() == prev_sha.lower():
+            cur_tree = _first_oid(run_git(["rev-parse", "--verify", f"{msha}^{{tree}}"]))
+            if not cur_tree:
+                return None
+            prev_sha = msha
+            continue
+        cur_commit = _first_oid(run_git(["commit-tree", cur_tree, "-p", base_parent, "-m", "tmp"]))
+        if not cur_commit:
+            return None
+        mt = run_git(["merge-tree", "--write-tree", "-z", f"--merge-base={mparent}", cur_commit, msha])
+        mt_out = str(getattr(mt, "stdout", "") or "")
+        oid0 = mt_out.split("\0", 1)[0].strip().lower()
+        if getattr(mt, "returncode", 1) == 0 and is_hex40(oid0):
+            cur_tree, prev_sha = oid0, msha
+            continue
+        cpaths = _parse_z_conflict_paths(mt_out)
+        if not cpaths:
+            return None
+        updates: Dict[str, Tuple[str, str]] = {}
+        for rp in sorted(cpaths):
+            hs = _git_tree_entry(head_sha, rp, run_git)
+            ls = _git_tree_entry(last_sha, rp, run_git)
+            ps = _git_tree_entry(mparent, rp, run_git)
+            if hs is None or ls is None or ps is None or hs != ls:
+                return None
+            updates[rp] = ps
+        patched_tree = _patch_tree_obj(cur_tree, updates, git_dir, run_git)
+        if not patched_tree:
+            return None
+        patched_commit = _first_oid(run_git(["commit-tree", patched_tree, "-p", base_parent, "-m", "tmp-parity"]))
+        if not patched_commit:
+            return None
+        mt2 = run_git(["merge-tree", "--write-tree", f"--merge-base={mparent}", patched_commit, msha])
+        oid2 = _first_oid(mt2)
+        if getattr(mt2, "returncode", 1) != 0 or not oid2:
+            return None
+        cur_tree, prev_sha = oid2, msha
+    return cur_tree
+
+
 def _compute_combined_final_tree(a_sha: str, ordered_members: Sequence[Mapping[str, Any]], run_git: Callable[[Sequence[str]], Any], build_combined_tree_fn: Callable[[str, str, Sequence[str], Callable[[Sequence[str]], Any]], Optional[str]], *, verified_combiner_shas: set[str] = frozenset()) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
     base_parent = _first_oid(run_git(["rev-parse", "--verify", f"{a_sha}^1"]))
     head_sha = _first_oid(run_git(["rev-parse", "--verify", "HEAD"]))
@@ -463,6 +521,8 @@ def _compute_combined_final_tree(a_sha: str, ordered_members: Sequence[Mapping[s
         return None, None, None, "combine_with_commit_git_error"
     member_shas = [_item_sha(m) for m in ordered_members]
     combined_tree = build_combined_tree_fn(base_parent, a_sha, member_shas, run_git)
+    if not combined_tree and member_shas and member_shas[-1] in verified_combiner_shas:
+        combined_tree = _build_parity_aligned_combined_tree(base_parent, a_sha, member_shas, head_sha, run_git)
     if not combined_tree:
         return None, None, None, "combine_with_commit_tree_conflict"
     combined_commit = _first_oid(run_git(["commit-tree", combined_tree, "-p", base_parent, "-m", "combine-net-diff"]))
