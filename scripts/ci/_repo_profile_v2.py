@@ -1,40 +1,18 @@
 """Fail-Closed RepoProfile Schema v2 validation, token routing, and cross-repo isolation checks."""
 
 from __future__ import annotations
-
-import errno
-import hmac
-import json
-import os
-import re
-import stat
-import urllib.request
+import base64, errno, hmac, json, os, re, stat, subprocess
+import urllib.parse, urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 try:
     from scripts.ci._governance_path_guard import compile_governance_glob
-    from scripts.ci.repo_profile import (
-        FORBIDDEN_AUTO_MERGE_REPOS,
-        REPO_PATTERN,
-        BranchProtection,
-        RepoProfile,
-        RepoProfileError,
-        RequiredCI,
-        ReviewGate,
-    )
+    from scripts.ci.repo_profile import FORBIDDEN_AUTO_MERGE_REPOS, REPO_PATTERN, BranchProtection, RepoProfile, RepoProfileError, RequiredCI, ReviewGate
 except ImportError:
     from _governance_path_guard import compile_governance_glob  # type: ignore[no-redef]
-    from repo_profile import (  # type: ignore[no-redef]
-        FORBIDDEN_AUTO_MERGE_REPOS,
-        REPO_PATTERN,
-        BranchProtection,
-        RepoProfile,
-        RepoProfileError,
-        RequiredCI,
-        ReviewGate,
-    )
+    from repo_profile import FORBIDDEN_AUTO_MERGE_REPOS, REPO_PATTERN, BranchProtection, RepoProfile, RepoProfileError, RequiredCI, ReviewGate  # type: ignore[no-redef]
 
 SCHEMA_VERSION_V2 = 2
 SUPPORTED_APP_ID_PHASE1A = 15368
@@ -604,16 +582,32 @@ def _read_worktree_checks_nofollow(repo_root: Path, eff_rel_path: str, ctx: str)
             os.close(fd)
 
 
+_GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+def _read_github_contents_file(repo: str, default_branch: str, rel_path: str) -> str | None:
+    """Fetch a small regular UTF-8 file from GitHub Contents API (fail-closed -> None)."""
+    clean_repo, clean_branch = str(repo or "").strip(), str(default_branch or "").strip()
+    if not _GITHUB_REPO_RE.fullmatch(clean_repo) or not clean_branch or ".." in clean_branch or any(ch.isspace() or ord(ch) < 32 for ch in clean_branch):
+        return None
+    clean_path = _validate_checks_rel_path(rel_path, f"{clean_repo}.required_ci.file_path")
+    enc_path = "/".join(urllib.parse.quote(seg, safe="") for seg in clean_path.split("/"))
+    try:
+        proc = subprocess.run(["gh", "api", f"repos/{clean_repo}/contents/{enc_path}?ref={urllib.parse.quote(clean_branch, safe='')}"], capture_output=True, text=True, timeout=30)
+        payload = json.loads(proc.stdout or "") if proc.returncode == 0 else None
+        if not isinstance(payload, dict) or payload.get("type") != "file" or payload.get("encoding") != "base64" or not isinstance(payload.get("content"), str):
+            return None
+        raw = base64.b64decode(payload["content"], validate=False)
+        return raw.decode("utf-8") if raw and len(raw) <= 262144 else None
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError, TypeError, UnicodeDecodeError):
+        return None
+
+
 def resolve_required_checks_for_repo(
-    repo_root: Path | None,
-    *,
-    profile: RepoProfile | None,
-    default_branch: str,
-    read_origin_fn: Callable[..., str | None],
-    parse_json_fn: Callable[[str, str], tuple[str, ...]],
-    rel_path: str,
-    local_config_path: Path,
-    fallback_checks: tuple[str, ...],
+    repo_root: Path | None, *, profile: RepoProfile | None, default_branch: str,
+    read_origin_fn: Callable[..., str | None], parse_json_fn: Callable[[str, str], tuple[str, ...]],
+    rel_path: str, local_config_path: Path, fallback_checks: tuple[str, ...],
+    read_remote_fn: Callable[[str, str, str], str | None] | None = None,
 ) -> tuple[str, ...]:
     """Resolve required CI check contexts honoring inline_checks profiles, custom file_path, and default_branch."""
     if profile is not None and profile.required_ci.source == "inline_checks":
@@ -622,22 +616,18 @@ def resolve_required_checks_for_repo(
             raise RepoProfileError(f"{profile.repo}: required_ci.source='inline_checks' has empty checks")
         return checks
     eff_branch = profile.default_branch if profile is not None else default_branch
-    eff_rel_path = (
-        _validate_checks_rel_path(profile.required_ci.file_path, f"{profile.repo}.required_ci.file_path")
-        if (profile is not None and profile.required_ci.file_path)
-        else _validate_checks_rel_path(rel_path, "rel_path")
-    )
+    eff_rel_path = _validate_checks_rel_path(profile.required_ci.file_path, f"{profile.repo}.required_ci.file_path") if (profile is not None and profile.required_ci.file_path) else _validate_checks_rel_path(rel_path, "rel_path")
     if repo_root is not None:
-        origin_raw = (
-            read_origin_fn(repo_root, default_branch=eff_branch, rel_path=eff_rel_path)
-            if eff_rel_path != rel_path
-            else read_origin_fn(repo_root, default_branch=eff_branch)
-        )
+        origin_raw = read_origin_fn(repo_root, default_branch=eff_branch, rel_path=eff_rel_path) if eff_rel_path != rel_path else read_origin_fn(repo_root, default_branch=eff_branch)
         if origin_raw is not None:
             return parse_json_fn(origin_raw, f"{repo_root} (origin/{eff_branch}:{eff_rel_path})")
         wt_raw = _read_worktree_checks_nofollow(repo_root, eff_rel_path, f"{profile.repo if profile else repo_root}:{eff_rel_path}")
         if wt_raw is not None:
             return parse_json_fn(wt_raw, str(repo_root / eff_rel_path))
+    if repo_root is None and profile is not None:
+        remote_raw = (read_remote_fn or _read_github_contents_file)(profile.repo, eff_branch, eff_rel_path)
+        if remote_raw is not None:
+            return parse_json_fn(remote_raw, f"{profile.repo} (github:{eff_branch}:{eff_rel_path})")
     if profile is None and local_config_path.is_file():
         return parse_json_fn(local_config_path.read_text(encoding="utf-8"), str(local_config_path))
     if profile is not None:
