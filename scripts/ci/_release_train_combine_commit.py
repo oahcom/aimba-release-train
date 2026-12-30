@@ -455,74 +455,38 @@ def _try_parity_aligned_merge(base_parent: str, head_sha: str, combined_tree: st
         return None
     return _first_oid(run_git(["merge-tree", "--write-tree", f"--merge-base={base_parent}", head_sha, aligned_commit]))
 
-def _build_parity_aligned_combined_tree(base_parent: str, a_sha: str, member_shas: Sequence[str], head_sha: str, run_git: Callable[[Sequence[str]], Any]) -> Optional[str]:
-    if not member_shas or not is_hex40(member_shas[-1]):
-        return None
-    last_sha = member_shas[-1]
-    if any(not _first_oid(run_git(["rev-parse", "--verify", f"{r}^{{tree}}"])) for r in (head_sha, last_sha)):
-        return None
-    cur_tree = _first_oid(run_git(["rev-parse", "--verify", f"{a_sha}^{{tree}}"]))
-    if not cur_tree:
-        return None
+def _resolve_internal_parity_conflict(cur_tree: str, mparent: str, msha: str, mt_out: str, *, base_parent: str, head_sha: str, last_sha: str, run_git: Callable[[Sequence[str]], Any]) -> Optional[str]:
+    cpaths = _parse_z_conflict_paths(mt_out)
     gd_proc = run_git(["rev-parse", "--absolute-git-dir"])
     git_dir = str(getattr(gd_proc, "stdout", "") or "").strip()
-    if getattr(gd_proc, "returncode", 1) != 0 or not git_dir:
+    if not cpaths or getattr(gd_proc, "returncode", 1) != 0 or not git_dir:
         return None
-    prev_sha = a_sha
-    for msha in member_shas:
-        mparent = _first_oid(run_git(["rev-parse", "--verify", f"{msha}^1"]))
-        if not mparent:
+    updates: Dict[str, Tuple[str, str]] = {}
+    for rp in sorted(cpaths):
+        hs, ls, ps = _git_tree_entry(head_sha, rp, run_git), _git_tree_entry(last_sha, rp, run_git), _git_tree_entry(mparent, rp, run_git)
+        if hs is None or ls is None or ps is None or hs != ls:
             return None
-        if mparent.lower() == prev_sha.lower():
-            cur_tree = _first_oid(run_git(["rev-parse", "--verify", f"{msha}^{{tree}}"]))
-            if not cur_tree:
-                return None
-            prev_sha = msha
-            continue
-        cur_commit = _first_oid(run_git(["commit-tree", cur_tree, "-p", base_parent, "-m", "tmp"]))
-        if not cur_commit:
-            return None
-        mt = run_git(["merge-tree", "--write-tree", "-z", f"--merge-base={mparent}", cur_commit, msha])
-        mt_out = str(getattr(mt, "stdout", "") or "")
-        oid0 = mt_out.split("\0", 1)[0].strip().lower()
-        if getattr(mt, "returncode", 1) == 0 and is_hex40(oid0):
-            cur_tree, prev_sha = oid0, msha
-            continue
-        cpaths = _parse_z_conflict_paths(mt_out)
-        if not cpaths:
-            return None
-        updates: Dict[str, Tuple[str, str]] = {}
-        for rp in sorted(cpaths):
-            hs = _git_tree_entry(head_sha, rp, run_git)
-            ls = _git_tree_entry(last_sha, rp, run_git)
-            ps = _git_tree_entry(mparent, rp, run_git)
-            if hs is None or ls is None or ps is None or hs != ls:
-                return None
-            updates[rp] = ps
-        patched_tree = _patch_tree_obj(cur_tree, updates, git_dir, run_git)
-        if not patched_tree:
-            return None
-        patched_commit = _first_oid(run_git(["commit-tree", patched_tree, "-p", base_parent, "-m", "tmp-parity"]))
-        if not patched_commit:
-            return None
-        mt2 = run_git(["merge-tree", "--write-tree", f"--merge-base={mparent}", patched_commit, msha])
-        oid2 = _first_oid(mt2)
-        if getattr(mt2, "returncode", 1) != 0 or not oid2:
-            return None
-        cur_tree, prev_sha = oid2, msha
-    return cur_tree
+        updates[rp] = ps
+    patched_tree = _patch_tree_obj(cur_tree, updates, git_dir, run_git)
+    patched_commit = _first_oid(run_git(["commit-tree", patched_tree, "-p", base_parent, "-m", "tmp-parity"])) if patched_tree else None
+    if not patched_commit:
+        return None
+    mt2 = run_git(["merge-tree", "--write-tree", f"--merge-base={mparent}", patched_commit, msha])
+    return _first_oid(mt2) if getattr(mt2, "returncode", 1) == 0 else None
 
 
 def _compute_combined_final_tree(a_sha: str, ordered_members: Sequence[Mapping[str, Any]], run_git: Callable[[Sequence[str]], Any], build_combined_tree_fn: Callable[[str, str, Sequence[str], Callable[[Sequence[str]], Any]], Optional[str]], *, verified_combiner_shas: set[str] = frozenset()) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
-    base_parent = _first_oid(run_git(["rev-parse", "--verify", f"{a_sha}^1"]))
-    head_sha = _first_oid(run_git(["rev-parse", "--verify", "HEAD"]))
-    head_tree = _first_oid(run_git(["rev-parse", "--verify", "HEAD^{tree}"]))
+    base_parent, head_sha, head_tree = (_first_oid(run_git(["rev-parse", "--verify", r])) for r in (f"{a_sha}^1", "HEAD", "HEAD^{tree}"))
     if not (base_parent and head_sha and head_tree):
         return None, None, None, "combine_with_commit_git_error"
     member_shas = [_item_sha(m) for m in ordered_members]
     combined_tree = build_combined_tree_fn(base_parent, a_sha, member_shas, run_git)
-    if not combined_tree and member_shas and member_shas[-1] in verified_combiner_shas:
-        combined_tree = _build_parity_aligned_combined_tree(base_parent, a_sha, member_shas, head_sha, run_git)
+    if not combined_tree and member_shas and member_shas[-1] in verified_combiner_shas and is_hex40(member_shas[-1]) and _first_oid(run_git(["rev-parse", "--verify", f"{member_shas[-1]}^{{tree}}"])):
+        try:
+            from scripts.ci._release_train_issue_bundle import _build_combined_bundle_tree as _ib_build
+        except ImportError:
+            from _release_train_issue_bundle import _build_combined_bundle_tree as _ib_build  # type: ignore[no-redef]
+        combined_tree = _ib_build(base_parent, a_sha, member_shas, run_git, conflict_resolver=lambda ct, mp, ms, mo: _resolve_internal_parity_conflict(ct, mp, ms, mo, base_parent=base_parent, head_sha=head_sha, last_sha=member_shas[-1], run_git=run_git))
     if not combined_tree:
         return None, None, None, "combine_with_commit_tree_conflict"
     combined_commit = _first_oid(run_git(["commit-tree", combined_tree, "-p", base_parent, "-m", "combine-net-diff"]))
@@ -552,40 +516,21 @@ def try_upfront_combine_with_commit_replay(item: Mapping[str, Any], items_to_rep
     a_sha = _item_sha(item)
     if not is_hex40(a_sha):
         return False
-    ordered_members, declared_targets, unit_span, combiner_shas = _collect_upfront_combine_group(
-        a_sha, items_to_replay[idx + 1 :], folded_shas,
-        has_verified_evidence_fn=has_verified_evidence_fn, evidence_matches_fn=evidence_matches_fn,
-    )
+    ordered_members, declared_targets, unit_span, combiner_shas = _collect_upfront_combine_group(a_sha, items_to_replay[idx + 1 :], folded_shas, has_verified_evidence_fn=has_verified_evidence_fn, evidence_matches_fn=evidence_matches_fn)
     if not ordered_members:
-        self_refs = extract_combine_with_commit_refs(
-            item,
-            has_verified_evidence_fn=has_verified_evidence_fn,
-            evidence_matches_fn=evidence_matches_fn,
-        )
+        self_refs = extract_combine_with_commit_refs(item, has_verified_evidence_fn=has_verified_evidence_fn, evidence_matches_fn=evidence_matches_fn)
         unlanded = sorted(ref for ref in self_refs if ref not in landed_shas)
         if unlanded:
-            _eject_combine_group(
-                item, (), "combine_with_commit_missing_target",
-                f"standalone declaring commit missing target(s) from replay/landed set: {', '.join(t[:12] for t in unlanded)}",
-                ejected, folded_shas,
-            )
+            _eject_combine_group(item, (), "combine_with_commit_missing_target", f"standalone declaring commit missing target(s) from replay/landed set: {', '.join(t[:12] for t in unlanded)}", ejected, folded_shas)
             return True
         return False
     present_shas = {a_sha} | {_item_sha(m) for m in ordered_members} | landed_shas
     missing_targets = sorted(declared_targets - present_shas)
     if missing_targets:
-        _eject_combine_group(
-            item, ordered_members, "combine_with_commit_missing_target",
-            f"declared Aimba-Combine-With-Commit target(s) missing from replay window: {', '.join(t[:12] for t in missing_targets)}",
-            ejected, folded_shas,
-        )
+        _eject_combine_group(item, ordered_members, "combine_with_commit_missing_target", f"declared Aimba-Combine-With-Commit target(s) missing from replay window: {', '.join(t[:12] for t in missing_targets)}", ejected, folded_shas)
         return True
     if unit_span > max_combine_commits:
-        _eject_combine_group(
-            item, ordered_members, "combine_with_commit_bundle_too_large",
-            f"explicit combine unit size {unit_span} exceeds max_combine_commits={max_combine_commits}",
-            ejected, folded_shas,
-        )
+        _eject_combine_group(item, ordered_members, "combine_with_commit_bundle_too_large", f"explicit combine unit size {unit_span} exceeds max_combine_commits={max_combine_commits}", ejected, folded_shas)
         return True
     final_tree, head_sha, head_tree, err_reason = _compute_combined_final_tree(
         a_sha, ordered_members, run_git, build_combined_tree_fn, verified_combiner_shas=combiner_shas,
@@ -639,12 +584,7 @@ def normalize_and_check_sup_comb(supersedes_commits: Sequence[str], combine_with
 
 def _replay_step_with_combine(item: Mapping[str, Any], items_to_replay: Sequence[Mapping[str, Any]], idx: int, run_git: Callable[[Sequence[str]], Any], replayed: List[Dict[str, Any]], ejected: List[Dict[str, Any]], *, replay_commit_into_fn: Callable[..., None], has_verified_evidence_fn: Callable[[Mapping[str, Any]], bool], evidence_matches_fn: Callable[[Mapping[str, Any]], bool], build_combined_tree_fn: Callable[..., Any], try_fold_bundle_fn: Callable[..., bool], convergence_ref: Optional[str], supersedes_credit: Dict[str, Any], landed_shas: set[str], folded_bundle_shas: set[str], external_later_items_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]], pulled_superseders: List[Mapping[str, Any]], base_conflict_set: set[str], reconcile_merge_back: bool, replayed_ancestors: Optional[set[str]] = None) -> None:
     before_landed = set(landed_shas) if replayed_ancestors is not None else None
-    if try_upfront_combine_with_commit_replay(
-        item, items_to_replay, idx, run_git, replayed, ejected, landed_shas, folded_bundle_shas,
-        has_verified_evidence_fn=has_verified_evidence_fn,
-        evidence_matches_fn=evidence_matches_fn,
-        build_combined_tree_fn=build_combined_tree_fn,
-    ):
+    if try_upfront_combine_with_commit_replay(item, items_to_replay, idx, run_git, replayed, ejected, landed_shas, folded_bundle_shas, has_verified_evidence_fn=has_verified_evidence_fn, evidence_matches_fn=evidence_matches_fn, build_combined_tree_fn=build_combined_tree_fn):
         if replayed_ancestors is not None and before_landed is not None:
             replayed_ancestors.update(landed_shas - before_landed)
         return
