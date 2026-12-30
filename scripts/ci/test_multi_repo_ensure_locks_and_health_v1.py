@@ -71,3 +71,78 @@ def test_github_payload_cli_lock_and_health_v1(monkeypatch, capsys):
     lns = [x for x in capsys.readouterr().out.splitlines() if x.strip()]
     ev = [json.loads(x.removeprefix(_P)) for x in lns if x.startswith(_P)]
     assert sum(x.startswith("[turbo] ") for x in lns) == 3 and [x["state"] for x in ev] == ["ready", "cycle_ok", "fatal"] and all(x == {"schema_version": 1, "scripts_sha": e, "invocation_id": "i2", "state": x["state"]} for x in ev)
+
+
+def test_watchdog_remote_required_checks_and_auto_create_today_branch(tmp_path, monkeypatch):
+    import base64, json
+    from datetime import datetime
+    from scripts.ci import _repo_profile_v2 as rpv2
+    from scripts.ci import release_train_selection as rts
+
+    amba_prof = get_repo_profile(AMBA)
+    sample_payload = json.dumps({
+        "schema_version": "1",
+        "inventories": [{
+            "effective_from": "2026-12-13T09:30:00Z",
+            "effective_until": None,
+            "contexts": ["BMCP conformance suite (hard gate)", "GOV-DOC-001 structural checks", "Test reachability"],
+        }],
+    })
+    encoded = base64.b64encode(sample_payload.encode("utf-8")).decode("ascii")
+
+    def _ok_run(cmd, **_kw):
+        assert cmd[:2] == ["gh", "api"]
+        assert "repos/oahcom/AiMemoryBrainArchitecture/contents/scripts/ci/config/main-required-contexts.json?ref=main" in cmd[2]
+        return type("P", (), {"returncode": 0, "stdout": json.dumps({"type": "file", "encoding": "base64", "content": encoded})})()
+
+    monkeypatch.setattr(rpv2.subprocess, "run", _ok_run)
+    assert rts.load_required_checks(None, profile=amba_prof) == (
+        "BMCP conformance suite (hard gate)", "GOV-DOC-001 structural checks", "Test reachability",
+    )
+
+    for bad_proc in (
+        type("P", (), {"returncode": 1, "stdout": ""})(),
+        type("P", (), {"returncode": 0, "stdout": json.dumps({"type": "dir", "encoding": "base64", "content": encoded})})(),
+        type("P", (), {"returncode": 0, "stdout": json.dumps({"type": "file", "encoding": "none", "content": encoded})})(),
+        type("P", (), {"returncode": 0, "stdout": json.dumps({"type": "file", "encoding": "base64", "content": base64.b64encode(b"x" * 300000).decode("ascii")})})(),
+    ):
+        monkeypatch.setattr(rpv2.subprocess, "run", lambda _c, _p=bad_proc, **_kw: _p)
+        with pytest.raises(rpv2.RepoProfileError, match="missing required checks config"):
+            rts.load_required_checks(None, profile=amba_prof)
+
+    # Explicit repo_root=empty_dir must NOT call remote reader and must fail closed
+    empty_dir = tmp_path / "empty_amba"
+    empty_dir.mkdir()
+    monkeypatch.undo()
+    monkeypatch.setattr(rpv2, "_read_github_contents_file", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("remote should not be called")))
+    with pytest.raises(rpv2.RepoProfileError, match="missing required checks config"):
+        rts.load_required_checks(empty_dir, profile=amba_prof)
+
+    # End-to-end _ensure_branch_locks_impl for AMBA with real load_required_checks auto-creates today branch inheriting yesterday
+    monkeypatch.undo()
+    monkeypatch.setattr(rpv2.subprocess, "run", _ok_run)
+    created_branches = []
+
+    class _AmbaWatchdogGH:
+        def __init__(self, r, *, dry_run=False): self.repo = r
+        def reconcile_main_protection(self, c, **_kw): pass
+        def tag_exists(self, _t): return False
+        def branch_exists(self, b): return b == "release/2026-12-29"
+        def list_release_branches(self): return ["release/2026-12-29"]
+        def compare_branches(self, base, head): return {"ahead_by": 756, "behind_by": 0, "status": "ahead"}
+        def get_branch_sha(self, b): return "d" * 40 if b == "release/2026-12-29" else "a" * 40
+        def ensure_branch(self, b, sha): created_branches.append((b, sha)); return True
+        def reconcile_integration_release_protection(self, b, c, *, locked=False): pass
+
+    res = rl._ensure_branch_locks_impl(
+        AMBA,
+        now=datetime(2026, 12, 30, 0, 15, tzinfo=rl.CST),
+        lock_file=str(tmp_path / "amba.lock"),
+        github_cli_cls=_AmbaWatchdogGH,
+        load_required_checks_fn=rts.load_required_checks,
+        daily_release_branches_fn=lambda _n: ("release/2026-12-30", "release/2026-12-31"),
+        daily_release_tag_fn=lambda _n: "v2026.12.30",
+    )
+    assert res["status"] == "reconciled"
+    assert res["reconciled_main_checks"] == ["BMCP conformance suite (hard gate)", "GOV-DOC-001 structural checks", "Test reachability"]
+    assert created_branches == [("release/2026-12-30", "d" * 40)]
