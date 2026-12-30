@@ -751,6 +751,14 @@ class AuditHardeningEvidenceTests(unittest.TestCase):
         ok_combined, reason_combined = rte.verify_review_evidence([combined], head)
         self.assertTrue(ok_combined, reason_combined)
 
+        # Large unclosed marker (50 KB) must not suffer catastrophic backtracking (ReDoS)
+        import time as _time
+        huge_unclosed = "<!-- AIMBA_REVIEW_EVIDENCE: {" + ("a" * 50000)
+        t0 = _time.monotonic()
+        ok_huge, _ = rte.verify_review_evidence([huge_unclosed], head)
+        self.assertFalse(ok_huge)
+        self.assertLess(_time.monotonic() - t0, 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

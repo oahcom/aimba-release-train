@@ -1435,6 +1435,7 @@ class TestMainSyncMergeStateAndConcurrentChecks(unittest.TestCase):
             "HTTP 403: resource not accessible by integration",
             "Post https://api.github.com/graphql: context deadline exceeded",
             "a pull request for branch \"sync/main-to-release-2026-12-30\" already exists",
+            "warning: custom label sync\nHTTP 404: repository not found",
         ):
             with self.subTest(stderr=err_msg):
                 non_label_calls: list[list[str]] = []

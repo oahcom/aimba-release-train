@@ -298,11 +298,11 @@ def _default_merge_sync_pr(
         raise RuntimeError(f"gh pr merge #{pr_number} --squash failed (rc={proc.returncode}): {proc.stderr.strip()[:300]}")
 
 
+_MISSING_LABEL_ERR_RE = re.compile(r"could not add label|\blabel\b[^\n]{0,80}\b(?:not found|does not exist)\b", re.I)
+
+
 def _is_missing_label_error(stderr: str) -> bool:
-    low = (stderr or "").lower()
-    if "could not add label" in low:
-        return True
-    return "label" in low and any(tok in low for tok in ("not found", "does not exist", "not exist"))
+    return bool(_MISSING_LABEL_ERR_RE.search(stderr or ""))
 
 
 def _default_create_or_update_sync_pr(
@@ -733,17 +733,18 @@ def _cleanup_wt_parent(wt_parent: Path | None) -> None:
 
 def _cleanup_sync_worktree(repo_path: Path, wt_dir: Path | None, wt_parent: Path | None) -> None:
     try:
-        if wt_dir is not None:
-            try:
-                with managed_repo_lock(repo_path, timeout_seconds=15.0):
-                    rm = _run_git(["worktree", "remove", "--force", str(wt_dir)], cwd=repo_path, timeout=_CLEANUP_GIT_TIMEOUT_SECONDS, allow_during_cleanup=True)
-                    if rm.returncode != 0:
-                        print(f"[release-train] WARNING: main_sync worktree remove failed (rc={rm.returncode}): {(rm.stderr or '').strip()[:200]}", file=sys.stderr)
-                        _cleanup_wt_parent(wt_parent)
-                        wt_parent = None
-                        _run_git(["worktree", "prune", "--expire", "now"], cwd=repo_path, timeout=_CLEANUP_GIT_TIMEOUT_SECONDS, allow_during_cleanup=True)
-            except TimeoutError as exc:
-                print(f"[release-train] WARNING: main_sync worktree cleanup lock timeout ({exc}); physical dir removed and metadata will prune on next locked run", file=sys.stderr)
+        if wt_dir is None:
+            return
+        with managed_repo_lock(repo_path, timeout_seconds=15.0):
+            rm = _run_git(["worktree", "remove", "--force", str(wt_dir)], cwd=repo_path, timeout=_CLEANUP_GIT_TIMEOUT_SECONDS, allow_during_cleanup=True)
+            if rm.returncode != 0:
+                print(f"[release-train] WARNING: main_sync worktree remove failed (rc={rm.returncode}): {(rm.stderr or '').strip()[:200]}", file=sys.stderr)
+                shutil.rmtree(wt_dir, ignore_errors=True)
+                pr = _run_git(["worktree", "prune", "--expire", "now"], cwd=repo_path, timeout=_CLEANUP_GIT_TIMEOUT_SECONDS, allow_during_cleanup=True)
+                if pr.returncode != 0:
+                    print(f"[release-train] WARNING: main_sync worktree prune failed (rc={pr.returncode}): {(pr.stderr or '').strip()[:200]}", file=sys.stderr)
+    except TimeoutError as exc:
+        print(f"[release-train] WARNING: main_sync worktree cleanup lock timeout ({exc}); will remove physical dir in finally and prune metadata on next locked run", file=sys.stderr)
     finally:
         _cleanup_wt_parent(wt_parent)
 
@@ -872,6 +873,8 @@ def sync_main_to_active_release(
                 wt_dir = wt_parent / "wt"
                 add_wt = _run_git(["worktree", "add", "--detach", str(wt_dir), release_sha], cwd=repo_path, timeout=git_timeout)
                 if add_wt.returncode != 0:
+                    shutil.rmtree(wt_dir, ignore_errors=True)
+                    _run_git(["worktree", "prune", "--expire", "now"], cwd=repo_path, timeout=_CLEANUP_GIT_TIMEOUT_SECONDS, allow_during_cleanup=True)
                     raise RuntimeError(f"git worktree add failed: {add_wt.stderr.strip()[:200]}")
     except TimeoutError as exc:
         _cleanup_wt_parent(wt_parent)
