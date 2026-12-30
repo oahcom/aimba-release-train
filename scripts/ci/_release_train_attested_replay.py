@@ -18,6 +18,7 @@ try:
     from scripts.ci.release_train_common import is_hex40, is_positive_int, read_local_commit_messages
     from scripts.ci._release_train_issue_bundle import build_unified_atomic_units, extract_pr_issue_bundle_keys, find_tail_same_issue_shas, resolve_missing_tail_attestors
     from scripts.ci.release_train_convergence import bundle_attested_convergence_pairs, enforce_replayed_pair_atomicity
+    from scripts.ci.release_train_signal_guard import run_cancellable_subprocess
 except ImportError:  # pragma: no cover
     from _release_train_attestation_helpers import _collect_verified_attestors, _match_verified_attestor, _promote_attested_blocked_records, parse_retroactive_attestation_commits  # type: ignore[no-redef]
     from _release_train_batch_floor import HARD_MAX_COMMITS_ENV_VAR, _resolve_hard_max_commits, bill_unit_issue_quota, extend_unique_ejections, extract_item_issue_keys, group_atomic_issue_unit_indices, log_staging_batch_summary, resolve_replay_max  # type: ignore[no-redef]
@@ -26,6 +27,15 @@ except ImportError:  # pragma: no cover
     from release_train_common import is_hex40, is_positive_int, read_local_commit_messages  # type: ignore[no-redef]
     from _release_train_issue_bundle import build_unified_atomic_units, extract_pr_issue_bundle_keys, find_tail_same_issue_shas, resolve_missing_tail_attestors  # type: ignore[no-redef]
     from release_train_convergence import bundle_attested_convergence_pairs, enforce_replayed_pair_atomicity  # type: ignore[no-redef]
+    from release_train_signal_guard import run_cancellable_subprocess  # type: ignore[no-redef]
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+
+def _run_git(argv: Sequence[str], *, cwd: str, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
+    if subprocess.run is _ORIG_SUBPROCESS_RUN:
+        return run_cancellable_subprocess(argv, cwd=cwd, timeout=timeout)
+    return subprocess.run(list(argv), cwd=cwd, capture_output=True, text=True, check=False, timeout=timeout)
 
 
 def _pr_identity(value: Any) -> Any:
@@ -324,7 +334,7 @@ def _read_tail_combine_messages(repo_dir: Optional[str], shas: Sequence[str], ca
     if not missing:
         return
     try:
-        proc = subprocess.run(["git", "log", "--no-walk", "--format=%H%x00%B%x00", *missing], cwd=repo_dir, capture_output=True, text=True, check=False, timeout=30)
+        proc = _run_git(["git", "log", "--no-walk", "--format=%H%x00%B%x00", *missing], cwd=repo_dir, timeout=30)
     except (OSError, subprocess.SubprocessError):
         return
     if proc.returncode != 0:

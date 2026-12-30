@@ -17,10 +17,29 @@ try:
     from scripts.ci.release_train_common import _FENCED_CODE_RE, _INLINE_CODE_RE, extract_pr_label_names as _extract_pr_label_names, is_hex40, is_positive_int, owner_reject_isolation_comment_state as _owner_reject_isolation_comment_state
     from scripts.ci.release_train_convergence import HARD_NON_CONVERGEABLE_LABELS as _HARD_NON_CONVERGEABLE_LABELS
     from scripts.ci._release_train_combine_commit import parse_combine_with_commit_refs
+    from scripts.ci.release_train_signal_guard import run_cancellable_subprocess
 except ImportError:  # pragma: no cover
     from release_train_common import _FENCED_CODE_RE, _INLINE_CODE_RE, extract_pr_label_names as _extract_pr_label_names, is_hex40, is_positive_int, owner_reject_isolation_comment_state as _owner_reject_isolation_comment_state  # type: ignore[no-redef]
     from release_train_convergence import HARD_NON_CONVERGEABLE_LABELS as _HARD_NON_CONVERGEABLE_LABELS  # type: ignore[no-redef]
     from _release_train_combine_commit import parse_combine_with_commit_refs  # type: ignore[no-redef]
+    from release_train_signal_guard import run_cancellable_subprocess  # type: ignore[no-redef]
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+
+def _run_git(
+    argv: Sequence[str],
+    *,
+    cwd: str,
+    input_text: Optional[str] = None,
+    timeout: float = 60.0,
+) -> subprocess.CompletedProcess[str]:
+    if subprocess.run is _ORIG_SUBPROCESS_RUN:
+        return run_cancellable_subprocess(argv, cwd=cwd, input_text=input_text, timeout=timeout)
+    kw: Dict[str, Any] = {"cwd": cwd, "capture_output": True, "text": True, "check": False, "timeout": timeout}
+    if input_text is not None:
+        kw["input"] = input_text
+    return subprocess.run(list(argv), **kw)
 
 _RETROACTIVE_ATTESTATION_MARKER_RE = re.compile(r"<!--\s*aimba-retroactive-attestation\b|aimba-retroactive-attestation\s*:", re.IGNORECASE)
 _RETROACTIVE_ATTESTATION_RE = re.compile(r"<!--\s*aimba-retroactive-attestation\s*:\s*(\{.*?\})\s*-->", re.DOTALL)
@@ -83,7 +102,7 @@ def _is_strict_git_ancestor(
         if hit:
             return val
     try:
-        proc = subprocess.run(["git", "merge-base", "--is-ancestor", ancestor_sha, descendant_sha], cwd=repo_dir, capture_output=True, text=True, check=False, timeout=60)
+        proc = _run_git(["git", "merge-base", "--is-ancestor", ancestor_sha, descendant_sha], cwd=repo_dir, timeout=60)
     except (subprocess.TimeoutExpired, OSError):
         return False
     if proc.returncode in (0, 1):
@@ -105,7 +124,7 @@ def _read_git_commit_message(
         if hit:
             return cached
     try:
-        proc = subprocess.run(["git", "show", "-s", "--format=%B", commit_sha], cwd=repo_dir, capture_output=True, text=True, check=False, timeout=60)
+        proc = _run_git(["git", "show", "-s", "--format=%B", commit_sha], cwd=repo_dir, timeout=60)
     except (subprocess.TimeoutExpired, OSError) as exc:
         print(f"WARNING: git show failed while reading commit message for {commit_sha[:12]}: {type(exc).__name__}: {exc}", file=sys.stderr)
         return None
@@ -557,10 +576,10 @@ def _compute_git_patch_id(
         if hit:
             return cached
     try:
-        sp = subprocess.run(["git", "show", "--no-color", commit_sha], cwd=repo_dir, capture_output=True, text=True, check=False, timeout=60)
+        sp = _run_git(["git", "show", "--no-color", commit_sha], cwd=repo_dir, timeout=60)
         if sp.returncode != 0 or not sp.stdout:
             return None
-        pp = subprocess.run(["git", "patch-id", "--stable"], input=sp.stdout, cwd=repo_dir, capture_output=True, text=True, check=False, timeout=60)
+        pp = _run_git(["git", "patch-id", "--stable"], cwd=repo_dir, input_text=sp.stdout, timeout=60)
     except (subprocess.TimeoutExpired, OSError):
         return None
     if pp.returncode != 0:
@@ -586,7 +605,7 @@ def _find_main_commits_mentioning_sha(
         if hit:
             return cached
     try:
-        proc = subprocess.run(["git", "log", "--format=%H", f"--grep={target_sha}", main_sha], cwd=repo_dir, capture_output=True, text=True, check=False, timeout=60)
+        proc = _run_git(["git", "log", "--format=%H", f"--grep={target_sha}", main_sha], cwd=repo_dir, timeout=60)
     except (subprocess.TimeoutExpired, OSError):
         return []
     if proc.returncode != 0:
