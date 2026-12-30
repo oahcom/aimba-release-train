@@ -14,7 +14,7 @@ if _CI_DIR not in sys.path:
 sys.modules.setdefault("_release_train_issue_bundle", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci._release_train_issue_bundle", sys.modules[__name__])
 
-from _release_train_combine_commit import extract_combine_with_commit_refs, is_supersedes_disallowed
+from _release_train_combine_commit import extract_combine_with_commit_refs, is_supersedes_disallowed, parse_combine_with_commit_refs
 from _release_train_conflict_reconciliation import _evidence_matches_item, _has_verifiable_non_retroactive_evidence
 from release_train_common import PR_SUBJECT_SUFFIX_RE, is_hex40, is_positive_int, read_local_commit_messages
 from release_train_issue_binding import (_FENCE_OPEN_RE, _INLINE_CODE_RE, _UNCLOSED_INLINE_CODE_RE, _extract_repo_full_name, _has_issue_exemption_label, _strip_markdown_non_prose, _url_matches_target_repo, extract_linked_issue_numbers)
@@ -122,13 +122,7 @@ def _meta_matches_commit_sha(meta: Any, norm_sha: str) -> bool:
     return norm_sha in (mc_oid, _norm_sha(meta.get("headRefOid")))
 
 
-def _resolve_tail_pr_num(
-    sha: str,
-    *,
-    get_subject: Callable[[str], str],
-    get_pr_meta: Callable[[int], Any],
-    resolve_pr_num: Callable[[str], Optional[int]],
-) -> Optional[int]:
+def _resolve_tail_pr_num(sha: str, *, get_subject: Callable[[str], str], get_pr_meta: Callable[[int], Any], resolve_pr_num: Callable[[str], Optional[int]]) -> Optional[int]:
     """Resolve tail commit PR number; trust subject (#NNN) only when PR metadata matches sha."""
     norm_sha = _norm_sha(sha)
     match = PR_SUBJECT_SUFFIX_RE.search(str(get_subject(sha) or ""))
@@ -143,14 +137,7 @@ def _resolve_tail_pr_num(
     return resolve_pr_num(sha)
 
 
-def _batch_fetch_tail_light_meta_for_shas(
-    shas: Sequence[str],
-    *,
-    gh: Any,
-    repo_dir: Optional[str],
-    get_subject: Callable[[str], str],
-    lookup_cache: Optional[Any],
-) -> Tuple[Dict[str, int], Dict[int, Optional[Dict[str, Any]]]]:
+def _batch_fetch_tail_light_meta_for_shas(shas: Sequence[str], *, gh: Any, repo_dir: Optional[str], get_subject: Callable[[str], str], lookup_cache: Optional[Any]) -> Tuple[Dict[str, int], Dict[int, Optional[Dict[str, Any]]]]:
     subjects = read_local_commit_messages(repo_dir, shas, subjects_only=True)
     if not subjects:
         subjects = {_norm_sha(s): str(get_subject(s) or "") for s in shas if _norm_sha(s)}
@@ -179,12 +166,7 @@ def _is_meta_post_supersedes_cutoff(meta: Mapping[str, Any]) -> bool:
     return disallowed
 
 
-def _classify_supersedes_candidates(
-    later_shas: Sequence[str],
-    needle: str,
-    sha_to_pr: Mapping[str, int],
-    light_meta: Mapping[int, Optional[Dict[str, Any]]],
-) -> Tuple[set[str], List[Tuple[str, int]]]:
+def _classify_supersedes_candidates(later_shas: Sequence[str], needle: str, sha_to_pr: Mapping[str, int], light_meta: Mapping[int, Optional[Dict[str, Any]]]) -> Tuple[set[str], List[Tuple[str, int]]]:
     keep: set[str] = set()
     need_comments: List[Tuple[str, int]] = []
     for sha in later_shas:
@@ -263,14 +245,7 @@ def build_tail_pr_resolver(
     return _resolve
 
 
-def _resolve_tail_issue_entry(
-    sha: str,
-    *,
-    prefetched: Mapping[str, Tuple[int, Any]],
-    resolve_pr_num: Callable[[str], Optional[int]],
-    get_pr_meta: Callable[[int], Any],
-    target_repo: str,
-) -> Tuple[Optional[frozenset[int]], bool]:
+def _resolve_tail_issue_entry(sha: str, *, prefetched: Mapping[str, Tuple[int, Any]], resolve_pr_num: Callable[[str], Optional[int]], get_pr_meta: Callable[[int], Any], target_repo: str) -> Tuple[Optional[frozenset[int]], bool]:
     norm = _norm_sha(sha)
     if norm in prefetched:
         pr_num, meta = prefetched[norm]
@@ -502,6 +477,25 @@ def _has_verified_attestation_marker(node: Mapping[str, Any]) -> bool:
     cleaned = _strip_markdown_code(msg)
     return bool(_ATTESTATION_MARKER_RE.search(cleaned))
 
+_HARD_BLOCKED_TOKENS = ("do-not-merge", "owner-reject", "needs-owner-triage")
+
+def _blocked_reason_texts(node: Mapping[str, Any]) -> List[str]:
+    reasons = node.get("blocked_attestor_reasons")
+    texts = [str(node.get("reason") or "")]
+    if isinstance(reasons, (list, tuple)):
+        texts.extend(str(r) for r in reasons)
+    return texts
+
+def _classify_historical_blocked(nodes: Sequence[Mapping[str, Any]], n_active: int, historical_shas: set[str], node_poisoned: List[bool]) -> set[int]:
+    hard: set[int] = set()
+    for idx in range(n_active, len(nodes)):
+        node, texts = nodes[idx], _blocked_reason_texts(nodes[idx])
+        if _item_sha(node) in historical_shas and node.get("blocked_attestor") is True and any(t.startswith("blocked_attestor:") for t in texts):
+            node_poisoned[idx] = False
+            if any(tok in t for t in texts for tok in _HARD_BLOCKED_TOKENS):
+                hard.add(idx)
+    return hard
+
 def _union_scoped_issues(nodes: Sequence[Mapping[str, Any]], node_issues: List[Tuple[int, ...]], node_poisoned: List[bool], blocked_issue_set: set[int], union: Callable[[int, int], None]) -> None:
     pr_targets: Dict[int, List[int]] = {}
     bare_attestors: set[int] = set()
@@ -526,7 +520,7 @@ def _union_scoped_issues(nodes: Sequence[Mapping[str, Any]], node_issues: List[T
         for issue_num in keys:
             union(idx, issue_hub[issue_num]) if issue_num in issue_hub else issue_hub.__setitem__(issue_num, idx)
 
-def _union_combine_with_commit_edges(nodes: Sequence[Mapping[str, Any]], n_active: int, union: Callable[[int, int], None]) -> None:
+def _union_combine_with_commit_edges(nodes: Sequence[Mapping[str, Any]], n_active: int, union: Callable[[int, int], None], node_poisoned: List[bool], hard_nodes: set[int]) -> None:
     sha_hub: Dict[str, int] = {}
     for idx, node in enumerate(nodes):
         sha = _item_sha(node)
@@ -537,9 +531,16 @@ def _union_combine_with_commit_edges(nodes: Sequence[Mapping[str, Any]], n_activ
             nodes[idx], has_verified_evidence_fn=_has_verifiable_non_retroactive_evidence, evidence_matches_fn=_evidence_matches_item,
         ):
             if target_sha in sha_hub:
-                union(idx, sha_hub[target_sha])
+                target_idx = sha_hub[target_sha]
+                union(idx, target_idx)
+                if target_idx in hard_nodes:
+                    node_poisoned[idx] = True
+        meta = nodes[idx].get("pr_meta")
+        for target_sha in parse_combine_with_commit_refs(str(meta.get("body") or "") if isinstance(meta, Mapping) else ""):
+            if target_sha in sha_hub and sha_hub[target_sha] in hard_nodes:
+                node_poisoned[idx] = True
 
-def build_unified_atomic_units(active_verified: Sequence[Mapping[str, Any]], blocking_pool: Sequence[Any], repo_name: str, *, blocked_issues: Collection[int] = (), get_pr_meta: Optional[Callable[[int], Any]] = None) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+def build_unified_atomic_units(active_verified: Sequence[Mapping[str, Any]], blocking_pool: Sequence[Any], repo_name: str, *, blocked_issues: Collection[int] = (), get_pr_meta: Optional[Callable[[int], Any]] = None, historical_blocked_shas: Collection[str] = ()) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Single Union-Find over attestation and same-issue edges; defer poisoned components."""
     active = [dict(item) for item in active_verified]
     if not active:
@@ -567,6 +568,7 @@ def build_unified_atomic_units(active_verified: Sequence[Mapping[str, Any]], blo
     blocked_issue_set = {int(n) for n in blocked_issues if is_positive_int(n)}
     node_issues: List[Tuple[int, ...]] = [()] * len(nodes)
     node_poisoned: List[bool] = [i >= n_active for i in range(len(nodes))]
+    hard_blocked = _classify_historical_blocked(nodes, n_active, {_norm_sha(s) for s in historical_blocked_shas}, node_poisoned)
     pr_hub: Dict[int, int] = {}
     has_indeterminate_blocker = False
 
@@ -603,7 +605,7 @@ def build_unified_atomic_units(active_verified: Sequence[Mapping[str, Any]], blo
                 union(idx, pr_hub[att_int])
             else:
                 pr_hub[att_int] = idx
-    _union_combine_with_commit_edges(nodes, n_active, union)
+    _union_combine_with_commit_edges(nodes, n_active, union, node_poisoned, hard_blocked)
 
     comps: Dict[int, List[int]] = {}
     for idx in range(len(nodes)):
