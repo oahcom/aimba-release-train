@@ -1331,14 +1331,14 @@ def format_approval_blocking_reason(approval_decision: Any) -> str:
     return raw
 
 def approval_decision_result_fields(approval_decision: Any) -> dict[str, Any]:
-    if approval_decision is None:
-        return {"approval_status": "no_changes", "approval_verdict": None, "approval_verdict_classification": None, "approval_is_bug": False, "approval_bug_diagnostics": []}
+    if approval_decision is None: return {"approval_status": "no_changes", "approval_verdict": None, "approval_verdict_classification": None, "approval_is_bug": False, "approval_bug_diagnostics": [], "approval_owner_verdicts": []}
     return {
         "approval_status": approval_decision.reason,
         "approval_verdict": getattr(approval_decision, "verdict", None),
         "approval_verdict_classification": getattr(approval_decision, "verdict_classification", None),
         "approval_is_bug": bool(getattr(approval_decision, "is_bug", False)),
         "approval_bug_diagnostics": list(getattr(approval_decision, "bug_diagnostics", ()) or ()),
+        "approval_owner_verdicts": [{"owner": str(getattr(ap, "owner", "") or "").strip().upper(), "verdict": getattr(ap, "verdict", None), "verdict_classification": getattr(ap, "verdict_classification", None), "is_bug": bool(getattr(ap, "is_bug", False)), "session_id": getattr(ap, "session_id", None), "release_sha": getattr(ap, "release_sha", None), "rejected_prs": list(getattr(ap, "rejected_prs", ()) or ()), "batch_block": bool(getattr(ap, "batch_block", False)), "summary": str(getattr(ap, "summary", "") or ""), "bug_code": str(getattr(ap, "bug_code", "") or "") or None, "approval_tag": getattr(ap, "approval_tag", None)} for ap in (getattr(approval_decision, "approvals", ()) or ())],
     }
 
 # --- Owner & PR Review Prompt Builders ---
