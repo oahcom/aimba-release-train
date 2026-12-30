@@ -563,5 +563,116 @@ class TestSupersedesCutoffAnd4432Guard(unittest.TestCase):
         self.assertEqual(_comb.parse_combine_with_commit_refs(sneaky_comb), frozenset({sha}))
 
 
+    def _build_internal_tree_conflict_repo(self, td: str, *, main_matches_b2: bool = True):
+        work, _ = _init_repo(Path(td))
+        (work / "f_keep.txt").write_text("base-keep\n", encoding="utf-8")
+        (work / "f_conf.txt").write_text("line1\nline2\nline3\n", encoding="utf-8")
+        _git_ok(work, "add", "f_keep.txt", "f_conf.txt")
+        _git_ok(work, "commit", "-m", "base: seed f_keep and f_conf")
+
+        _git_ok(work, "checkout", "-b", "release/2026-12-30")
+        (work / "f_keep.txt").write_text("from-a-keep\n", encoding="utf-8")
+        (work / "f_conf.txt").write_text("line1\nfrom-a-line2\nfrom-a-line3\n", encoding="utf-8")
+        _git_ok(work, "add", "f_keep.txt", "f_conf.txt")
+        _git_ok(work, "commit", "-m", "feat: A")
+        sha_a = _git_ok(work, "rev-parse", "HEAD")
+
+        # Interleaved commit C alters the same trailing line of f_conf between A and B2
+        (work / "f_conf.txt").write_text("line1\ninterleaved-c-line2\ninterleaved-c-line3\n", encoding="utf-8")
+        _git_ok(work, "add", "f_conf.txt")
+        _git_ok(work, "commit", "-m", "chore: interleaved C")
+
+        # B1 adds report file cleanly
+        (work / "r1.md").write_text("convergence report\n", encoding="utf-8")
+        _git_ok(work, "add", "r1.md")
+        _git_ok(work, "commit", "-m", "docs: B1 report")
+        sha_b1 = _git_ok(work, "rev-parse", "HEAD")
+
+        # Unrelated commit D between B1 and B2 so B2 is non-consecutive (B2^1 != B1)
+        (work / "unrelated.txt").write_text("d\n", encoding="utf-8")
+        _git_ok(work, "add", "unrelated.txt")
+        _git_ok(work, "commit", "-m", "chore: unrelated D")
+
+        # B2 modifies the same trailing line of f_conf (guarantees internal 3-way conflict against A)
+        (work / "f_conf.txt").write_text("line1\ninterleaved-c-line2\ninterleaved-c-line3-parity\n", encoding="utf-8")
+        _git_ok(work, "add", "f_conf.txt")
+        _git_ok(work, "commit", "-m", "docs: B2 align f_conf")
+        sha_b2 = _git_ok(work, "rev-parse", "HEAD")
+
+        # Move main HEAD so f_conf either matches B2 byte-for-byte or drifts
+        _git_ok(work, "checkout", "main")
+        main_content = (
+            "line1\ninterleaved-c-line2\ninterleaved-c-line3-parity\n"
+            if main_matches_b2
+            else "line1\nmain-drifted-content\n"
+        )
+        (work / "f_conf.txt").write_text(main_content, encoding="utf-8")
+        _git_ok(work, "add", "f_conf.txt")
+        _git_ok(work, "commit", "-m", "hotfix: main f_conf")
+        return work, sha_a, sha_b1, sha_b2
+
+    def test_internal_bundle_tree_conflict_succeeds_when_parity_aligned_with_head(self) -> None:
+        from _release_train_combine_commit import _compute_combined_final_tree
+        from _release_train_issue_bundle import _build_combined_bundle_tree
+
+        with tempfile.TemporaryDirectory(prefix="art-tree-parity-ok-") as td:
+            work, sha_a, sha_b1, sha_b2 = self._build_internal_tree_conflict_repo(td, main_matches_b2=True)
+            base_parent = _git_ok(work, "rev-parse", f"{sha_a}^1")
+            self.assertIsNone(_build_combined_bundle_tree(base_parent, sha_a, [sha_b1, sha_b2], lambda args: _git(work, *args)))
+            members = [{"commit": {"sha": sha_b1}}, {"commit": {"sha": sha_b2}}]
+            final_tree, _, _, err = _compute_combined_final_tree(
+                sha_a,
+                members,
+                lambda args: _git(work, *args),
+                _build_combined_bundle_tree,
+                verified_combiner_shas={sha_b1, sha_b2},
+            )
+            self.assertIsNone(err)
+            self.assertIsNotNone(final_tree)
+            self.assertEqual(_git_ok(work, "show", f"{final_tree}:f_keep.txt"), "from-a-keep")
+            self.assertEqual(_git_ok(work, "show", f"{final_tree}:r1.md"), "convergence report")
+            self.assertEqual(
+                _git_ok(work, "show", f"{final_tree}:f_conf.txt"),
+                _git_ok(work, "show", "HEAD:f_conf.txt"),
+            )
+
+    def test_internal_bundle_tree_conflict_fails_closed_when_head_drifts_from_last_combiner(self) -> None:
+        from _release_train_combine_commit import _compute_combined_final_tree
+        from _release_train_issue_bundle import _build_combined_bundle_tree
+
+        with tempfile.TemporaryDirectory(prefix="art-tree-parity-drift-") as td:
+            work, sha_a, sha_b1, sha_b2 = self._build_internal_tree_conflict_repo(td, main_matches_b2=False)
+            base_parent = _git_ok(work, "rev-parse", f"{sha_a}^1")
+            self.assertIsNone(_build_combined_bundle_tree(base_parent, sha_a, [sha_b1, sha_b2], lambda args: _git(work, *args)))
+            members = [{"commit": {"sha": sha_b1}}, {"commit": {"sha": sha_b2}}]
+            final_tree, _, _, err = _compute_combined_final_tree(
+                sha_a,
+                members,
+                lambda args: _git(work, *args),
+                _build_combined_bundle_tree,
+                verified_combiner_shas={sha_b1, sha_b2},
+            )
+            self.assertIsNone(final_tree)
+            self.assertEqual(err, "combine_with_commit_tree_conflict")
+
+    def test_internal_bundle_tree_conflict_fails_closed_when_last_combiner_unverified(self) -> None:
+        from _release_train_combine_commit import _compute_combined_final_tree
+        from _release_train_issue_bundle import _build_combined_bundle_tree
+
+        with tempfile.TemporaryDirectory(prefix="art-tree-parity-unver-") as td:
+            work, sha_a, sha_b1, sha_b2 = self._build_internal_tree_conflict_repo(td, main_matches_b2=True)
+            base_parent = _git_ok(work, "rev-parse", f"{sha_a}^1")
+            self.assertIsNone(_build_combined_bundle_tree(base_parent, sha_a, [sha_b1, sha_b2], lambda args: _git(work, *args)))
+            members = [{"commit": {"sha": sha_b1}}, {"commit": {"sha": sha_b2}}]
+            final_tree, _, _, err = _compute_combined_final_tree(
+                sha_a,
+                members,
+                lambda args: _git(work, *args),
+                _build_combined_bundle_tree,
+                verified_combiner_shas=frozenset(),
+            )
+            self.assertIsNone(final_tree)
+            self.assertEqual(err, "combine_with_commit_tree_conflict")
+
 if __name__ == "__main__":
     unittest.main()

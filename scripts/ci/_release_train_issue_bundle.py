@@ -844,35 +844,27 @@ def _first_tree_oid(proc: Any) -> Optional[str]:
     return lines[0] if lines else None
 
 
-def _build_combined_bundle_tree(base_parent: str, first_sha: str, member_shas: Sequence[str], run_git: Callable[[Sequence[str]], Any]) -> Optional[str]:
+def _build_combined_bundle_tree(base_parent: str, first_sha: str, member_shas: Sequence[str], run_git: Callable[[Sequence[str]], Any], *, conflict_resolver: Optional[Callable[[str, str, str, str], Optional[str]]] = None) -> Optional[str]:
     """Build a synthetic tree containing strictly first_sha + member_shas (no interleaved commits)."""
-    cur_tree_proc = run_git(["rev-parse", "--verify", f"{first_sha}^{{tree}}"])
-    cur_tree = _first_tree_oid(cur_tree_proc)
+    cur_tree, prev_sha = _first_tree_oid(run_git(["rev-parse", "--verify", f"{first_sha}^{{tree}}"])), first_sha
     if not cur_tree:
         return None
-    prev_sha = first_sha
     for msha in member_shas:
-        mparent_proc = run_git(["rev-parse", "--verify", f"{msha}^1"])
-        mparent = _first_tree_oid(mparent_proc)
+        mparent = _first_tree_oid(run_git(["rev-parse", "--verify", f"{msha}^1"]))
         if not mparent:
             return None
         if mparent.lower() == prev_sha.lower():
-            # Strictly consecutive commit: its tree already equals previous + msha.
-            mtree = _first_tree_oid(run_git(["rev-parse", "--verify", f"{msha}^{{tree}}"]))
-            if not mtree:
+            cur_tree = _first_tree_oid(run_git(["rev-parse", "--verify", f"{msha}^{{tree}}"]))
+        else:
+            cur_commit = _first_tree_oid(run_git(["commit-tree", cur_tree, "-p", base_parent, "-m", "tmp"]))
+            if not cur_commit:
                 return None
-            cur_tree = mtree
-            prev_sha = msha
-            continue
-        # Non-consecutive: cherry-pick msha's diff onto cur_tree via merge-tree (no working tree mutation).
-        cur_commit = _first_tree_oid(run_git(["commit-tree", cur_tree, "-p", base_parent, "-m", "tmp"]))
-        if not cur_commit:
+            mt = run_git(["merge-tree", "--write-tree", "-z", f"--merge-base={mparent}", cur_commit, msha])
+            mt_out = str(getattr(mt, "stdout", "") or "")
+            oid0 = mt_out.split("\0", 1)[0].strip().lower()
+            cur_tree = oid0 if (getattr(mt, "returncode", 1) == 0 and len(oid0) == 40) else (conflict_resolver(cur_tree, mparent, msha, mt_out) if conflict_resolver else None)
+        if not cur_tree:
             return None
-        mt = run_git(["merge-tree", "--write-tree", f"--merge-base={mparent}", cur_commit, msha])
-        merged_tree = _first_tree_oid(mt)
-        if not merged_tree:
-            return None
-        cur_tree = merged_tree
         prev_sha = msha
     return cur_tree
 
