@@ -14,11 +14,15 @@ if __package__:
     from ._release_train_tree_prefix_skip import _collect_diff_tree_patch_ids
     from . import release_train_common as _common
     from . import release_train_receipt_ledger as _ledger
+    from .release_train_signal_guard import run_cancellable_subprocess
 else:
     from _release_train_diff_fingerprint import check_pr_evidence_inheritance
     from _release_train_tree_prefix_skip import _collect_diff_tree_patch_ids
     import release_train_common as _common
     import release_train_receipt_ledger as _ledger
+    from release_train_signal_guard import run_cancellable_subprocess
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 _comment_body = _common.extract_comment_body
 ra = _common._ra
@@ -57,8 +61,8 @@ CANONICAL_EVIDENCE_FIELDS: Tuple[str, ...] = (
     "head_sha", "worker_session", "reviewer_1", "reviewer_2", "verdict",
     "reviewer_1_prompt_sha256", "reviewer_2_prompt_sha256", "reviewer_1_reply", "reviewer_2_reply",
 )
-REVIEW_EVIDENCE_RE = re.compile(r"<!--\s*AIMBA_REVIEW_EVIDENCE:\s*(\{.*?\})\s*-->")
-_MULTILINE_MARKER_RE = re.compile(r"<!--\s*AIMBA_REVIEW_EVIDENCE:\s*(\{.*?\})\s*-->", re.S)
+REVIEW_EVIDENCE_RE = re.compile(r"<!--\s*AIMBA_REVIEW_EVIDENCE:\s*(\{(?:(?!-->).)*?\})\s*-->", re.S)
+_MULTILINE_MARKER_RE = REVIEW_EVIDENCE_RE
 _HEX_PREFIX_RE, _GIT_VERSION_RE = re.compile(r"^[0-9a-fA-F]{12,39}$"), re.compile(r"\bgit\s+version\s+(\d+)\.(\d+)(?:\.(\d+))?")
 
 class UnsupportedGitVersionError(RuntimeError):
@@ -157,14 +161,20 @@ def is_valid_evidence_sha(raw: Any) -> bool:
 def evidence_sha_matches(head_sha: str, evidence_sha: str, *, case_insensitive: bool = False) -> bool:
     h, e = (head_sha.lower(), evidence_sha.lower()) if case_insensitive else (head_sha, evidence_sha)
     return bool(h and e) and (h.startswith(e) or e == h)
-def iter_review_evidence_markers(body: str, *, pattern: re.Pattern[str] = REVIEW_EVIDENCE_RE) -> Iterator[Tuple[str, Dict[str, Any]]]:
+def iter_review_evidence_markers(
+    body: str, *, pattern: re.Pattern[str] = REVIEW_EVIDENCE_RE, malformed_out: Optional[list[str]] = None,
+) -> Iterator[Tuple[str, Dict[str, Any]]]:
     for match in pattern.finditer(body or ""):
         try:
             obj = json.loads(match.group(1))
-        except (TypeError, json.JSONDecodeError):
+        except (TypeError, json.JSONDecodeError) as exc:
+            if malformed_out is not None:
+                malformed_out.append(f"malformed AIMBA_REVIEW_EVIDENCE JSON: {exc}")
             continue
         if isinstance(obj, dict):
             yield match.group(0), obj
+        elif malformed_out is not None:
+            malformed_out.append("malformed AIMBA_REVIEW_EVIDENCE JSON: expected JSON object")
 def render_review_evidence_marker(payload: Mapping[str, Any]) -> str:
     encoded = json.dumps(dict(payload), ensure_ascii=False, separators=(",", ":")).replace("-->", "--\\u003e")
     return f"<!-- AIMBA_REVIEW_EVIDENCE: {encoded} -->"
@@ -217,6 +227,14 @@ def _format_evidence_rejection_hint(repo: Optional[str], pr_number: Optional[int
         f"and `python3 scripts/ci/publish_review_evidence.py submit --repo {r} --pr {p} ... --apply`)"
     )
 
+def _select_evidence_failure(first_failure: Optional[str], malformed_errors: Sequence[str], head_sha: str) -> str:
+    if first_failure:
+        return first_failure
+    if malformed_errors:
+        return malformed_errors[0]
+    return f"missing valid AIMBA_REVIEW_EVIDENCE for head {head_sha[:12]}"
+
+
 def verify_review_evidence(
     comments: Sequence[str], head_sha: str, *, session_verifier: Optional[Callable[[Dict[str, str], str], Tuple[bool, str]]] = None,
     pr_number: Optional[int] = None, repo: Optional[str] = None, integration_commit_sha: Optional[str] = None,
@@ -234,7 +252,7 @@ def verify_review_evidence(
         worker, rev1, rev2 = (_ev_str(obj, k) for k in ("worker_session", "reviewer_1", "reviewer_2"))
         if not is_valid_evidence_sha(ev_sha):
             return "fail", f"invalid or too-short evidence head_sha {ev_sha!r} (minimum 12 hex chars required)"
-        if evidence_sha_matches(head_sha, ev_sha):
+        if evidence_sha_matches(head_sha, ev_sha, case_insensitive=True):
             verify_sha = head_sha
         else:
             if not can_inherit:
@@ -278,8 +296,9 @@ def verify_review_evidence(
             if not ok_s:
                 return "fail", f"provenance failed: {s_reason}"
         return "ok", None
+    malformed_errors: list[str] = []
     for body in reversed(comments or []):
-        for _, obj in iter_review_evidence_markers(body or "", pattern=REVIEW_EVIDENCE_RE):
+        for _, obj in iter_review_evidence_markers(body or "", pattern=REVIEW_EVIDENCE_RE, malformed_out=malformed_errors):
             kind, msg = _eval_marker(obj)
             if kind == "ok":
                 _set_marker(verified_marker_out, obj)
@@ -290,11 +309,16 @@ def verify_review_evidence(
                 first_failure = msg
     if unknown_failure is not None:
         return False, f"{unknown_failure}{_format_evidence_rejection_hint(repo, pr_number)}"
-    base_err = first_failure or f"missing valid AIMBA_REVIEW_EVIDENCE for head {head_sha[:12]}"
+    base_err = _select_evidence_failure(first_failure, malformed_errors, head_sha)
     return False, f"{base_err}{_format_evidence_rejection_hint(repo, pr_number)}"
 
 def _git(repo_dir: str, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["git", *args], cwd=repo_dir, capture_output=True, text=True, check=False, timeout=60)
+    env = os.environ.copy()
+    env["LC_ALL"] = "C"
+    argv = ["git", *args]
+    if subprocess.run is _ORIG_SUBPROCESS_RUN:
+        return run_cancellable_subprocess(argv, cwd=repo_dir, env=env, timeout=60)
+    return subprocess.run(argv, cwd=repo_dir, capture_output=True, text=True, check=False, timeout=60, env=env)
 def _git_hex40(repo_dir: str, *args: str) -> str | None:
     res = _git(repo_dir, *args)
     val = res.stdout.strip().lower() if res.returncode == 0 else ""

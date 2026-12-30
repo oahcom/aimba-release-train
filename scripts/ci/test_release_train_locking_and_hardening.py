@@ -450,6 +450,38 @@ class ReleaseTrainLockAndUnlockHardeningTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "Another release train is already running"):
                         rt.emergency_revert_tag("oahcom/AiMemoryBrainArchitecture", "v2026.12.06", lock_file=str(lock_file))
 
+    def test_563_read_lock_hold_age_warns_on_corrupt_or_invalid_schema_and_keeps_empty_quiet(self) -> None:
+        import io, tempfile
+        from contextlib import redirect_stderr
+        from pathlib import Path
+        from scripts.ci.release_train import _read_lock_hold_age
+
+        with tempfile.TemporaryDirectory() as td:
+            lp = Path(td) / "train.lock"
+            # Empty file: quiet fallback to mtime
+            lp.write_text("", encoding="utf-8")
+            buf_empty = io.StringIO()
+            with redirect_stderr(buf_empty):
+                age_empty = _read_lock_hold_age(lp)
+            self.assertGreaterEqual(age_empty, 0.0)
+            self.assertEqual(buf_empty.getvalue(), "")
+
+            # Corrupt JSON: explicit stderr warning + fallback to mtime
+            lp.write_text("{corrupt-json", encoding="utf-8")
+            buf_bad = io.StringIO()
+            with redirect_stderr(buf_bad):
+                age_bad = _read_lock_hold_age(lp)
+            self.assertGreaterEqual(age_bad, 0.0)
+            self.assertIn("corrupt lock metadata", buf_bad.getvalue())
+
+            # Bool / invalid schema: explicit stderr warning + fallback to mtime
+            lp.write_text('{"pid": 1, "acquired_at": true}', encoding="utf-8")
+            buf_schema = io.StringIO()
+            with redirect_stderr(buf_schema):
+                age_schema = _read_lock_hold_age(lp)
+            self.assertGreaterEqual(age_schema, 0.0)
+            self.assertIn("invalid lock metadata schema", buf_schema.getvalue())
+
 
 
 if __name__ == "__main__":

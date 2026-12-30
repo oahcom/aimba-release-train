@@ -31,7 +31,7 @@ from scripts.ci._release_train_git_probes import (
     ORIGIN_PROVEN_RELEASE, _is_ancestor_prefix_evolution_path, _ls_tree_entry_z,
     classify_main_commit_origin, find_latest_trusted_synced_main_marker,
 )
-from scripts.ci._release_train_turbo_runtime import parse_bounded_int_env
+from scripts.ci._release_train_turbo_runtime import UnreapedChildProcessError, parse_bounded_int_env
 from scripts.ci.release_train_common import parse_ordered_status_check_rollup, validate_git_branch_name
 from scripts.ci.release_train_git_utils import _HEX40_RE, _is_git_ancestor, has_synced_main_trailer, managed_repo_lock
 from scripts.ci.release_train_github import build_github_git_env
@@ -42,7 +42,7 @@ from scripts.ci.release_train_conflict_helpers import (
 )
 from scripts.ci.release_train_locking import resolve_repo_trusted_logins
 from scripts.ci.release_train_selection import load_required_checks
-from scripts.ci.release_train_signal_guard import run_cancellable_subprocess
+from scripts.ci.release_train_signal_guard import RunCancelledError, run_cancellable_subprocess
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
 
@@ -118,7 +118,10 @@ def _run_git(
 
 
 def _gh_run(args: Sequence[str], *, timeout: int = 30) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["gh", *args], capture_output=True, text=True, timeout=timeout, check=False)
+    argv = ["gh", *args]
+    if subprocess.run is _ORIG_SUBPROCESS_RUN:
+        return run_cancellable_subprocess(argv, timeout=timeout)
+    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
 
 
 def _run_gh_with(
@@ -227,8 +230,17 @@ def _is_check_entry_in_flight(entry: Mapping[str, Any]) -> bool:
     return bool(status) and status != "COMPLETED" and not conclusion and not state
 
 
+def _normalize_required_checks(required_checks: Sequence[str]) -> list[str]:
+    if isinstance(required_checks, (str, bytes)) or not required_checks:
+        return []
+    return [c for c in required_checks if isinstance(c, str) and c.strip()]
+
+
 def _evaluate_sync_pr_checks(pr: Mapping[str, Any], *, required_checks: Sequence[str]) -> str:
     """Return 'ready_to_merge' | 'failed' | 'pending' using shared rollup parser."""
+    req_list = _normalize_required_checks(required_checks)
+    if not req_list:
+        return "failed"
     mergeable = str(pr.get("mergeable") or "").strip().upper()
     merge_state = str(pr.get("mergeStateStatus") or "").strip().upper()
     if mergeable == "CONFLICTING" or merge_state == "DIRTY":
@@ -241,7 +253,7 @@ def _evaluate_sync_pr_checks(pr: Mapping[str, Any], *, required_checks: Sequence
     }
     conclusions = parse_ordered_status_check_rollup(raw_checks)
     all_green = True
-    for req in required_checks:
+    for req in req_list:
         if req in in_flight:
             all_green = False
             continue
@@ -286,6 +298,13 @@ def _default_merge_sync_pr(
         raise RuntimeError(f"gh pr merge #{pr_number} --squash failed (rc={proc.returncode}): {proc.stderr.strip()[:300]}")
 
 
+def _is_missing_label_error(stderr: str) -> bool:
+    low = (stderr or "").lower()
+    if "could not add label" in low:
+        return True
+    return "label" in low and any(tok in low for tok in ("not found", "does not exist", "not exist"))
+
+
 def _default_create_or_update_sync_pr(
     repo: str, *, sync_branch: str, active_release_branch: str,
     main_sha: str, had_conflicts: bool, existing_pr_number: int | None,
@@ -310,7 +329,7 @@ def _default_create_or_update_sync_pr(
         return existing_pr_number
     base_cmd = ["pr", "create", "--repo", repo, "--base", active_release_branch, "--head", sync_branch, "--title", title, "--body", body]
     proc = _run_gh_with(gh_run_fn, [*base_cmd, "--label", SYNC_LABEL])
-    if proc.returncode != 0:
+    if proc.returncode != 0 and _is_missing_label_error(proc.stderr or ""):
         proc = _run_gh_with(gh_run_fn, base_cmd)
     if proc.returncode != 0:
         raise RuntimeError(f"gh pr create sync PR failed (rc={proc.returncode}): {proc.stderr.strip()[:300]}")
@@ -712,6 +731,23 @@ def _cleanup_wt_parent(wt_parent: Path | None) -> None:
         shutil.rmtree(wt_parent, ignore_errors=True)
 
 
+def _cleanup_sync_worktree(repo_path: Path, wt_dir: Path | None, wt_parent: Path | None) -> None:
+    try:
+        if wt_dir is not None:
+            try:
+                with managed_repo_lock(repo_path, timeout_seconds=15.0):
+                    rm = _run_git(["worktree", "remove", "--force", str(wt_dir)], cwd=repo_path, timeout=_CLEANUP_GIT_TIMEOUT_SECONDS, allow_during_cleanup=True)
+                    if rm.returncode != 0:
+                        print(f"[release-train] WARNING: main_sync worktree remove failed (rc={rm.returncode}): {(rm.stderr or '').strip()[:200]}", file=sys.stderr)
+                        _cleanup_wt_parent(wt_parent)
+                        wt_parent = None
+                        _run_git(["worktree", "prune", "--expire", "now"], cwd=repo_path, timeout=_CLEANUP_GIT_TIMEOUT_SECONDS, allow_during_cleanup=True)
+            except TimeoutError as exc:
+                print(f"[release-train] WARNING: main_sync worktree cleanup lock timeout ({exc}); physical dir removed and metadata will prune on next locked run", file=sys.stderr)
+    finally:
+        _cleanup_wt_parent(wt_parent)
+
+
 def _handle_existing_open_sync_pr(
     open_pr: Mapping[str, Any], *, repo: str, active_release_branch: str, sync_branch: str,
     main_sha: str, release_sha: str, req_checks: Sequence[str],
@@ -724,7 +760,15 @@ def _handle_existing_open_sync_pr(
         merge_kw: dict[str, Any] = {"main_sha": main_sha}
         if merge_sync_pr_fn is _default_merge_sync_pr and gh_run_fn is not None:
             merge_kw["gh_run_fn"] = gh_run_fn
-        merge_sync_pr_fn(repo, pr_num, **merge_kw)
+        try:
+            merge_sync_pr_fn(repo, pr_num, **merge_kw)
+        except (InterruptedError, RunCancelledError, UnreapedChildProcessError):
+            raise
+        except Exception as exc:
+            return MainSyncResult(
+                action="merge_failed", active_release_branch=active_release_branch, sync_branch=sync_branch,
+                main_sha=main_sha, release_sha=release_sha, pr_number=pr_num, detail=str(exc)[:300],
+            )
         return MainSyncResult(action="merged", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, pr_number=pr_num)
     return MainSyncResult(action="pr_checks_failed" if state == "failed" else "pr_pending", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, pr_number=pr_num)
 
@@ -823,6 +867,7 @@ def sync_main_to_active_release(
                 handle_open_pr_outside_lock = True
 
             if not handle_open_pr_outside_lock:
+                _run_git(["worktree", "prune", "--expire", "now"], cwd=repo_path, timeout=_CLEANUP_GIT_TIMEOUT_SECONDS)
                 wt_parent = Path(tempfile.mkdtemp(prefix="aimba-main-sync-"))
                 wt_dir = wt_parent / "wt"
                 add_wt = _run_git(["worktree", "add", "--detach", str(wt_dir), release_sha], cwd=repo_path, timeout=git_timeout)
@@ -890,10 +935,4 @@ def sync_main_to_active_release(
             main_sha=main_sha, release_sha=release_sha, pr_number=pr_num, had_conflicts=had_conflicts,
         )
     finally:
-        if wt_dir is not None:
-            try:
-                with managed_repo_lock(repo_path, timeout_seconds=15.0):
-                    _run_git(["worktree", "remove", "--force", str(wt_dir)], cwd=repo_path, timeout=_CLEANUP_GIT_TIMEOUT_SECONDS, allow_during_cleanup=True)
-            except TimeoutError:
-                pass
-        _cleanup_wt_parent(wt_parent)
+        _cleanup_sync_worktree(repo_path, wt_dir, wt_parent)

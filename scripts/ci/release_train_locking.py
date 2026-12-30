@@ -152,13 +152,17 @@ def _read_lock_hold_age(lock_path: Path, now: Optional[float] = None) -> float:
         raw = (read_text_nofollow(lock_path) or "").strip()
         if raw:
             obj = json.loads(raw)
-            if isinstance(obj, dict) and isinstance(obj.get("acquired_at"), (int, float)):
-                return max(0.0, cur - float(obj["acquired_at"]))
+            acq = obj.get("acquired_at") if isinstance(obj, dict) else None
+            if not isinstance(acq, bool) and isinstance(acq, (int, float)):
+                return max(0.0, cur - float(acq))
+            print(f"[release-train] WARNING: invalid lock metadata schema in {lock_path}, falling back to mtime", file=sys.stderr)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise
-    except Exception:
-        pass
+        if exc.errno != errno.ENOENT:
+            print(f"[release-train] WARNING: failed to read lock metadata {lock_path}: {exc}", file=sys.stderr)
+    except (ValueError, TypeError) as exc:
+        print(f"[release-train] WARNING: corrupt lock metadata in {lock_path}, falling back to mtime ({exc})", file=sys.stderr)
     try:
         st = os.lstat(str(lock_path))
         if stat.S_ISLNK(st.st_mode):
