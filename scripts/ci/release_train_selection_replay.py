@@ -244,7 +244,7 @@ def _find_already_replayed_shas(
             if original_sha in already_replayed_shas:
                 continue
             replayed_patch = _compute_verbatim_patch_id(gh, tmpdir, replayed_sha, patch_ids)
-            if replayed_patch and replayed_patch == _compute_verbatim_patch_id(gh, tmpdir, original_sha, patch_ids):
+            if (message.startswith("feat(combine): combine net diff (") and "Aimba-Combine-With-Commit:" in message) or (replayed_patch and replayed_patch == _compute_verbatim_patch_id(gh, tmpdir, original_sha, patch_ids)):
                 already_replayed_shas.add(original_sha)
     return already_replayed_shas
 
