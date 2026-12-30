@@ -588,6 +588,7 @@ def ensure_managed_target_repo(
 
 MAIN_SYNC_PASS_ACTIONS = frozenset({"in_sync", "already_synced", "merged", "branch_missing", "skipped_mid_relay_cherry_pick"})
 MAIN_SYNC_WAIT_ACTIONS = frozenset({"pr_created", "pr_pending", "pr_updated", "lock_timeout", "snapshot_drifted"})
+MAIN_SYNC_PR_WAIT_ACTIONS = frozenset({"pr_created", "pr_pending", "pr_updated"})
 
 
 def _sanitize_error(exc: BaseException) -> str:
@@ -848,7 +849,8 @@ def run_pre_cycle_governance_hooks(
             or (run_main_sync and sync_repo_dir is not None and (main_sync_fn is None or owner_gate_fn is None))
         )
     )
-    if not summary["main_sync_blocked"] and should_reconcile_protection:
+    main_sync_waiting_pr = (summary.get("main_sync") or {}).get("action") in MAIN_SYNC_PR_WAIT_ACTIONS
+    if (not summary["main_sync_blocked"] or main_sync_waiting_pr) and should_reconcile_protection:
         if reconcile_protection_fn is not None:
             try:
                 summary["release_protection"] = reconcile_protection_fn(repo, active_release_branch, sync_repo_dir)

@@ -627,6 +627,7 @@ class TurboSupervisor:
         finally:
             self._pre_cycle_rollover_branch = None
             self._finish_owner_gate_bg_cycle()
+            _turbo_helpers._clear_release_protection_cache()
         post_tx = has_pending_tx_checkpoint(self.lock_file)
         if self._stop_requested:
             _turbo_helpers.log_turbo_event(
@@ -783,7 +784,6 @@ class TurboSupervisor:
             exit_code = 1
         _turbo_helpers.log_turbo_event("supervisor_exit", action=exit_action, cycles=cycles, exit_code=exit_code)
         return exit_code
-
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
