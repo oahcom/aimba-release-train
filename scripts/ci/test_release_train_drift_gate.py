@@ -5,7 +5,10 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -166,6 +169,95 @@ class TestDomainScopedOwnerPrompts(unittest.TestCase):
             domain_scoped=True,
         )
         self.assertIn("batch_block", prompt_d)
+
+
+    def test_truncated_stat_suffix_without_slash_matches_domain_files(self) -> None:
+        domain_files = [
+            "03-memory-brain/decision-gate-post-retrieval-polarity-and-sufficiency-contract.en.md",
+            "04-memory-compiler/decision-gate-tier0-triage-and-modality-contract.md",
+        ]
+        diff_stat = "\n".join([
+            " ...trieval-polarity-and-sufficiency-contract.en.md | 20 ++++++++++++++++++++",
+            " ...n-gate-tier0-triage-and-modality-contract.md     | 12 ++++++++++++",
+            " ...some-unrelated-contract-file.md                   |  3 ++-",
+            " 3 files changed, 35 insertions(+), 1 deletion(-)",
+        ])
+        filtered = dg.filter_diff_summary_for_domain(
+            diff_stat, domain_files, total_files=3, owner_id="E"
+        )
+        self.assertIn("...trieval-polarity-and-sufficiency-contract.en.md", filtered)
+        self.assertIn("...n-gate-tier0-triage-and-modality-contract.md", filtered)
+        self.assertNotIn("some-unrelated", filtered)
+        self.assertIn("(2/3 files)", filtered)
+
+    def test_slim_domain_prompt_inlines_real_scoped_diff_and_empty_domain_is_safe(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aimba-owner-scoped-diff-") as td:
+            work = Path(td)
+
+            def git(*args: str) -> str:
+                return subprocess.run(
+                    ["git", "-C", str(work), *args], check=True, text=True, capture_output=True
+                ).stdout
+
+            subprocess.run(["git", "init", "-q", "-b", "main", str(work)], check=True, capture_output=True)
+            git("config", "user.email", "owner-gate@example.invalid")
+            git("config", "user.name", "Owner Gate Test")
+            shutil.copytree(
+                REPO_ROOT / "14-ai-development" / "prompts",
+                work / "14-ai-development" / "prompts",
+            )
+            domain_rel = "03-memory-brain/decision-gate-post-retrieval-polarity-and-sufficiency-contract.en.md"
+            other_rel = "crates/agent-integration/src/lib.rs"
+            domain = work / domain_rel
+            other = work / other_rel
+            domain.parent.mkdir(parents=True, exist_ok=True)
+            other.parent.mkdir(parents=True, exist_ok=True)
+            domain.write_text("# contract\n", encoding="utf-8")
+            other.write_text("pub const VALUE: u32 = 1;\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD").strip()
+            domain.write_text("# contract\n\nscoped_evidence_marker = 42\n", encoding="utf-8")
+            other.write_text("pub const VALUE: u32 = 2;\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-qm", "head")
+            head = git("rev-parse", "HEAD").strip()
+            diff_stat = git("diff", "--stat", f"{base}..{head}")
+
+            prompt = ra.build_owner_review_prompt(
+                work, "D", self.config,
+                release_branch="release-staging/2026-12-09", release_sha=head,
+                pr_numbers=[77], changed_files=[domain_rel, other_rel],
+                diff_summary=diff_stat, domain_scoped=True, base_sha=base, slim_prompt=True,
+            )
+            self.assertIn("diff --git a/03-memory-brain/", prompt)
+            self.assertIn("scoped_evidence_marker = 42", prompt)
+            self.assertIn("#### 域内真实 Diff", prompt)
+            self.assertNotIn("diff --git a/crates/agent-integration/", prompt)
+            self.assertNotIn("pub const VALUE: u32 = 2", prompt)
+
+            empty_summary = " crates/agent-integration/src/lib.rs | 1 +\n 1 file changed, 1 insertion(+)"
+            empty_filtered = dg.filter_diff_summary_for_domain(
+                empty_summary, [], total_files=1, owner_id="D"
+            )
+            self.assertIn("(0/1 files)", empty_filtered)
+            self.assertEqual(
+                dg.append_scoped_diff_evidence(
+                    "", repo_root=work, base_sha=base, head_sha=head, scoped_files=[], enabled=True
+                ),
+                "",
+            )
+            self.assertEqual(
+                dg.append_scoped_diff_evidence(
+                    "stat-only", repo_root=work / "missing-repo", base_sha=base, head_sha=head,
+                    scoped_files=[domain_rel], enabled=True,
+                ),
+                "stat-only",
+            )
+            self.assertIn(
+                "TRUNCATED",
+                dg._cap_scoped_diff_text("x" * 500, 120, "scoped diff"),
+            )
 
 
 if __name__ == "__main__":
