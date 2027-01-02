@@ -18,9 +18,19 @@ for _k in ("repo_profile", "scripts.ci.repo_profile"):
 try:
     from scripts.ci._release_train_state_io import StateIOError, read_json_object_nofollow
     from scripts.ci.release_train_common import validate_git_branch_name
+    from scripts.ci.strict_doc_approval import (
+        StrictDocApprovalConfigError,
+        StrictDocApprovalPolicy,
+        parse_strict_doc_approval_policy,
+    )
 except ImportError:
     from _release_train_state_io import StateIOError, read_json_object_nofollow  # type: ignore[no-redef]
     from release_train_common import validate_git_branch_name  # type: ignore[no-redef]
+    from strict_doc_approval import (  # type: ignore[no-redef]
+        StrictDocApprovalConfigError,
+        StrictDocApprovalPolicy,
+        parse_strict_doc_approval_policy,
+    )
 
 DEFAULT_REPO_PROFILES_DIR = Path(__file__).resolve().parent / "config" / "repo-profiles"
 SCHEMA_VERSION = 1
@@ -141,6 +151,7 @@ class RepoProfile:
     state_isolation: StateIsolation
     hotfix_priority: HotfixPriority
     sync_pr_compliance: SyncPrCompliance | None = None
+    doc_approval: StrictDocApprovalPolicy | None = None
     source_path: Path | None = None
     v2_ext: Any = None
 
@@ -149,8 +160,8 @@ def _keys(cls: type, exclude: frozenset[str] = frozenset()) -> frozenset[str]:
     return frozenset(f.name for f in fields(cls)) - exclude
 
 
-_TOP_OPT_KEYS = frozenset({"sync_pr_compliance"})
-_TOP_KEYS = _keys(RepoProfile, frozenset({"source_path", "sync_pr_compliance", "v2_ext"}))
+_TOP_OPT_KEYS = frozenset({"sync_pr_compliance", "doc_approval"})
+_TOP_KEYS = _keys(RepoProfile, frozenset({"source_path", "sync_pr_compliance", "doc_approval", "v2_ext"}))
 _MERGE_KEYS = _keys(MergeStrategy)
 _REVIEW_OPT_KEYS = frozenset({"allow_chatgpt_fallback"})
 _REVIEW_KEYS = _keys(ReviewGate, _REVIEW_OPT_KEYS)
@@ -508,11 +519,19 @@ def validate_repo_profile_dict(
             _bool(hp["trusted_only"], f"{p_hp}.trusted_only"),
         ),
         sync_pr_compliance=_parse_sync_pr_compliance(root.get("sync_pr_compliance"), f"{source}.sync_pr_compliance"),
+        doc_approval=_parse_doc_approval(root.get("doc_approval"), f"{source}.doc_approval"),
         source_path=source_path,
         v2_ext=v2_ext,
     )
     validate_single_pr_squash_profile(profile, source=source)
     return profile
+
+
+def _parse_doc_approval(raw: Any, ctx: str) -> StrictDocApprovalPolicy | None:
+    try:
+        return parse_strict_doc_approval_policy(raw, ctx)
+    except StrictDocApprovalConfigError as exc:
+        raise RepoProfileError(str(exc)) from exc
 
 
 def _validated_default_branch(raw: Any, ctx: str) -> str:

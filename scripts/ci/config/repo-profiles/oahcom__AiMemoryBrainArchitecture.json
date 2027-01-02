@@ -69,5 +69,46 @@
         "allowed_path_prefix": "docs/zh-CN/14-ai-development/reports/main-sync-"
       }
     ]
+  },
+  "doc_approval": {
+    "enabled": true,
+    "path_prefixes": [
+      "00-governance/",
+      "01-system-architecture/",
+      "02-memory-model/",
+      "03-storage-engine/",
+      "04-retrieval-ranking/",
+      "05-agent-runtime/",
+      "06-interfaces-protocols/",
+      "07-agent-integration/",
+      "08-evaluation-benchmarks/",
+      "09-security-governance/",
+      "10-operations-observability/",
+      "11-deployment-infrastructure/",
+      "12-testing-verification/",
+      "13-engineering-decisions/"
+    ],
+    "exclude_prefixes": [
+      "docs/en/",
+      "docs/zh-CN/"
+    ],
+    "required_frontmatter": {
+      "document_metadata.authority.normative_status": "Normative",
+      "document_metadata.authority.canonical_status": "Canonical"
+    },
+    "allowed_approval_frontmatter_paths": [
+      "document_metadata.lifecycle.approval.decision_status",
+      "document_metadata.lifecycle.approval.approver",
+      "document_metadata.lifecycle.approval.decision_date",
+      "document_metadata.lifecycle.approval.approved_version.scheme",
+      "document_metadata.lifecycle.approval.approved_version.value",
+      "document_metadata.lifecycle.approval.approval_scope.type",
+      "document_metadata.lifecycle.approval.approval_applicability",
+      "document_metadata.lifecycle.approval.evidence_reference",
+      "document_metadata.lifecycle.approval.revocation"
+    ],
+    "disable_auto_bypass": true,
+    "disable_dev_review_evidence": true,
+    "disable_receipt_reuse": true
   }
 }
